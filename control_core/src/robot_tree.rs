@@ -7,9 +7,9 @@
 //! placed in a frame ([`RobotTree::place`]) or in the root of its frame's chain
 //! ([`RobotTree::place_in_root`]), refused with a [`PlaceError`]; the failure of a command its
 //! tree cannot place, in a node's own failure kinds ([`TargetFailure`]), each generated member
-//! given the node's kinds by [`member_failure_kinds!`](crate::member_failure_kinds) and those of
-//! a placement, every one of which [`PlaceKind::ALL`] lists, by its own parse
-//! ([`PlaceKind::of_member`]); and the [`Placer`] of a node's commands in its robot frame or
+//! given the kind of the same name through its own parse, a kind of the node's by its
+//! [`FailureName`] and a kind of a placement, every one of which [`PlaceKind::ALL`] lists, by
+//! [`PlaceKind::of_member`]; and the [`Placer`] of a node's commands in its robot frame or
 //! another.
 //!
 //! Each message and each lookup looks at the node's clock first, so a clock that went back
@@ -105,13 +105,35 @@ impl PlaceKind {
     }
 }
 
+/// A failure kind of a node's, by the name peppy or a contract gives it: a generated member
+/// gives it the member's kind of that name, which the member's parse finds
+/// ([`Failure::for_member`], [`TargetFailure::for_member`]).
+pub trait FailureName {
+    /// The kind's name, as peppy or the contract gives it.
+    fn name(&self) -> &'static str;
+}
+
 /// Why a node refuses or fails a goal: a failure kind `K` of the node's, one that peppy or a
-/// contract declares, and a message for a person. A node keeps one kind for every member and
-/// gives each generated member its own with [`member_failure_kinds!`](crate::member_failure_kinds).
+/// contract declares, and a message for a person. A node keeps one kind for every member, and
+/// each generated member gets the kind of the same name ([`Failure::for_member`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure<K> {
     pub kind: K,
     pub message: String,
+}
+
+impl<K: FailureName> Failure<K> {
+    /// The kind `Member`, the generated kind of a member that lists this failure's kind, gives
+    /// this failure, and its message: the member's kind of the same name, through `parse`, the
+    /// member's parse of a kind's name.
+    pub fn for_member<Member>(
+        self,
+        parse: impl FnOnce(&str) -> Option<Member>,
+    ) -> (Member, String) {
+        let kind = parse(self.kind.name())
+            .expect("a member lists each failure kind of the node that refuses or fails it");
+        (kind, self.message)
+    }
 }
 
 impl<K> Failure<K> {
@@ -170,37 +192,45 @@ impl<K> From<Unplaced> for TargetFailure<K> {
     }
 }
 
-impl<K> TargetFailure<K> {
+impl<K: FailureName> TargetFailure<K> {
     /// The kind `Member`, the generated kind of a member that places a target, gives this
-    /// failure, and its message: a failure's own kind, and the kind of a placement by its name
-    /// through `parse`, the member's parse of a kind's name ([`PlaceKind::of_member`]).
-    pub fn for_member<Member: From<K>>(
+    /// failure, and its message: the member's kind of the name of a failure's own kind
+    /// ([`Failure::for_member`]) or of a placement's ([`PlaceKind::of_member`]), through `parse`,
+    /// the member's parse of a kind's name.
+    pub fn for_member<Member>(
         self,
         parse: impl FnOnce(&str) -> Option<Member>,
     ) -> (Member, String) {
         match self {
-            Self::Failed(failure) => (failure.kind.into(), failure.message),
+            Self::Failed(failure) => failure.for_member(parse),
             Self::Unplaced(unplaced) => (unplaced.kind.of_member(parse), unplaced.message),
         }
     }
 }
 
-/// Gives each generated `FailureKind` of a member the variant of the same name of a node's own
-/// kind: `member_failure_kinds!(FailureKind { Rejected, Timeout } => a::FailureKind,
-/// b::FailureKind)`.
+/// Gives a node's own kind the names of the first member's variants ([`FailureName`]), so a
+/// failure reaches each member by the kind of the same name ([`Failure::for_member`]), and stops
+/// the build unless every member listed has a variant of each name:
+/// `member_failure_kinds!(FailureKind { Rejected, Timeout } => a::FailureKind, b::FailureKind)`.
 #[macro_export]
 macro_rules! member_failure_kinds {
     (@member $kind:ident { $($variant:ident),+ $(,)? } $member:ty) => {
-        impl From<$kind> for $member {
-            fn from(kind: $kind) -> Self {
-                match kind {
-                    $($kind::$variant => Self::$variant,)+
+        const _: () = {
+            $(let _ = <$member>::$variant;)+
+        };
+    };
+    (@names $kind:ident { $($variant:ident),+ $(,)? } $member:ty) => {
+        impl $crate::robot_tree::FailureName for $kind {
+            fn name(&self) -> &'static str {
+                match self {
+                    $($kind::$variant => <$member>::$variant.as_str(),)+
                 }
             }
         }
     };
-    ($kind:ident $variants:tt => $($member:ty),+ $(,)?) => {
-        $($crate::member_failure_kinds!(@member $kind $variants $member);)+
+    ($kind:ident $variants:tt => $first:ty $(, $member:ty)* $(,)?) => {
+        $crate::member_failure_kinds!(@names $kind $variants $first);
+        $($crate::member_failure_kinds!(@member $kind $variants $member);)*
     };
 }
 
@@ -1478,7 +1508,7 @@ mod tests {
     }
 
     /// A generated member's failure kinds: the node's, and those of a placement.
-    #[derive(Debug, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum MemberKind {
         Rejected,
         Timeout,
@@ -1499,6 +1529,17 @@ mod tests {
                 "broken_tree" => Self::BrokenTree,
                 _ => return None,
             })
+        }
+
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Rejected => "rejected",
+                Self::Timeout => "timeout",
+                Self::UnknownFrame => "unknown_frame",
+                Self::NoChain => "no_chain",
+                Self::Extrapolation => "extrapolation",
+                Self::BrokenTree => "broken_tree",
+            }
         }
     }
 
