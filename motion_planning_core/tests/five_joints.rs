@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use chain_kinematics::{ChainSpec, Draws, JointSelection};
+use chain_kinematics::{BaseFrame, ChainSpec, Draws, JointSelection};
 use collision_geometry::chain::ChainGeometry;
 use control_core::positive_finite::PositiveFinite;
 use motion_planning_core::{
@@ -93,6 +93,13 @@ static ARM: LazyLock<ChainGeometry<JOINTS>> = LazyLock::new(|| {
     .expect("SO-101's arm fits")
 });
 
+/// Where the base of `ARM` stands, on fixed joints.
+static BASE: LazyLock<BaseFrame> = LazyLock::new(|| {
+    ARM.chain()
+        .base_frame_at(&[])
+        .expect("SO-101's arm stands on fixed joints")
+});
+
 fn positive(value: f64) -> PositiveFinite {
     PositiveFinite::parse(value).expect("a positive value")
 }
@@ -107,17 +114,20 @@ fn drawn_axis(draws: &mut Draws) -> Unit<Vector3<f64>> {
 fn goals_met(goal_of: impl Fn(&Isometry3<f64>, &mut Draws) -> Goal) -> usize {
     let chain = ARM.chain();
     let limits = chain.limits();
-    let sampler = IkGoalSampler::new(chain.clone());
+    let sampler = IkGoalSampler::new(chain.clone(), &BASE);
     let mut draws = Draws::new(SEED);
     (0..GOALS)
         .filter(|_| {
-            let goal = goal_of(&chain.root_ee_pose(&draws.within(&limits)), &mut draws)
-                .placed_for(0, |_, _| unreachable!("a goal in the robot frame"));
+            let goal = goal_of(
+                &chain.root_ee_pose(&BASE, &draws.within(&limits)),
+                &mut draws,
+            )
+            .placed_for(0, |_, _| unreachable!("a goal in the robot frame"));
             let working = draws.within(&limits);
             (0..GOAL_SAMPLES).any(|_| {
                 sampler
                     .sample_from(&goal, &working, ATTEMPTS, &mut draws, &|_| true)
-                    .is_some_and(|q| goal.met(chain, &q))
+                    .is_some_and(|q| goal.met(chain, &BASE, &q))
             })
         })
         .count()
@@ -225,8 +235,9 @@ fn a_goal_of_an_orientation_alone_is_met() {
 
 /// The fraction of the Cartesian path from `IN_ITS_PLANE` along `by`, the orientation kept.
 fn fraction_along(by: Vector3<f64>) -> f64 {
-    let start = ARM.chain().root_ee_pose(&IN_ITS_PLANE);
-    let arms = Arms::<JOINTS, JOINTS>::new(vec![Arm::new(&description_arm().name, &ARM)], None);
+    let start = ARM.chain().root_ee_pose(&BASE, &IN_ITS_PLANE);
+    let arms =
+        Arms::<JOINTS, JOINTS>::new(vec![Arm::new(&description_arm().name, &ARM, &BASE)], None);
     let waypoints = [Isometry3::from_parts(
         Translation3::from(start.translation.vector + by),
         start.rotation,

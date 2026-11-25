@@ -4,7 +4,7 @@
 //! them. The body fixed to the root around a chain: which links it holds, and which
 //! points it holds, by the chain's rule.
 
-use chain_kinematics::{Chain, ChainSpec, JointSelection};
+use chain_kinematics::{BaseFrame, Chain, ChainSpec, JointSelection};
 use collision_geometry::chain::{
     BodyGeometry, BodyMask, ChainGeometry, LinkGeometry, Padding, Piece, PlacedMask,
 };
@@ -60,6 +60,14 @@ fn geometry_of<const N: usize>(urdf: &str) -> ChainGeometry<N> {
 }
 
 /// The index of a drawn item of `items`.
+/// The frame of `geometry`'s base: every chain here stands on the root or on fixed joints.
+fn fixed_base<const N: usize>(geometry: &ChainGeometry<N>) -> BaseFrame {
+    geometry
+        .chain()
+        .base_frame_at(&[])
+        .expect("the chain stands on fixed joints")
+}
+
 fn drawn_index<T>(tc: &TestCase, items: &[T]) -> usize {
     tc.draw(
         gs::integers::<usize>()
@@ -244,6 +252,7 @@ fn the_chain_carries_the_links_its_joints_move(tc: TestCase) {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let urdf = dressed_urdf::<N>(tc, robot);
             let geometry = geometry_of::<N>(&urdf);
+            let base = fixed_base(&geometry);
             let mut carried: Vec<&str> = geometry.links().iter().map(LinkGeometry::name).collect();
             carried.sort_unstable();
             let mut moved: Vec<String> = (1..=N)
@@ -271,8 +280,13 @@ fn the_chain_carries_the_links_its_joints_move(tc: TestCase) {
                 &spec(&joints),
             )
             .expect("a drawn robot is a valid chain");
-            let tip = chain.root_ee_pose(&q);
-            let placed = geometry.place(&q);
+            let tip = chain.root_ee_pose(
+                &chain
+                    .base_frame_at(&[])
+                    .expect("the chain stands on the root"),
+                &q,
+            );
+            let placed = geometry.place(&base, &q);
             let (_, tip_pose) = placed
                 .links()
                 .find(|(link, _)| link.name() == TIP)
@@ -329,8 +343,9 @@ fn each_bounding_sphere_holds_its_piece(tc: TestCase) {
     impl ChainProperty for SphereHoldsPiece {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
+            let base = fixed_base(&geometry);
             let q = tc.draw(configs(geometry.chain().limits()));
-            for (link, piece) in geometry.place(&q).pieces() {
+            for (link, piece) in geometry.place(&base, &q).pieces() {
                 let (center, radius) = piece.bounding_sphere();
                 for vertex in piece.vertices() {
                     let from_center = (vertex - center).norm();
@@ -356,9 +371,10 @@ fn a_point_within_the_offset_of_a_scaled_element_is_inside_its_link(tc: TestCase
     impl ChainProperty for WithinTheOffsetIsInside {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
+            let base = fixed_base(&geometry);
             let q = tc.draw(configs(geometry.chain().limits()));
             let padding = tc.draw(paddings());
-            let placed = geometry.place(&q);
+            let placed = geometry.place(&base, &q);
             let links: Vec<(&LinkGeometry, &Isometry3<f64>)> = placed.links().collect();
             let index = drawn_index(tc, &links);
             let (link, pose) = links[index];
@@ -373,7 +389,7 @@ fn a_point_within_the_offset_of_a_scaled_element_is_inside_its_link(tc: TestCase
             };
             let point = pose * local;
             let mask = geometry.mask(padding);
-            let grown = mask.at(&q);
+            let grown = mask.at(&base, &q);
             assert!(
                 grown.links()[index].contains(&point),
                 "{point} lies within the offset of a scaled element of {}, padding \
@@ -400,9 +416,10 @@ fn a_point_beyond_the_offset_of_every_scaled_element_of_a_link_is_outside_it(tc:
     impl ChainProperty for BeyondTheOffsetIsOutside {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
+            let base = fixed_base(&geometry);
             let q = tc.draw(configs(geometry.chain().limits()));
             let padding = tc.draw(paddings());
-            let placed = geometry.place(&q);
+            let placed = geometry.place(&base, &q);
             let links: Vec<(&LinkGeometry, &Isometry3<f64>)> = placed.links().collect();
             let index = drawn_index(tc, &links);
             let (link, pose) = links[index];
@@ -417,7 +434,7 @@ fn a_point_beyond_the_offset_of_every_scaled_element_of_a_link_is_outside_it(tc:
             }));
             let point = pose * local;
             let mask = geometry.mask(padding);
-            let grown = mask.at(&q);
+            let grown = mask.at(&base, &q);
             assert!(
                 !grown.links()[index].contains(&point),
                 "{point} lies beyond the offset of every scaled element of {}, padding \
@@ -442,9 +459,10 @@ fn the_grown_chain_answers_as_its_links_one_by_one(tc: TestCase) {
     impl ChainProperty for AnswersAsItsLinks {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
+            let base = fixed_base(&geometry);
             let q = tc.draw(configs(geometry.chain().limits()));
             let padding = tc.draw(paddings());
-            let placed = geometry.place(&q);
+            let placed = geometry.place(&base, &q);
             let links: Vec<(&LinkGeometry, &Isometry3<f64>)> = placed.links().collect();
             let (link, pose) = links[drawn_index(tc, &links)];
             let piece = &link.pieces()[drawn_index(tc, link.pieces())];
@@ -459,7 +477,7 @@ fn the_grown_chain_answers_as_its_links_one_by_one(tc: TestCase) {
             };
             let point = pose * local;
             let mask = geometry.mask(padding);
-            let grown = mask.at(&q);
+            let grown = mask.at(&base, &q);
             let one_by_one = |point: &Point3<f64>| grown.links().iter().any(|l| l.contains(point));
             assert_eq!(
                 grown.contains(&point),
@@ -530,8 +548,9 @@ fn one_link_holds(grown: &PlacedMask, point: &Point3<f64>) -> bool {
 fn a_point_past_the_rim_or_the_side_of_a_scaled_cylinder_is_inside_it_to_the_offset() {
     let padding = one_link_padding();
     let geometry = one_link(r#"<cylinder radius="0.05" length="0.2"/>"#);
+    let base = fixed_base(&geometry);
     let mask = geometry.mask(padding);
-    let grown = mask.at(&[0.0]);
+    let grown = mask.at(&base, &[0.0]);
     let (radius, half_length) = (0.05 * padding.scale(), 0.1 * padding.scale());
     let past_the_rim = |step: f64| Point3::new(radius + step, 0.0, half_length + step);
     let point = past_the_rim(0.8 * padding.offset());
@@ -562,8 +581,9 @@ fn a_point_past_the_rim_or_the_side_of_a_scaled_cylinder_is_inside_it_to_the_off
 fn a_point_past_the_corner_or_a_face_of_a_scaled_box_is_inside_it_to_the_offset() {
     let padding = one_link_padding();
     let geometry = one_link(r#"<box size="0.1 0.2 0.3"/>"#);
+    let base = fixed_base(&geometry);
     let mask = geometry.mask(padding);
-    let grown = mask.at(&[0.0]);
+    let grown = mask.at(&base, &[0.0]);
     let corner = Vector3::new(0.05, 0.1, 0.15) * padding.scale();
     let point = Point3::from(corner.add_scalar(0.7 * padding.offset()));
     assert!(
@@ -599,10 +619,11 @@ fn a_point_past_a_vertex_or_a_face_of_a_scaled_mesh_is_inside_it_to_the_offset()
     let geometry = one_link(&format!(
         r#"<mesh filename="package://drawn/meshes/{CUBE}" scale="0.1 0.2 0.3"/>"#
     ));
+    let base = fixed_base(&geometry);
     let hull = geometry.links()[0].pieces()[0].hull();
     let center = hull.center();
     let mask = geometry.mask(padding);
-    let grown = mask.at(&[0.0]);
+    let grown = mask.at(&base, &[0.0]);
     for (face, (normal, _)) in hull.faces().iter().zip(hull.planes()) {
         for vertex in face.map(|vertex| hull.vertices()[vertex]) {
             let scaled = center + (vertex - center) * padding.scale();
@@ -714,7 +735,8 @@ fn the_body_answers_for_a_point_as_a_chain_carrying_its_link(tc: TestCase) {
                 },
             )
             .expect("a dressed mount on a joint fits");
-            let placed = carrier.place(&[0.0]);
+            let base = fixed_base(&carrier);
+            let placed = carrier.place(&base, &[0.0]);
             let [(link, pose)] = <[_; 1]>::try_from(placed.links().collect::<Vec<_>>())
                 .expect("the chain carries the mount alone");
             assert_eq!(link.name(), MOUNT);
@@ -735,7 +757,7 @@ fn the_body_answers_for_a_point_as_a_chain_carrying_its_link(tc: TestCase) {
             let grown_chain = carrier.mask(padding);
             assert_eq!(
                 grown_body.placed().contains(&point),
-                grown_chain.at(&[0.0]).contains(&point),
+                grown_chain.at(&base, &[0.0]).contains(&point),
                 "{point}, padding {padding:?}: the grown body answers on the left, the \
                  grown chain on the right"
             );

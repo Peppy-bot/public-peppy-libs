@@ -1424,6 +1424,7 @@ fn sample_group<const N: usize, const D: usize>(
         !goal.goal.referenced_arms().any(|arm| arm != k)
             || placed_at(goal.goal, k, arms, &state).met(
                 arms.arms()[k].geometry().chain(),
+                arms.arms()[k].base(),
                 &Arms::<N, D>::slice(&state, k),
             )
     };
@@ -1439,8 +1440,13 @@ fn placed_at<const N: usize, const D: usize>(
     state: &[f64; D],
 ) -> PlacedGoal {
     goal.placed_for(own, |arm, frame| {
-        let chain = arms.arms()[arm].geometry().chain();
-        frame_pose_at(&chain.at(&Arms::<N, D>::slice(state, arm)), frame)
+        let of = &arms.arms()[arm];
+        frame_pose_at(
+            &of.geometry()
+                .chain()
+                .at(of.base(), &Arms::<N, D>::slice(state, arm)),
+            frame,
+        )
     })
 }
 
@@ -2215,6 +2221,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::arm::{Arm, Body, SelfModel};
+    use crate::goal::tests::fixed_base;
     use crate::goal::{Frame, JointTarget, OrientationTarget, PositionTarget, Reference};
     use crate::scene::{ObjectRequest, PlanningScene, RobotLinks, ShapeFields};
 
@@ -2388,7 +2395,10 @@ pub(crate) mod tests {
         geometry: &'a ChainGeometry<N>,
         self_model: Option<&'a dyn SelfModel<N>>,
     ) -> Arms<'a, N, N> {
-        Arms::new(vec![Arm::new("arm", geometry)], self_model)
+        Arms::new(
+            vec![Arm::new("arm", geometry, &fixed_base(geometry.chain()))],
+            self_model,
+        )
     }
 
     /// A self model whose pair stands `apart` meters apart at every configuration.
@@ -2473,7 +2483,11 @@ pub(crate) mod tests {
         OrientationTarget {
             reference: Reference::Robot,
             frame,
-            orientation: geometry.chain().at(q).link_pose_root(2).rotation
+            orientation: geometry
+                .chain()
+                .at(&fixed_base(geometry.chain()), q)
+                .link_pose_root(2)
+                .rotation
                 * nalgebra::UnitQuaternion::from_axis_angle(
                     &nalgebra::Vector3::x_axis(),
                     std::f64::consts::PI,
@@ -2499,7 +2513,7 @@ pub(crate) mod tests {
                     .as_slice()
                     .try_into()
                     .expect("a state of the wrist");
-                target.error_at(geometry.chain(), &q)
+                target.error_at(geometry.chain(), &fixed_base(geometry.chain()), &q)
             })
             .fold(0.0, f64::max)
     }
@@ -3022,7 +3036,7 @@ pub(crate) mod tests {
     #[test]
     fn the_reach_of_a_turn_covers_the_slide_past_it() {
         let geometry = turn_and_slide();
-        let arm = Arm::new("arm", &geometry);
+        let arm = Arm::new("arm", &geometry, &fixed_base(geometry.chain()));
         let (from, to) = ([-0.6, 0.5], [0.6, 0.5]);
         let pieces = |q: &[f64; 2]| -> Vec<Placed> {
             arm.bodies(q)

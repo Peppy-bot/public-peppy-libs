@@ -133,14 +133,26 @@ URDF collision elements
   (`FingerError`), naming the part.
 - Every collision-bearing link is accounted for. The moving-link names come from
   walking each chain, fixed children fold into their parents, and every
-  remaining collision link must be fixed to the root or construction fails loudly.
+  remaining collision link must be fixed to the root, carried by the mount joints,
+  or a wheel, or construction fails loudly, naming the link and the joint that moves
+  it.
+- The mount joints are the movable joints above the arms' bases, such as a lift
+  (`mount_joints`). `set_mount_positions` sets where they stand, as
+  `set_gripper_openings` sets the openings: the arms' bases, and every body those
+  joints carry, are placed there on every query after, each mount joint's frame
+  taken once per set. A non-finite position is ignored for its joint, and a count
+  other than one per mount joint is refused (`CollisionError::Mount`).
+- A wheel of the description's differential base (`RobotDescription::differential_base`)
+  is held at its joint's zero: its collision cylinder stands about its joint's axis,
+  so its turn leaves the cylinder where it stands.
 
 ## Checked pairs
 
 The description decides which pairs are checked: every pair of bodies but the pairs
 whose collisions the SRDF disables (`disable_collisions`), whatever its reason
-(`Adjacent`, `Never`, `Default`, `Always` or `User`). A chain's base link is a fixed
-body, as is every link fixed to the root. The model trusts the SRDF: disabling a pair
+(`Adjacent`, `Never`, `Default`, `Always` or `User`). A chain's base link is a body no
+chain moves, fixed or carried by the mount joints, as is every link fixed to the root.
+The model trusts the SRDF: disabling a pair
 that can in fact collide silently removes that protection, so a robot's list is a
 small, deliberate, reviewed set. `checked_pairs` lists the pairs the model checks.
 
@@ -293,7 +305,8 @@ of its models directory. `tests/models.rs` runs its checks on every bundled mode
 arms, at the shape of its self model, so a model of arms added to `robot_description`
 is tested as it lands. The visualization example writes a model's meshes with
 `robot_description`'s `meshes` feature. The model places the bodies fixed to the root
-once, in the root frame, so it models robots whose mount does not move.
+once, in the root frame, and the bodies the mount joints carry where
+`set_mount_positions` last set them.
 
 ## Testing
 

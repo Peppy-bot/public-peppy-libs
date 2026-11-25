@@ -4,8 +4,9 @@
 use nalgebra::{Isometry3, Matrix3, Point3, Vector3, Vector6};
 
 use crate::Limit;
-use crate::error::ChainError;
+use crate::error::{ChainError, MountError};
 use crate::jacobian::Jacobian;
+use crate::mount::{BaseFrame, Mount};
 use crate::payload::{Payload, segments_carrying};
 use crate::tree::{JointKind, Tree};
 
@@ -13,19 +14,20 @@ use crate::tree::{JointKind, Tree};
 #[derive(Debug, Clone, Copy)]
 pub enum JointSelection<'a> {
     /// Every movable joint between base and tip, in the order they appear along
-    /// the path.
+    /// the path. The joints above the base carry it: they are the chain's mount
+    /// ([`Chain::mount`]).
     PathOrder,
-    /// Exactly these joints, in this order - which is the order of `q`. A
-    /// movable joint on the path that is not named is frozen at zero and folded
-    /// in as a fixed offset.
+    /// Exactly these joints, each between base and tip, in this order - which is
+    /// the order of `q`. A movable joint between base and tip that is not named
+    /// is frozen at zero and folded in as a fixed offset.
     Named(&'a [&'a str]),
 }
 
 /// Where a chain starts, where it ends, and which joints are actuated.
 #[derive(Debug, Clone, Copy)]
 pub struct ChainSpec<'a> {
-    /// The frame poses are reported in. `None` means the URDF root, and
-    /// [`Chain::base_from_root`] is then the identity.
+    /// The frame poses are reported in. `None` means the URDF root, and the
+    /// [`BaseFrame`] of the chain is then the identity.
     pub base_link: Option<&'a str>,
     /// The frame poses are commanded and reported at.
     pub tip_link: &'a str,
@@ -35,12 +37,18 @@ pub struct ChainSpec<'a> {
 /// A serial chain with `N` actuated joints, ready to pose.
 ///
 /// Plain data: no interior mutability and no shared ownership, so it is `Send`,
-/// `Sync`, and cheap to reason about. Posing is a pure function of `q`.
+/// `Sync`, and cheap to reason about. Posing is a pure function of `q` and of
+/// where the base stands ([`BaseFrame`]).
 #[derive(Debug, Clone)]
 pub struct Chain<const N: usize> {
     tree: Tree,
     /// Joint indices from the URDF root down to the tip, in order.
     path: Vec<usize>,
+    /// Where the base stands along `path`: the joints before this slot carry it and
+    /// are its mount, and the chain's own joints lie at or after it.
+    base_slot: usize,
+    /// The joints that carry the base down from the URDF root.
+    mount: Mount,
     /// Where each actuated joint sits in `path`.
     actuated: [usize; N],
     /// The inverse of `actuated`: for each slot along `path`, which entry of `q`
@@ -56,7 +64,6 @@ pub struct Chain<const N: usize> {
     /// sits, counting from 0 at the base.
     rank_of: [usize; N],
     tip_link: usize,
-    base_from_root: Isometry3<f64>,
     axes_local: [Vector3<f64>; N],
     /// How each actuated joint moves, so the Jacobian gives a prismatic joint
     /// its own column rather than assuming everything rotates.
@@ -96,8 +103,9 @@ impl<const N: usize> Chain<N> {
                 base: tree.link(base_link).name.clone(),
             });
         }
+        let base_slot = base_path.len();
 
-        let actuated = select_joints(&tree, &path, spec.joints)?;
+        let actuated = select_joints(&tree, &path, base_slot, spec.joints)?;
         let axes_local =
             std::array::from_fn(|i| match tree.joint(path[actuated[i]]).placement.kind {
                 JointKind::Revolute { axis }
@@ -147,15 +155,17 @@ impl<const N: usize> Chain<N> {
             driven_by[slot] = Some(i);
         }
 
-        let mut chain = Self {
+        let mount = Mount::of(&tree, base_link);
+        Ok(Self {
             tree,
             path,
+            base_slot,
+            mount,
             actuated,
             driven_by,
             proximal_order,
             rank_of,
             tip_link,
-            base_from_root: Isometry3::identity(),
             axes_local,
             kinds,
             masses,
@@ -163,24 +173,7 @@ impl<const N: usize> Chain<N> {
             inertias_local,
             limits,
             tool: Isometry3::identity(),
-        };
-        // Every joint above the base is fixed by the `starts_with` check, so the
-        // base's root-frame pose at home is its root-frame pose always.
-        chain.base_from_root = chain.root_pose_at_home(base_link).inverse();
-        Ok(chain)
-    }
-
-    /// Root-frame pose of a link on the path, at the home configuration.
-    fn root_pose_at_home(&self, link: usize) -> Isometry3<f64> {
-        let mut here = Isometry3::identity();
-        for &j in &self.path {
-            let joint = self.tree.joint(j);
-            here *= joint.pose_at(0.0);
-            if joint.child == link {
-                return here;
-            }
-        }
-        Isometry3::identity()
+        })
     }
 
     /// Mount a tool frame the URDF carries, which must sit below the tip on
@@ -212,6 +205,15 @@ impl<const N: usize> Chain<N> {
         &self.tree.joint(self.path[self.actuated[i]]).name
     }
 
+    /// The URDF name of segment `i`'s link: the link driven joint `i` moves. Keys
+    /// per-link data such as collision geometry.
+    pub fn link_name(&self, i: usize) -> &str {
+        &self
+            .tree
+            .link(self.tree.joint(self.path[self.actuated[i]]).child)
+            .name
+    }
+
     pub fn limits(&self) -> [Limit; N] {
         self.limits
     }
@@ -221,25 +223,26 @@ impl<const N: usize> Chain<N> {
         self.tool
     }
 
-    /// The fixed `root -> base` transform resolved from the URDF. Identity when
-    /// the base is the URDF root.
-    pub fn base_from_root(&self) -> Isometry3<f64> {
-        self.base_from_root
+    /// The joints that carry the base down from the URDF root, such as a lift under
+    /// an arm. With none that moves, the base has one frame, the one
+    /// [`base_frame_at`](Self::base_frame_at) gives for no positions (`&[]`).
+    pub fn mount(&self) -> &Mount {
+        &self.mount
     }
 
-    /// Convert a root-frame pose into the base frame this chain reports in.
-    pub fn base_pose(&self, in_root: &Isometry3<f64>) -> Isometry3<f64> {
-        self.base_from_root * in_root
+    /// The base's frame with the mount's movable joints at `positions`, one for each
+    /// in path order ([`Mount::pose_at`]): the frame [`at`](Self::at) and
+    /// [`root_ee_pose`](Self::root_ee_pose) take. A mount with no joint that moves
+    /// takes no positions (`&[]`). Any other count of positions is refused, naming the
+    /// joints.
+    pub fn base_frame_at(&self, positions: &[f64]) -> Result<BaseFrame, MountError> {
+        self.mount.pose_at(positions).map(BaseFrame::new)
     }
 
-    /// Convert a base-frame pose back into the root frame.
-    pub fn root_pose(&self, base: &Isometry3<f64>) -> Isometry3<f64> {
-        self.base_from_root.inverse() * base
-    }
-
-    /// The end-effector pose at `q`, root frame.
-    pub fn root_ee_pose(&self, q: &[f64; N]) -> Isometry3<f64> {
-        self.root_pose(&self.at(q).ee_pose())
+    /// The end-effector pose at `q` in the root frame, with the base at `base`, the
+    /// frame [`base_frame_at`](Self::base_frame_at) gives at the mount's positions.
+    pub fn root_ee_pose(&self, base: &BaseFrame, q: &[f64; N]) -> Isometry3<f64> {
+        base.root_pose(&self.at(base, q).ee_pose())
     }
 
     /// The underlying URDF tree, for a caller that needs geometry this type does
@@ -248,14 +251,17 @@ impl<const N: usize> Chain<N> {
         &self.tree
     }
 
-    /// Pose the chain at `q`. Allocation-free: only the actuated joints' frames
-    /// and the tip's are retained, which is every frame the readers below need.
-    pub fn at(&self, q: &[f64; N]) -> Posed<'_, N> {
+    /// Pose the chain at `q` with its base at `base`, the frame
+    /// [`base_frame_at`](Self::base_frame_at) gives at the mount's positions: the
+    /// root-frame reads of the returned view take the base there. Allocation-free:
+    /// only the actuated joints' frames and the tip's are retained, which is every
+    /// frame the readers below need.
+    pub fn at(&self, base: &BaseFrame, q: &[f64; N]) -> Posed<'_, N> {
         let mut joint_in_root = [Isometry3::identity(); N];
-        let mut here = Isometry3::identity();
-        for (slot, &j) in self.path.iter().enumerate() {
+        let mut here = base.base_in_root();
+        for (slot, &j) in self.path.iter().enumerate().skip(self.base_slot) {
             let joint = self.tree.joint(j);
-            // Fixed mounts, and movable joints the caller did not name, are frozen
+            // Fixed joints, and movable joints the caller did not name, are frozen
             // and contribute a constant offset.
             let driven = self.driven_by[slot];
             let value = driven.map_or(0.0, |i| q[i]);
@@ -266,6 +272,7 @@ impl<const N: usize> Chain<N> {
         }
         Posed {
             chain: self,
+            base: *base,
             joint_in_root,
             tip_in_root: here,
         }
@@ -277,6 +284,8 @@ impl<const N: usize> Chain<N> {
 #[derive(Debug)]
 pub struct Posed<'a, const N: usize> {
     chain: &'a Chain<N>,
+    /// Where the base stands in the root frame for this pose.
+    base: BaseFrame,
     joint_in_root: [Isometry3<f64>; N],
     tip_in_root: Isometry3<f64>,
 }
@@ -298,16 +307,6 @@ impl<const N: usize> Posed<'_, N> {
     /// compose directly.
     pub fn link_pose_root(&self, i: usize) -> Isometry3<f64> {
         self.joint_in_root[i]
-    }
-
-    /// URDF name of segment `i`'s link. Keys per-link data such as collision
-    /// geometry.
-    pub fn link_name(&self, i: usize) -> &str {
-        let joint = self
-            .chain
-            .tree
-            .joint(self.chain.path[self.chain.actuated[i]]);
-        &self.chain.tree.link(joint.child).name
     }
 
     /// Joint `i`'s axis in the base frame. A joint's axis is invariant under its
@@ -425,14 +424,14 @@ impl<const N: usize> Posed<'_, N> {
         })
     }
 
-    /// The chain's constant `root -> base` transform, so a caller holding a
-    /// posed view does not have to keep the chain to hand as well.
+    /// The `root -> base` transform this view was posed in, so a caller holding a
+    /// posed view does not have to keep the chain or the base frame to hand as well.
     pub fn base_from_root(&self) -> Isometry3<f64> {
-        self.chain.base_from_root
+        self.base.base_from_root()
     }
 
     fn to_base(&self, in_root: Isometry3<f64>) -> Isometry3<f64> {
-        self.chain.base_pose(&in_root)
+        self.base.base_pose(&in_root)
     }
 }
 
@@ -490,18 +489,18 @@ fn refuse_mimic_coupling<const N: usize>(
     coupled.map_or(Ok(()), Err)
 }
 
-/// Resolve the actuated joints to their positions along `path`.
+/// Resolve the actuated joints to their positions along `path`, each at or after
+/// `base_slot`, where the base stands along it: the joints before it carry the base.
 fn select_joints<const N: usize>(
     tree: &Tree,
     path: &[usize],
+    base_slot: usize,
     selection: JointSelection<'_>,
 ) -> Result<[usize; N], ChainError> {
+    let below_base = base_slot..path.len();
     let slots: Vec<usize> = match selection {
-        JointSelection::PathOrder => path
-            .iter()
-            .enumerate()
-            .filter(|(_, j)| tree.joint(**j).placement.kind.is_movable())
-            .map(|(slot, _)| slot)
+        JointSelection::PathOrder => below_base
+            .filter(|&slot| tree.joint(path[slot]).placement.kind.is_movable())
             .collect(),
         JointSelection::Named(names) => names
             .iter()
@@ -509,8 +508,9 @@ fn select_joints<const N: usize>(
                 if names.iter().filter(|n| *n == name).count() > 1 {
                     return Err(ChainError::DuplicateJoint((*name).to_string()));
                 }
-                path.iter()
-                    .position(|&j| tree.joint(j).name == *name)
+                below_base
+                    .clone()
+                    .find(|&slot| tree.joint(path[slot]).name == *name)
                     .ok_or_else(|| ChainError::JointNotOnPath((*name).to_string()))
                     .and_then(|slot| {
                         tree.joint(path[slot])

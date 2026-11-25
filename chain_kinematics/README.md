@@ -20,8 +20,9 @@ let chain = Chain::<5>::from_urdf(&robot, &ChainSpec {
     ]),
 })?;
 
-let ee = chain.at(&[0.0; 5]).ee_pose();
-let j = chain.at(&[0.0; 5]).jacobian();
+let base = chain.base_frame_at(&[])?;      // no mount joint: the base stands fixed
+let ee = chain.at(&base, &[0.0; 5]).ee_pose();
+let j = chain.at(&base, &[0.0; 5]).jacobian();
 ```
 
 ## What the caller supplies
@@ -34,8 +35,13 @@ explicit rather than inferred:
 - **`joints` may be named, and then the order is the order of `q`.** Inferring
   joint order from the URDF's own ordering is luck rather than a contract: `q`'s
   order is usually the robot's wire order, which no URDF knows about. A movable
-  joint on the path that is not named is frozen at zero and folded in as a fixed
-  offset, so a gripper branching off the last link does not have to be actuated.
+  joint between base and tip that is not named is frozen at zero and folded in as
+  a fixed offset, so a gripper branching off the last link does not have to be
+  actuated. `JointSelection::PathOrder` takes every movable joint between base and
+  tip.
+
+The joints above the base carry it: they are the chain's mount. A lift under an
+arm is a mount joint, and the base stands where the lift does.
 
 `N` is checked against the URDF once, at load. After that every type is
 fixed-size and a control tick allocates nothing.
@@ -50,7 +56,7 @@ error, so it is a refusal at construction.
 | A joint named twice in `JointSelection::Named` | The later slot wins, so the earlier entry of `q` moves nothing: the caller commands two joints and the arm honours one |
 | An actuated joint with no range (a continuous joint, or one whose lower and upper limits are equal, as an absent `<limit>` leaves them) | A joint that turns freely confined to an invented range, so the chain refuses motion the mechanism has |
 | A `<mimic>` coupling with either end among the actuated joints | `q` poses only the joints it names, so the coupled joint stays behind and the reported tip is a pose the mechanism cannot hold. A coupling clear of the chain, as a gripper's two fingers are, is left alone |
-| A tip that is not below the base, or a joint that is not on the path | A frame composed from an unrelated branch |
+| A tip that is not below the base, or a named joint that is not between base and tip | A frame composed from an unrelated branch, or a base that moves with a joint of `q` |
 | A tool link reached through a joint that moves | A "fixed" tool offset that tracks the gripper opening |
 | A URDF that is not a single tree of joints that each take one position (`TreeError`: a link or a joint given twice, a joint naming a link the URDF lacks, a link on two joints, joints in a loop, other than one root link, a floating, planar or spherical joint, a moving joint whose axis is not finite or is zero, a revolute or prismatic joint whose limits are not finite and in order, a `<mimic>` whose multiplier or offset is not finite), or `N` disagreeing with the chain's joint count | Every fixed-size type below built on a count that is not the robot's |
 
@@ -61,7 +67,11 @@ robot_description holds the URDF of every description to the same tree rules
 
 | | |
 |---|---|
-| `Chain::at(q)` | pose the chain; pure, so `Chain` is `Send + Sync` |
+| `Chain::mount` / `Mount` | the joints from the URDF root down to the base, its movable ones in path order with their placements: `Mount::pose_at(positions)` is the base's pose in the root frame, a pure function; `Mount::of(tree, link)` is the mount of any link |
+| `Chain::base_frame_at(positions)` / `BaseFrame` | where the base stands at the mount's positions (`&[]` for a mount of fixed joints), a `Copy` value: `base_pose` and `root_pose` convert between the frames there |
+| `Chain::at(base, q)` | pose the chain with its base at a `BaseFrame`, so every root-frame read, the dynamics among them, takes the base there; pure, so `Chain` is `Send + Sync` |
+| `Chain::root_ee_pose(base, q)` | the end effector in the root frame, the base at a `BaseFrame` |
+| `Chain::{joint_name, link_name}` | the URDF names of driven joint `i` and of the link it moves |
 | `Posed::{ee_pose, tip_pose}` | frames, in the base frame the spec named |
 | `Posed::link_pose_root` | each segment's link, in the root frame |
 | `Posed::jacobian` | the 6xN geometric Jacobian, revolute and prismatic columns |
@@ -89,11 +99,12 @@ robot_description holds the URDF of every description to the same tree rules
 `ChainFrame`: the end effector, or an offset on a segment's link.
 
 ```rust
-let solver = IkSolver::new(&chain, ChainFrame::EndEffector, Aims::Both, Ends::Converged);
+let solver = IkSolver::new(&chain, &base, ChainFrame::EndEffector, Aims::Both, Ends::Converged);
 let found = solver.search(seed, &target, &mut draws, &|q| valid(q), SEARCH_ITERATIONS);
 ```
 
-A search descends from the seed toward the target, a root-frame `Isometry3`, then from
+A search descends from the seed toward the target, an `Isometry3` in the root frame with
+the chain's base at the `BaseFrame` the solver was given, then from
 a configuration drawn inside the limits after each descent, and answers the first end its
 caller's callback accepts. A descent converges where the frame's position and orientation
 both lie within 1e-5 m and rad of the target; a step that does not lower its error is cut,

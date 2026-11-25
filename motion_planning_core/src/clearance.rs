@@ -742,6 +742,7 @@ mod tests {
     use super::*;
     use crate::arm::tests::turn;
     use crate::arm::{Arm, SelfModel};
+    use crate::goal::tests::fixed_base;
     use crate::scene::{
         AttachRequest, ObjectRequest, PlanningScene, RobotLinks, RobotPart, ShapeFields,
     };
@@ -791,7 +792,10 @@ mod tests {
         geometry: &'a ChainGeometry<N>,
         self_model: Option<&'a dyn SelfModel<N>>,
     ) -> Arms<'a, N, N> {
-        Arms::new(vec![Arm::new("arm", geometry)], self_model)
+        Arms::new(
+            vec![Arm::new("arm", geometry, &fixed_base(geometry.chain()))],
+            self_model,
+        )
     }
 
     fn geometry<const N: usize>(urdf: &str, tip_link: &str) -> ChainGeometry<N> {
@@ -966,7 +970,10 @@ mod tests {
         let second = geometry::<2>(&beside(), "b_link_2");
         let both = |self_model: Option<&'static dyn SelfModel<4>>| {
             Arms::<2, 4>::new(
-                vec![Arm::new("first", &first), Arm::new("second", &second)],
+                vec![
+                    Arm::new("first", &first, &fixed_base(first.chain())),
+                    Arm::new("second", &second, &fixed_base(second.chain())),
+                ],
                 self_model,
             )
         };
@@ -980,7 +987,10 @@ mod tests {
         assert!(surroundings.clear_moving(&arms, &q, turn(0, &[])));
         assert!(!surroundings.clear_moving(&arms, &q, turn(1, &[0])));
         for (k, geometry) in [(0, &first), (1, &second)] {
-            let alone = Arms::<2, 2>::new(vec![Arm::new("alone", geometry)], None);
+            let alone = Arms::<2, 2>::new(
+                vec![Arm::new("alone", geometry, &fixed_base(geometry.chain()))],
+                None,
+            );
             assert_eq!(
                 surroundings.distances(&arms, &q, turn(k, &[0][..k]))[WORLD],
                 surroundings.distances(&alone, &[0.0; 2], Moving::All)[WORLD],
@@ -1021,7 +1031,7 @@ mod tests {
     #[hegel::test(test_cases = 300)]
     fn the_distance_from_the_map_sets_aside_no_nearer_body_or_voxel(tc: TestCase) {
         let geometry = geometry::<2>(BOXES_AND_A_BALL, "link_2");
-        let arm = Arm::new("arm", &geometry);
+        let arm = Arm::new("arm", &geometry, &fixed_base(geometry.chain()));
         let limits = geometry.chain().limits();
         let q: [f64; 2] = std::array::from_fn(|i| {
             tc.draw(gs::floats().min_value(limits[i].lo).max_value(limits[i].hi))
@@ -1167,7 +1177,7 @@ mod tests {
         let still: [f64; 2] = std::array::from_fn(|i| {
             tc.draw(gs::floats().min_value(limits[i].lo).max_value(limits[i].hi))
         });
-        let parts: Vec<RobotPart> = Arm::new("standing", &geometry)
+        let parts: Vec<RobotPart> = Arm::new("standing", &geometry, &fixed_base(geometry.chain()))
             .bodies(&still)
             .into_iter()
             .map(|(_, body)| match body {
@@ -1178,11 +1188,12 @@ mod tests {
                 Body::Shape(_) => panic!("the bare arm carries no object"),
             })
             .collect();
-        let spheres: Vec<(Point3<f64>, f64)> = Arm::new("arm", &geometry)
-            .bodies(&q)
-            .iter()
-            .map(|(_, body)| body.bounding_sphere())
-            .collect();
+        let spheres: Vec<(Point3<f64>, f64)> =
+            Arm::new("arm", &geometry, &fixed_base(geometry.chain()))
+                .bodies(&q)
+                .iter()
+                .map(|(_, body)| body.bounding_sphere())
+                .collect();
         // The drawing closures take `tc` from the test, so an explicit case draws through
         // them too.
         let near_a_body = || -> [f64; 3] {
@@ -1253,14 +1264,20 @@ mod tests {
                     link_name: "link_2".to_string(),
                     touch_links: Vec::new(),
                 },
-                |_| Some(geometry.chain().root_ee_pose(&q)),
+                |_| {
+                    Some(
+                        geometry
+                            .chain()
+                            .root_ee_pose(&fixed_base(geometry.chain()), &q),
+                    )
+                },
                 &mut map,
             )
             .expect("the held object attaches to the tip");
         let field = DistanceField::of(&map);
         let objects = scene.for_arms(&["link_2"], |link| panic!("{link} is no other arm's"));
-        let riders = scene.riders("link_2", &geometry);
-        let arm = Arm::new("arm", &geometry)
+        let riders = scene.riders("link_2", &geometry, &fixed_base(geometry.chain()));
+        let arm = Arm::new("arm", &geometry, &fixed_base(geometry.chain()))
             .riding(&riders)
             .expect("the held object rides the tip");
         let [world_clearance, held_clearance]: [f64; 2] =
@@ -1355,8 +1372,12 @@ mod tests {
         });
         let (q_first, q_second) = (Arms::<2, 4>::slice(&q, 0), Arms::<2, 4>::slice(&q, 1));
         let grasp = |link: &str| match link {
-            "link_2" => first.chain().root_ee_pose(&q_first),
-            _ => second.chain().root_ee_pose(&q_second),
+            "link_2" => first
+                .chain()
+                .root_ee_pose(&fixed_base(first.chain()), &q_first),
+            _ => second
+                .chain()
+                .root_ee_pose(&fixed_base(second.chain()), &q_second),
         };
         // Each object stands up to 12 cm off its arm's tip.
         let near_the_tip = |link: &str| -> [f64; 3] {
@@ -1428,15 +1449,15 @@ mod tests {
             panic!("{link} is the grasp link of an arm of the plan")
         });
         let (first_riders, second_riders) = (
-            scene.riders("link_2", &first),
-            scene.riders("b_link_2", &second),
+            scene.riders("link_2", &first, &fixed_base(first.chain())),
+            scene.riders("b_link_2", &second, &fixed_base(second.chain())),
         );
         let arms = Arms::<2, 4>::new(
             vec![
-                Arm::new("first", &first)
+                Arm::new("first", &first, &fixed_base(first.chain()))
                     .riding(&first_riders)
                     .expect("its object rides the tip"),
-                Arm::new("second", &second)
+                Arm::new("second", &second, &fixed_base(second.chain()))
                     .riding(&second_riders)
                     .expect("its object rides the tip"),
             ],

@@ -11,7 +11,7 @@ use std::cell::Cell;
 use chain_kinematics::nalgebra::{Isometry3, UnitQuaternion, Vector3};
 use chain_kinematics::{Aims, Chain, ChainFrame, Draws, Ends, IkSolver, Limit, SEARCH_ITERATIONS};
 use common::properties::{chain_of, named_chain_of, permutations, unreachable_poses};
-use common::{openarm, so101};
+use common::{fixed_base, openarm, so101};
 use hegel::TestCase;
 use hegel::generators as gs;
 use kinematics_properties::{ChainProperty, TOLERANCE, configs, on_a_drawn_robot, poses};
@@ -36,7 +36,13 @@ fn inside<const N: usize>(limits: &[Limit; N], q: &[f64; N]) -> bool {
 
 /// The inverse kinematics of the end effector of `chain`, as KDL solves it.
 fn end_effector_solver<const N: usize>(chain: &Chain<N>) -> IkSolver<'_, N> {
-    IkSolver::new(chain, ChainFrame::EndEffector, Aims::Both, Ends::Converged)
+    IkSolver::new(
+        chain,
+        &fixed_base(chain),
+        ChainFrame::EndEffector,
+        Aims::Both,
+        Ends::Converged,
+    )
 }
 
 /// A segment of a chain of `N` joints.
@@ -46,7 +52,7 @@ fn segment_of<const N: usize>(tc: &TestCase) -> usize {
 
 /// Asserts that `chain` at `q` holds its end effector within the convergence of `target`.
 fn assert_stands_at<const N: usize>(chain: &Chain<N>, q: &[f64; N], target: &Isometry3<f64>) {
-    let reached = chain.root_ee_pose(q);
+    let reached = chain.root_ee_pose(&fixed_base(chain), q);
     let moved = (reached.translation.vector - target.translation.vector).norm();
     let turned = reached.rotation.angle_to(&target.rotation);
     assert!(moved <= CONVERGED + TOLERANCE, "{q:?} misses by {moved} m");
@@ -63,8 +69,9 @@ fn an_answer_stands_at_its_target_inside_the_limits(tc: TestCase) {
     impl ChainProperty for Sound {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let limits = chain.limits();
-            let target = chain.root_ee_pose(&tc.draw(configs(limits)));
+            let target = chain.root_ee_pose(&base, &tc.draw(configs(limits)));
             let seed = tc.draw(configs(limits));
             let found = end_effector_solver(&chain).search(
                 seed,
@@ -90,12 +97,13 @@ fn a_seed_at_the_target_is_the_answer(tc: TestCase) {
     impl ChainProperty for AtTarget {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let q = tc.draw(configs(chain.limits()));
             let offers = Cell::new(0_usize);
             let mut draws = Draws::new(DRAWS);
             let answer = end_effector_solver(&chain).search(
                 q,
-                &chain.root_ee_pose(&q),
+                &chain.root_ee_pose(&base, &q),
                 &mut draws,
                 &|_| {
                     offers.set(offers.get() + 1);
@@ -118,11 +126,12 @@ fn a_budget_one_descent_spends_starts_no_other(tc: TestCase) {
     impl ChainProperty for OneDescent {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let q = tc.draw(configs(chain.limits()));
             let offers = Cell::new(0_usize);
             let answer = end_effector_solver(&chain).search(
                 q,
-                &chain.root_ee_pose(&q),
+                &chain.root_ee_pose(&base, &q),
                 &mut Draws::new(DRAWS),
                 &|_| {
                     offers.set(offers.get() + 1);
@@ -145,9 +154,10 @@ fn identical_searches_answer_identically(tc: TestCase) {
     impl ChainProperty for Deterministic {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let limits = chain.limits();
             let solver = end_effector_solver(&chain);
-            let target = chain.root_ee_pose(&tc.draw(configs(limits)));
+            let target = chain.root_ee_pose(&base, &tc.draw(configs(limits)));
             let seed = tc.draw(configs(limits));
             let search = || {
                 let mut draws = Draws::new(DRAWS);
@@ -155,7 +165,7 @@ fn identical_searches_answer_identically(tc: TestCase) {
                 (answer, draws.next_bits())
             };
             let first = search();
-            let unrelated = chain.root_ee_pose(&tc.draw(configs(limits)));
+            let unrelated = chain.root_ee_pose(&base, &tc.draw(configs(limits)));
             let _ = solver.search(
                 tc.draw(configs(limits)),
                 &unrelated,
@@ -177,11 +187,12 @@ fn a_target_past_the_reach_gets_an_approximate_end_alone(tc: TestCase) {
     impl ChainProperty for PastReach {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let limits = chain.limits();
             let target = tc.draw(unreachable_poses(&chain));
             let seed = tc.draw(configs(limits));
             let search = |ends: Ends| {
-                IkSolver::new(&chain, ChainFrame::EndEffector, Aims::Both, ends).search(
+                IkSolver::new(&chain, &base, ChainFrame::EndEffector, Aims::Both, ends).search(
                     seed,
                     &target,
                     &mut Draws::new(DRAWS),
@@ -224,8 +235,10 @@ const COAXIAL: &str = r#"<?xml version="1.0"?><robot name="coaxial">
 fn a_descent_on_coaxial_joints_ends_inside_the_limits() {
     let robot = urdf_rs::read_from_string(COAXIAL).expect("parse the coaxial chain");
     let chain = chain_of::<2>(&robot);
+    let base = fixed_base(&chain);
     let end = IkSolver::new(
         &chain,
+        &base,
         ChainFrame::EndEffector,
         Aims::Both,
         Ends::Approximate,
@@ -245,8 +258,10 @@ fn a_descent_on_coaxial_joints_ends_inside_the_limits() {
 fn a_seed_or_a_target_that_is_not_finite_finds_no_configuration() {
     let robot = urdf_rs::read_from_string(COAXIAL).expect("parse the coaxial chain");
     let chain = chain_of::<2>(&robot);
+    let base = fixed_base(&chain);
     let solver = IkSolver::new(
         &chain,
+        &base,
         ChainFrame::EndEffector,
         Aims::Both,
         Ends::Approximate,
@@ -273,16 +288,18 @@ fn a_descent_leaves_free_what_it_does_not_aim_at(tc: TestCase) {
     impl ChainProperty for Aiming {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let q = tc.draw(configs(chain.limits()));
-            let (here, elsewhere) = (chain.root_ee_pose(&q), tc.draw(poses()));
+            let (here, elsewhere) = (chain.root_ee_pose(&base, &q), tc.draw(poses()));
             let search = |aims: Aims, target: Isometry3<f64>| {
-                IkSolver::new(&chain, ChainFrame::EndEffector, aims, Ends::Converged).search(
-                    q,
-                    &target,
-                    &mut Draws::new(DRAWS),
-                    &|_| true,
-                    ONE_DESCENT,
+                IkSolver::new(
+                    &chain,
+                    &base,
+                    ChainFrame::EndEffector,
+                    aims,
+                    Ends::Converged,
                 )
+                .search(q, &target, &mut Draws::new(DRAWS), &|_| true, ONE_DESCENT)
             };
             let at_position = Isometry3::from_parts(here.translation, elsewhere.rotation);
             let at_orientation = Isometry3::from_parts(elsewhere.translation, here.rotation);
@@ -299,21 +316,28 @@ fn a_descent_leaves_free_what_it_does_not_aim_at(tc: TestCase) {
 #[test]
 fn a_position_first_descent_keeps_the_position_that_an_even_one_spends() {
     let chain = so101();
+    let base = fixed_base(&chain);
     let start = [0.3, -0.4, 0.8, 0.6, 0.2];
-    let reached = chain.root_ee_pose(&start);
+    let reached = chain.root_ee_pose(&base, &start);
     let turned = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), 0.3);
     let target = Isometry3::from_parts(reached.translation, reached.rotation * turned);
     let miss = |aims: Aims| {
-        let end = IkSolver::new(&chain, ChainFrame::EndEffector, aims, Ends::Approximate)
-            .search(
-                start,
-                &target,
-                &mut Draws::new(DRAWS),
-                &|_| true,
-                ONE_DESCENT,
-            )
-            .expect("the end of the search's one descent");
-        (chain.root_ee_pose(&end).translation.vector - target.translation.vector).norm()
+        let end = IkSolver::new(
+            &chain,
+            &base,
+            ChainFrame::EndEffector,
+            aims,
+            Ends::Approximate,
+        )
+        .search(
+            start,
+            &target,
+            &mut Draws::new(DRAWS),
+            &|_| true,
+            ONE_DESCENT,
+        )
+        .expect("the end of the search's one descent");
+        (chain.root_ee_pose(&base, &end).translation.vector - target.translation.vector).norm()
     };
     assert!(
         miss(Aims::PositionFirst) * 10.0 < miss(Aims::Both),
@@ -331,6 +355,7 @@ fn a_descent_leaves_the_joints_past_a_segment_at_the_seed(tc: TestCase) {
     impl ChainProperty for PastTheSegment {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let limits = chain.limits();
             let segment = segment_of::<N>(tc);
             let frame = ChainFrame::OnSegment {
@@ -338,9 +363,9 @@ fn a_descent_leaves_the_joints_past_a_segment_at_the_seed(tc: TestCase) {
                 offset: tc.draw(poses()),
             };
             let seed = tc.draw(configs(limits));
-            let target = frame.pose_at(&chain.at(&tc.draw(configs(limits))));
+            let target = frame.pose_at(&chain.at(&base, &tc.draw(configs(limits))));
             let mut draws = Draws::new(DRAWS);
-            let end = IkSolver::new(&chain, frame, Aims::Both, Ends::Approximate)
+            let end = IkSolver::new(&chain, &base, frame, Aims::Both, Ends::Approximate)
                 .search(seed, &target, &mut draws, &|_| true, ONE_DESCENT)
                 .expect("the end of the search's one descent");
             if draws.next_bits() == Draws::new(DRAWS).next_bits() {
@@ -358,11 +383,12 @@ fn a_frame_stands_where_the_chain_puts_it(tc: TestCase) {
     impl ChainProperty for Posing {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let q = tc.draw(configs(chain.limits()));
-            let posed = chain.at(&q);
+            let posed = chain.at(&base, &q);
             assert_eq!(
                 ChainFrame::EndEffector.pose_at(&posed),
-                chain.root_ee_pose(&q)
+                chain.root_ee_pose(&base, &q)
             );
             let (segment, offset) = (segment_of::<N>(tc), tc.draw(poses()));
             assert_eq!(
@@ -402,8 +428,9 @@ fn every_joint_moves_the_end_effector_and_the_last_segment_alone(tc: TestCase) {
 fn a_search_goes_on_from_drawn_configurations_until_its_caller_accepts() {
     const REFUSED: usize = 3;
     let chain = openarm();
+    let base = fixed_base(&chain);
     let q = Draws::new(DRAWS).within(&chain.limits());
-    let target = chain.root_ee_pose(&q);
+    let target = chain.root_ee_pose(&base, &q);
     let offers = Cell::new(0_usize);
     let answer = end_effector_solver(&chain)
         .search(

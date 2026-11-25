@@ -30,8 +30,11 @@ use nalgebra::{Isometry3, Point3};
 use occupancy_map::{DistanceField, VoxelMap};
 use ompl_bridge::Planner;
 
-use common::{LEFT_ARM, RIGHT_ARM, an_hour_from_now, left_alone, map, plan_arm, positive};
-use openarm_v2::{JOINTS, LEFT, RIGHT};
+use common::{
+    LEFT_ARM, LEFT_BASE, RIGHT_ARM, RIGHT_BASE, an_hour_from_now, left_alone, map, plan_arm,
+    positive,
+};
+use openarm_v2::{JOINTS, LEFT, RIGHT, fixed_base};
 
 /// The clearance the plans keep between the arms (m).
 const MIN_CLEARANCE_M: f64 = 0.02;
@@ -99,8 +102,8 @@ impl Facing {
     fn arms<'a>(&'a self, model: &'a PiecesApart) -> Arms<'a, 2, 4> {
         Arms::new(
             vec![
-                Arm::new("left_arm", &self.left),
-                Arm::new("right_arm", &self.right),
+                Arm::new("left_arm", &self.left, &fixed_base(self.left.chain())),
+                Arm::new("right_arm", &self.right, &fixed_base(self.right.chain())),
             ],
             Some(model),
         )
@@ -120,8 +123,14 @@ impl PiecesApart<'_> {
     /// Each pair of a piece of the left arm and one of the right at `q`, by their links'
     /// names, with its distance.
     fn pairs(&self, q: &[f64; 4]) -> Vec<(String, String, f64)> {
-        let left = Arm::new("left_arm", &self.0.left).bodies(&Arms::<2, 4>::slice(q, 0));
-        let right = Arm::new("right_arm", &self.0.right).bodies(&Arms::<2, 4>::slice(q, 1));
+        let left = Arm::new("left_arm", &self.0.left, &fixed_base(self.0.left.chain()))
+            .bodies(&Arms::<2, 4>::slice(q, 0));
+        let right = Arm::new(
+            "right_arm",
+            &self.0.right,
+            &fixed_base(self.0.right.chain()),
+        )
+        .bodies(&Arms::<2, 4>::slice(q, 1));
         left.iter()
             .flat_map(|(a, body_a)| {
                 right.iter().map(move |(b, body_b)| {
@@ -294,8 +303,14 @@ fn arms_that_cannot_swap_at_once_pass_each_other_apart() {
         "the arms pointing at each other overlap"
     );
     let samplers = [
-        IkGoalSampler::new(facing.left.chain().clone()),
-        IkGoalSampler::new(facing.right.chain().clone()),
+        IkGoalSampler::new(
+            facing.left.chain().clone(),
+            &fixed_base(facing.left.chain()),
+        ),
+        IkGoalSampler::new(
+            facing.right.chain().clone(),
+            &fixed_base(facing.right.chain()),
+        ),
     ];
     let goals = [at([DOWN[0], DOWN[1]]), at([DOWN[2], DOWN[3]])];
     let waypoints = plan(
@@ -599,8 +614,9 @@ const REST: [f64; JOINTS] = [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0];
 /// `turn` (rad): the left arm's first joint by `turn`, and the right arm's by the turn about
 /// its own axis that turns it alike, so both hands turn about one axis of the robot.
 fn both_turned(turn: f64) -> ([f64; JOINTS], [f64; JOINTS]) {
-    let axis =
-        |arm: &collision_geometry::chain::ChainGeometry<JOINTS>| arm.chain().at(&REST).axis_root(0);
+    let axis = |arm: &collision_geometry::chain::ChainGeometry<JOINTS>| {
+        arm.chain().at(&fixed_base(arm.chain()), &REST).axis_root(0)
+    };
     let alike = axis(&LEFT_ARM).dot(&axis(&RIGHT_ARM));
     assert!(
         (alike.abs() - 1.0).abs() < 1e-9,
@@ -616,8 +632,8 @@ fn both_turned(turn: f64) -> ([f64; JOINTS], [f64; JOINTS]) {
 /// The grasp point's pose of OpenArm v2's left arm at `left` and of its right arm at `right`.
 fn hands(left: &[f64; JOINTS], right: &[f64; JOINTS]) -> (Isometry3<f64>, Isometry3<f64>) {
     (
-        LEFT_ARM.chain().root_ee_pose(left),
-        RIGHT_ARM.chain().root_ee_pose(right),
+        LEFT_ARM.chain().root_ee_pose(&LEFT_BASE, left),
+        RIGHT_ARM.chain().root_ee_pose(&RIGHT_BASE, right),
     )
 }
 
@@ -684,8 +700,8 @@ fn plan_openarm(
     orientations: &[PathOrientation],
 ) -> Result<Vec<[f64; OPENARM_BOTH]>, PlanFailure> {
     let samplers = [
-        IkGoalSampler::new(LEFT_ARM.chain().clone()),
-        IkGoalSampler::new(RIGHT_ARM.chain().clone()),
+        IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE),
+        IkGoalSampler::new(RIGHT_ARM.chain().clone(), &RIGHT_BASE),
     ];
     let goals = goals
         .iter()
@@ -817,7 +833,7 @@ fn plan_left_alone(
     goal: &Goal,
     orientations: &[PathOrientation],
 ) -> Result<Vec<[f64; JOINTS]>, PlanFailure> {
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goals = vec![ArmGoal {
         goal,
         sampler: &sampler,
@@ -852,7 +868,8 @@ fn a_standing_hand_holds_its_orientation_in_the_moving_hands_frame() {
         },
     }];
     let error = |left: &[f64; JOINTS]| {
-        (LEFT_ARM.chain().root_ee_pose(left).rotation * relative).angle_to(&right_standing.rotation)
+        (LEFT_ARM.chain().root_ee_pose(&LEFT_BASE, left).rotation * relative)
+            .angle_to(&right_standing.rotation)
     };
     let (within, _) = both_turned(-0.4);
     let path = plan_left_alone(REST, &openarm_at(within), &orientations)

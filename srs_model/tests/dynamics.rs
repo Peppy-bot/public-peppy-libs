@@ -11,7 +11,7 @@
 
 mod common;
 
-use common::arm;
+use common::{arm, fixed_base};
 use srs_model::{ARM_DOF, JointVec};
 use std::f64::consts::FRAC_PI_2;
 
@@ -26,8 +26,9 @@ const GRAVITY_POSTURES: [JointVec; 4] = [
 
 fn assert_gravity_matches_kdl(side: &str, expected: [JointVec; 4]) {
     let arm = arm(side);
+    let base = fixed_base(arm);
     for (q, exp) in GRAVITY_POSTURES.iter().zip(&expected) {
-        let tau = arm.at(q).gravity_torques();
+        let tau = arm.at(&base, q).gravity_torques();
         for i in 0..ARM_DOF {
             assert!(
                 (tau[i] - exp[i]).abs() < 1e-3,
@@ -69,18 +70,19 @@ fn gravity_right_matches_kdl() {
 fn gravity_matches_potential_energy_gradient_both_sides() {
     for side in ["left", "right"] {
         let arm = arm(side);
+        let base = fixed_base(arm);
         for q in [
             [0.0; ARM_DOF],
             [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7],
             [-0.5, 0.3, -0.2, 0.8, 0.1, 0.4, -0.3],
         ] {
             let potential = |q: &JointVec| -> f64 {
-                let posed = arm.at(q);
+                let posed = arm.at(&base, q);
                 (0..ARM_DOF)
                     .map(|i| posed.mass(i) * GRAVITY_MAGNITUDE * posed.com_root(i).z)
                     .sum()
             };
-            let tau = arm.at(&q).gravity_torques();
+            let tau = arm.at(&base, &q).gravity_torques();
             let h = 1e-6;
             for i in 0..ARM_DOF {
                 let (mut qp, mut qm) = (q, q);
@@ -112,8 +114,9 @@ const CORIOLIS_CASES: [(JointVec, JointVec); 4] = [
 
 fn assert_coriolis_matches_kdl(side: &str, expected: [JointVec; 4]) {
     let arm = arm(side);
+    let base = fixed_base(arm);
     for ((q, qdot), exp) in CORIOLIS_CASES.iter().zip(&expected) {
-        let tau = arm.at(q).coriolis_torques(qdot);
+        let tau = arm.at(&base, q).coriolis_torques(qdot);
         for i in 0..ARM_DOF {
             assert!(
                 (tau[i] - exp[i]).abs() < 1e-3,
@@ -127,8 +130,9 @@ fn assert_coriolis_matches_kdl(side: &str, expected: [JointVec; 4]) {
 
 #[test]
 fn coriolis_zero_velocity_gives_zero_torque() {
-    let tau = arm("left")
-        .at(&[0.0; ARM_DOF])
+    let arm = arm("left");
+    let tau = arm
+        .at(&fixed_base(arm), &[0.0; ARM_DOF])
         .coriolis_torques(&[0.0; ARM_DOF]);
     assert_eq!(tau, [0.0; ARM_DOF]);
 }

@@ -256,13 +256,17 @@ fn each_chain_carries_moveits_links_at_moveits_frames() {
         for posed in &cases.arms {
             let at = format!("{} {}", cases.name, posed.arm.name);
             let geometry = geometry_of(&cases, posed);
+            let base = geometry
+                .chain()
+                .base_frame_at(&[])
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
             let mut carried: Vec<&str> = geometry.links().iter().map(|link| link.name()).collect();
             carried.sort_unstable();
             let mut moved: Vec<&str> = posed.links.iter().map(String::as_str).collect();
             moved.sort_unstable();
             assert_eq!(carried, moved, "{at}: the carried links");
             for (index, configuration) in posed.configurations.iter().enumerate() {
-                let placed = geometry.place(&positions(&configuration.positions));
+                let placed = geometry.place(&base, &positions(&configuration.positions));
                 for pose in &configuration.links {
                     let (ours, theirs) = (pose_of(&placed, &pose.link), moveit_pose(pose));
                     let translation = (ours.translation.vector - theirs.translation.vector).amax();
@@ -328,6 +332,10 @@ fn the_robot_filter_holds_to_its_rule_and_answers_as_moveits_outside_the_band() 
         for posed in &cases.arms {
             let at = format!("{} {}", cases.name, posed.arm.name);
             let geometry = geometry_of(&cases, posed);
+            let base = geometry
+                .chain()
+                .base_frame_at(&[])
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
             let paddings: Vec<Padding> = cases
                 .paddings
                 .iter()
@@ -366,7 +374,7 @@ fn the_robot_filter_holds_to_its_rule_and_answers_as_moveits_outside_the_band() 
                 for (configuration_index, configuration) in posed.configurations.iter().enumerate()
                 {
                     let q = positions(&configuration.positions);
-                    let (placed, grown_chain) = (geometry.place(&q), mask.at(&q));
+                    let (placed, grown_chain) = (geometry.place(&base, &q), mask.at(&base, &q));
                     let poses: Vec<&Isometry3<f64>> =
                         placed.links().map(|(_, pose)| pose).collect();
                     for (probe, &moveit_inside) in configuration

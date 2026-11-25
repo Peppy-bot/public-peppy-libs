@@ -2,9 +2,10 @@
 //! kinematics and the minimum signed distance over the checked pairs.
 //!
 //! Built once from the URDF plus its collision meshes, queried with the joint
-//! configuration of every chain. A query is FK plus GJK over the checked
-//! piece-pairs; where pieces overlap, EPA recovers the penetration depth, so
-//! the distance is signed and continuous through contact.
+//! configuration of every chain, at the openings and the mount's positions last set. A
+//! query is FK plus GJK over the checked piece-pairs; where pieces overlap, EPA
+//! recovers the penetration depth, so the distance is signed and continuous through
+//! contact.
 //!
 //! The checked pairs are every pair of bodies but those whose collisions the robot's
 //! description disables. The hulls are tight: the reported distance is the true
@@ -14,7 +15,10 @@
 use std::collections::HashSet;
 
 use crate::nalgebra::{Isometry3, Point3, Unit, Vector3};
-use chain_kinematics::{Chain, ChainSpec, Joint, JointKind, JointPlacement, JointSelection};
+use chain_kinematics::{
+    BaseFrame, Chain, ChainSpec, Joint, JointKind, JointPlacement, JointSelection, Mount,
+    MountError, Posed,
+};
 use robot_description::{Finger, FingerSpan, RobotDescription};
 
 use crate::assemble::fit_bodies;
@@ -31,19 +35,55 @@ pub type Joints<const N: usize, const K: usize> = [[f64; N]; K];
 /// How a body's hulls reach the root frame.
 #[derive(Clone, Copy)]
 enum Placement {
-    /// Already in the root frame (a torso, a base, a mount); identity for the whole run.
+    /// Already in the root frame (a torso, a fixed arm base, a wheel held at its joint's
+    /// zero); identity for the whole run.
     Fixed,
+    /// Carried by mount joint `joint`, its index among the model's mount joints: in the
+    /// frame of that joint's child link, placed where the mount stands.
+    Mounted { joint: usize },
     /// Link `segment` of chain `chain`; placed by FK every query.
     Chain { chain: usize, segment: usize },
 }
 
 impl Placement {
-    /// The chain the body rides, none for a fixed body.
+    /// The chain the body rides, none for a body no chain moves.
     fn chain(self) -> Option<usize> {
         match self {
-            Placement::Fixed => None,
+            Placement::Fixed | Placement::Mounted { .. } => None,
             Placement::Chain { chain, .. } => Some(chain),
         }
+    }
+}
+
+/// The mount of a link the model places, each of its movable joints found among the
+/// model's mount joints.
+#[derive(Clone)]
+struct MountOf {
+    mount: Mount,
+    /// For each movable joint of `mount`, in path order, its index among the model's
+    /// mount joints.
+    joints: Vec<usize>,
+}
+
+impl MountOf {
+    /// `mount`, its movable joints found among `mount_joints`, which hold every joint
+    /// above a chain's base.
+    fn new(mount: Mount, mount_joints: &[String]) -> MountOf {
+        let joints = mount
+            .joints()
+            .map(|joint| {
+                mount_joints
+                    .iter()
+                    .position(|name| *name == joint.name)
+                    .expect("a joint above a mount joint carries a chain's base too")
+            })
+            .collect();
+        MountOf { mount, joints }
+    }
+
+    /// The link's pose in the root frame, each mount joint at its place in `positions`.
+    fn pose_at(&self, positions: &[f64]) -> Isometry3<f64> {
+        self.mount.pose_with(|rank| positions[self.joints[rank]])
     }
 }
 
@@ -68,7 +108,8 @@ impl BoundingSphere {
 #[derive(Clone)]
 struct Body {
     name: String,
-    /// Convex-hull pieces, in the body's local frame (the root frame for `Fixed`).
+    /// Convex-hull pieces, in the body's local frame (the root frame for `Fixed`, its
+    /// mount joint's child link's frame for `Mounted`).
     local: Vec<Hull>,
     placement: Placement,
     bound: BoundingSphere,
@@ -264,6 +305,22 @@ pub struct SelfCollisionModel<const N: usize, const K: usize> {
     /// Per-body root-frame pose, refreshed by [`place`](Self::place). Fixed bodies
     /// keep the identity (their hulls are already in the root frame).
     poses_in_root: Vec<Isometry3<f64>>,
+    /// The joints that carry the chains' bases, such as a lift, in the order
+    /// [`set_mount_positions`](Self::set_mount_positions) takes their positions.
+    mount_joints: Vec<String>,
+    /// Where each mount joint stands, as `set_mount_positions` last set it; zero at
+    /// build.
+    mount_positions: Vec<f64>,
+    /// The mount of each chain's base.
+    chain_mounts: [MountOf; K],
+    /// The mount of each mount joint's child link, in the order of `mount_joints`: the
+    /// frame the bodies `Mounted` on that joint ride.
+    carriers: Vec<MountOf>,
+    /// Each chain's base frame at `mount_positions`.
+    bases: [BaseFrame; K],
+    /// The root-frame pose of each mount joint's child link at `mount_positions`, in
+    /// the order of `mount_joints`.
+    carrier_poses: Vec<Isometry3<f64>>,
     /// Opening per chain as a fraction in `[0, 1]` (0 = shut, 1 = fully open), set
     /// by [`set_gripper_openings`](Self::set_gripper_openings). Finger bodies are
     /// placed at this opening every query. Defaults to fully open, the widest
@@ -402,14 +459,21 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
 
         let names: Vec<Vec<String>> = chains
             .iter()
-            .map(|chain| {
-                let posed = chain.at(&[0.0; N]);
-                (0..N).map(|i| posed.link_name(i).to_string()).collect()
-            })
+            .map(|chain| (0..N).map(|i| chain.link_name(i).to_string()).collect())
             .collect();
 
+        let tree = chains[0].tree();
+        let mount_joints = mount_joints_of(&chains);
         let parsed = UrdfCollisions::from_urdf(description.urdf())?;
-        let fitted = fit_bodies(&parsed, &names, fingers, meshes_dir)?;
+        let fitted = fit_bodies(
+            &parsed,
+            tree,
+            &names,
+            &mount_joints,
+            &description.differential_base(),
+            fingers,
+            meshes_dir,
+        )?;
 
         let mut bodies: Vec<Body> = Vec::new();
         let push_body = |bodies: &mut Vec<Body>, body: Body| -> Result<(), BuildError> {
@@ -422,14 +486,24 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
             Ok(())
         };
         let mut links = fitted.links;
-        for (name, hulls) in fitted.fixed {
+        let off_the_chains = fitted
+            .fixed
+            .into_iter()
+            .map(|(name, hulls)| (name, Placement::Fixed, hulls))
+            .chain(
+                fitted
+                    .mounted
+                    .into_iter()
+                    .map(|(name, joint, hulls)| (name, Placement::Mounted { joint }, hulls)),
+            );
+        for (name, placement, hulls) in off_the_chains {
             let bound = BoundingSphere::of(&hulls);
             push_body(
                 &mut bodies,
                 Body {
                     name,
                     local: hulls,
-                    placement: Placement::Fixed,
+                    placement,
                     bound,
                     finger: None,
                 },
@@ -474,12 +548,32 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
             )?;
         }
 
+        let chain_mounts: [MountOf; K] =
+            std::array::from_fn(|chain| MountOf::new(chains[chain].mount().clone(), &mount_joints));
+        let carriers: Vec<MountOf> = mount_joints
+            .iter()
+            .map(|name| {
+                let joint = tree
+                    .joint_index(name)
+                    .expect("a mount joint is a joint of the URDF");
+                MountOf::new(Mount::of(tree, tree.joint(joint).child), &mount_joints)
+            })
+            .collect();
+        let mount_positions = vec![0.0; mount_joints.len()];
+        let bases = base_frames(&chain_mounts, &mount_positions);
+        let carrier_poses = carrier_poses(&carriers, &mount_positions);
         let poses_in_root = vec![Isometry3::identity(); bodies.len()];
         Ok(Self {
             chains,
             bodies,
             pairs: Vec::new(),
             poses_in_root,
+            mount_joints,
+            mount_positions,
+            chain_mounts,
+            carriers,
+            bases,
+            carrier_poses,
             openings: [1.0; K],
             levers: [[0.0; N]; K],
             opening_levers: [0.0; K],
@@ -499,7 +593,7 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
     /// whenever the pair list changes (build-time only, so recomputing the
     /// per-body reaches here is free).
     fn recompute_levers(&mut self) {
-        let reaches = body_reaches(&self.chains, &self.bodies);
+        let reaches = body_reaches(&self.chains, &self.bases, &self.bodies);
         let rides = |body: usize, chain: usize| self.bodies[body].placement.chain() == Some(chain);
         let chain_reach = |body: usize, chain: usize, j: usize| -> f64 {
             if rides(body, chain) {
@@ -868,7 +962,7 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
     /// direction `normal` projected through the witness `point`'s velocity
     /// Jacobian, plus, for a finger body, through the point's velocity per unit
     /// opening fraction. `sign` is +1 for body a and -1 for body b (`normal`
-    /// increases the distance for a, decreases it for b). A body fixed to the root
+    /// increases the distance for a, decreases it for b). A body no chain moves
     /// contributes nothing.
     fn gradient_contribution(
         &self,
@@ -882,7 +976,7 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
         let mut joints = [[0.0; N]; K];
         let mut openings = [0.0; K];
         if let Placement::Chain { chain, segment } = placement {
-            let posed = self.chains[chain].at(&q[chain]);
+            let posed = self.chains[chain].at(&self.bases[chain], &q[chain]);
             let cols = posed.point_root_jacobian(point, segment);
             joints[chain] = std::array::from_fn(|j| sign * normal.dot(&cols[j]));
             openings[chain] = finger.map_or(0.0, |f| {
@@ -917,8 +1011,9 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
         self.placed_pieces(q, |body| body.placement.chain() == Some(chain))
     }
 
-    /// [`pieces_in_root`](Self::pieces_in_root) of the bodies no chain moves: a torso, a base, a
-    /// mount.
+    /// [`pieces_in_root`](Self::pieces_in_root) of the bodies no chain moves: a torso, a fixed
+    /// arm base, a wheel, and the lift and what it carries where the mount stands
+    /// ([`set_mount_positions`](Self::set_mount_positions)).
     pub fn fixed_pieces_in_root(&mut self) -> Vec<(&str, Vec<Placed<'_>>)> {
         let still = [[0.0; N]; K];
         self.placed_pieces(&still, |body| body.placement.chain().is_none())
@@ -1020,9 +1115,43 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
         }
     }
 
+    /// The joints that carry the chains' bases, such as a lift, in the order
+    /// [`set_mount_positions`](Self::set_mount_positions) takes their positions: the
+    /// movable joints of the first chain's mount from the root down, then those of each
+    /// further chain's mount that an earlier chain's lacks. None where fixed joints alone
+    /// carry every base.
+    pub fn mount_joints(&self) -> &[String] {
+        &self.mount_joints
+    }
+
+    /// Set the position of each mount joint, one for each of
+    /// [`mount_joints`](Self::mount_joints) in that order. The chains' bases and the
+    /// bodies the mount joints carry are placed there on every subsequent query, each
+    /// mount joint's frame taken once here. A non-finite value is ignored for that joint
+    /// (its last good position stands), so a bad reading never poisons the placement.
+    /// Any other count of positions is refused, naming the joints.
+    pub fn set_mount_positions(&mut self, positions: &[f64]) -> Result<(), CollisionError> {
+        if positions.len() != self.mount_joints.len() {
+            return Err(MountError {
+                joints: self.mount_joints.clone(),
+                found: positions.len(),
+            }
+            .into());
+        }
+        for (held, position) in self.mount_positions.iter_mut().zip(positions) {
+            if position.is_finite() {
+                *held = *position;
+            }
+        }
+        self.bases = base_frames(&self.chain_mounts, &self.mount_positions);
+        self.carrier_poses = carrier_poses(&self.carriers, &self.mount_positions);
+        Ok(())
+    }
+
     /// Upper bound (m) on how much the minimum surface distance can change over a
     /// step of `dq` on the chains' joints and `dopenings` on their opening fractions,
-    /// valid along the whole straight segment in that combined space:
+    /// the mount held where it stands, valid along the whole straight segment in that
+    /// combined space:
     /// `sum_j levers[k][j] * |dq[k][j]|` over every chain plus
     /// `opening_levers[k] * |dopenings[k]|` over every chain. Each lever bounds, over
     /// all poses and openings, the worst per-unit closing rate of any checked pair
@@ -1056,15 +1185,22 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
         }
     }
 
-    /// Refresh the root-frame pose of the moving bodies from FK. Finger bodies are
-    /// additionally offset by their host link pose at the chain's current opening.
+    /// Refresh the root-frame pose of the moving bodies: the chains' links from FK on
+    /// their bases where the mount stands, and the bodies the mount joints carry at their
+    /// joints' frames. Finger bodies are additionally offset by their host link pose at
+    /// the chain's current opening.
     fn place(&mut self, q: &Joints<N, K>) {
-        let poses: [[Isometry3<f64>; N]; K] =
-            std::array::from_fn(|chain| link_poses(&self.chains[chain], &q[chain]));
+        let poses: [[Isometry3<f64>; N]; K] = std::array::from_fn(|chain| {
+            link_poses(&self.chains[chain].at(&self.bases[chain], &q[chain]))
+        });
         let openings = self.openings;
         for (body, iso) in self.bodies.iter().zip(self.poses_in_root.iter_mut()) {
-            if let Placement::Chain { chain, segment } = body.placement {
-                *iso = body.place_on(poses[chain][segment], openings[chain]);
+            match body.placement {
+                Placement::Chain { chain, segment } => {
+                    *iso = body.place_on(poses[chain][segment], openings[chain]);
+                }
+                Placement::Mounted { joint } => *iso = self.carrier_poses[joint],
+                Placement::Fixed => {}
             }
         }
     }
@@ -1081,9 +1217,36 @@ fn chain_segment(names: &[Vec<String>], parent: &str) -> Option<Placement> {
     })
 }
 
-fn link_poses<const N: usize>(chain: &Chain<N>, q: &[f64; N]) -> [Isometry3<f64>; N] {
-    let posed = chain.at(q);
+/// The root-frame pose of each link of the chain `posed` poses.
+fn link_poses<const N: usize>(posed: &Posed<'_, N>) -> [Isometry3<f64>; N] {
     std::array::from_fn(|i| posed.link_pose_root(i))
+}
+
+/// The movable joints of the mounts of `chains`, each once: those of the first chain's
+/// mount from the root down, then those of each further chain's mount that an earlier
+/// chain's lacks.
+fn mount_joints_of<const N: usize>(chains: &[Chain<N>]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for joint in chains.iter().flat_map(|chain| chain.mount().joints()) {
+        if !names.contains(&joint.name) {
+            names.push(joint.name.clone());
+        }
+    }
+    names
+}
+
+/// Each chain's base frame with the mount joints at `positions`.
+fn base_frames<const K: usize>(mounts: &[MountOf; K], positions: &[f64]) -> [BaseFrame; K] {
+    std::array::from_fn(|chain| BaseFrame::new(mounts[chain].pose_at(positions)))
+}
+
+/// The root-frame pose of each mount joint's child link, of `carriers`, with the mount
+/// joints at `positions`.
+fn carrier_poses(carriers: &[MountOf], positions: &[f64]) -> Vec<Isometry3<f64>> {
+    carriers
+        .iter()
+        .map(|carrier| carrier.pose_at(positions))
+        .collect()
 }
 
 /// Per-body, per-joint surface-speed bounds (m/rad). A point rigidly attached
@@ -1094,12 +1257,18 @@ fn link_poses<const N: usize>(chain: &Chain<N>, q: &[f64; N]) -> [Isometry3<f64>
 /// body's own reach: bounding-sphere center offset + radius, and for a finger the
 /// worst translation its joint offset can add across the travel (a prismatic
 /// slide adds the full travel; a revolute offset only rotates about its origin).
-/// Rows are zero for fixed bodies and for joints distal of the body.
-fn body_reaches<const N: usize>(chains: &[Chain<N>], bodies: &[Body]) -> Vec<[f64; N]> {
+/// Rows are zero for fixed bodies and for joints distal of the body. Each chain is
+/// posed on its base of `bases`, the hops being the same wherever the base stands.
+fn body_reaches<const N: usize>(
+    chains: &[Chain<N>],
+    bases: &[BaseFrame],
+    bodies: &[Body],
+) -> Vec<[f64; N]> {
     let hops: Vec<Vec<f64>> = chains
         .iter()
-        .map(|chain| {
-            let poses = link_poses(chain, &[0.0; N]);
+        .zip(bases)
+        .map(|(chain, base)| {
+            let poses = link_poses(&chain.at(base, &[0.0; N]));
             (0..N - 1)
                 .map(|k| (poses[k + 1].translation.vector - poses[k].translation.vector).norm())
                 .collect()

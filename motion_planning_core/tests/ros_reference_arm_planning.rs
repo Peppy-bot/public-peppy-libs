@@ -47,7 +47,7 @@ use nalgebra::{Point3, Vector3};
 use robot_description::{OnShape, on_shape};
 use self_collision_model::SelfCollisionModel;
 
-use openarm_v2::{ARMS, JOINTS};
+use openarm_v2::{ARMS, JOINTS, fixed_base};
 
 /// MoveIt's error codes of a refusal: a start outside a joint limit, a start in
 /// collision, and a goal state that is not valid; and of a planned path that MoveIt's
@@ -819,7 +819,7 @@ fn on_its_side<const N: usize>(case: &Case) {
                     (Vector3::from(position)
                         - geometry
                             .chain()
-                            .root_ee_pose(&state(start))
+                            .root_ee_pose(&fixed_base(geometry.chain()), &state(start))
                             .translation
                             .vector)
                         .norm()

@@ -13,7 +13,7 @@ use chain_kinematics::nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector
 use chain_kinematics::{Chain, EeCaps, StepLimits, rate_step_toward};
 
 mod common;
-use common::{openarm, so101};
+use common::{fixed_base, openarm, so101};
 
 const DT: f64 = 0.01;
 
@@ -31,7 +31,7 @@ fn limits<const N: usize>(linear_m_s: f64, angular_rad_s: f64) -> StepLimits<N> 
 }
 
 fn tip<const N: usize>(chain: &Chain<N>, q: &[f64; N]) -> Isometry3<f64> {
-    chain.root_ee_pose(q)
+    chain.root_ee_pose(&fixed_base(chain), q)
 }
 
 /// Peak tip speed (m/s) and slew (rad/s) over a run of steps toward `target`,
@@ -55,7 +55,7 @@ fn peak_toward<const N: usize>(
     };
     for _ in 0..ticks {
         let here = tip(chain, &q);
-        let next = rate_step_toward(chain, &q, &here, target, limits);
+        let next = rate_step_toward(chain, &fixed_base(chain), &q, &here, target, limits);
         let moved = tip(chain, &next);
         p.speed = p
             .speed
@@ -140,7 +140,7 @@ fn distance_to_the_target_does_not_change_the_step() {
                 Translation3::from(here.translation.vector + Vector3::new(reach, 0.0, 0.0)),
                 here.rotation,
             );
-            let next = rate_step_toward(chain, &seed, &here, &target, &l);
+            let next = rate_step_toward(chain, &fixed_base(chain), &seed, &here, &target, &l);
             let travelled = (tip(chain, &next).translation.vector - here.translation.vector).norm();
             assert!(
                 travelled / DT <= 0.25 * OVERSHOOT_MARGIN,
@@ -201,7 +201,7 @@ fn the_tighter_of_the_two_budgets_is_the_one_that_binds() {
     let mut fastest = 0.0f64;
     for _ in 0..200 {
         let here = tip(&chain, &q);
-        let next = rate_step_toward(&chain, &q, &here, &target, &starved);
+        let next = rate_step_toward(&chain, &fixed_base(&chain), &q, &here, &target, &starved);
         for i in 0..7 {
             let rate = (next[i] - q[i]).abs() / DT;
             assert!(
