@@ -294,7 +294,7 @@ src/
                      and inside test
   spheres.rs         CollisionSphere, SphereSource: CHOMP's collision spheres of an
                      element
-  stl.rs             binary STL reader
+  stl.rs             reads a binary STL file, as chain_kinematics parses it
   urdf_collision.rs  URDF collision elements and their surfaces, fixed poses, joint
                      transforms
   error.rs           GeometryError, ContainmentFailure
@@ -308,20 +308,21 @@ tests/
                                      properties and the MoveIt comparison read
   fixtures/thin_plate.rs             a cloud whose first hull fails on rounding
   fixtures/openarm_torso.rs          the OpenArm torso's pieces: their clip regions,
-                                     their STLs, their files and the stand's mesh
-                                     they slice
+                                     their STLs, the folder of their files and the
+                                     stand's mesh they slice
   assets/body_link0_symp.stl         the OpenArm stand's mesh, Enactic's
   fit_prints_nothing.rs              a fit prints nothing to stdout or stderr
   hull_without_a_free_descriptor.rs  a hull with no file descriptor free
   openarm_torso_pieces.rs            each OpenArm model's torso elements are the
-                                     pieces, each committed piece is the one the
+                                     pieces, each piece it bundles is the one the
                                      example writes, and they hold the stand's
                                      whole mesh
   ros_reference_chain_collision.rs   link frames, the robot filter and CHOMP's spheres
                                      against MoveIt
 examples/
-  openarm_torso_pieces.rs            writes the OpenArm torso's pieces into the
-                                     meshes of robot_description's OpenArm models
+  openarm_torso_pieces.rs            writes the OpenArm torso's pieces into the one
+                                     meshes folder of robot_description that holds
+                                     each, which both OpenArm models read
 ```
 
 ## Testing

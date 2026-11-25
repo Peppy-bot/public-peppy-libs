@@ -7,6 +7,9 @@
 
 #![allow(dead_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
 use chain_kinematics::{Chain, ChainSpec, JointSelection};
 use collision_geometry::chain::ChainGeometry;
 use collision_geometry::gjk;
@@ -34,15 +37,39 @@ fn bundled(id: &str) -> &'static robot_description::Model {
     robot_description::model(id).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// The directory of the collision meshes the URDF of the model `id` names.
+/// The directory of the collision meshes the URDF of the model `id` names, the meshes
+/// robot_description bundles for it ([`MESHES`]).
 pub fn meshes(id: &str) -> String {
-    bundled(id)
-        .directory()
-        .join("meshes")
-        .to_str()
-        .expect("the model's directory is UTF-8")
-        .to_owned()
+    MESHES
+        .get(id)
+        .unwrap_or_else(|| panic!("robot_description bundles no model {id}"))
+        .clone()
 }
+
+/// The directory of each bundled model's collision meshes, by model id, written once in a
+/// test process: a folder of the system's temporary directory named by the model's digest,
+/// so every process that writes it writes the same files. A process writes its copy beside
+/// the folder and moves the copy in place only where no other process has.
+static MESHES: LazyLock<BTreeMap<&'static str, String>> = LazyLock::new(|| {
+    robot_description::models()
+        .map(|bundled| {
+            let named = format!("robot_description_meshes_{}", bundled.digest());
+            let dir = std::env::temp_dir().join(&named);
+            if !dir.is_dir() {
+                let copy = std::env::temp_dir().join(format!("{named}_{}", std::process::id()));
+                bundled
+                    .write_meshes_to(&copy)
+                    .unwrap_or_else(|error| panic!("{}: {error}", copy.display()));
+                if std::fs::rename(&copy, &dir).is_err() {
+                    std::fs::remove_dir_all(&copy)
+                        .unwrap_or_else(|error| panic!("{}: {error}", copy.display()));
+                }
+            }
+            let dir = dir.to_str().expect("the temporary directory is UTF-8");
+            (bundled.id(), dir.to_owned())
+        })
+        .collect()
+});
 
 /// The self model of the model `id`, of `K` arms of `N` joints each.
 pub fn model<const N: usize, const K: usize>(id: &str) -> SelfCollisionModel<N, K> {
@@ -147,6 +174,10 @@ pub const GRID_STEP_RAD: f64 = 0.05;
 /// The gripper openings on the grid, for a pair that holds a finger.
 pub const OPENINGS: [f64; 3] = [0.0, 0.5, 1.0];
 
+/// The positions on the grid of a mount joint that carries one body of a pair and not the
+/// other, such as a lift, each a fraction of the way from its lower limit to its upper.
+pub const MOUNT_FRACTIONS: [f64; 3] = [0.0, 0.5, 1.0];
+
 /// The most joints between two bodies the grid walks: its configurations grow as a
 /// power of them.
 pub const MOST_GRID_JOINTS: usize = 3;
@@ -176,6 +207,68 @@ pub fn joints_moving<const N: usize>(
         })
         .unwrap_or_default();
     (joints, finger.is_some())
+}
+
+/// The joints from the link `link` up to the root link.
+fn joints_above<'d>(description: &'d RobotDescription, link: &str) -> Vec<&'d urdf_rs::Joint> {
+    let parent_joint = |link: &str| description.parent_joint(link).expect("a link of the URDF");
+    std::iter::successors(parent_joint(link), |above| parent_joint(&above.parent.link)).collect()
+}
+
+/// Whether the joint `joint` carries the link `link`: whether the joint stands on the path
+/// from the root link down to the link.
+pub fn carries(description: &RobotDescription, joint: &str, link: &str) -> bool {
+    joints_above(description, link)
+        .iter()
+        .any(|above| above.name == joint)
+}
+
+/// Whether the links `a` and `b` are rigid to one another: whether each joint above one of
+/// them and not above the other is fixed, so no movable joint moves the two apart.
+pub fn rigid(description: &RobotDescription, a: &str, b: &str) -> bool {
+    let (above_a, above_b) = (joints_above(description, a), joints_above(description, b));
+    let names = |joints: &[&urdf_rs::Joint]| -> BTreeSet<String> {
+        joints.iter().map(|joint| joint.name.clone()).collect()
+    };
+    let (names_a, names_b) = (names(&above_a), names(&above_b));
+    above_a
+        .iter()
+        .chain(&above_b)
+        .filter(|joint| names_a.contains(&joint.name) != names_b.contains(&joint.name))
+        .all(|joint| joint.joint_type == urdf_rs::JointType::Fixed)
+}
+
+/// The positions of the mount joints of `model` on the grid of the pair of `a` and `b`:
+/// each mount joint that carries one of the two bodies and not the other at each of
+/// [`MOUNT_FRACTIONS`] of its limits, every other mount joint at zero.
+fn mount_positions<const N: usize, const K: usize>(
+    model: &SelfCollisionModel<N, K>,
+    description: &RobotDescription,
+    a: &str,
+    b: &str,
+) -> Vec<Vec<f64>> {
+    let joints = model.mount_joints();
+    joints.iter().enumerate().fold(
+        vec![vec![0.0; joints.len()]],
+        |positions, (index, joint)| {
+            if carries(description, joint, a) == carries(description, joint, b) {
+                return positions;
+            }
+            let [lower, upper] = description
+                .position_limits(joint)
+                .expect("a mount joint of the URDF");
+            positions
+                .iter()
+                .flat_map(|at| {
+                    MOUNT_FRACTIONS.iter().map(move |fraction| {
+                        let mut at = at.clone();
+                        at[index] = lower + (upper - lower) * fraction;
+                        at
+                    })
+                })
+                .collect()
+        },
+    )
 }
 
 /// The distance between the pieces of the bodies `a` and `b` at `q`.
@@ -213,8 +306,9 @@ fn grid(lo: f64, hi: f64) -> impl Iterator<Item = f64> {
 /// The least distance between the pieces of the bodies `a` and `b` of `model`, the self
 /// model of `description`, over a grid of the joints between the two within their
 /// limits, every [`GRID_STEP_RAD`] or finer, every other joint at home, at each of
-/// [`OPENINGS`] where a finger is one of them. Two bodies with more than
-/// [`MOST_GRID_JOINTS`] joints between them are refused.
+/// [`OPENINGS`] where a finger is one of them, and at each of [`MOUNT_FRACTIONS`] of a
+/// mount joint that carries one of the two and not the other. Two bodies with more than
+/// [`MOST_GRID_JOINTS`] arm joints between them are refused.
 pub fn least_distance_within_the_limits<const N: usize, const K: usize>(
     model: &mut SelfCollisionModel<N, K>,
     description: &RobotDescription,
@@ -266,11 +360,16 @@ pub fn least_distance_within_the_limits<const N: usize, const K: usize>(
     } else {
         &OPENINGS[..1]
     };
+    let mounts = mount_positions(model, description, a, b);
     openings
         .iter()
-        .flat_map(|&opening| configurations.iter().map(move |q| (opening, q)))
-        .map(|(opening, q)| {
+        .flat_map(|&opening| mounts.iter().map(move |mount| (opening, mount)))
+        .flat_map(|(opening, mount)| configurations.iter().map(move |q| (opening, mount, q)))
+        .map(|(opening, mount, q)| {
             model.set_gripper_openings(&[opening; K]);
+            model
+                .set_mount_positions(mount)
+                .expect("a position for each mount joint");
             distance_between(model, q, a, b)
         })
         .fold(f64::INFINITY, f64::min)

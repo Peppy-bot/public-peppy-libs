@@ -1,10 +1,10 @@
 //! The robot a backbone on this crate is built for: [`ARMS`] arms of [`ARM_DOF`] joints,
 //! each with a gripper, named as the pairing slots the backbone serves them on
-//! ([`LIMBS`]). A model's description drives the backbone only when its arms are these
-//! ([`NodeArms::model`]).
+//! ([`LIMBS`]). A model's description drives the backbone only when its arms are these, on a
+//! fixed body ([`NodeArms::model`]).
 
 use control_core::requested_arms::{place_of_arm, place_of_gripper};
-use robot_description::{ArmId, Driven, NodeArms, PerArm, UndrivenModel};
+use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, UndrivenModel};
 use srs_model::{ARM_DOF, JointVec};
 
 /// The arms a backbone on this crate drives.
@@ -15,8 +15,10 @@ pub const DUAL_DOF: usize = ARMS * ARM_DOF;
 
 /// The backbone's arms, in place order, each by the link ids of the pairing slots it
 /// serves the arm and its gripper on: the names the wire carries.
-pub const LIMBS: NodeArms<ARM_DOF, ARMS> =
-    NodeArms::new([("left_arm", "left_gripper"), ("right_arm", "right_gripper")]);
+pub const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(
+    [("left_arm", "left_gripper"), ("right_arm", "right_gripper")],
+    &[Body::Fixed],
+);
 
 /// The arm a request's `field` names by `name`, or the refusal that names the
 /// arms of this robot.
@@ -64,7 +66,8 @@ mod tests {
     use super::*;
 
     // Both OpenArm models drive the backbone, and a request names each arm and gripper by its
-    // description's name; a model of other arms is refused.
+    // description's name; a model of other arms is refused, as botshare's platform is, whose
+    // arms are the OpenArm's on a lift on a differential base.
     #[test]
     fn both_openarm_models_drive_this_node() {
         for model in ["openarm_v1", "openarm_v2"] {
@@ -83,6 +86,10 @@ mod tests {
         assert!(matches!(
             LIMBS.model("so101"),
             Err(UndrivenModel::OtherArms { .. })
+        ));
+        assert!(matches!(
+            LIMBS.model("botshare_openarm_v2"),
+            Err(UndrivenModel::OtherBody { .. })
         ));
     }
 
