@@ -13,7 +13,7 @@ use robot_description::chain_kinematics::Mimic;
 use robot_description::chain_kinematics::nalgebra::Isometry3;
 use robot_description::{
     Arm, CameraFrame, DepthRange, DifferentialBase, Finger, FingerSpan, Gripper, LidarFrame,
-    LidarRange, LinkTransform, Model, RobotDescription, Wheel, states,
+    LidarRange, Lift, LinkTransform, Model, RobotDescription, Wheel, states,
 };
 
 /// A point or a set of angles, `(x, y, z)` or `(roll, pitch, yaw)`.
@@ -104,6 +104,7 @@ fn robot_description_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyJointLimits>()?;
     module.add_class::<PyDifferentialBase>()?;
     module.add_class::<PyWheel>()?;
+    module.add_class::<PyLift>()?;
     let no_differential_base = module.py().get_type::<NoDifferentialBase>();
     for (attribute, kind) in REFUSAL_KINDS {
         no_differential_base.setattr(*attribute, *kind)?;
@@ -311,6 +312,17 @@ impl PyRobotDescription {
             .differential_base()
             .map(PyDifferentialBase)
             .map_err(|refusal| no_differential_base(py, &refusal))
+    }
+
+    /// The robot's lift: the SRDF group of one prismatic joint that no arm
+    /// group holds and that is no end effector's group, or None for a robot
+    /// of no such group. A lift that robot_description refuses raises
+    /// ValueError, naming the group and the cause.
+    fn lift(&self) -> PyResult<Option<PyLift>> {
+        self.0
+            .lift()
+            .map(|lift| lift.map(PyLift))
+            .map_err(|refusal| PyValueError::new_err(refusal.to_string()))
     }
 
     /// The transform of every fixed joint of the URDF, in the URDF's order
@@ -849,6 +861,54 @@ impl PyWheel {
 
     fn __repr__(&self) -> String {
         format!("<Wheel {}>", self.0.joint)
+    }
+}
+
+/// A robot's lift: its group and its prismatic joint, which moves along +z of
+/// the root link's frame, with the joint's limits as its URDF gives them.
+#[pyclass(name = "Lift", module = "robot_description_py", frozen)]
+struct PyLift(Lift);
+
+#[pymethods]
+impl PyLift {
+    /// The group's name, the lift's part name.
+    #[getter]
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    /// Its prismatic joint.
+    #[getter]
+    fn joint(&self) -> &str {
+        &self.0.joint
+    }
+
+    /// The lowest position of the joint, meters.
+    #[getter]
+    fn lower(&self) -> f64 {
+        self.0.lower
+    }
+
+    /// The highest position of the joint, meters, above the lowest.
+    #[getter]
+    fn upper(&self) -> f64 {
+        self.0.upper
+    }
+
+    /// The fastest the joint moves, meters a second, above 0.
+    #[getter]
+    fn max_velocity(&self) -> f64 {
+        self.0.max_velocity
+    }
+
+    /// The largest force of the joint, newtons, above 0.
+    #[getter]
+    fn max_effort(&self) -> f64 {
+        self.0.max_effort
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<Lift {} on {}>", self.0.name, self.0.joint)
     }
 }
 

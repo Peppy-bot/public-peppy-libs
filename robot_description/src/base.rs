@@ -1,13 +1,14 @@
 //! The differential base a description gives ([`RobotDescription::differential_base`]):
-//! the two wheels a robot drives on, and the outline of its parts on the floor
+//! the two wheels a robot drives on, and the outline of the base's parts on the floor
 //! ([`RobotDescription::outline`]), each read from its tree of links and joints in the frame
 //! of its root link, the robot frame, with every joint at zero.
 
-use chain_kinematics::nalgebra::{Isometry3, Vector3};
-use chain_kinematics::{JointKind, pose_of_origin, primitive_bounds};
-use urdf_rs::Geometry;
+use chain_kinematics::nalgebra::{Isometry3, Point3, Unit, Vector3};
+use chain_kinematics::{JointKind, pose_of_origin, primitive_bounds, stl_vertices};
+use urdf_rs::{Collision, Geometry, Vec3};
 
 use crate::RobotDescription;
+use crate::collision_meshes::mesh_name;
 
 /// How far two lengths (m) or two unit vectors of the URDF may differ and count as the
 /// same: what writing a decimal leaves of one value.
@@ -15,6 +16,9 @@ const SAME: f64 = 1e-9;
 
 /// The axis each wheel turns about, so a positive turn rolls the base forward.
 const WHEEL_AXIS: [f64; 3] = [0.0, 1.0, 0.0];
+
+/// The vertical of the root link's frame, +z.
+pub(crate) const VERTICAL: [f64; 3] = [0.0, 0.0, 1.0];
 
 /// The two wheels of a differential base, as its description gives them.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,7 +92,7 @@ pub enum NoDifferentialBase {
 }
 
 /// The rectangle on the floor plane of the root link's frame that holds every collision
-/// element of a robot, every joint at zero: how far it reaches ahead of the root link's
+/// element of the parts of a robot's base, every joint at zero: how far it reaches ahead of the root link's
 /// origin along +x (`front`) and behind it (`rear`, at most `front`), and along +y
 /// (`left`) and -y (`right`, at most `left`), each in meters as a coordinate.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,10 +130,20 @@ impl Outline {
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum NoOutline {
     #[error(
-        "link {link}: the outline holds boxes, cylinders and spheres, and one of its collision elements is none of them"
+        "link {link}: the outline holds boxes, cylinders, spheres and meshes, and one of its collision elements is none of them"
     )]
     Shape { link: String },
-    #[error("no link has collision geometry, so the robot has no outline")]
+    #[error(
+        "link {link}: its collision mesh {mesh} is no mesh the description holds; a bundled model's description holds its meshes with robot_description's `meshes` feature"
+    )]
+    NoMesh { link: String, mesh: String },
+    #[error("link {link}: its collision mesh {mesh} does not read: {reason}")]
+    UnreadMesh {
+        link: String,
+        mesh: String,
+        reason: String,
+    },
+    #[error("no part of the base has collision geometry, so the robot has no outline")]
     NoGeometry,
 }
 
@@ -154,31 +168,138 @@ impl RobotDescription {
         })
     }
 
-    /// The outline of the robot on the floor: the rectangle that holds every collision
-    /// element of every link, each a box, a cylinder or a sphere, placed in the root
-    /// link's frame with every joint at zero. A description with an element of another
-    /// shape, or with no collision element, gives none.
+    /// The outline of the robot's base on the floor: the rectangle that holds every
+    /// collision element of every part of the base, placed in the root link's frame with
+    /// every joint at zero. The parts of the base are the parts base_state's footprint
+    /// holds: each link above which every joint that moves is a wheel of the differential
+    /// base, which turns in place, or a prismatic joint along the vertical of the root
+    /// link's frame, such as a lift's, which moves no outline on the floor; a link that
+    /// another joint moves, such as an arm's, is none. A box, a cylinder and a sphere reach
+    /// to their bounds ([`primitive_bounds`]), and a mesh to its vertices, scaled as the
+    /// URDF gives them, of the mesh file the description holds. A part of another shape, a
+    /// mesh the description does not hold or that does not read, and a base of no
+    /// collision element give none.
     pub fn outline(&self) -> Result<Outline, NoOutline> {
-        let mut parts = Vec::new();
-        for (link, frame) in self.link_frames_at_zero() {
-            for collision in &link.collision {
-                let placed = frame * pose_of_origin(&collision.origin);
-                let part =
-                    floor_reach(&collision.geometry, &placed).ok_or_else(|| NoOutline::Shape {
-                        link: link.name.clone(),
-                    })?;
-                parts.push(part);
-            }
-        }
+        let wheels: Vec<String> = self.differential_base().map_or_else(
+            |_| Vec::new(),
+            |base| vec![base.left.joint, base.right.joint],
+        );
+        let parts = self
+            .link_frames_at_zero()
+            .into_iter()
+            .filter(|(link, _)| self.is_a_part_of_the_base(&link.name, &wheels))
+            .flat_map(|(link, frame)| {
+                link.collision
+                    .iter()
+                    .map(move |collision| self.floor_reach(&link.name, collision, &frame))
+            })
+            .collect::<Result<Vec<Outline>, NoOutline>>()?;
         parts
             .into_iter()
             .reduce(Outline::holding)
             .ok_or(NoOutline::NoGeometry)
     }
 
+    /// Whether the link `link` is a part of the base: whether every joint above it that
+    /// moves is one of the wheel joints `wheels` or a prismatic joint along the vertical
+    /// of the root link's frame.
+    fn is_a_part_of_the_base(&self, link: &str, wheels: &[String]) -> bool {
+        let index = self
+            .tree
+            .link_index(link)
+            .expect("a link of the URDF is a link of its tree");
+        self.tree.path_to(index).into_iter().all(|joint| {
+            let tree_joint = self.tree.joint(joint);
+            match tree_joint.placement.kind {
+                JointKind::Fixed => true,
+                JointKind::Prismatic { axis } => self.moves_along_the_vertical(joint, axis),
+                JointKind::Revolute { .. } | JointKind::Continuous { .. } => {
+                    wheels.contains(&tree_joint.name)
+                }
+            }
+        })
+    }
+
+    /// Whether the prismatic joint `joint` (an index of the tree), of the axis `axis` in its
+    /// own frame, moves along the vertical, +z or -z, of the root link's frame with every
+    /// joint above it at zero.
+    fn moves_along_the_vertical(&self, joint: usize, axis: Unit<Vector3<f64>>) -> bool {
+        let above = self.tree.path_to(self.tree.parent_of(joint));
+        let parent = above
+            .into_iter()
+            .fold(Isometry3::identity(), |frame, above| {
+                frame * self.tree.joint(above).pose_at(0.0)
+            });
+        let turned =
+            (parent * self.tree.joint(joint).placement.origin).rotation * axis.into_inner();
+        same([turned.x, turned.y, turned.z.abs()], VERTICAL)
+    }
+
+    /// How far the collision element `collision` of the link `link`, whose frame in the
+    /// root link's is `frame`, reaches on the floor: the rectangle along the root link's x
+    /// and y of the bounds of a box, a cylinder or a sphere ([`primitive_bounds`]), or of
+    /// the vertices of a mesh ([`Self::mesh_reach`]).
+    fn floor_reach(
+        &self,
+        link: &str,
+        collision: &Collision,
+        frame: &Isometry3<f64>,
+    ) -> Result<Outline, NoOutline> {
+        let placed = frame * pose_of_origin(&collision.origin);
+        if let Geometry::Mesh { filename, scale } = &collision.geometry {
+            return self.mesh_reach(link, mesh_name(filename), *scale, &placed);
+        }
+        let (low, high) =
+            primitive_bounds(&collision.geometry, &placed).ok_or_else(|| NoOutline::Shape {
+                link: link.to_owned(),
+            })?;
+        Ok(Outline {
+            front: high.x,
+            rear: low.x,
+            left: high.y,
+            right: low.y,
+        })
+    }
+
+    /// How far the mesh `mesh` of the link `link`, scaled by `scale` and placed by `placed`
+    /// in the root link's frame, reaches on the floor: the rectangle along the root link's
+    /// x and y that holds its vertices, as the mesh file the description holds gives them.
+    /// A mesh the description does not hold, or that does not read or holds no facet, is
+    /// refused, naming the link and the mesh.
+    fn mesh_reach(
+        &self,
+        link: &str,
+        mesh: &str,
+        scale: Option<Vec3>,
+        placed: &Isometry3<f64>,
+    ) -> Result<Outline, NoOutline> {
+        let unread = |reason: String| NoOutline::UnreadMesh {
+            link: link.to_owned(),
+            mesh: mesh.to_owned(),
+            reason,
+        };
+        let bytes = self.meshes.bytes(mesh).ok_or_else(|| NoOutline::NoMesh {
+            link: link.to_owned(),
+            mesh: mesh.to_owned(),
+        })?;
+        let [x, y, z] = scale.map_or([1.0; 3], |scale| scale.0);
+        stl_vertices(bytes)
+            .map_err(unread)?
+            .into_iter()
+            .map(|vertex| placed * Point3::new(vertex.x * x, vertex.y * y, vertex.z * z))
+            .map(|point| Outline {
+                front: point.x,
+                rear: point.x,
+                left: point.y,
+                right: point.y,
+            })
+            .reduce(Outline::holding)
+            .ok_or_else(|| unread("it holds no facet".to_owned()))
+    }
+
     /// The frame of the link `link` (an index of the tree) in the root link's, where fixed
     /// joints alone join the two; none where a joint between them moves.
-    fn fixed_to_root(&self, link: usize) -> Option<Isometry3<f64>> {
+    pub(crate) fn fixed_to_root(&self, link: usize) -> Option<Isometry3<f64>> {
         let path = self.tree.path_to(link);
         let joints = path.iter().map(|&joint| self.tree.joint(joint).placement);
         joints
@@ -322,21 +443,9 @@ struct PlacedJoint<'d> {
     own_axis: Vector3<f64>,
 }
 
-fn same(a: [f64; 3], b: [f64; 3]) -> bool {
+/// Whether the lengths or the unit vectors `a` and `b` are the same, within [`SAME`].
+pub(crate) fn same(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() <= SAME)
-}
-
-/// How far a collision element of `geometry`, placed by `placed` in the root link's frame,
-/// reaches on the floor: the rectangle along the frame's x and y of its bounds
-/// ([`primitive_bounds`]); none for a shape other than a box, a cylinder and a sphere.
-fn floor_reach(geometry: &Geometry, placed: &Isometry3<f64>) -> Option<Outline> {
-    let (low, high) = primitive_bounds(geometry, placed)?;
-    Some(Outline {
-        front: high.x,
-        rear: low.x,
-        left: high.y,
-        right: low.y,
-    })
 }
 
 #[cfg(test)]
@@ -719,9 +828,10 @@ mod tests {
         );
     }
 
-    // The outline holds every part placed with every joint at zero: the wheels' cylinders,
-    // turned to stand on edge, reach 0.02 m to each side past their joints, beyond the
-    // chassis.
+    // The outline holds every part of the base placed with every joint at zero: the wheels'
+    // cylinders, turned to stand on edge, reach 0.02 m to each side past their joints,
+    // beyond the chassis, and a chassis that a fixed joint turns a quarter turn about z
+    // stands across.
     #[test]
     fn the_outline_holds_every_part_at_zero() {
         let parts = CHASSIS.to_owned()
@@ -732,30 +842,202 @@ mod tests {
             outline,
             [[0.2, -0.22], [0.2, 0.22], [-0.2, 0.22], [-0.2, -0.22]],
         );
-        let lifted = base(&on_footprint("revolute", "0 0 1.5707963267948966", CHASSIS))
+        let turned = base(&on_footprint("fixed", "0 0 1.5707963267948966", CHASSIS))
             .outline()
             .expect("an outline");
         assert_corners_near(
-            lifted,
+            turned,
             [[0.15, -0.2], [0.15, 0.2], [-0.15, 0.2], [-0.15, -0.2]],
         );
     }
 
-    // A part of another shape than a box, a cylinder or a sphere gives no outline, naming
-    // its link, and a robot with no collision element has none.
+    // The outline holds the parts of the base alone: a carriage on a prismatic joint along
+    // the vertical reaches ahead of the chassis, and an arm that a revolute joint turns on
+    // the carriage, a drawer that a prismatic joint slides along x and a chassis that a
+    // revolute joint turns are no parts of it.
     #[test]
-    fn a_mesh_or_no_collision_element_gives_no_outline() {
+    fn the_outline_holds_the_parts_of_the_base_alone() {
+        let part = |name: &str, joint: &str, parent: &str, axis: &str, xyz: &str| {
+            format!(
+                r#"<link name="{name}"><collision><origin rpy="0 0 0" xyz="{xyz}"/>
+                     <geometry><box size="0.1 0.1 0.1"/></geometry></collision></link>
+                   <joint name="{name}_joint" type="{joint}"><parent link="{parent}"/><child link="{name}"/>
+                     <axis xyz="{axis}"/><limit lower="0" upper="1" effort="1" velocity="1"/></joint>"#
+            )
+        };
         let parts = CHASSIS.to_owned()
-            + r#"<link name="bumper"><collision><geometry><mesh filename="bumper.stl"/></geometry></collision></link>
-                 <joint name="bumper_joint" type="fixed"><origin rpy="0 0 0" xyz="0.2 0 0.1"/>
-                   <parent link="base_link"/><child link="bumper"/></joint>"#;
+            + &wheel_part("left", "0 0.2 0.05", "0 1 0", 0.05)
+            + &wheel_part("right", "0 -0.2 0.05", "0 1 0", 0.05)
+            + &part("carriage", "prismatic", "base_link", "0 0 -1", "0.5 0 0")
+            + &part("upper_arm", "revolute", "carriage", "0 0 1", "0 0.6 0")
+            + &part("drawer", "prismatic", "base_link", "1 0 0", "-0.7 0 0");
+        assert_corners_near(
+            base(&parts).outline().expect("an outline"),
+            [[0.55, -0.22], [0.55, 0.22], [-0.2, 0.22], [-0.2, -0.22]],
+        );
         assert_eq!(
-            base(&parts).outline().expect_err("a mesh").to_string(),
-            "link bumper: the outline holds boxes, cylinders and spheres, and one of its collision elements is none of them"
+            base(&on_footprint("revolute", "0 0 0", CHASSIS)).outline(),
+            Err(NoOutline::NoGeometry)
+        );
+    }
+
+    /// A part `bumper` fixed to base_link 1 m ahead, its collision the mesh file `mesh`
+    /// scaled by `scale`.
+    fn bumper(mesh: &str, scale: &str) -> String {
+        format!(
+            r#"<link name="bumper"><collision><geometry><mesh filename="package://parts/{mesh}" scale="{scale}"/></geometry></collision></link>
+               <joint name="bumper_joint" type="fixed"><origin rpy="0 0 0" xyz="1 0 0"/>
+                 <parent link="base_link"/><child link="bumper"/></joint>"#
+        )
+    }
+
+    // A part of another shape than a box, a cylinder, a sphere and a mesh, a mesh the
+    // description does not hold or that does not read, and a base with no collision
+    // element give no outline, naming the link and the mesh.
+    #[test]
+    fn an_unread_shape_or_mesh_or_no_collision_element_gives_no_outline() {
+        let capsule = CHASSIS.to_owned()
+            + r#"<link name="bumper"><collision><geometry><capsule radius="0.1" length="0.2"/></geometry></collision></link>
+                 <joint name="bumper_joint" type="fixed"><parent link="base_link"/><child link="bumper"/></joint>"#;
+        assert_eq!(
+            base(&capsule).outline().expect_err("a capsule").to_string(),
+            "link bumper: the outline holds boxes, cylinders, spheres and meshes, and one of its collision elements is none of them"
+        );
+        let meshed = base(&(CHASSIS.to_owned() + &bumper("bumper.stl", "1 1 1")));
+        assert_eq!(
+            meshed
+                .clone()
+                .outline()
+                .expect_err("a mesh it does not hold")
+                .to_string(),
+            "link bumper: its collision mesh bumper.stl is no mesh the description holds; a bundled model's description holds its meshes with robot_description's `meshes` feature"
+        );
+        const NO_STL: &[(&str, &[u8])] = &[("bumper.stl", b"solid bumper")];
+        let unread = meshed
+            .holding(NO_STL)
+            .outline()
+            .expect_err("a mesh that does not read");
+        assert!(
+            matches!(&unread, NoOutline::UnreadMesh { link, mesh, .. } if link == "bumper" && mesh == "bumper.stl"),
+            "{unread}"
         );
         assert_eq!(
             base(r#"<link name="base_link"/>"#).outline(),
             Err(NoOutline::NoGeometry)
         );
+    }
+
+    // A mesh reaches to its vertices, scaled as the URDF gives them: OpenArm v2's arm base
+    // mesh, whose vertices reach 0.049 m along its x, doubled along x and fixed 1 m ahead,
+    // reaches 1.098 m ahead.
+    #[cfg(feature = "meshes")]
+    #[test]
+    fn a_mesh_reaches_to_its_scaled_vertices() {
+        /// The farthest the vertices of OpenArm v2's `base_link.stl` reach along its x, as
+        /// the file stores it.
+        const MESH_FRONT_M: f32 = 0.049;
+        let openarm = crate::model("openarm_v2").expect("the bundled OpenArm v2");
+        let outline = base(&(CHASSIS.to_owned() + &bumper("base_link.stl", "2 1 1")))
+            .holding(openarm.meshes())
+            .outline()
+            .expect("an outline");
+        assert_corners_near(
+            outline,
+            [
+                [1.0 + 2.0 * f64::from(MESH_FRONT_M), -0.15],
+                [1.0 + 2.0 * f64::from(MESH_FRONT_M), 0.15],
+                [-0.2, 0.15],
+                [-0.2, -0.15],
+            ],
+        );
+    }
+
+    /// `urdf` with the origin of the joint `joint` raised by `by` (m) along the z of its
+    /// parent link's frame.
+    #[cfg(feature = "meshes")]
+    fn raised(urdf: &str, joint: &str, by: f64) -> String {
+        let tag = format!(r#"<joint name="{joint}""#);
+        let at = urdf.find(&tag).expect("the joint");
+        let xyz = at + urdf[at..].find(r#"xyz=""#).expect("its origin") + r#"xyz=""#.len();
+        let end = xyz + urdf[xyz..].find('"').expect("the end of its origin");
+        let values: Vec<f64> = urdf[xyz..end]
+            .split_whitespace()
+            .map(|value| value.parse().expect("a coordinate"))
+            .collect();
+        let [x, y, z] = values[..] else {
+            panic!("the origin of {joint} gives three coordinates");
+        };
+        format!("{}{x} {y} {}{}", &urdf[..xyz], z + by, &urdf[end..])
+    }
+
+    // botshare's platform stands on the base of botshare_base, and its outline is the base's
+    // box at the lift's lowest and at its highest: the lift, the parts it carries, the arms'
+    // base links among them, and the parts fixed to the base stand within the chassis, and
+    // the arms are no parts of the base.
+    #[cfg(feature = "meshes")]
+    #[test]
+    fn the_platforms_outline_is_its_bases_at_the_lifts_lowest_and_highest() {
+        let chassis = crate::model("botshare_base")
+            .expect("the bundled base")
+            .description()
+            .outline()
+            .expect("the base's outline");
+        let platform = crate::model("botshare_openarm_v2").expect("the bundled platform");
+        let lowest = platform.description();
+        assert_eq!(lowest.outline(), Ok(chassis));
+        let lift = lowest
+            .lift()
+            .expect("a lift the description gives")
+            .expect("the platform's lift");
+        // The lift's joint moves along the z of its parent's frame, so raising the joint's
+        // origin by the lift's stroke stands the carriage at the lift's highest.
+        let highest = RobotDescription::parse(
+            &raised(platform.urdf(), &lift.joint, lift.upper),
+            platform.srdf(),
+        )
+        .expect("the platform with its lift at its highest")
+        .holding(platform.meshes());
+        let carriage_z = |description: &RobotDescription| {
+            description
+                .link_frames_at_zero()
+                .into_iter()
+                .find(|(link, _)| link.name == "lift_carriage_link")
+                .map(|(_, frame)| frame.translation.z)
+                .expect("the lift's carriage")
+        };
+        assert!(
+            (carriage_z(&highest) - carriage_z(&lowest) - lift.upper).abs() <= SAME,
+            "the carriage stands at the lift's highest"
+        );
+        assert_eq!(highest.outline(), Ok(chassis));
+    }
+
+    // Without the meshes feature the platform's description holds no mesh, and its outline,
+    // which takes each arm's base link's mesh, is none.
+    #[cfg(not(feature = "meshes"))]
+    #[test]
+    fn without_its_meshes_the_platform_gives_no_outline() {
+        let refused = crate::model("botshare_openarm_v2")
+            .expect("the bundled platform")
+            .description()
+            .outline()
+            .expect_err("no mesh held");
+        assert!(
+            matches!(&refused, NoOutline::NoMesh { mesh, .. } if mesh == "base_link.stl"),
+            "{refused}"
+        );
+    }
+
+    // Every bundled model gives the outline of its base's parts, each mesh of them read from
+    // the files the model bundles.
+    #[cfg(feature = "meshes")]
+    #[test]
+    fn every_bundled_model_gives_an_outline() {
+        for bundled in crate::models() {
+            bundled
+                .description()
+                .outline()
+                .unwrap_or_else(|error| panic!("{}: {error}", bundled.id()));
+        }
     }
 }

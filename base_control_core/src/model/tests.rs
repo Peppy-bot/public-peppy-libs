@@ -138,8 +138,10 @@ fn a_base_without_two_wheels_is_refused_naming_them() {
     );
 }
 
+// A base whose part is a mesh its description does not hold, as a description read from
+// its two files holds none, has no outline, naming the link and the mesh.
 #[test]
-fn a_base_whose_parts_have_a_mesh_has_no_outline() {
+fn a_base_whose_part_is_a_mesh_it_does_not_hold_has_no_outline() {
     let parts = CHASSIS.to_owned()
         + &two_wheels()
         + r#"<link name="bumper"><collision><geometry><mesh filename="bumper.stl"/></geometry></collision></link>
@@ -147,8 +149,24 @@ fn a_base_whose_parts_have_a_mesh_has_no_outline() {
                <parent link="base_footprint"/><child link="bumper"/></joint>"#;
     assert_eq!(
         refusal(&parts),
-        "link bumper: the outline holds boxes, cylinders and spheres, and one of its collision elements is none of them"
+        "link bumper: its collision mesh bumper.stl is no mesh the description holds; a bundled model's description holds its meshes with robot_description's `meshes` feature"
     );
+}
+
+// botshare's platform drives on botshare_base's wheels, and its footprint is the base's:
+// the lift, the parts it carries, each arm's base link among them, and the parts fixed to
+// the base stand within the chassis, and the arms are no part of the base.
+#[test]
+fn the_platform_drives_on_the_bases_wheels_within_its_footprint() {
+    let base = BaseModel::of("botshare_base")
+        .expect("the bundled base")
+        .base;
+    let platform = BaseModel::of("botshare_openarm_v2")
+        .expect("the bundled platform")
+        .base;
+    assert_eq!(platform.wheels, base.wheels);
+    assert_eq!(platform.wheel_joints, base.wheel_joints);
+    assert_eq!(platform.footprint.points(), base.footprint.points());
 }
 
 // A base whose root link is not base_footprint is refused, naming its root

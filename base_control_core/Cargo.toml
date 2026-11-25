@@ -9,7 +9,7 @@ description = "The control of a differential mobile base, as its backbone runs i
 [dependencies]
 control_core = { path = "../control_core" }
 frame_tree = { path = "../frame_tree" }
-robot_description = { path = "../robot_description" }
+robot_description = { path = "../robot_description", features = ["meshes"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 tracing = "0.1"

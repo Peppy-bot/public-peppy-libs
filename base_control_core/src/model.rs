@@ -8,8 +8,9 @@
 //!   ([`RobotDescription::differential_base`]): its two wheel joints, each
 //!   wheel's radius and their separation;
 //! - the outline is the description's ([`RobotDescription::outline`]): the
-//!   rectangle on the floor that holds every collision element of every link,
-//!   boxes, cylinders and spheres.
+//!   rectangle on the floor that holds every collision element of the base's
+//!   parts, boxes, cylinders, spheres and the meshes the bundled model holds:
+//!   the links fixed to the base, its wheels and the parts a lift carries.
 
 use control_core::footprint::{Footprint, FootprintError};
 use control_core::odometry::{WheelGeometry, WheelGeometryError};

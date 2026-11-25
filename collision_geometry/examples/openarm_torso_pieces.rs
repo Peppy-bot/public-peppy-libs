@@ -1,8 +1,9 @@
 //! Writes the collision pieces of the OpenArm torso: the stand's mesh
 //! (`tests/assets/body_link0_symp.stl`, upstream's, the same in both generations) cut into
-//! the slices of eight clip regions, one binary STL per slice, into the meshes of each
-//! OpenArm model of robot_description, whose URDFs name the slices as the collision
-//! elements of `openarm_body_link0`. Each slice is fitted as a piece of its own, so the
+//! the slices of eight clip regions, one binary STL per slice, into the one `meshes/`
+//! folder of robot_description's models that holds each slice's file, which both OpenArm
+//! models read: their URDFs name the slices as the collision elements of
+//! `openarm_body_link0`. Each slice is fitted as a piece of its own, so the
 //! torso's eight pieces follow its column, gusset and head as closely as a link's piece
 //! follows the link's mesh, and the grippers at rest stand clear of them.
 //!
@@ -31,21 +32,17 @@
 //!   empty triangle above the diagonal outside every piece.
 //! - The head is banded in z so each piece follows the taper.
 
-use std::path::Path;
-
 #[path = "../tests/fixtures/openarm_torso.rs"]
 mod openarm_torso;
 
-use openarm_torso::{MODELS, model_meshes, piece_file, piece_stls};
+use openarm_torso::{holding_folder, piece_file, piece_stls};
 
 fn main() -> Result<(), String> {
     for (name, bytes) in piece_stls()? {
-        for model in MODELS {
-            let path = Path::new(&model_meshes(model)).join(piece_file(name));
-            std::fs::write(&path, &bytes)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            println!("{}", path.display());
-        }
+        let file = piece_file(name);
+        let path = holding_folder(&file)?.join(&file);
+        std::fs::write(&path, &bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        println!("{}", path.display());
     }
     Ok(())
 }

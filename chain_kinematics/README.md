@@ -90,6 +90,7 @@ robot_description holds the URDF of every description to the same tree rules
 | `Mimic` | how a joint follows another, as its URDF `<mimic>` gives it, its multiplier and offset finite: `position_from(leader)` |
 | `pose_of_origin` | a URDF `<origin>` as a transform |
 | `primitive_bounds` | the least and the greatest corner of the box along a frame's axes that holds a URDF box, cylinder or sphere at a pose; none for a mesh |
+| `stl_vertices` | the triangle vertices of a binary STL mesh, three per facet in the file's order; refused, naming why, for bytes that are not one binary STL of finite vertices |
 | `take_targets` / `Limit::take_target` / `TARGET_SLACK` | a joint target as a robot takes it: a joint at most 0.001 rad outside its limit runs at the limit, one farther out is refused by its joint, position and limits (`OutsideLimits`) |
 
 ## Inverse kinematics
