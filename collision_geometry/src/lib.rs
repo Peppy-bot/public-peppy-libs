@@ -12,8 +12,10 @@
 //!   [`Mask`](chain::Mask) tests whether a point lies inside a link, or inside the
 //!   chain, grown by a padding: every point within the offset of each collision
 //!   element scaled about its center, a mesh from its piece, a primitive as itself.
-//!   [`chain::BodyGeometry`] holds the pieces of the body fixed to the root around the
-//!   chains, and its [`BodyMask`](chain::BodyMask) grows them by the same rule.
+//!   [`chain::BodyGeometry`] holds the pieces of the body around the chains, fixed to the
+//!   root or moved by the joints that carry the chains' bases alone, such as a lift, and,
+//!   placed where those joints stand, its [`BodyMask`](chain::BodyMask) grows them by the
+//!   same rule.
 //! - [`shapes`] holds the shapes of collision objects, boxes, spheres, cylinders and
 //!   closed triangle meshes, measures a convex body against them and tests whether a
 //!   point lies inside one grown by a padding by the same rule.
