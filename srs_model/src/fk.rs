@@ -17,7 +17,7 @@ use chain_kinematics::{Chain, ChainSpec, JointSelection, Tree};
 use nalgebra::Isometry3;
 
 use crate::SrsError;
-use crate::{ARM_DOF, JointVec, Limit, Posed};
+use crate::{ARM_DOF, BaseFrame, JointVec, Limit, Posed};
 
 /// The arm's chain, with the SRS wrist already resolved.
 #[derive(Clone)]
@@ -87,17 +87,10 @@ impl ForwardKinematics {
     }
 
     /// Pose the arm at configuration `q` for forward-kinematics and dynamics
-    /// reads.
-    pub fn at(&self, q: &JointVec) -> Posed<'_> {
-        self.chain.at(q)
-    }
-
-    /// The fixed `root -> base` mount transform resolved from the URDF. It is
-    /// **identity** when `base_link` is the URDF root (no mount tree above it),
-    /// i.e. gravity is then computed in the base frame. Exposed so a caller can
-    /// log/verify which frame is in play rather than assume one.
-    pub fn base_from_root(&self) -> Isometry3<f64> {
-        self.chain.base_from_root()
+    /// reads, with its base at `base`, the frame the chain's `base_frame_at` gives at
+    /// the mount's positions.
+    pub fn at(&self, base: &BaseFrame, q: &JointVec) -> Posed<'_> {
+        self.chain.at(base, q)
     }
 }
 
@@ -150,6 +143,8 @@ mod tests {
     use kinematics_properties::{TOLERANCE, configs};
     use nalgebra::{Point3, Vector3};
 
+    use crate::test_support::fixed_base;
+
     fn fk() -> &'static ForwardKinematics {
         crate::test_support::v1_fk("left")
     }
@@ -157,7 +152,7 @@ mod tests {
     #[test]
     fn loads_seven_revolute_chain() {
         let fk = fk();
-        let posed = fk.at(&[0.0; ARM_DOF]);
+        let posed = fk.at(&fixed_base(fk), &[0.0; ARM_DOF]);
         for i in 0..ARM_DOF {
             let n = posed.axis_base(i).norm();
             assert!((n - 1.0).abs() < 1e-9, "joint {i} axis not unit: {n}");
@@ -168,20 +163,21 @@ mod tests {
     fn point_root_jacobian_matches_finite_difference(tc: hegel::TestCase) {
         let h = 1e-6;
         let fk = crate::test_support::v1_fk(tc.draw(sides()));
+        let base = fixed_base(fk);
         let q = tc.draw(configs(fk.limits()));
         let segment = tc.draw(gs::integers::<usize>().max_value(ARM_DOF - 1));
         // A fixed offset in the segment's frame, so the same material point is
         // tracked across the perturbed configurations.
         let offset = Point3::from(tc.draw(gs::arrays(gs::floats().min_value(-0.1).max_value(0.1))));
-        let point = fk.at(&q).link_pose_root(segment) * offset;
-        let cols = fk.at(&q).point_root_jacobian(&point, segment);
+        let point = fk.at(&base, &q).link_pose_root(segment) * offset;
+        let cols = fk.at(&base, &q).point_root_jacobian(&point, segment);
         for j in 0..ARM_DOF {
             let mut qp = q;
             let mut qm = q;
             qp[j] += h;
             qm[j] -= h;
-            let pp = fk.at(&qp).link_pose_root(segment) * offset;
-            let pm = fk.at(&qm).link_pose_root(segment) * offset;
+            let pp = fk.at(&base, &qp).link_pose_root(segment) * offset;
+            let pm = fk.at(&base, &qm).link_pose_root(segment) * offset;
             let fd = (pp.coords - pm.coords) / (2.0 * h);
             // For j > segment the column is zero and the point does not move (a
             // distal joint), so both sides are ~0.
@@ -196,7 +192,7 @@ mod tests {
     #[test]
     fn home_ee_is_above_shoulder() {
         let fk = fk();
-        let ee = fk.at(&[0.0; ARM_DOF]).ee_pose();
+        let ee = fk.at(&fixed_base(fk), &[0.0; ARM_DOF]).ee_pose();
         // At home the wrist center sits at ~(0, 0.436, 0.1225) in base frame.
         // Mainly a smoke check that the base transform applied.
         let w = ee.translation.vector;
@@ -209,10 +205,9 @@ mod tests {
     #[test]
     fn link_names_follow_fixture_naming() {
         let fk = fk();
-        let posed = fk.at(&[0.0; ARM_DOF]);
         for i in 0..ARM_DOF {
             let expected = format!("openarm_left_link{}", i + 1);
-            assert_eq!(posed.link_name(i), expected);
+            assert_eq!(fk.chain().link_name(i), expected);
         }
     }
 
@@ -223,7 +218,7 @@ mod tests {
         // fixed mount transform.
         let fk = fk();
         let q = [0.3, -0.4, 0.5, 0.6, -0.2, 0.1, 0.7];
-        let posed = fk.at(&q);
+        let posed = fk.at(&fixed_base(fk), &q);
         let via_mount = posed.base_from_root() * posed.link_pose_root(ARM_DOF - 1);
         let ee = posed.ee_pose();
         assert!((via_mount.translation.vector - ee.translation.vector).norm() < 1e-12);
@@ -237,12 +232,12 @@ mod tests {
         let left = crate::test_support::v1_fk("left");
         let right = crate::test_support::v1_fk("right");
         let l = left
-            .at(&[0.0; ARM_DOF])
+            .at(&fixed_base(left), &[0.0; ARM_DOF])
             .link_pose_root(0)
             .translation
             .vector;
         let r = right
-            .at(&[0.0; ARM_DOF])
+            .at(&fixed_base(right), &[0.0; ARM_DOF])
             .link_pose_root(0)
             .translation
             .vector;

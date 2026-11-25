@@ -35,7 +35,7 @@ mod ball;
 mod meshes;
 #[path = "common/slab.rs"]
 mod slab;
-use arms::{LEFT, OPENARM_V2_ARMS, RIGHT};
+use arms::{LEFT, OPENARM_V2_ARMS, RIGHT, fixed_base};
 use ball::Ball;
 use slab::box_entry;
 
@@ -722,7 +722,8 @@ fn the_padded_robot_is_cut_out_where_it_stands(tc: TestCase) {
     .expect("a valid padding");
     // A tenth of a millimeter past a drawn vertex of a drawn piece, straight
     // out from the piece's center: outside the bare piece.
-    let placed = arm.place(&q);
+    let base = fixed_base(arm);
+    let placed = arm.place(&base, &q);
     let pieces: Vec<Vec<Point3<f64>>> = placed
         .pieces()
         .map(|(_, piece)| piece.vertices().collect())
@@ -735,7 +736,7 @@ fn the_padded_robot_is_cut_out_where_it_stands(tc: TestCase) {
     let in_root = vertex + (vertex - center).normalize() * 1e-4;
     let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
     let (padded, bare) = (arm.mask(padding), arm.mask(none));
-    let (padded, bare) = (padded.at(&q), bare.at(&q));
+    let (padded, bare) = (padded.at(&base, &q), bare.at(&base, &q));
     tc.assume(padded.contains(&in_root) && !bare.contains(&in_root));
 
     let root = Isometry3::from_parts(

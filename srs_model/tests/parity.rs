@@ -25,6 +25,8 @@ use std::fmt::Write as _;
 use srs_model::nalgebra::{Isometry3, Vector3};
 use srs_model::{ARM_DOF, ArmAnglePolicy, JointVec, Limit};
 
+use common::fixed_base;
+
 /// Deterministic in-limit sweep. A fixed lattice rather than an RNG so the
 /// fixture does not depend on any `rand` version.
 fn sweep(limits: &[Limit; ARM_DOF], count: usize) -> Vec<JointVec> {
@@ -119,10 +121,11 @@ impl Parity {
 /// Every quantity the OpenArm nodes read, for one side.
 fn record(side: &str) -> Parity {
     let arm = common::arm(side);
+    let base = fixed_base(arm);
     let limits = arm.limits();
     let mut g = Parity::default();
 
-    g.push_pose("base_from_root", &arm.base_from_root());
+    g.push_pose("base_from_root", &base.base_from_root());
     g.push_pose("tool", &arm.tool());
     g.push(
         "limits",
@@ -132,7 +135,7 @@ fn record(side: &str) -> Parity {
     let configs = sweep(&limits, 64);
     for (k, q) in configs.iter().enumerate() {
         // Forward kinematics and the frames the collision model composes against.
-        let posed = arm.at(q);
+        let posed = arm.at(&base, q);
         let ee = posed.ee_pose();
         let tip = posed.tip_pose();
         let jac = posed.jacobian();
@@ -169,7 +172,7 @@ fn record(side: &str) -> Parity {
         g.push(format!("pwj[{k}]"), pwj);
 
         // Root-frame round trip, and the arm angle.
-        g.push_pose(format!("root_ee[{k}]"), &arm.root_pose(&ee));
+        g.push_pose(format!("root_ee[{k}]"), &base.root_pose(&ee));
         g.push(
             format!("arm_angle[{k}]"),
             [arm.arm_angle(q).unwrap_or(f64::NAN)],
@@ -179,7 +182,7 @@ fn record(side: &str) -> Parity {
     // Inverse kinematics under every redundancy policy, seeded from a
     // different configuration so the feasible-interval search runs.
     for (k, q) in configs.iter().enumerate().take(32) {
-        let target = arm.at(q).ee_pose();
+        let target = arm.at(&base, q).ee_pose();
         let seed = configs[(k + 7) % configs.len()];
         for (name, policy) in [
             ("from_seed", ArmAnglePolicy::FromSeed),
@@ -205,7 +208,7 @@ fn record(side: &str) -> Parity {
     // elbow flexions land microns to nanometres inside maximum reach.
     for (k, elbow) in [5e-4_f64, 1e-3, 5e-3, 5e-2].into_iter().enumerate() {
         let q: JointVec = [0.2, -0.3, 0.25, elbow, -0.35, 0.4, 0.15];
-        let target = arm.at(&q).ee_pose();
+        let target = arm.at(&base, &q).ee_pose();
         g.push_pose(format!("reach_edge_target[{k}]"), &target);
         let seed: JointVec = [0.1, -0.2, 0.15, elbow.max(1e-4), -0.3, 0.25, 0.2];
         match arm.solve_ik(&target, ArmAnglePolicy::FromSeed, &seed) {
@@ -223,6 +226,7 @@ fn record(side: &str) -> Parity {
     for (k, lambda) in [0.0_f64, -0.05, f64::NAN].into_iter().enumerate() {
         let q: JointVec = [0.3, 0.1, 0.2, 0.8, 0.3, 0.2, 0.15];
         let out = arm.rate_step(
+            &base,
             &q,
             Vector3::new(2e-3, -1e-3, 5e-4),
             Vector3::new(1e-3, 2e-3, -1e-3),
@@ -242,7 +246,15 @@ fn record(side: &str) -> Parity {
             let phase = step as f64 * 0.3;
             let dp = Vector3::new(1e-3 * phase.cos(), 1e-3 * phase.sin(), 5e-4);
             let dw = Vector3::new(2e-3 * phase.sin(), 1e-3, 2e-3 * phase.cos());
-            q = arm.rate_step(&q, dp, dw, &v_max, 0.01, srs_model::DEFAULT_DLS_LAMBDA);
+            q = arm.rate_step(
+                &base,
+                &q,
+                dp,
+                dw,
+                &v_max,
+                0.01,
+                srs_model::DEFAULT_DLS_LAMBDA,
+            );
         }
         g.push(format!("rate_chain[{k}]"), q);
     }

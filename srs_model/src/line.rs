@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 
 use chain_kinematics::{
-    Aims, ChainFrame, Draws, Ends, IkSolver, LineSolver, LineState, PRECISION, WalkEnd,
+    Aims, BaseFrame, ChainFrame, Draws, Ends, IkSolver, LineSolver, LineState, PRECISION, WalkEnd,
     interpolate, line_blends, walk_line,
 };
 use nalgebra::Isometry3;
@@ -25,6 +25,8 @@ const DRAWS_SEED: u64 = 1;
 /// A step of the walk: one descent from the state before.
 struct Descending<'a> {
     arm: &'a Arm,
+    /// Where the arm's base stands, the frame of the line's poses.
+    base: &'a BaseFrame,
     ik: IkSolver<'a, ARM_DOF>,
     draws: RefCell<Draws>,
 }
@@ -46,20 +48,28 @@ impl LineSolver<ARM_DOF> for Descending<'_> {
     }
 
     fn pose(&self, q: &JointVec) -> Isometry3<f64> {
-        self.arm.root_ee_pose(q)
+        self.arm.root_ee_pose(self.base, q)
     }
 }
 
 /// The configurations of the straight line from the pose at `seed` to `end`, `seed`
 /// first and the end effector within `PRECISION` of the line at each and at the midpoint
 /// between each two; `None` when a step has no solution continuing the one before it, or cannot keep the
-/// precision. `end` is in the root frame.
-pub fn plan_line(arm: &Arm, end: &Isometry3<f64>, seed: JointVec) -> Option<Vec<JointVec>> {
-    let start = arm.root_ee_pose(&seed);
+/// precision. `end` is in the root frame with the arm's base at `base`, the frame
+/// [`Arm::base_frame_at`] gives at the mount's positions.
+pub fn plan_line(
+    arm: &Arm,
+    base: &BaseFrame,
+    end: &Isometry3<f64>,
+    seed: JointVec,
+) -> Option<Vec<JointVec>> {
+    let start = arm.root_ee_pose(base, &seed);
     let solver = Descending {
         arm,
+        base,
         ik: IkSolver::new(
             arm.chain(),
+            base,
             ChainFrame::EndEffector,
             Aims::Both,
             Ends::Converged,

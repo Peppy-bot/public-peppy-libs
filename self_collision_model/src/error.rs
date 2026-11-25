@@ -23,6 +23,11 @@ pub enum CollisionError {
     #[error("witnesses coincide (d={distance:+.4}); distance gradient undefined")]
     WitnessesCoincide { distance: f64 },
 
+    /// Mount positions given other than one for each of the model's mount joints
+    /// ([`SelfCollisionModel::mount_joints`](crate::SelfCollisionModel::mount_joints)).
+    #[error(transparent)]
+    Mount(#[from] chain_kinematics::MountError),
+
     /// Model construction failed; see [`BuildError`] for the specific reason.
     #[error(transparent)]
     Build(#[from] BuildError),

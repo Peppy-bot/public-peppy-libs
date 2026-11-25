@@ -11,16 +11,21 @@
 //!   against the potential-energy gradient.
 //! - [`Arm::solve_ik`] is closed-form arm-angle (Shimizu) inverse kinematics
 //!   ([`ArmAnglePolicy`], [`Solution`]); [`Arm::arm_angle`] reports a config's arm angle.
-//! - [`Arm::limits`] are the URDF joint limits; [`Arm::base_pose`] /
-//!   [`Arm::root_pose`] convert between the root and arm base frames.
+//! - [`Arm::limits`] are the URDF joint limits; a [`BaseFrame`]'s
+//!   [`base_pose`](BaseFrame::base_pose) / [`root_pose`](BaseFrame::root_pose)
+//!   convert between the root and arm base frames.
 //! - [`plan_line`] plans a move of the end effector to a pose: a straight line
 //!   walked by `chain_kinematics`' KDL search, whose configurations a caller times
 //!   and plays as a joint path.
 //!
 //! Frames: FK and IK work in the **arm base frame** (the arm's own mounting link).
 //! Gravity / Coriolis compute in the **root frame**, the frame of the URDF's root
-//! link, with gravity along its -Z. The fixed root <-> base mount transform
-//! relating the two is captured at load (see [`Arm::base_from_root`]).
+//! link, with gravity along its -Z. The joints above the base are its mount
+//! ([`Arm::mount`]), and a [`BaseFrame`] relates the two frames where the mount
+//! stands: [`Arm::base_frame_at`] gives it at the mount's positions, a lift's for
+//! a base a moving joint carries and none (`&[]`) for a base fixed joints alone
+//! carry, and every read that poses the arm takes it: [`Arm::at`],
+//! [`Arm::root_ee_pose`], [`Arm::rate_step`] and [`plan_line`].
 //!
 //! Robot-agnostic: geometry, joint limits and inertials are all derived from
 //! whatever URDF the caller passes, and a non-SRS chain is rejected with `Err`.
@@ -90,6 +95,11 @@ pub type JointVec = [f64; ARM_DOF];
 pub use chain_kinematics::Limit;
 pub use chain_kinematics::{OutsideLimits, TARGET_SLACK, take_targets};
 
+/// Where the arm's base stands and what carries it: the chain's own types, re-exported
+/// as [`Limit`] is, so the frames [`Arm::base_frame_at`] gives are the ones
+/// `chain_kinematics` poses in.
+pub use chain_kinematics::{BaseFrame, Mount, MountError};
+
 /// Smallest sine of an angle between two unit axes (or two link directions) we
 /// treat as non-degenerate (~1e-6 rad). Below it the perpendicular / cross
 /// direction is ill-conditioned to normalize, so the caller bails out (parallel
@@ -128,6 +138,13 @@ pub(crate) mod test_support {
             "right" => &RIGHT,
             _ => panic!("the fixture's arms are \"left\" and \"right\", not {side:?}"),
         }
+    }
+
+    /// The frame of `fk`'s base, which fixed joints alone carry in the fixture.
+    pub(crate) fn fixed_base(fk: &ForwardKinematics) -> crate::BaseFrame {
+        fk.chain()
+            .base_frame_at(&[])
+            .expect("the fixture's arms stand on fixed joints")
     }
 
     pub(crate) fn v1_model(side: &str) -> ArmModel {

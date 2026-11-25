@@ -16,7 +16,7 @@ use frame_tree::UnitQuaternion;
 use motion_planning_core::{Axis, Frame, OrientationTarget, Reference};
 use ros_reference::orientation_constraints::{Case, Cases};
 
-use common::LEFT_ARM;
+use common::{LEFT_ARM, LEFT_BASE};
 use openarm_v2::{DESCRIPTION, JOINTS, LEFT};
 
 /// How far a case may lie past a bound and still count for either side: the difference of
@@ -39,7 +39,7 @@ fn our_error(case: &Case) -> f64 {
         tolerance_rad: PositiveFinite::parse(case.tolerance_rad).expect("a tolerance above 0"),
         free_axis: Axis::free_named(&case.free_axis).expect("a free axis's name"),
     }
-    .error_at(LEFT_ARM.chain(), &positions)
+    .error_at(LEFT_ARM.chain(), &LEFT_BASE, &positions)
 }
 
 // On every case of the scenario, a state MoveIt accepts within the box inside our region

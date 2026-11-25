@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
 use camera_core::pinhole::{DepthModel, Pinhole};
+use chain_kinematics::BaseFrame;
 use collision_geometry::chain::{
     BodyGeometry, BodyMask, ChainGeometry, Mask, Padding, PlacedMask, Rider, RiderBody,
 };
@@ -124,6 +125,9 @@ impl<const N: usize> JointHistory<N> {
 /// shapes of the objects attached to its grasp link.
 pub struct PosedChain<'a, const N: usize> {
     pub geometry: &'a ChainGeometry<N>,
+    /// Where the chain's base stands at the frame's instant: the frame
+    /// `Chain::base_frame_at` gives at the mount's positions.
+    pub base: BaseFrame,
     pub joints: [f64; N],
     pub riders: &'a [Rider<'a>],
 }
@@ -136,7 +140,7 @@ pub struct PosedChain<'a, const N: usize> {
 /// within the offset of the scaled piece; and each shape of an object by the same rule
 /// (`PlacedShape::contains`).
 pub struct RobotMask<'a, const N: usize> {
-    chains: Vec<(Mask<'a, N>, [f64; N])>,
+    chains: Vec<(Mask<'a, N>, BaseFrame, [f64; N])>,
     carried: BodyMask<'a>,
     body: BodyMask<'a>,
     /// The shapes of the objects, placed in the frame of the URDF root: those the chains
@@ -152,7 +156,7 @@ impl<'a, const N: usize> RobotMask<'a, N> {
         let riders: Vec<(&Rider<'a>, Isometry3<f64>)> = chains
             .iter()
             .flat_map(|chain| {
-                let posed = chain.geometry.chain().at(&chain.joints);
+                let posed = chain.geometry.chain().at(&chain.base, &chain.joints);
                 chain
                     .riders
                     .iter()
@@ -170,7 +174,7 @@ impl<'a, const N: usize> RobotMask<'a, N> {
         Self {
             chains: chains
                 .iter()
-                .map(|chain| (chain.geometry.mask(padding), chain.joints))
+                .map(|chain| (chain.geometry.mask(padding), chain.base, chain.joints))
                 .collect(),
             carried: BodyMask::of(parts, padding),
             body: body.mask(padding),
@@ -190,7 +194,7 @@ impl<'a, const N: usize> RobotMask<'a, N> {
     pub fn placed(&self) -> Vec<PlacedMask<'_>> {
         self.chains
             .iter()
-            .map(|(mask, joints)| mask.at(joints))
+            .map(|(mask, base, joints)| mask.at(base, joints))
             .chain([self.carried.placed(), self.body.placed()])
             .collect()
     }

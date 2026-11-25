@@ -93,8 +93,7 @@ pub fn arm_geometry<const N: usize>(
 /// The links of the chain of `arm`, each the child of the joint of its index.
 pub fn chain_links<const N: usize>(description: &RobotDescription, arm: &Arm) -> [String; N] {
     let chain = arm_chain::<N>(description, arm);
-    let posed = chain.at(&[0.0; N]);
-    std::array::from_fn(|joint| posed.link_name(joint).to_string())
+    std::array::from_fn(|joint| chain.link_name(joint).to_string())
 }
 
 /// The URDF's joint `name`.

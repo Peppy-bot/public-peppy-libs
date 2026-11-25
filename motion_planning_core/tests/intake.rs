@@ -25,7 +25,7 @@ use occupancy_map::{Bounds, Scan, VoxelMap};
 use robot_description::{ArmId, PerArm, states};
 
 use common::{MESHES, root_frame};
-use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, Robot, posture};
+use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, Robot, fixed_base, posture};
 
 /// The joints of both arms.
 const BOTH: usize = ARMS * JOINTS;
@@ -125,11 +125,15 @@ fn depth_camera() -> DepthCamera {
 /// renderer places the pieces itself.
 fn frame_of(joints: &Joints) -> Vec<u8> {
     let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
-    let chains = PerArm::<_, ARMS>::from_fn(|id| (id, OPENARM_V2.arms[id].mask(none)));
+    let chains = PerArm::<_, ARMS>::from_fn(|id| {
+        let geometry = &OPENARM_V2.arms[id];
+        (id, fixed_base(geometry.chain()), geometry.mask(none))
+    });
     let riders = fingers();
     let carried = BodyMask::of(
         PerArm::<(), ARMS>::ids().flat_map(|id| {
-            let posed = OPENARM_V2.arms[id].chain().at(&arm(joints, id));
+            let chain = OPENARM_V2.arms[id].chain();
+            let posed = chain.at(&fixed_base(chain), &arm(joints, id));
             riders[id].iter().map(move |finger| {
                 let hand = posed.link_pose_root(finger.segment);
                 let RiderBody::Part(part) = finger.body else {
@@ -143,7 +147,7 @@ fn frame_of(joints: &Joints) -> Vec<u8> {
     let body = OPENARM_V2.body.mask(none);
     let parts: Vec<PlacedMask> = chains
         .iter()
-        .map(|(id, mask)| mask.at(&arm(joints, *id)))
+        .map(|(id, base, mask)| mask.at(base, &arm(joints, *id)))
         .chain([carried.placed(), body.placed()])
         .collect();
     let camera = camera_pose();
@@ -320,7 +324,8 @@ fn a_depth_point_inside_an_object_or_a_held_one_marks_nothing() {
     let mut map = empty_map();
     let (now, then) = (bent(0.0), bent(0.5));
     let left = &OPENARM_V2.arms[LEFT];
-    let hand_at = |joints: &Joints| left.chain().root_ee_pose(&arm(joints, LEFT));
+    let left_base = fixed_base(left.chain());
+    let hand_at = |joints: &Joints| left.chain().root_ee_pose(&left_base, &arm(joints, LEFT));
     let held_at = |joints: &Joints| -> [f64; 3] {
         (hand_at(joints) * Point3::new(0.0, 0.0, 0.08))
             .coords
@@ -351,7 +356,7 @@ fn a_depth_point_inside_an_object_or_a_held_one_marks_nothing() {
     let fingers = fingers();
     let riders = PerArm::from_fn(|id| {
         let held = if id == LEFT {
-            scene.riders(left_grasp, left)
+            scene.riders(left_grasp, left, &left_base)
         } else {
             Vec::new()
         };

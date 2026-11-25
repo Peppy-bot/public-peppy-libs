@@ -253,10 +253,7 @@ fn render<const N: usize, const K: usize>(
         .collect::<Result<_, _>>()?;
     let chain_links: Vec<Vec<String>> = chains
         .iter()
-        .map(|chain| {
-            let posed = chain.at(&[0.0; N]);
-            (0..N).map(|i| posed.link_name(i).to_string()).collect()
-        })
+        .map(|chain| (0..N).map(|i| chain.link_name(i).to_string()).collect())
         .collect();
     // The arm a body rides: a link of its chain or a finger of its gripper. None for a
     // fixed body.
@@ -345,9 +342,14 @@ fn mesh_wireframes<const N: usize, const K: usize>(
         out.push(wire_json(decimate(&surfaces.concat())));
     }
     for (((arm, chain), q), opening) in description.arms().iter().zip(chains).zip(q).zip(openings) {
-        let posed = chain.at(q);
+        // The model stands its mount where it was built, every mount joint at zero.
+        let mount_at_zero = vec![0.0; chain.mount().joints().count()];
+        let base = chain
+            .base_frame_at(&mount_at_zero)
+            .map_err(|e| e.to_string())?;
+        let posed = chain.at(&base, q);
         for i in 0..N {
-            let name = posed.link_name(i);
+            let name = chain.link_name(i);
             let pose = posed.link_pose_root(i);
             let mut verts: Vec<Point3<f64>> = urdf
                 .link_surfaces(name, meshes)?

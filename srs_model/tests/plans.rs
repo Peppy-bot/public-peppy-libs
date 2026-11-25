@@ -13,8 +13,8 @@ use srs_model::nalgebra::{Isometry3, Translation3, Unit, UnitQuaternion};
 use srs_model::{ELBOW, JointVec, plan_line};
 
 mod common;
-use common::arm;
 use common::properties::sides;
+use common::{arm, fixed_base};
 
 /// The joint whose zero is the wrist's singular surface.
 const WRIST_BEND: usize = 5;
@@ -33,6 +33,7 @@ const STRAY_RAD: f64 = 2.0 * PRECISION_RAD;
 #[hegel::test(test_cases = 200, seed = Some(69))]
 fn a_planned_line_walks_the_line_and_plays_on_it(tc: TestCase) {
     let arm = arm(tc.draw(sides()));
+    let base = fixed_base(arm);
     let joint_limits = arm.limits();
     let mut seed: JointVec = tc.draw(configs(joint_limits));
     match tc.draw(gs::integers::<u8>().max_value(2)) {
@@ -43,7 +44,7 @@ fn a_planned_line_walks_the_line_and_plays_on_it(tc: TestCase) {
         }
         _ => {}
     }
-    let start = arm.root_pose(&arm.at(&seed).ee_pose());
+    let start = base.root_pose(&arm.at(&base, &seed).ee_pose());
     let travel: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.4));
     let direction = tc.draw(unit_vectors());
     let turn: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.6));
@@ -52,13 +53,13 @@ fn a_planned_line_walks_the_line_and_plays_on_it(tc: TestCase) {
         Translation3::from(start.translation.vector + direction * travel),
         UnitQuaternion::from_axis_angle(&Unit::new_normalize(axis), turn) * start.rotation,
     );
-    let Some(walk) = plan_line(arm, &end, seed) else {
+    let Some(walk) = plan_line(arm, &base, &end, seed) else {
         tc.event("no line");
         return;
     };
     assert_eq!(walk[0], seed, "the walk starts at the seed");
     assert_eq!(
-        plan_line(arm, &end, seed).as_ref(),
+        plan_line(arm, &base, &end, seed).as_ref(),
         Some(&walk),
         "a plan repeats"
     );
@@ -67,7 +68,7 @@ fn a_planned_line_walks_the_line_and_plays_on_it(tc: TestCase) {
             assert!(limit.contains(v), "joint {i} at {v} on state {k}");
         }
     }
-    let landed = pose_miss(&arm.root_ee_pose(&walk[walk.len() - 1]), &end);
+    let landed = pose_miss(&arm.root_ee_pose(&base, &walk[walk.len() - 1]), &end);
     assert!(
         landed.position_m <= PRECISION_M && landed.orientation_rad <= PRECISION_RAD,
         "the walk lands {landed:?} off the goal"
@@ -83,7 +84,7 @@ fn a_planned_line_walks_the_line_and_plays_on_it(tc: TestCase) {
     let duration = played.clock().duration();
     let ab = end.translation.vector - start.translation.vector;
     for k in 0..=400u32 {
-        let ee = arm.root_ee_pose(&played.sample(t0 + duration * k / 400));
+        let ee = arm.root_ee_pose(&base, &played.sample(t0 + duration * k / 400));
         let from_start = ee.translation.vector - start.translation.vector;
         let along = if ab.norm_squared() > 0.0 {
             (from_start.dot(&ab) / ab.norm_squared()).clamp(0.0, 1.0)
@@ -103,7 +104,10 @@ fn a_planned_line_walks_the_line_and_plays_on_it(tc: TestCase) {
             "the hand turns {off_rad} rad off the line at {k}/400"
         );
     }
-    let miss = pose_miss(&arm.root_ee_pose(&played.sample(t0 + duration)), &end);
+    let miss = pose_miss(
+        &arm.root_ee_pose(&base, &played.sample(t0 + duration)),
+        &end,
+    );
     assert!(
         miss.position_m <= PRECISION_M && miss.orientation_rad <= PRECISION_RAD,
         "the line ends {miss:?} from the goal"
@@ -114,13 +118,14 @@ fn a_planned_line_walks_the_line_and_plays_on_it(tc: TestCase) {
 #[test]
 fn a_goal_out_of_reach_has_no_line() {
     let arm = arm("left");
+    let base = fixed_base(arm);
     let seed: JointVec = std::array::from_fn(|i| arm.limits()[i].midpoint());
-    let start = arm.root_ee_pose(&seed);
+    let start = arm.root_ee_pose(&base, &seed);
     let far = Isometry3::from_parts(
         Translation3::from(start.translation.vector + srs_model::nalgebra::Vector3::x() * 3.0),
         start.rotation,
     );
-    assert_eq!(plan_line(arm, &far, seed), None);
+    assert_eq!(plan_line(arm, &base, &far, seed), None);
 }
 
 // A goal 10 m out has no line either: the descent toward it cuts its step to nothing and
@@ -128,11 +133,12 @@ fn a_goal_out_of_reach_has_no_line() {
 #[test]
 fn a_goal_ten_meters_out_has_no_line() {
     let arm = arm("left");
+    let base = fixed_base(arm);
     let seed: JointVec = [0.0, 0.3, 0.0, 0.8, 0.0, 0.5, 0.0];
-    let start = arm.root_ee_pose(&seed);
+    let start = arm.root_ee_pose(&base, &seed);
     let far = Isometry3::from_parts(
         Translation3::from(start.translation.vector + srs_model::nalgebra::Vector3::x() * 10.0),
         start.rotation,
     );
-    assert_eq!(plan_line(arm, &far, seed), None);
+    assert_eq!(plan_line(arm, &base, &far, seed), None);
 }

@@ -8,7 +8,7 @@
 use nalgebra::{Isometry3, SVector, Vector3, Vector6};
 
 use crate::jacobian::damped_pseudo_inverse;
-use crate::{Chain, Jacobian, Limit, clamp_into};
+use crate::{BaseFrame, Chain, Jacobian, Limit, clamp_into};
 
 /// Damping for [`rate_step`] when the caller has no reason to pick another:
 /// heavy enough to stay bounded through singular postures, light enough not to
@@ -33,7 +33,8 @@ pub struct StepLimits<const N: usize> {
 }
 
 /// One damped resolved-rate step toward a pose target, given the end-effector
-/// pose already computed at `q`.
+/// pose already computed at `q`, both in the root frame with the chain's base at
+/// `base`.
 ///
 /// The task error is capped before it is resolved: position at the speed budget,
 /// orientation at the turn budget. A target meters away therefore produces the
@@ -44,6 +45,7 @@ pub struct StepLimits<const N: usize> {
 /// past the edge feels a wall.
 pub fn rate_step_toward<const N: usize>(
     chain: &Chain<N>,
+    base: &BaseFrame,
     q: &[f64; N],
     ee: &Isometry3<f64>,
     target: &Isometry3<f64>,
@@ -63,6 +65,7 @@ pub fn rate_step_toward<const N: usize>(
     };
     rate_step(
         chain,
+        base,
         q,
         &Vector6::new(dp.x, dp.y, dp.z, dw.x, dw.y, dw.z),
         &chain.limits(),
@@ -79,7 +82,8 @@ pub fn rate_step_toward<const N: usize>(
 /// component.
 ///
 /// The caller caps the increments to its speed budgets; this rotates them into
-/// the chain's base frame, solves `dq = J⁺(λ) ξ` with the damped pseudo-inverse
+/// the chain's base frame by the rotation of `base`, where the base stands
+/// ([`Chain::base_frame_at`]), solves `dq = J⁺(λ) ξ` with the damped pseudo-inverse
 /// (bounded through singularities), scales `dq` so every joint respects its
 /// velocity budget over `dt_s` while preserving direction, and keeps the result
 /// within `limits`. A joint the step would carry past its limit is held on it
@@ -87,8 +91,14 @@ pub fn rate_step_toward<const N: usize>(
 /// share of the motion (the joint clamping of Baerlocher and Boulic): the
 /// joint furthest past is held first, and a held joint stays held for the
 /// rest of the step.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one input per quantity the step reads: the chain, where its base stands, the \
+              configuration, the task, the limits, the joint budget, the period and the damping"
+)]
 pub fn rate_step<const N: usize>(
     chain: &Chain<N>,
+    base: &BaseFrame,
     q: &[f64; N],
     twist_in_root: &Vector6<f64>,
     limits: &[Limit; N],
@@ -96,11 +106,11 @@ pub fn rate_step<const N: usize>(
     dt_s: f64,
     lambda: f64,
 ) -> [f64; N] {
-    let to_base = chain.base_from_root().rotation;
+    let to_base = base.base_from_root().rotation;
     let dp = to_base * twist_in_root.fixed_rows::<3>(0).into_owned();
     let dw = to_base * twist_in_root.fixed_rows::<3>(3).into_owned();
     let twist = Vector6::new(dp.x, dp.y, dp.z, dw.x, dw.y, dw.z);
-    let jacobian = chain.at(q).jacobian();
+    let jacobian = chain.at(base, q).jacobian();
     let mut held: [Option<f64>; N] = [None; N];
     loop {
         let dq = held_step(&jacobian, &twist, &held, max_joint_velocity, dt_s, lambda);

@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chain_kinematics::BaseFrame;
 use collision_geometry::chain::{ChainGeometry, Rider, RiderBody};
 use collision_geometry::gjk::Placed;
 use collision_geometry::shapes::{PlacedShape, Shape, ShapeKind};
@@ -664,16 +665,18 @@ impl PlanningScene {
     /// The shapes of the objects `grasp_link` carries, each a rider of the child link of
     /// the last joint of `geometry`'s chain, whose grasp point, the chain's end effector,
     /// is that link: how a plan carries the objects an arm holds and a depth frame's
-    /// intake cuts them out.
+    /// intake cuts them out. `base` is where the chain's base stands, the frame
+    /// `Chain::base_frame_at` gives at the mount's positions.
     pub fn riders<'s, const N: usize>(
         &'s self,
         grasp_link: &str,
         geometry: &ChainGeometry<N>,
+        base: &BaseFrame,
     ) -> Vec<Rider<'s>> {
         self.attached
             .iter()
             .filter(|(_, attachment)| attachment.link == grasp_link)
-            .flat_map(|(id, attachment)| riders_of(id, attachment, geometry))
+            .flat_map(|(id, attachment)| riders_of(id, attachment, geometry, base))
             .collect()
     }
 
@@ -758,8 +761,9 @@ fn riders_of<'s, const N: usize>(
     id: &'s str,
     attachment: &'s Attachment,
     geometry: &ChainGeometry<N>,
+    base: &BaseFrame,
 ) -> impl Iterator<Item = Rider<'s>> + use<'s, N> {
-    let offset = grasp_frame(geometry.chain()) * attachment.pose;
+    let offset = grasp_frame(geometry.chain(), base) * attachment.pose;
     attachment.shapes.iter().map(move |s| Rider {
         name: id,
         segment: N - 1,

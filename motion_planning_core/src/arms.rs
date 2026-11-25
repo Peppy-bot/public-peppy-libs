@@ -146,6 +146,7 @@ mod tests {
     use hegel::generators as gs;
 
     use super::*;
+    use crate::goal::tests::fixed_base;
 
     /// An arm of two revolute joints, about z and then about y 30 cm out, at `y` meters
     /// along y, whose links hold a box and a ball, its names prefixed by `prefix`.
@@ -197,7 +198,10 @@ mod tests {
     #[should_panic(expected = "a group of 1 arms of 2 joints holds 4 joints")]
     fn a_group_short_of_its_arms_is_refused() {
         let left = arm_at("left_", 0.3);
-        Arms::<2, 4>::new(vec![Arm::new("left", &left)], None);
+        Arms::<2, 4>::new(
+            vec![Arm::new("left", &left, &fixed_base(left.chain()))],
+            None,
+        );
     }
 
     // On drawn straight motions of two arms, no vertex of a piece of either arm moves
@@ -207,7 +211,10 @@ mod tests {
     fn the_groups_displacement_bounds_every_point_of_every_arm(tc: TestCase) {
         let (left, right) = (arm_at("left_", 0.3), arm_at("right_", -0.3));
         let arms = Arms::<2, 4>::new(
-            vec![Arm::new("left", &left), Arm::new("right", &right)],
+            vec![
+                Arm::new("left", &left, &fixed_base(left.chain())),
+                Arm::new("right", &right, &fixed_base(right.chain())),
+            ],
             None,
         );
         let limits = arms.limits();
