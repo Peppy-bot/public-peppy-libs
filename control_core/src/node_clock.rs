@@ -7,7 +7,9 @@
 //! [`follow_ticks`] feeds it each tick a node's receive gives. Before its first tick a
 //! simulation clock reads 0. [`BackSteps`] tells whether a clock went back between two
 //! looks, and [`wire_from_ns`] gives a time of a clock, in the signed nanoseconds a node
-//! compares times in, as a time on the wire.
+//! compares times in, as a time on the wire. [`RuntimeClock`] is the clock peppy's runtime
+//! binds a node to, as a library takes it from the node, and [`runtime_now`] reads the
+//! runtime's reading into it.
 
 use std::fmt::Display;
 use std::sync::Arc;
@@ -175,6 +177,21 @@ fn wall_now_ns() -> u64 {
         })
 }
 
+/// The clock peppy's runtime binds a node to, as a library takes it from the node: now in
+/// the signed nanoseconds since the Unix epoch a node compares times in, or why the clock
+/// gives no time, in words: the runtime's error, as on a simulated domain before its first
+/// tick, after `clock not ready: `, or a reading past those nanoseconds ([`runtime_now`]).
+pub type RuntimeClock = fn() -> Result<i64, String>;
+
+/// `read`, the runtime's reading of its clock in nanoseconds since the Unix epoch or its
+/// error, as a [`RuntimeClock`] gives it.
+pub fn runtime_now<E: Display>(read: Result<u64, E>) -> Result<i64, String> {
+    let ns = read.map_err(|e| format!("clock not ready: {e}"))?;
+    i64::try_from(ns).map_err(|_| {
+        format!("clock reads {ns} ns, past the signed nanoseconds a node compares times in")
+    })
+}
+
 /// `time_ns`, nanoseconds of a node's clock, as a time on the wire: the time of their
 /// [`Stamp`], the Unix epoch for a time before it.
 pub fn wire_from_ns(time_ns: i64) -> SystemTime {
@@ -216,6 +233,22 @@ mod tests {
             UNIX_EPOCH + Duration::from_millis(1_500)
         );
         assert_eq!(wire_from_ns(-1), UNIX_EPOCH);
+    }
+
+    #[test]
+    fn a_runtime_reading_is_its_nanoseconds_and_a_failed_or_too_large_one_says_why() {
+        assert_eq!(runtime_now::<&str>(Ok(1_500)), Ok(1_500));
+        assert_eq!(
+            runtime_now(Err::<u64, _>("no tick yet")),
+            Err("clock not ready: no tick yet".to_string())
+        );
+        let past = i64::MAX.unsigned_abs() + 1;
+        assert_eq!(
+            runtime_now::<&str>(Ok(past)),
+            Err(format!(
+                "clock reads {past} ns, past the signed nanoseconds a node compares times in"
+            ))
+        );
     }
 
     #[test]
