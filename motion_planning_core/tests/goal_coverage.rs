@@ -17,7 +17,7 @@ use motion_planning_core::{
 use nalgebra::{Isometry3, Translation3, UnitQuaternion};
 use srs_model::ArmAnglePolicy;
 
-use common::{LEFT_ARM, branch, left_alone, left_srs_arm, placed, positive};
+use common::{LEFT_ARM, LEFT_BASE, branch, left_alone, left_srs_arm, placed, positive};
 use openarm_v2::JOINTS;
 
 /// The poses drawn.
@@ -42,7 +42,7 @@ const ORIENTATION_TOLERANCE_RAD: f64 = 0.01;
 fn one_goal_sample_reaches_each_branch_srs_model_finds_when_the_others_are_invalid() {
     let srs = left_srs_arm();
     let chain = LEFT_ARM.chain();
-    let sampler = IkGoalSampler::new(chain.clone());
+    let sampler = IkGoalSampler::new(chain.clone(), &LEFT_BASE);
     let limits = chain.limits();
     let mut draws = Draws::new(20261028);
     let mut covered = 0;
@@ -52,7 +52,7 @@ fn one_goal_sample_reaches_each_branch_srs_model_finds_when_the_others_are_inval
     for pose_index in 0..POSES {
         let q: [f64; JOINTS] =
             std::array::from_fn(|i| limits[i].lo + (limits[i].hi - limits[i].lo) * draws.unit());
-        let pose = chain.root_ee_pose(&q);
+        let pose = chain.root_ee_pose(&LEFT_BASE, &q);
         // A seed in each branch: the drawn configuration with its limbs' middle joints
         // turned to each side of a quarter turn where their limits allow.
         let sides = |joint: usize| -> Vec<f64> {
@@ -73,9 +73,11 @@ fn one_goal_sample_reaches_each_branch_srs_model_finds_when_the_others_are_inval
                 for k in 0..ARM_ANGLES {
                     let psi = -std::f64::consts::PI
                         + std::f64::consts::TAU * k as f64 / ARM_ANGLES as f64;
-                    if let Some(solution) =
-                        srs.solve_ik(&srs.base_pose(&pose), ArmAnglePolicy::Fixed(psi), &seed)
-                    {
+                    if let Some(solution) = srs.solve_ik(
+                        &LEFT_BASE.base_pose(&pose),
+                        ArmAnglePolicy::Fixed(psi),
+                        &seed,
+                    ) {
                         found.insert(branch(&solution.q));
                     }
                 }
@@ -141,7 +143,7 @@ const LINK_GOALS: usize = 4;
 #[test]
 fn the_sampler_reaches_the_poses_of_links_and_carried_parts() {
     let chain = LEFT_ARM.chain();
-    let sampler = IkGoalSampler::new(chain.clone());
+    let sampler = IkGoalSampler::new(chain.clone(), &LEFT_BASE);
     let limits = chain.limits();
     let carried = Isometry3::from_parts(
         Translation3::new(0.0, 0.03, -0.1),
@@ -169,7 +171,7 @@ fn the_sampler_reaches_the_poses_of_links_and_carried_parts() {
             let (Frame::Link { segment, offset } | Frame::Part { segment, offset }) = frame else {
                 unreachable!("each frame drawn is a link's or a part's")
             };
-            let pose = chain.at(&q).link_pose_root(segment) * offset;
+            let pose = chain.at(&LEFT_BASE, &q).link_pose_root(segment) * offset;
             let goal = Goal::new(
                 JOINTS,
                 Vec::new(),
@@ -204,7 +206,11 @@ fn the_sampler_reaches_the_poses_of_links_and_carried_parts() {
                 !reached.is_empty(),
                 "no configuration brings {frame:?} to its pose at {q:?}"
             );
-            assert!(reached.iter().all(|q| placed(&goal).met(chain, q)));
+            assert!(
+                reached
+                    .iter()
+                    .all(|q| placed(&goal).met(chain, &LEFT_BASE, q))
+            );
         }
     }
 }

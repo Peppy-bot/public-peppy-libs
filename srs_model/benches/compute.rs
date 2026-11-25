@@ -25,6 +25,9 @@ mod openarm_v1;
 fn benchmarks(c: &mut Criterion) {
     let arm =
         Arm::from_urdf(openarm_v1::urdf(), openarm_v1::base("left")).expect("load fixture arm");
+    let base = arm
+        .base_frame_at(&[])
+        .expect("the fixture's arms stand on fixed joints");
     // A non-singular configuration and a non-trivial velocity.
     let q: JointVec = [0.3, -0.4, 0.2, 0.8, -0.5, 0.3, 0.6];
     let qd: JointVec = [0.4, -0.3, 0.5, -0.2, 0.6, -0.1, 0.3];
@@ -32,26 +35,31 @@ fn benchmarks(c: &mut Criterion) {
     // IK target: the FK of `q`, so it is reachable. `q` is a "warm" seed (it is
     // the solution); `cold_seed` is decorrelated, exercising the same interval
     // search from a different starting angle. `psi` is `q`'s (feasible) arm angle.
-    let target = arm.at(&q).ee_pose();
+    let target = arm.at(&base, &q).ee_pose();
     let cold_seed: JointVec = [0.0, 0.2, -0.2, 1.2, 0.3, -0.3, 0.4];
     let psi = arm.arm_angle(&q).expect("benchmark seed is non-singular");
 
     c.bench_function("get_fk", |b| {
-        b.iter(|| black_box(arm.at(black_box(&q)).ee_pose()))
+        b.iter(|| black_box(arm.at(&base, black_box(&q)).ee_pose()))
     });
 
     c.bench_function("get_gravity", |b| {
-        b.iter(|| black_box(arm.at(black_box(&q)).gravity_torques()))
+        b.iter(|| black_box(arm.at(&base, black_box(&q)).gravity_torques()))
     });
 
     c.bench_function("get_coriolis", |b| {
-        b.iter(|| black_box(arm.at(black_box(&q)).coriolis_torques(black_box(&qd))))
+        b.iter(|| {
+            black_box(
+                arm.at(&base, black_box(&q))
+                    .coriolis_torques(black_box(&qd)),
+            )
+        })
     });
 
     // The combined compensation the arm computes every control tick: gravity + Coriolis.
     c.bench_function("get_compensation", |b| {
         b.iter(|| {
-            let posed = arm.at(black_box(&q));
+            let posed = arm.at(&base, black_box(&q));
             let g = posed.gravity_torques();
             let co = posed.coriolis_torques(black_box(&qd));
             black_box((g, co))
@@ -59,12 +67,17 @@ fn benchmarks(c: &mut Criterion) {
     });
 
     c.bench_function("get_jacobian", |b| {
-        b.iter(|| black_box(arm.at(black_box(&q)).jacobian()))
+        b.iter(|| black_box(arm.at(&base, black_box(&q)).jacobian()))
     });
 
     // A resolved-rate control tick: Jacobian + damped-least-squares inverse.
     c.bench_function("get_jacobian_dls", |b| {
-        b.iter(|| black_box(arm.at(black_box(&q)).damped_pseudo_inverse(black_box(0.05))))
+        b.iter(|| {
+            black_box(
+                arm.at(&base, black_box(&q))
+                    .damped_pseudo_inverse(black_box(0.05)),
+            )
+        })
     });
 
     // IK, FromSeed with a warm seed (the solution itself).

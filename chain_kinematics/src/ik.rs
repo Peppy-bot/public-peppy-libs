@@ -37,7 +37,7 @@
 
 use nalgebra::{Isometry3, Matrix6, Point3, SMatrix, SVector, Vector3, Vector6};
 
-use crate::{Chain, Limit, Posed};
+use crate::{BaseFrame, Chain, Limit, Posed};
 
 /// The error at which a descent converges, in meters and radians: KDL's `epsilon` default
 /// (kdl_kinematics_parameters.yaml:27-31), which also bounds a stuck step (:475-477).
@@ -130,7 +130,7 @@ impl ChainFrame {
         assert!(segment < N, "segment {segment} out of range (N = {N})");
         let tree = chain.tree();
         let link = tree
-            .link_index(chain.at(&[0.0; N]).link_name(segment))
+            .link_index(chain.link_name(segment))
             .expect("a segment's link is a link of the chain's tree");
         let path = tree.path_to(link);
         std::array::from_fn(|j| {
@@ -172,6 +172,8 @@ struct Descent<const N: usize> {
 /// The inverse kinematics of one frame of a chain.
 pub struct IkSolver<'a, const N: usize> {
     chain: &'a Chain<N>,
+    /// Where the chain's base stands: the frame each descent poses the chain in.
+    base: BaseFrame,
     frame: ChainFrame,
     limits: [Limit; N],
     /// The joints that move the frame.
@@ -181,11 +183,19 @@ pub struct IkSolver<'a, const N: usize> {
 }
 
 impl<'a, const N: usize> IkSolver<'a, N> {
-    /// The inverse kinematics of `frame` of `chain`, each descent aiming at `aims` and each
-    /// search offering its `ends`.
-    pub fn new(chain: &'a Chain<N>, frame: ChainFrame, aims: Aims, ends: Ends) -> Self {
+    /// The inverse kinematics of `frame` of `chain`, its base at `base` (the frame
+    /// [`Chain::base_frame_at`] gives at the mount's positions), each descent aiming at
+    /// `aims` and each search offering its `ends`.
+    pub fn new(
+        chain: &'a Chain<N>,
+        base: &BaseFrame,
+        frame: ChainFrame,
+        aims: Aims,
+        ends: Ends,
+    ) -> Self {
         Self {
             chain,
+            base: *base,
             frame,
             limits: chain.limits(),
             moving: frame.moving_joints(chain),
@@ -195,7 +205,8 @@ impl<'a, const N: usize> IkSolver<'a, N> {
     }
 
     /// The first configuration that `accept` takes of the ends the search offers of its
-    /// descents toward `target`, in the root frame: of a descent from `seed`, then of each
+    /// descents toward `target`, in the root frame with the chain's base where the solver
+    /// was given it: of a descent from `seed`, then of each
     /// descent from a configuration drawn inside the limits, until the descents have made
     /// `iterations` passes, as KDL's `searchPositionIK` re-seeds after its first attempt and
     /// starts no descent once its time is out (kdl_kinematics_plugin.cpp:369-409), handing
@@ -244,7 +255,7 @@ impl<'a, const N: usize> IkSolver<'a, N> {
         let mut last_error = f64::MAX;
         let mut step_size = 1.0;
         for pass in 0..MAX_SOLVER_ITERATIONS {
-            let posed = self.chain.at(&q);
+            let posed = self.chain.at(&self.base, &q);
             let miss = self.miss(&posed, target);
             let error = miss
                 .fixed_rows::<3>(0)
@@ -542,9 +553,22 @@ mod tests {
         .expect("the left arm")
     }
 
+    /// The left arm's base, which stands fixed on OpenArm v2.
+    fn fixed_base(chain: &Chain<7>) -> BaseFrame {
+        chain
+            .base_frame_at(&[])
+            .expect("OpenArm v2's arms stand on fixed joints")
+    }
+
     /// The inverse kinematics of the end effector of `chain`, as KDL solves it.
     fn solver_of(chain: &Chain<7>) -> IkSolver<'_, 7> {
-        IkSolver::new(chain, ChainFrame::EndEffector, Aims::Both, Ends::Converged)
+        IkSolver::new(
+            chain,
+            &fixed_base(chain),
+            ChainFrame::EndEffector,
+            Aims::Both,
+            Ends::Converged,
+        )
     }
 
     // A descent from a seed whose grasp point stands at the target's position, its
@@ -554,13 +578,14 @@ mod tests {
     #[test]
     fn a_descent_converges_on_the_position_and_the_orientation_together() {
         let chain = left_arm();
-        let here = chain.root_ee_pose(&SEED);
+        let base = fixed_base(&chain);
+        let here = chain.root_ee_pose(&base, &SEED);
         let target = Isometry3::from_parts(
             here.translation,
             here.rotation * UnitQuaternion::from_axis_angle(&Vector3::x_axis(), TURN_RAD),
         );
         let descent = solver_of(&chain).descend(SEED, &target, &mut NoDraws);
-        let (end, reached) = (descent.end, chain.root_ee_pose(&descent.end));
+        let (end, reached) = (descent.end, chain.root_ee_pose(&base, &descent.end));
         assert!(descent.converged, "{end:?}");
         assert!(
             (reached.translation.vector - target.translation.vector).norm() <= EPSILON,

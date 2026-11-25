@@ -83,6 +83,20 @@ pub enum TreeError {
     JointMimic { joint: String, error: MimicError },
 }
 
+/// Positions given to a [`Mount`](crate::Mount) other than one for each of its movable
+/// joints.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error(
+    "{found} positions were given for the mount joints {joints:?}: give one for each, in that \
+     order"
+)]
+pub struct MountError {
+    /// The mount's movable joints, in path order.
+    pub joints: Vec<String>,
+    /// How many positions were given.
+    pub found: usize,
+}
+
 /// A mimic that [`Mimic::new`](crate::Mimic::new) refuses: its multiplier or its offset
 /// is not finite.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

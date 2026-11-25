@@ -6,7 +6,9 @@ robot: a robot's node gives it each chain's collision geometry, the parts its li
 carry, the robot's self model where the robot has one, its links, and a goal sampler for
 each chain.
 
-- `Arm` binds a chain's collision pieces (`collision_geometry`) and the bodies its links
+- `Arm` binds a chain's collision pieces (`collision_geometry`), where its base stands
+  for the plan (a `BaseFrame`, `Chain::base_frame_at` at the mount's positions, `&[]` for
+  a base fixed joints alone carry), and the bodies its links
   carry rigidly through a plan (`Rider`, `Arm::riding`): parts of the robot, such as a
   gripper finger at the gripper's opening (`ChainGeometry::carried` reads them from the
   URDF), and the shapes of the objects attached to its grasp link
@@ -42,35 +44,38 @@ one, `Arms<7, 7>`, and the other arm stands among the parts of the robot it keep
 of.
 
 ```rust
+use chain_kinematics::BaseFrame;
 use collision_geometry::chain::{CarriedPart, Rider};
 use motion_planning_core::{Arm, ArmGoal, Arms, IkGoalSampler, PlanRequest, Scene, plan_path};
 
-// The scene as a plan of both arms meets it.
+// The scene as a plan of both arms meets it, each arm's base where fixed joints stand it.
 let grasp_links = ["openarm_left_tcp", "openarm_right_tcp"];
+let left_base = left_geometry.chain().base_frame_at(&[])?;
+let right_base = right_geometry.chain().base_frame_at(&[])?;
 let objects = planning_scene.for_arms(&grasp_links, |grasp_link| grasp_pose(grasp_link));
 // Each arm carries its fingers and the objects its grasp link holds.
-let riders = |geometry: &ChainGeometry<7>, grasp_link: &str| -> Vec<Rider> {
+let riders = |geometry: &ChainGeometry<7>, base: &BaseFrame, grasp_link: &str| -> Vec<Rider> {
     geometry
         .carried()
         .iter()
         .map(CarriedPart::rider)
-        .chain(planning_scene.riders(grasp_link, geometry))
+        .chain(planning_scene.riders(grasp_link, geometry, base))
         .collect()
 };
 let (left_riders, right_riders) = (
-    riders(&left_geometry, grasp_links[0]),
-    riders(&right_geometry, grasp_links[1]),
+    riders(&left_geometry, &left_base, grasp_links[0]),
+    riders(&right_geometry, &right_base, grasp_links[1]),
 );
 let arms = Arms::<7, 14>::new(
     vec![
-        Arm::new("left_arm", &left_geometry).riding(&left_riders)?,
-        Arm::new("right_arm", &right_geometry).riding(&right_riders)?,
+        Arm::new("left_arm", &left_geometry, &left_base).riding(&left_riders)?,
+        Arm::new("right_arm", &right_geometry, &right_base).riding(&right_riders)?,
     ],
     Some(&self_model),
 );
 let samplers = [
-    IkGoalSampler::new(left_geometry.chain().clone()),
-    IkGoalSampler::new(right_geometry.chain().clone()),
+    IkGoalSampler::new(left_geometry.chain().clone(), &left_base),
+    IkGoalSampler::new(right_geometry.chain().clone(), &right_base),
 ];
 let field = DistanceField::of(&map);
 let waypoints = plan_path(
@@ -118,7 +123,7 @@ A robot's node and a replay of its recorded frames, such as the example
   and reads them at any instant inside it, interpolated between the measurements around
   it; a measurement no newer than the newest is dropped.
 - `RobotMask` is the robot at the frame's stamp grown by a padding: each chain at its
-  joint positions (`PosedChain`), the bodies its links carry, such as a gripper's fingers
+  joint positions on its base where it stands (`PosedChain`), the bodies its links carry, such as a gripper's fingers
   at the gripper's opening and the shapes of the objects attached to its grasp link
   (`PlanningScene::riders`), and the body fixed around the chains, each piece grown as
   `collision_geometry` grows it for MoveIt's distance rule; `RobotMask::with_objects`

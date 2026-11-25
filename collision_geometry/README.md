@@ -53,15 +53,17 @@ let left = ChainGeometry::<7>::from_urdf(&urdf, &meshes_dir, &ChainSpec {
     tip_link: "openarm_left_tcp",
     joints: JointSelection::PathOrder,
 })?;
+// Where the arm's base stands: no mount joint, so no positions.
+let base = left.chain().base_frame_at(&[])?;
 
 // Every piece of every link, placed in the frame of the URDF root.
-for (link, piece) in left.place(&q).pieces() {
+for (link, piece) in left.place(&base, &q).pieces() {
     let (center, radius) = piece.bounding_sphere();
 }
 
 // The robot filter: every point within 3 cm of each element, scaled by 1.0.
 let mask = left.mask(Padding::new(1.0, 0.03)?);
-let grown = mask.at(&q);
+let grown = mask.at(&base, &q);
 let on_the_arm = grown.contains(&point);
 for link in grown.links() {
     let on_this_link = link.contains(&point);

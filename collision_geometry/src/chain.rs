@@ -11,8 +11,9 @@
 //! one fixed to the root. Such a part below a link of the chain is a part the chain
 //! carries ([`CarriedPart`]), placed with the joints between them at 0, which a
 //! [`Rider`] places on the link that carries it; a rider is also a shape of a collision
-//! object attached to a link. Placed at a configuration, each piece gives its hull and
-//! its bounding sphere in the frame of the URDF root. Each piece, and each piece of a
+//! object attached to a link. Placed at a configuration, its chain's base where a
+//! [`BaseFrame`] stands it, each piece gives its hull and its bounding sphere in the frame
+//! of the URDF root. Each piece, and each piece of a
 //! carried part, also holds the body its element's collision spheres are placed on
 //! ([`SphereSource`]), as MoveIt's CHOMP places them.
 //!
@@ -28,7 +29,7 @@
 //! URDF root, the robot's body around its chains. Its [`BodyMask`] grows them by the same
 //! rule, and stands where the body stands as a [`PlacedMask`].
 
-use chain_kinematics::{Chain, ChainSpec, Joint, Posed};
+use chain_kinematics::{BaseFrame, Chain, ChainSpec, Joint, Posed};
 use nalgebra::{Isometry3, Point3, Vector3};
 
 use crate::GeometryError;
@@ -183,8 +184,7 @@ impl<const N: usize> ChainGeometry<N> {
         let robot = urdf_rs::read_from_string(urdf).map_err(|e| format!("parse URDF: {e}"))?;
         let chain = Chain::<N>::from_urdf(&robot, spec)?;
         let collisions = UrdfCollisions::from_urdf(urdf)?;
-        let posed = chain.at(&[0.0; N]);
-        let segments: Vec<String> = (0..N).map(|i| posed.link_name(i).to_owned()).collect();
+        let segments: Vec<String> = (0..N).map(|i| chain.link_name(i).to_owned()).collect();
         let path = path_to(&collisions, spec.tip_link);
         let mut links = Vec::new();
         let mut carried = Vec::new();
@@ -231,9 +231,10 @@ impl<const N: usize> ChainGeometry<N> {
         &self.carried
     }
 
-    /// Places every link at the configuration `q`.
-    pub fn place(&self, q: &[f64; N]) -> PlacedChain<'_> {
-        self.place_at(&self.chain.at(q))
+    /// Places every link at the configuration `q`, the chain's base at `base`, the frame
+    /// [`Chain::base_frame_at`] gives at the mount's positions.
+    pub fn place(&self, base: &BaseFrame, q: &[f64; N]) -> PlacedChain<'_> {
+        self.place_at(&self.chain.at(base, q))
     }
 
     /// Places every link where the chain posed at `posed` holds it.
@@ -342,9 +343,10 @@ pub struct Mask<'a, const N: usize> {
 }
 
 impl<const N: usize> Mask<'_, N> {
-    /// Places the grown chain at the configuration `q`.
-    pub fn at(&self, q: &[f64; N]) -> PlacedMask<'_> {
-        let placed = self.geometry.place(q);
+    /// Places the grown chain at the configuration `q`, the chain's base at `base`, the
+    /// frame [`Chain::base_frame_at`] gives at the mount's positions.
+    pub fn at(&self, base: &BaseFrame, q: &[f64; N]) -> PlacedMask<'_> {
+        let placed = self.geometry.place(base, q);
         PlacedMask::new(
             self.geometry
                 .links
@@ -1033,7 +1035,11 @@ mod tests {
         assert_eq!((rider.name, rider.segment), ("finger", 0));
         assert_eq!(rider.offset, Isometry3::translation(0.1, 0.05, 0.0));
         let q = [0.7, -0.3];
-        let placed = geometry.chain().at(&q).link_pose_root(rider.segment) * rider.offset;
+        let base = geometry
+            .chain()
+            .base_frame_at(&[])
+            .expect("the chain stands on the root");
+        let placed = geometry.chain().at(&base, &q).link_pose_root(rider.segment) * rider.offset;
         let turned =
             Isometry3::rotation(Vector3::z() * 0.7) * Isometry3::translation(0.1, 0.05, 0.0);
         assert!(

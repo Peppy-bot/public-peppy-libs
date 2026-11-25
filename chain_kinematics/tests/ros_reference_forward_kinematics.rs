@@ -74,16 +74,24 @@ fn assert_arm_agrees_with_moveit<const N: usize>(robot: &Robot, case: &ArmCase, 
         },
     )
     .unwrap_or_else(|e| panic!("{at}: {e}"));
+    let base = kinematics
+        .base_frame_at(&[])
+        .unwrap_or_else(|e| panic!("{at}: {e}"));
     for (index, configuration) in case.configurations.iter().enumerate() {
         let q: [f64; N] = configuration
             .positions
             .as_slice()
             .try_into()
             .expect("the harness pairs one position per joint");
-        let posed = kinematics.at(&q);
+        let posed = kinematics.at(&base, &q);
         let at = format!("{at} configuration {index}");
         for (i, moveit) in configuration.links.iter().enumerate() {
-            assert_pose_agrees(posed.link_name(i), &posed.link_pose_root(i), moveit, &at);
+            assert_pose_agrees(
+                kinematics.link_name(i),
+                &posed.link_pose_root(i),
+                moveit,
+                &at,
+            );
         }
         assert_pose_agrees(
             &case.arm.grasp_link,

@@ -13,9 +13,12 @@
 //! A robot's model is built from its description, a URDF and an SRDF, and the collision
 //! meshes the URDF names ([`SelfCollisionModel::from_description`]): a chain per arm,
 //! from its base link to its grasp link, the fingers of each arm's gripper between its
-//! closed and open states, and every pair of bodies checked but those whose collisions
-//! the SRDF disables. A model of `K` arms of `N` joints each is a
-//! `SelfCollisionModel<N, K>`, queried with every chain's joints ([`Joints`]).
+//! closed and open states, the bodies the mount joints carry (the joints above the arms'
+//! bases, such as a lift), the wheels of the description's differential base held at
+//! their joints' zero, since a wheel's turn leaves its collision cylinder where it
+//! stands, and every pair of bodies checked but those whose collisions the SRDF
+//! disables. A model of `K` arms of `N` joints each is a `SelfCollisionModel<N, K>`,
+//! queried with every chain's joints ([`Joints`]).
 //!
 //! - [`SelfCollisionModel::min_distance`] is the runtime query: the signed
 //!   surface distance over the checked pairs, negative meaning penetration.
@@ -29,6 +32,10 @@
 //!   of those distances as a check at a clearance reads it, exact under the
 //!   clearance and a lower bound past it, measuring the pairs near the clearance
 //!   alone.
+//! - [`SelfCollisionModel::set_mount_positions`] sets where the mount joints
+//!   ([`SelfCollisionModel::mount_joints`]) stand: the arms' bases and the bodies those
+//!   joints carry are placed there on every query after, as the fingers are placed at
+//!   the openings [`SelfCollisionModel::set_gripper_openings`] sets.
 //! - [`SelfCollisionModel::fingers`] gives the fingers a chain carries
 //!   (`ChainGeometry::carried`) where they hang at its opening, as
 //!   [`Rider`](collision_geometry::chain::Rider)s of its links, for a planner's check of
@@ -60,6 +67,7 @@ mod assemble;
 mod error;
 mod model;
 
+pub use chain_kinematics::MountError;
 pub use collision_geometry::gjk::Placed;
 pub use error::{BuildError, CollisionError, FingerError};
 pub use model::{DistanceGradient, Joints, Proximity, SelfCollisionModel};

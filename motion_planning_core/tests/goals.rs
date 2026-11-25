@@ -19,8 +19,8 @@ use nalgebra::{Isometry3, Unit, UnitQuaternion, Vector3};
 use srs_model::ArmAnglePolicy;
 
 use common::{
-    LEFT_ARM, branch, left_alone, left_fingers, left_srs_arm, off_the_branch_seams, placed,
-    plan_arm, positive,
+    LEFT_ARM, LEFT_BASE, branch, left_alone, left_fingers, left_srs_arm, off_the_branch_seams,
+    placed, plan_arm, positive,
 };
 use openarm_v2::{JOINTS, LEFT};
 
@@ -219,7 +219,7 @@ fn a_frame_past_the_last_joint_is_refused() {
     expected = "a target is in a frame of the arm at place 1, and the plan's group holds 1 arms"
 )]
 fn a_sample_of_a_target_in_an_arm_outside_the_group_stops() {
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let target = PositionTarget {
         reference: Reference::Arm {
             arm: 1,
@@ -256,7 +256,7 @@ fn joint_goal() -> Goal {
 // holds, and none that its validity rejects.
 #[test]
 fn goal_sampling_keeps_its_count_until_its_end() {
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = joint_goal();
     let eight = NonZeroUsize::new(8).expect("nonzero");
     let all = |_: &[f64; JOINTS], _| true;
@@ -266,7 +266,11 @@ fn goal_sampling_keeps_its_count_until_its_end() {
     }];
     let goals = sample_goals(&arm, &left_alone(), &ZERO, eight, 1, &|| false, &all);
     assert_eq!(goals.len(), 8);
-    assert!(goals.iter().all(|q| placed(&goal).met(LEFT_ARM.chain(), q)));
+    assert!(
+        goals
+            .iter()
+            .all(|q| placed(&goal).met(LEFT_ARM.chain(), &LEFT_BASE, q))
+    );
     assert!(sample_goals(&arm, &left_alone(), &ZERO, eight, 1, &|| true, &all).is_empty());
     assert!(
         sample_goals(&arm, &left_alone(), &ZERO, eight, 1, &|| false, &|_, _| {
@@ -364,7 +368,7 @@ fn goal_sampling_ends_once_its_failing_samples_reach_1000_less_its_goals() {
 
 /// The goal of the grasp point's pose at `q`, within 5 mm and 0.01 rad.
 fn pose_goal_at(q: &[f64; JOINTS]) -> Goal {
-    let pose = LEFT_ARM.chain().root_ee_pose(q);
+    let pose = LEFT_ARM.chain().root_ee_pose(&LEFT_BASE, q);
     Goal::new(
         JOINTS,
         Vec::new(),
@@ -395,14 +399,14 @@ fn a_goal_sample_sets_out_from_its_working_state() {
     let srs = left_srs_arm();
     let chain = LEFT_ARM.chain();
     let limits = chain.limits();
-    let sampler = IkGoalSampler::new(chain.clone());
+    let sampler = IkGoalSampler::new(chain.clone(), &LEFT_BASE);
     let within = |q: &[f64; JOINTS]| (0..JOINTS).all(|i| limits[i].contains(q[i]));
     let mut reached = 0;
     for (k, q) in off_the_branch_seams(20261104).take(200).enumerate() {
         if reached == TWO_BRANCH_POSES {
             break;
         }
-        let pose = chain.root_ee_pose(&q);
+        let pose = chain.root_ee_pose(&LEFT_BASE, &q);
         // The pose on the other shoulder branch, from a seed whose shoulder turns past
         // the quarter turn.
         let mut seed = q;
@@ -410,8 +414,12 @@ fn a_goal_sample_sets_out_from_its_working_state() {
         let Some(other) = (0..360)
             .filter_map(|step| {
                 let psi = -std::f64::consts::PI + std::f64::consts::TAU * f64::from(step) / 360.0;
-                srs.solve_ik(&srs.base_pose(&pose), ArmAnglePolicy::Fixed(psi), &seed)
-                    .map(|solution| solution.q)
+                srs.solve_ik(
+                    &LEFT_BASE.base_pose(&pose),
+                    ArmAnglePolicy::Fixed(psi),
+                    &seed,
+                )
+                .map(|solution| solution.q)
             })
             .find(|other| {
                 within(other)
@@ -462,9 +470,9 @@ const NEAR_RAD: f64 = 0.5;
 #[test]
 fn a_goal_sample_on_the_grasp_point_aims_at_its_orientation_too() {
     let chain = LEFT_ARM.chain();
-    let sampler = IkGoalSampler::new(chain.clone());
+    let sampler = IkGoalSampler::new(chain.clone(), &LEFT_BASE);
     for (k, q) in off_the_branch_seams(11).take(10).enumerate() {
-        let here = chain.root_ee_pose(&q);
+        let here = chain.root_ee_pose(&LEFT_BASE, &q);
         let goal = Goal::new(
             JOINTS,
             Vec::new(),
@@ -495,7 +503,7 @@ fn a_goal_sample_on_the_grasp_point_aims_at_its_orientation_too() {
         let found = sampler
             .sample_from(&goal, &q, 1, &mut Draws::new(k as u64), &near)
             .unwrap_or_else(|| panic!("no goal from {q:?}"));
-        assert!(goal.met(chain, &found), "{found:?}");
+        assert!(goal.met(chain, &LEFT_BASE, &found), "{found:?}");
     }
 }
 
@@ -504,7 +512,7 @@ fn a_goal_sample_on_the_grasp_point_aims_at_its_orientation_too() {
 #[test]
 fn a_goal_sample_answers_only_what_its_validity_accepts() {
     let chain = LEFT_ARM.chain();
-    let sampler = IkGoalSampler::new(chain.clone());
+    let sampler = IkGoalSampler::new(chain.clone(), &LEFT_BASE);
     let q = off_the_branch_seams(7).next().expect("a configuration");
     let goal = placed(&pose_goal_at(&q));
     assert!(
@@ -556,8 +564,8 @@ fn a_goal_on_a_rider_stands_where_the_checks_place_it() {
     )
     .expect("a valid goal");
     let goal = placed(&goal);
-    assert!(goal.met(LEFT_ARM.chain(), &q));
+    assert!(goal.met(LEFT_ARM.chain(), &LEFT_BASE, &q));
     let mut turned = q;
     turned[JOINTS - 1] += 0.1;
-    assert!(!goal.met(LEFT_ARM.chain(), &turned));
+    assert!(!goal.met(LEFT_ARM.chain(), &LEFT_BASE, &turned));
 }

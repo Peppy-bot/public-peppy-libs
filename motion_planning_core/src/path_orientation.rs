@@ -39,7 +39,7 @@
 
 use std::num::NonZeroU32;
 
-use chain_kinematics::{Chain, ChainFrame, Posed};
+use chain_kinematics::{BaseFrame, Chain, ChainFrame, Posed};
 use control_core::positive_finite::PositiveFinite;
 use nalgebra::UnitQuaternion;
 use ompl_bridge::{CONSTRAINED_SPACING, CheckError, Constraint, Projection};
@@ -102,29 +102,32 @@ pub enum Holder {
     Standing(UnitQuaternion<f64>),
 }
 
-/// A frame of an arm of a plan's group: the arm's chain, its place in the group, the frame,
-/// and the arm's joints that turn it.
+/// A frame of an arm of a plan's group: the arm's chain and where its base stands, its place
+/// in the group, the frame, and the arm's joints that turn it.
 #[derive(Clone, Copy)]
 struct ArmFrame<'a, const N: usize> {
     chain: &'a Chain<N>,
+    base: BaseFrame,
     arm: usize,
     frame: Frame,
     turning: [bool; N],
 }
 
 impl<'a, const N: usize> ArmFrame<'a, N> {
-    fn new(chain: &'a Chain<N>, arm: usize, frame: Frame) -> Self {
+    /// `frame` of `chain`, its base at `base`, the arm at place `arm` of the group.
+    fn new(chain: &'a Chain<N>, base: &BaseFrame, arm: usize, frame: Frame) -> Self {
         Self {
             chain,
+            base: *base,
             arm,
             frame,
-            turning: turning_joints(chain, frame),
+            turning: turning_joints(chain, base, frame),
         }
     }
 
     /// The arm posed at its joints of `q`.
     fn posed<const D: usize>(&self, q: &[f64; D]) -> Posed<'a, N> {
-        self.chain.at(&Arms::<N, D>::slice(q, self.arm))
+        self.chain.at(&self.base, &Arms::<N, D>::slice(q, self.arm))
     }
 
     /// Adds to `row` the rate at which each joint turning the frame turns it about `axis`,
@@ -363,7 +366,8 @@ impl<'a, const N: usize, const D: usize> PathOrientations<'a, N, D> {
             target,
         } = *orientation;
         let frame_of = |arm: usize, frame: Frame| {
-            ArmFrame::new(arms.arms()[arm].geometry().chain(), arm, frame)
+            let of = &arms.arms()[arm];
+            ArmFrame::new(of.geometry().chain(), of.base(), arm, frame)
         };
         let reference = match target.reference {
             Reference::Robot => None,
@@ -539,10 +543,11 @@ impl<const N: usize, const D: usize> Constraint for PathOrientations<'_, N, D> {
     }
 }
 
-/// The joints of `chain` that turn `frame`: the revolute joints that move it.
-fn turning_joints<const N: usize>(chain: &Chain<N>, frame: Frame) -> [bool; N] {
+/// The joints of `chain`, its base at `base`, that turn `frame`: the revolute joints that move
+/// it.
+fn turning_joints<const N: usize>(chain: &Chain<N>, base: &BaseFrame, frame: Frame) -> [bool; N] {
     let moving = ChainFrame::from(frame).moving_joints(chain);
-    let posed = chain.at(&[0.0; N]);
+    let posed = chain.at(base, &[0.0; N]);
     std::array::from_fn(|j| moving[j] && posed.kind(j).turns())
 }
 
@@ -560,7 +565,7 @@ mod tests {
     use super::*;
     use crate::arm::tests::turn;
     use crate::goal::Axis;
-    use crate::goal::tests::left_arm;
+    use crate::goal::tests::{fixed_base, left_arm};
 
     const JOINTS: usize = 7;
     /// The step of the central differences of an error, in radians.
@@ -608,7 +613,7 @@ mod tests {
 
     fn held_of(chain: &Chain<JOINTS>, target: OrientationTarget, allowed: f64) -> Held<'_, JOINTS> {
         Held::new(
-            HeldFrame::Arm(ArmFrame::new(chain, 0, target.frame)),
+            HeldFrame::Arm(ArmFrame::new(chain, &fixed_base(chain), 0, target.frame)),
             None,
             "link",
             target,
@@ -641,8 +646,13 @@ mod tests {
         allowed: f64,
     ) -> Held<'c, JOINTS> {
         Held::new(
-            HeldFrame::Arm(ArmFrame::new(chain, arm, target.frame)),
-            Some(ArmFrame::new(chain, reference_arm, reference_frame)),
+            HeldFrame::Arm(ArmFrame::new(chain, &fixed_base(chain), arm, target.frame)),
+            Some(ArmFrame::new(
+                chain,
+                &fixed_base(chain),
+                reference_arm,
+                reference_frame,
+            )),
             "link",
             OrientationTarget {
                 reference: Reference::Arm {
@@ -749,7 +759,12 @@ mod tests {
     ) -> Held<'c, JOINTS> {
         Held::new(
             HeldFrame::Standing(rotation),
-            Some(ArmFrame::new(chain, reference_arm, reference_frame)),
+            Some(ArmFrame::new(
+                chain,
+                &fixed_base(chain),
+                reference_arm,
+                reference_frame,
+            )),
             "link",
             OrientationTarget {
                 reference: Reference::Arm {
@@ -920,6 +935,7 @@ mod tests {
     #[hegel::test(test_cases = 200)]
     fn a_straight_motion_leaves_the_shortest_rotation_by_the_bound(tc: TestCase) {
         let chain = left_arm();
+        let base = fixed_base(&chain);
         let from = drawn_joints(&tc, &chain);
         let direction: [f64; JOINTS] =
             std::array::from_fn(|_| tc.draw(gs::floats().min_value(-1.0_f64).max_value(1.0)));
@@ -929,7 +945,7 @@ mod tests {
         let along: [f64; JOINTS] = direction.map(|d| d * length / sum);
         let rotation = |t: f64| {
             let q: [f64; JOINTS] = std::array::from_fn(|i| from[i] + along[i] * t);
-            frame_pose_at(&chain.at(&q), Frame::GraspPoint).rotation
+            frame_pose_at(&chain.at(&base, &q), Frame::GraspPoint).rotation
         };
         let (first, last) = (rotation(0.0), rotation(1.0));
         let bound = length * length / 16.0;
@@ -950,6 +966,7 @@ mod tests {
     #[hegel::test(test_cases = 200)]
     fn a_run_strays_past_the_error_of_its_ends_by_the_bound(tc: TestCase) {
         let chain = left_arm();
+        let base = fixed_base(&chain);
         let from = drawn_joints(&tc, &chain);
         let direction: [f64; JOINTS] =
             std::array::from_fn(|_| tc.draw(gs::floats().min_value(-1.0_f64).max_value(1.0)));
@@ -965,7 +982,8 @@ mod tests {
             tc.draw(gs::floats().min_value(-0.5_f64).max_value(0.5)),
             tc.draw(gs::floats().min_value(-0.5_f64).max_value(0.5)),
         ));
-        let orientation = frame_pose_at(&chain.at(&from), Frame::GraspPoint).rotation * offset;
+        let orientation =
+            frame_pose_at(&chain.at(&base, &from), Frame::GraspPoint).rotation * offset;
         let held = held_of(
             &chain,
             target_of(Frame::GraspPoint, orientation, 1.0, free_axis),
@@ -991,7 +1009,11 @@ mod tests {
         chain: &Chain<JOINTS>,
         tolerance: f64,
     ) -> PathOrientations<'_, JOINTS, JOINTS> {
-        let orientation = frame_pose_at(&chain.at(&[0.0; JOINTS]), Frame::GraspPoint).rotation;
+        let orientation = frame_pose_at(
+            &chain.at(&fixed_base(chain), &[0.0; JOINTS]),
+            Frame::GraspPoint,
+        )
+        .rotation;
         let target = target_of(Frame::GraspPoint, orientation, tolerance, None);
         PathOrientations {
             held: vec![held_of(chain, target, 0.9 * tolerance)],
@@ -1051,7 +1073,9 @@ mod tests {
     #[test]
     fn the_function_is_the_error_above_the_allowed_angle() {
         let chain = left_arm();
-        let orientation = frame_pose_at(&chain.at(&[0.0; JOINTS]), Frame::GraspPoint).rotation;
+        let base = fixed_base(&chain);
+        let orientation =
+            frame_pose_at(&chain.at(&base, &[0.0; JOINTS]), Frame::GraspPoint).rotation;
         let wide = held_of(
             &chain,
             target_of(Frame::GraspPoint, orientation, 1.0, None),

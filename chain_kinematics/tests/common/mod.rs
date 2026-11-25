@@ -9,7 +9,7 @@
 use std::sync::LazyLock;
 
 use chain_kinematics::nalgebra::DMatrix;
-use chain_kinematics::{Chain, ChainSpec, Jacobian, JointSelection};
+use chain_kinematics::{BaseFrame, Chain, ChainSpec, Jacobian, JointSelection};
 use robot_description::RobotDescription;
 
 pub mod properties;
@@ -53,6 +53,14 @@ pub fn openarm() -> Chain<7> {
         },
     )
     .expect("OpenArm is a seven-joint chain")
+}
+
+/// The frame of `chain`'s base. Every chain these suites build stands on fixed joints
+/// alone, so its frame takes no mount positions.
+pub fn fixed_base<const N: usize>(chain: &Chain<N>) -> BaseFrame {
+    chain
+        .base_frame_at(&[])
+        .expect("the suites' chains stand on fixed joints")
 }
 
 /// The singular values of `j`, from the eigenvalues of whichever Gram matrix is

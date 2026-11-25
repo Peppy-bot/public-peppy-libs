@@ -6,7 +6,7 @@
 //! self-consistency check would not catch.
 
 mod common;
-use common::{OPENARM, openarm, so101};
+use common::{OPENARM, fixed_base, openarm, so101};
 
 use chain_kinematics::{Chain, ChainSpec, JointSelection, Payload, Tree, segments_carrying};
 
@@ -23,7 +23,8 @@ fn carries_the_whole_arm<const N: usize>(chain: &Chain<N>, base: &str, label: &s
         .into_iter()
         .map(|(link, _)| tree.link(link).mass)
         .sum();
-    let carried: f64 = (0..N).map(|i| chain.at(&[0.0; N]).mass(i)).sum();
+    let posed = chain.at(&fixed_base(chain), &[0.0; N]);
+    let carried: f64 = (0..N).map(|i| posed.mass(i)).sum();
     assert!(
         (carried - whole).abs() < 1e-12,
         "{label}: the segments carry {carried} kg of a {whole} kg arm, \
@@ -50,7 +51,7 @@ fn a_jaw_beside_the_tip_frame_still_rides_on_the_last_joint() {
     /// the tip, so a lump taken from below the tip never saw it either.
     const TIP: f64 = 1e-9;
     let chain = so101();
-    let carried = chain.at(&[0.0; 5]).mass(4);
+    let carried = chain.at(&fixed_base(&chain), &[0.0; 5]).mass(4);
     assert!(
         (carried - (BARE_GRIPPER + JAW + TIP)).abs() < 1e-12,
         "the last segment carries {carried} kg, against a bare gripper of {BARE_GRIPPER} kg"
@@ -131,7 +132,7 @@ fn the_payload_reaches_the_last_segment_of_a_built_chain() {
     let bare = tree
         .link(tree.link_index("openarm_left_link7").unwrap())
         .mass;
-    let carried = chain.at(&[0.0; 7]).mass(6);
+    let carried = chain.at(&fixed_base(&chain), &[0.0; 7]).mass(6);
     assert!(
         (carried - bare - 0.199_050_906_865_542_66).abs() < 1e-12,
         "last segment carries {carried} kg against a bare link of {bare} kg"

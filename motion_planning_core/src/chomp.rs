@@ -384,7 +384,11 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
             .arms()
             .iter()
             .enumerate()
-            .map(|(k, arm)| arm.geometry().chain().at(&Arms::<N, D>::slice(&q, k)))
+            .map(|(k, arm)| {
+                arm.geometry()
+                    .chain()
+                    .at(arm.base(), &Arms::<N, D>::slice(&q, k))
+            })
             .collect()
     }
 

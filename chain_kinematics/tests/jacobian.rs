@@ -9,12 +9,14 @@ use urdf_rs::Robot;
 
 mod common;
 use common::properties::chain_of;
-use common::singular_values;
+use common::{fixed_base, singular_values};
 
 /// The Jacobian of a drawn robot at a drawn configuration inside its limits.
 fn drawn_jacobian<const N: usize>(tc: &TestCase, robot: &Robot) -> Jacobian<N> {
     let chain = chain_of::<N>(robot);
-    chain.at(&tc.draw(configs(chain.limits()))).jacobian()
+    chain
+        .at(&fixed_base(&chain), &tc.draw(configs(chain.limits())))
+        .jacobian()
 }
 
 #[hegel::test]
@@ -115,7 +117,7 @@ fn the_posture_answers_as_the_free_functions_do(tc: TestCase) {
     impl ChainProperty for SameAnswers {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
-            let posed = chain.at(&tc.draw(configs(chain.limits())));
+            let posed = chain.at(&fixed_base(&chain), &tc.draw(configs(chain.limits())));
             let j = posed.jacobian();
             let lambda: f64 = tc.draw(gs::floats());
             assert_eq!(

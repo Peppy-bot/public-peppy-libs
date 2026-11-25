@@ -48,7 +48,7 @@ use ros_reference::planning_scene::{
 
 use arm_scenes::{default_openings, object_request};
 use common::{held_from_its_arm, map, occupied_at};
-use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, RIGHT, Robot};
+use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, RIGHT, Robot, fixed_base};
 
 /// The difference allowed between this crate's poses and MoveIt's: the rounding of the
 /// same compositions of transforms.
@@ -159,7 +159,8 @@ fn arm_of<'r>(robot: &'r Robot, link: &str) -> &'r ChainGeometry<JOINTS> {
 /// The pose of the grasp link `link` in the frame of the URDF root, the arms at `state`.
 fn grasp_pose(robot: &Robot, link: &str, state: &BTreeMap<String, f64>) -> Isometry3<f64> {
     let arm = arm_of(robot, link);
-    arm.chain().root_ee_pose(&positions_of(arm, state))
+    arm.chain()
+        .root_ee_pose(&fixed_base(arm.chain()), &positions_of(arm, state))
 }
 
 /// How a scene takes the calls of a scenario: each attach with the touch links
@@ -506,13 +507,21 @@ fn with_the_left_arm<R>(
     let riders: Vec<Rider> = fingers
         .iter()
         .copied()
-        .chain(scene.riders(left_grasp, &robot.arms[LEFT]))
+        .chain(scene.riders(
+            left_grasp,
+            &robot.arms[LEFT],
+            &fixed_base(robot.arms[LEFT].chain()),
+        ))
         .collect();
     let arms = Arms::new(
         vec![
-            Arm::new(&openarm_v2::arm(LEFT).name, &robot.arms[LEFT])
-                .riding(&riders)
-                .expect("the fingers and the objects ride the hand"),
+            Arm::new(
+                &openarm_v2::arm(LEFT).name,
+                &robot.arms[LEFT],
+                &fixed_base(robot.arms[LEFT].chain()),
+            )
+            .riding(&riders)
+            .expect("the fingers and the objects ride the hand"),
         ],
         None,
     );
@@ -701,7 +710,10 @@ fn assert_the_pairs_bound_fcls(cases: &Cases, robot: &Robot) {
              alone"
         );
         let pieces: Vec<(&str, Placed)> = robot.arms[LEFT]
-            .place(&positions_of(&robot.arms[LEFT], &state))
+            .place(
+                &fixed_base(robot.arms[LEFT].chain()),
+                &positions_of(&robot.arms[LEFT], &state),
+            )
             .pieces()
             .collect();
         // Whether the link `link` lies in the open corner of a mesh of `object`.
@@ -1186,12 +1198,20 @@ fn the_cut_out_of_the_objects_departs_from_moveits_at_edges_and_meshes_alone() {
         // arm carries where the calls leave it: the riders an intake cuts out with them.
         let left_grasp = openarm_v2::arm(LEFT).grasp_link.as_str();
         let objects = scene.for_arms(&[left_grasp], |link| grasp_pose(robot, link, &called));
-        let riders = scene.riders(left_grasp, &robot.arms[LEFT]);
+        let riders = scene.riders(
+            left_grasp,
+            &robot.arms[LEFT],
+            &fixed_base(robot.arms[LEFT].chain()),
+        );
         let arms = Arms::new(
             vec![
-                Arm::new(&openarm_v2::arm(LEFT).name, &robot.arms[LEFT])
-                    .riding(&riders)
-                    .expect("the objects ride the hand"),
+                Arm::new(
+                    &openarm_v2::arm(LEFT).name,
+                    &robot.arms[LEFT],
+                    &fixed_base(robot.arms[LEFT].chain()),
+                )
+                .riding(&riders)
+                .expect("the objects ride the hand"),
             ],
             None,
         );

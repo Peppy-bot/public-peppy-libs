@@ -22,7 +22,7 @@ use urdf_rs::Robot;
 
 mod common;
 use common::properties::{chain_ending_at, chain_of, named_chain_of, permutations};
-use common::{SO101, openarm, so101};
+use common::{SO101, fixed_base, openarm, so101};
 
 #[test]
 fn loads_arms_of_different_joint_counts() {
@@ -59,8 +59,16 @@ fn stepped_toward<const N: usize>(
     ticks: usize,
 ) -> [f64; N] {
     let limits = step_limits::<N>();
+    let base = fixed_base(chain);
     (0..ticks).fold(seed, |q, _| {
-        rate_step_toward(chain, &q, &chain.root_ee_pose(&q), target, &limits)
+        rate_step_toward(
+            chain,
+            &base,
+            &q,
+            &chain.root_ee_pose(&base, &q),
+            target,
+            &limits,
+        )
     })
 }
 
@@ -68,12 +76,16 @@ fn stepped_toward<const N: usize>(
 /// difference of the end-effector pose.
 fn assert_jacobian_matches_finite_difference<const N: usize>(chain: &Chain<N>, q: [f64; N]) {
     const STEP: f64 = 1e-7;
-    let j = chain.at(&q).jacobian();
+    let base = fixed_base(chain);
+    let j = chain.at(&base, &q).jacobian();
     for i in 0..N {
         let (mut qp, mut qm) = (q, q);
         qp[i] += STEP;
         qm[i] -= STEP;
-        let (a, b) = (chain.at(&qp).ee_pose(), chain.at(&qm).ee_pose());
+        let (a, b) = (
+            chain.at(&base, &qp).ee_pose(),
+            chain.at(&base, &qm).ee_pose(),
+        );
         let lin = (a.translation.vector - b.translation.vector) / (2.0 * STEP);
         let ang = (a.rotation * b.rotation.inverse()).scaled_axis() / (2.0 * STEP);
         for (row, want) in [lin.x, lin.y, lin.z, ang.x, ang.y, ang.z]
@@ -148,7 +160,10 @@ fn named_selection_fixes_the_joint_order(tc: TestCase) {
                     "the names follow the order"
                 );
             }
-            let (a, b) = (path_order.at(&q).ee_pose(), named.at(&permuted).ee_pose());
+            let (a, b) = (
+                path_order.at(&fixed_base(&path_order), &q).ee_pose(),
+                named.at(&fixed_base(&named), &permuted).ee_pose(),
+            );
             assert!(
                 (a.translation.vector - b.translation.vector).norm() < TOLERANCE
                     && a.rotation.angle_to(&b.rotation) < TOLERANCE,
@@ -185,10 +200,11 @@ fn a_wrong_joint_count_is_refused_at_load() {
 #[test]
 fn repeated_steps_reach_a_pose_on_both_robots() {
     fn run<const N: usize>(chain: &Chain<N>, seed: [f64; N], label: &str) {
+        let base = fixed_base(chain);
         let goal_q: [f64; N] = std::array::from_fn(|i| seed[i] * 0.4);
-        let goal = chain.root_ee_pose(&goal_q);
+        let goal = chain.root_ee_pose(&base, &goal_q);
         let landed = stepped_toward(chain, seed, &goal, 3000);
-        let miss = pose_miss(&chain.root_ee_pose(&landed), &goal);
+        let miss = pose_miss(&chain.root_ee_pose(&base, &landed), &goal);
         assert!(
             miss.position_m < 1e-3 && miss.orientation_rad < 1e-2,
             "{label}: the steps end {miss:?} from the goal"
@@ -241,17 +257,24 @@ fn a_tool_frame_moves_the_end_effector_and_not_the_tip(tc: TestCase) {
             let tooled = chain_ending_at::<N>(robot, &link_name(N))
                 .with_tool_link(TIP)
                 .expect("the drawn tip is fixed below the last link");
+            let ending_at_the_tool = chain_of::<N>(robot);
+            let (bare_base, tooled_base) = (fixed_base(&bare), fixed_base(&tooled));
             let q = tc.draw(configs(bare.limits()));
-            assert_eq!(bare.at(&q).tip_pose(), tooled.at(&q).tip_pose());
-            let ee = tooled.at(&q).ee_pose();
+            assert_eq!(
+                bare.at(&bare_base, &q).tip_pose(),
+                tooled.at(&tooled_base, &q).tip_pose()
+            );
+            let ee = tooled.at(&tooled_base, &q).ee_pose();
             for (label, want) in [
                 (
                     "the tip with the tool",
-                    bare.at(&q).tip_pose() * tooled.tool(),
+                    bare.at(&bare_base, &q).tip_pose() * tooled.tool(),
                 ),
                 (
                     "a chain ending at the tool",
-                    chain_of::<N>(robot).at(&q).ee_pose(),
+                    ending_at_the_tool
+                        .at(&fixed_base(&ending_at_the_tool), &q)
+                        .ee_pose(),
                 ),
             ] {
                 assert!(
@@ -281,11 +304,12 @@ fn poses_are_reported_in_the_named_base_frame() {
     // transform is not the identity, and a pose taken to the root frame and back
     // is the one it started as.
     let root_based = openarm();
-    assert_ne!(root_based.base_from_root(), Isometry3::identity());
+    let base = fixed_base(&root_based);
+    assert_ne!(base.base_from_root(), Isometry3::identity());
     let q = [0.2; 7];
-    let in_root = root_based.root_pose(&root_based.at(&q).ee_pose());
-    let back = root_based.base_pose(&in_root);
-    let ee = root_based.at(&q).ee_pose();
+    let in_root = base.root_pose(&root_based.at(&base, &q).ee_pose());
+    let back = base.base_pose(&in_root);
+    let ee = root_based.at(&base, &q).ee_pose();
     assert!((back.translation.vector - ee.translation.vector).norm() < 1e-12);
     assert!(in_root.translation.vector != Vector3::zeros());
 }
@@ -297,12 +321,14 @@ fn a_step_toward_any_target_stays_inside_the_limits(tc: TestCase) {
     impl ChainProperty for StaysInside {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let q = tc.draw(configs(chain.limits()));
             let target = tc.draw(poses());
             let next = rate_step_toward(
                 &chain,
+                &base,
                 &q,
-                &chain.root_ee_pose(&q),
+                &chain.root_ee_pose(&base, &q),
                 &target,
                 &step_limits::<N>(),
             );
@@ -323,19 +349,21 @@ fn a_joint_held_on_its_limit_leaves_the_task_to_the_rest(tc: TestCase) {
     impl ChainProperty for TheRestTakeTheTask {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let limits = chain.limits();
             let q = tc.draw(configs(limits));
             let twist: [f64; 6] = tc.draw(gs::arrays(gs::floats().min_value(-0.1).max_value(0.1)));
             let twist_in_root = Vector6::from(twist);
-            let to_base = chain.base_from_root().rotation;
+            let to_base = base.base_from_root().rotation;
             let dp = to_base * twist_in_root.fixed_rows::<3>(0).into_owned();
             let dw = to_base * twist_in_root.fixed_rows::<3>(3).into_owned();
             let twist = Vector6::new(dp.x, dp.y, dp.z, dw.x, dw.y, dw.z);
-            let jacobian = chain.at(&q).jacobian();
+            let jacobian = chain.at(&base, &q).jacobian();
             let free_step = damped_pseudo_inverse(&jacobian, DEFAULT_DLS_LAMBDA) * twist;
             let free: [f64; N] = std::array::from_fn(|i| q[i] + free_step[i]);
             let step = rate_step(
                 &chain,
+                &base,
                 &q,
                 &twist_in_root,
                 &limits,
@@ -411,17 +439,18 @@ fn a_tiny_position_error_is_corrected_to_a_tenth_of_itself() {
         },
     )
     .expect("one revolute joint");
+    let base = fixed_base(&chain);
 
     let q = [0.0];
     // The tip sits 0.25 m out, so a micron along the circle is this much joint.
-    let target = chain.root_ee_pose(&[TINY_M / 0.25]);
+    let target = chain.root_ee_pose(&base, &[TINY_M / 0.25]);
     assert_ne!(
         stepped_toward(&chain, q, &target, 1),
         q,
         "an error of a micron must draw a step"
     );
     let landed = stepped_toward(&chain, q, &target, 2000);
-    let short_m = pose_miss(&chain.root_ee_pose(&landed), &target).position_m;
+    let short_m = pose_miss(&chain.root_ee_pose(&base, &landed), &target).position_m;
     assert!(
         short_m < TINY_M / 10.0,
         "a move of a micron ends {short_m} m short"

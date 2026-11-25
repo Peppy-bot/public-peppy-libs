@@ -105,7 +105,7 @@ fn main() {
             let [kind_arm] = kind_arms else {
                 panic!("the scenario of the episodes plans the arm they record");
             };
-            let sampler = IkGoalSampler::new(kind_arm.geometry().chain().clone());
+            let sampler = IkGoalSampler::new(kind_arm.geometry().chain().clone(), kind_arm.base());
             recorded
                 .episodes
                 .iter()

@@ -4,7 +4,7 @@
 //! per unit of each joint; and the robot's self model, which checks the arms of a plan
 //! ([`Arms`](crate::Arms)).
 
-use chain_kinematics::{Chain, JointKind, Posed};
+use chain_kinematics::{BaseFrame, Chain, JointKind, Posed};
 use collision_geometry::chain::{ChainGeometry, Rider, RiderBody};
 use collision_geometry::gjk::{self, Placed, Support};
 use collision_geometry::shapes::PlacedShape;
@@ -146,18 +146,23 @@ impl Body<'_> {
 pub struct Arm<'a, const N: usize> {
     name: &'a str,
     geometry: &'a ChainGeometry<N>,
+    /// Where the arm's base stands for the plan.
+    base: BaseFrame,
     riders: &'a [Rider<'a>],
     reach: [f64; N],
 }
 
 impl<'a, const N: usize> Arm<'a, N> {
-    /// The arm `name`, as a message names it, whose links `geometry` holds.
-    pub fn new(name: &'a str, geometry: &'a ChainGeometry<N>) -> Self {
+    /// The arm `name`, as a message names it, whose links `geometry` holds, its base
+    /// standing at `base` for the plan: the frame [`Chain::base_frame_at`] gives at the
+    /// mount's positions, no positions (`&[]`) for a base fixed joints alone carry.
+    pub fn new(name: &'a str, geometry: &'a ChainGeometry<N>, base: &BaseFrame) -> Self {
         Self {
             name,
             geometry,
+            base: *base,
             riders: &[],
-            reach: reach_of(geometry, &[]),
+            reach: reach_of(geometry, base, &[]),
         }
     }
 
@@ -173,7 +178,7 @@ impl<'a, const N: usize> Arm<'a, N> {
         }
         Ok(Self {
             riders,
-            reach: reach_of(self.geometry, riders),
+            reach: reach_of(self.geometry, &self.base, riders),
             ..self
         })
     }
@@ -182,7 +187,7 @@ impl<'a, const N: usize> Arm<'a, N> {
     /// riders, placed with the arm at `q` in the frame of the URDF root, with the name of
     /// its link or of its rider.
     pub fn bodies(&self, q: &[f64; N]) -> Vec<(&'a str, Body<'a>)> {
-        let posed = self.geometry.chain().at(q);
+        let posed = self.geometry.chain().at(&self.base, q);
         self.geometry
             .place_at(&posed)
             .pieces()
@@ -207,6 +212,12 @@ impl<'a, const N: usize> Arm<'a, N> {
 
     pub fn geometry(&self) -> &ChainGeometry<N> {
         self.geometry
+    }
+
+    /// Where the arm's base stands for the plan: the frame every read that poses its chain
+    /// takes.
+    pub fn base(&self) -> &BaseFrame {
+        &self.base
     }
 
     /// The bodies the arm's links carry.
@@ -246,9 +257,10 @@ impl<'a, const N: usize> Arm<'a, N> {
 
 /// The grasp point of `chain`, its end effector, as a frame on the child link of its last
 /// joint: where a goal of the grasp point and an object attached to the grasp link ride.
-pub(crate) fn grasp_frame<const N: usize>(chain: &Chain<N>) -> Isometry3<f64> {
+/// The chain is posed on its base at `base`, the frame the link and the grasp point share.
+pub(crate) fn grasp_frame<const N: usize>(chain: &Chain<N>, base: &BaseFrame) -> Isometry3<f64> {
     let zero = [0.0; N];
-    chain.at(&zero).link_pose_root(N - 1).inverse() * chain.root_ee_pose(&zero)
+    chain.at(base, &zero).link_pose_root(N - 1).inverse() * chain.root_ee_pose(base, &zero)
 }
 
 /// Where `rider` stands in the frame of the URDF root with its chain posed at `posed`.
@@ -278,10 +290,15 @@ fn rider_bodies<'a>(rider: &Rider<'a>, pose: Isometry3<f64>) -> impl Iterator<It
 /// it. The length from one joint's origin to the next one's is the
 /// one at 0, and longer by up to the next joint's farthest limit where that joint is
 /// prismatic, which moves its own origin along its axis. A prismatic joint moves every
-/// point it carries by its own travel.
-fn reach_of<const N: usize>(geometry: &ChainGeometry<N>, riders: &[Rider]) -> [f64; N] {
+/// point it carries by its own travel. The chain is posed on its base at `base`; the
+/// distances are the same wherever the base stands.
+fn reach_of<const N: usize>(
+    geometry: &ChainGeometry<N>,
+    base: &BaseFrame,
+    riders: &[Rider],
+) -> [f64; N] {
     let chain = geometry.chain();
-    let posed = chain.at(&[0.0; N]);
+    let posed = chain.at(base, &[0.0; N]);
     let origin = |j: usize| posed.origin_root(j);
     let limits = chain.limits();
     let prismatic = |j: usize| matches!(posed.kind(j), JointKind::Prismatic { .. });
@@ -302,7 +319,7 @@ fn reach_of<const N: usize>(geometry: &ChainGeometry<N>, riders: &[Rider]) -> [f
         let (center, radius) = body.bounding_sphere();
         (center.coords - origin(segment)).norm() + radius
     };
-    let placed = geometry.place(&[0.0; N]);
+    let placed = geometry.place(base, &[0.0; N]);
     // Each body's joint, and the farthest point of the body from that joint's origin.
     let links = placed.links().flat_map(|(link, pose)| {
         let segment = link.segment();
