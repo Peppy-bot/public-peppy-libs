@@ -1,0 +1,55 @@
+//! The control of a robot's two 7-joint arms with grippers, as a backbone runs
+//! it. A node gives it the generated glue: it fills the streams the loop reads,
+//! hands it each goal its handlers admit here, implements the output port over
+//! its publishers and the goal contexts over its generated ones.
+//!
+//! - [`robot`]: the arms this library drives ([`robot::ARMS`],
+//!   [`robot::LIMBS`]), the limb a request names, and each arm's posture of a
+//!   state.
+//! - [`types`]: every arm's joints in one vector, and the limb name tables.
+//! - [`streams`]: what the streams the loop reads deliver: each arm's measured
+//!   joints, each gripper's measured opening and a leader's gripper command,
+//!   the runtime governor controls, and when a leader last streamed a limb.
+//! - [`upstream`]: what a leader commands an arm with, and which kind a
+//!   backbone follows.
+//! - [`failure`]: why a move is refused or fails, and the kind of the same
+//!   name each generated member takes.
+//! - [`actions`]: the admission of each goal, the parse of its fields and the
+//!   claim of its limbs, and the end of a posture goal and of a joint path
+//!   from the ends of their shares.
+//! - [`planner`]: each arm's planner, which turns its inputs into a candidate
+//!   setpoint each tick, and the joint paths of both arms.
+//! - [`settle`]: how a move settles, and the contact gap it ends on.
+//! - [`gripper_move`]: the gripper moves the loop runs.
+//! - [`governor`]: the self-collision governor over both arms and grippers.
+//! - [`path_checks`]: the judgments of joint paths beside the loop.
+//! - [`liveness`]: each follower's delivery watchdog and cadence.
+//! - [`arm_order`]: the arms a goal names, in its order.
+//! - [`coordinator`]: the coordination loop, and the requests it answers.
+//! - [`outputs`]: the output port the loop sends through, which a node
+//!   implements over its publishers.
+//!
+//! Each arm's poses in the robot frame come from its planner
+//! ([`planner::Planner::root_ee_pose`]), on the base frame the planner holds,
+//! which every pose the loop reports, a result gives and a leader's pose stream
+//! steps toward passes through.
+
+#![forbid(unsafe_code)]
+
+pub mod actions;
+pub mod arm_order;
+pub mod coordinator;
+pub mod failure;
+pub mod governor;
+pub mod gripper_move;
+pub mod liveness;
+pub mod outputs;
+pub mod path_checks;
+pub mod planner;
+pub mod robot;
+pub mod settle;
+pub mod streams;
+#[cfg(any(test, feature = "testing"))]
+pub mod test_support;
+pub mod types;
+pub mod upstream;

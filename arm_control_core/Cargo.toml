@@ -1,0 +1,40 @@
+[package]
+name = "arm_control_core"
+version = "0.1.0"
+edition = "2024"
+description = "The control of a robot's two 7-joint arms with grippers, as a backbone runs it: the admission of each limb_motion and postures goal, the planner of each arm (a leader's joint or pose stream, joint and Cartesian moves, an arm's share of a joint path), the self-collision governor over both arms and grippers as one governed configuration, the gripper moves, the judgment of a joint path beside the loop, and the coordination loop that governs both arms each tick and sends what it governs and measures through the output port a node implements over its publishers, each goal ended through the goal context a node implements over its generated one. Builds on control_core, robot_description, self_collision_model and srs_model; no hardware or messaging deps."
+
+[workspace]
+
+[features]
+testing = []
+
+[dependencies]
+control_core = { path = "../control_core", features = ["nalgebra"] }
+robot_description = { path = "../robot_description" }
+self_collision_model = { path = "../self_collision_model" }
+srs_model = { path = "../srs_model" }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+hegeltest = { version = "0.51", features = ["static-engine"] }
+robot_description = { path = "../robot_description", features = ["meshes"] }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.dev.package.self_collision_model]
+opt-level = 3
+
+[profile.dev.package.collision_geometry]
+opt-level = 3
+
+[profile.dev.package.srs_model]
+opt-level = 3
+
+[profile.dev.package.chain_kinematics]
+opt-level = 3
+
+[profile.dev.package.nalgebra]
+opt-level = 3
