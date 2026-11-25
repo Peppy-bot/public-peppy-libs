@@ -106,7 +106,7 @@ impl Robot {
     pub fn new(meshes: &str) -> Self {
         Self {
             arms: PerArm::from_fn(|id| arm_geometry(id, meshes)),
-            body: BodyGeometry::from_urdf(DESCRIPTION.urdf(), meshes).expect("the body fits"),
+            body: BodyGeometry::from_urdf(DESCRIPTION.urdf(), meshes, &[]).expect("the body fits"),
             self_model: SelfCollisionModel::from_description(&DESCRIPTION, meshes)
                 .expect("the self model"),
         }
@@ -136,6 +136,10 @@ impl Robot {
                 riders: &fingers[id],
             })
             .collect();
-        RobotMask::new(&chains, &self.body, padding)
+        let body = self
+            .body
+            .place(&[])
+            .expect("OpenArm v2's body stands on fixed joints");
+        RobotMask::new(&chains, &body, padding)
     }
 }

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use camera_core::pinhole::{DepthModel, Pinhole};
 use chain_kinematics::BaseFrame;
 use collision_geometry::chain::{
-    BodyGeometry, BodyMask, ChainGeometry, Mask, Padding, PlacedMask, Rider, RiderBody,
+    BodyMask, ChainGeometry, Mask, Padding, PlacedBody, PlacedMask, Rider, RiderBody,
 };
 use collision_geometry::shapes::PlacedShape;
 use frame_tree::Transform;
@@ -134,11 +134,11 @@ pub struct PosedChain<'a, const N: usize> {
 
 /// The robot grown by a padding at one instant, with the objects of the planning scene,
 /// the shapes a depth frame cuts out: each chain's links at its joint positions, the
-/// bodies they carry, the body fixed around the chains, and the objects no link carries
-/// where they stand. Each piece grows as [`Padding`] says: scaled about its center, a
-/// mesh's or a region's piece about the mean of its vertices, and taking in every point
-/// within the offset of the scaled piece; and each shape of an object by the same rule
-/// (`PlacedShape::contains`).
+/// bodies they carry, the body around the chains where the joints that carry their bases
+/// stand, and the objects no link carries where they stand. Each piece grows as
+/// [`Padding`] says: scaled about its center, a mesh's or a region's piece about the mean
+/// of its vertices, and taking in every point within the offset of the scaled piece; and
+/// each shape of an object by the same rule (`PlacedShape::contains`).
 pub struct RobotMask<'a, const N: usize> {
     chains: Vec<(Mask<'a, N>, BaseFrame, [f64; N])>,
     carried: BodyMask<'a>,
@@ -150,9 +150,10 @@ pub struct RobotMask<'a, const N: usize> {
 }
 
 impl<'a, const N: usize> RobotMask<'a, N> {
-    /// The robot of `chains` and `body`, each piece and each shape its links carry grown
-    /// by `padding`.
-    pub fn new(chains: &[PosedChain<'a, N>], body: &'a BodyGeometry, padding: Padding) -> Self {
+    /// The robot of `chains` and `body`, the body placed where the joints that carry the
+    /// chains' bases stand at the frame's instant, each piece and each shape its links
+    /// carry grown by `padding`.
+    pub fn new(chains: &[PosedChain<'a, N>], body: &PlacedBody<'a>, padding: Padding) -> Self {
         let riders: Vec<(&Rider<'a>, Isometry3<f64>)> = chains
             .iter()
             .flat_map(|chain| {
