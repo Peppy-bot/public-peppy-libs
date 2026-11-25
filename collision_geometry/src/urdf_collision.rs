@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use chain_kinematics::{Joint, Tree, pose_of_origin};
+use chain_kinematics::{Joint, Mount, Tree, pose_of_origin};
 use nalgebra::{Isometry3, Point3, Vector3};
 
 use crate::GeometryError;
@@ -340,6 +340,22 @@ impl UrdfCollisions {
             return Some(Isometry3::identity());
         }
         self.tree.fixed_path_to(root, link)
+    }
+
+    /// The joints that carry `link` down from the URDF root ([`Mount::of`]); `None` for a
+    /// link the URDF lacks.
+    pub(crate) fn mount_of(&self, link: &str) -> Option<Mount> {
+        self.tree
+            .link_index(link)
+            .map(|index| Mount::of(&self.tree, index))
+    }
+
+    /// Whether the URDF holds a movable joint named `name`.
+    pub(crate) fn has_movable_joint(&self, name: &str) -> bool {
+        self.tree
+            .joints()
+            .iter()
+            .any(|joint| joint.name == name && joint.placement.kind.is_movable())
     }
 }
 

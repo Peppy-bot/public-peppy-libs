@@ -144,7 +144,11 @@ fn frame_of(joints: &Joints) -> Vec<u8> {
         }),
         none,
     );
-    let body = OPENARM_V2.body.mask(none);
+    let body = OPENARM_V2
+        .body
+        .place(&[])
+        .expect("OpenArm v2's body stands on fixed joints")
+        .mask(none);
     let parts: Vec<PlacedMask> = chains
         .iter()
         .map(|(id, base, mask)| mask.at(base, &arm(joints, *id)))

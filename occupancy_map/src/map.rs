@@ -98,7 +98,8 @@ pub trait Cutout {
 /// The robot's body as a cutout: its parts grown by a padding by
 /// `collision_geometry` where they stood when the frame was taken, in the
 /// frame of the URDF root, its chains at the frame's joint positions and the
-/// body fixed around them, and where that root stands in the cutout's frame.
+/// body around them where it stood, and where that root stands in the cutout's
+/// frame.
 pub struct RobotCutout<'a> {
     frame: &'a FrameName,
     /// The cutout's frame placed in the URDF root's: the root's pose,

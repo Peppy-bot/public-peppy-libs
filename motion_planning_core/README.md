@@ -125,7 +125,8 @@ A robot's node and a replay of its recorded frames, such as the example
 - `RobotMask` is the robot at the frame's stamp grown by a padding: each chain at its
   joint positions on its base where it stands (`PosedChain`), the bodies its links carry, such as a gripper's fingers
   at the gripper's opening and the shapes of the objects attached to its grasp link
-  (`PlanningScene::riders`), and the body fixed around the chains, each piece grown as
+  (`PlanningScene::riders`), and the body around the chains where the joints that carry
+  their bases stand (`collision_geometry`'s `PlacedBody`), each piece grown as
   `collision_geometry` grows it for MoveIt's distance rule; `RobotMask::with_objects`
   adds the shapes of the objects no link carries where they stand
   (`PlanningScene::standing_shapes`), each shape grown by the same padding and rule
