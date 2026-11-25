@@ -1,8 +1,10 @@
 // The OpenArm torso's collision pieces, which `examples/openarm_torso_pieces.rs` writes and
 // `tests/openarm_torso_pieces.rs` holds to the stand's mesh, to the OpenArm URDFs and to the
 // committed files: the stand's mesh, the clip region of each piece, each piece's STL and the
-// files the pieces go to. Each includer reads some of them.
+// folder each piece's file goes to. Each includer reads some of them.
 #![allow(dead_code)]
+
+use std::path::PathBuf;
 
 use collision_geometry::clip::ClipRegion;
 use collision_geometry::nalgebra::Point3;
@@ -108,13 +110,21 @@ pub fn piece_element(name: &str) -> String {
     format!("{TORSO}_{name}_collision")
 }
 
-/// The directory of the meshes of the robot_description model `model`.
-pub fn model_meshes(model: &str) -> String {
-    robot_description::model(model)
-        .expect("robot_description bundles the model")
-        .directory()
-        .join("meshes")
-        .to_str()
-        .expect("the model's directory is UTF-8")
-        .to_owned()
+/// The `meshes/` folder of robot_description's models that holds the file `file`, which
+/// every model that names the file reads: refused unless one folder holds it.
+pub fn holding_folder(file: &str) -> Result<PathBuf, String> {
+    let holders: Vec<PathBuf> = robot_description::models()
+        .map(|model| model.directory().join("meshes"))
+        .filter(|folder| folder.join(file).is_file())
+        .collect();
+    match holders.as_slice() {
+        [folder] => Ok(folder.clone()),
+        [] => Err(format!(
+            "no models/*/meshes/ folder of robot_description holds {file}: put it in the \
+             folder of one model that names it"
+        )),
+        _ => Err(format!(
+            "the folders {holders:?} each hold {file}: keep it in one of them"
+        )),
+    }
 }

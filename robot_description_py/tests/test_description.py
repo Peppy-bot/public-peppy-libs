@@ -1,6 +1,6 @@
 """A description from Python: read from its two files, its arms with their
-grippers, its named states, its cameras, its lidars, its joint limits and its
-transforms."""
+grippers, its named states, its cameras, its lidars, its joint limits, its
+differential base, its lift and its transforms."""
 
 import xml.etree.ElementTree as ET
 
@@ -309,3 +309,22 @@ def test_each_link_stands_in_the_root_link_as_the_joints_above_it_at_zero_place_
             tuple(a + b for a, b in zip(base_link.position, joint.position))
         ), joint.child
         assert link.orientation == pytest.approx(joint.orientation), joint.child
+
+
+def test_the_platform_gives_its_lift_and_an_arm_on_its_stand_none():
+    lift = model("botshare_openarm_v2").description().lift()
+    assert lift is not None
+    assert (lift.name, lift.joint) == ("lift", "lift_joint")
+    assert (lift.lower, lift.upper, lift.max_velocity, lift.max_effort) == pytest.approx((0.0, 0.35, 0.018, 800.0))
+    assert model("openarm_v2").description().lift() is None
+
+
+def test_a_lift_robot_description_refuses_raises_naming_its_cause():
+    urdf = """<robot name="lifted"><link name="base"/><link name="carriage"/>
+      <joint name="lift_joint" type="prismatic"><parent link="base"/><child link="carriage"/>
+        <axis xyz="0 1 0"/><limit lower="0" upper="0.35" effort="800" velocity="0.018"/></joint>
+    </robot>"""
+    srdf = '<robot name="lifted"><group name="lift"><joint name="lift_joint"/></group></robot>'
+    with pytest.raises(ValueError) as refusal:
+        RobotDescription.parse(urdf, srdf).lift()
+    assert str(refusal.value).startswith("lift lift: its joint lift_joint moves along [0.0, 1.0, 0.0]")
