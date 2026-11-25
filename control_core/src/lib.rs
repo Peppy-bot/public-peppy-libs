@@ -7,8 +7,9 @@
 //! configured for, latched failure logging, a node's wall or simulation clock,
 //! a robot's tree of frames with the lookups that wait on that clock, waiting
 //! and locking from synchronous code, the reason a robot stop gives each move
-//! it ends, drive_link's window and follow_state, and the arms a request
-//! names, for robot nodes and the kinematics crates that plan their moves.
+//! it ends, drive_link's window and follow_state, the mapping of a person's
+//! drive controls to drive_link's setpoints, and the arms a request names, for
+//! robot nodes and the kinematics crates that plan their moves.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
@@ -102,6 +103,13 @@
 //!   newest command within the window its link's contract states.
 //! - [`drive_link`]: drive_link's window of the leader's stream and the
 //!   follow_state of each drive_states, shared by its leaders and its follower.
+//! - [`drive_controls`]: a person's drive controls as drive_link's leader of a
+//!   page maps them to setpoints: the deflection the page reports, the velocity
+//!   ranges of the base's drive_states that lay them out and scale them, whether
+//!   the base follows now and why not, the stream of setpoints with its release
+//!   burst, and the node's clock read so that it never goes back; and the steps
+//!   of a lift: the stick that turns the base or steps the lift one axis at a
+//!   time, and the move_lift goals of a held step.
 //! - [`requested_arms`]: the arms a request names, their places among the robot's arms in
 //!   the request's order, the place of an arm or a gripper it names by name, the limb a
 //!   node's parameter names by its place, and the waypoints every arm of a joint path
@@ -113,6 +121,7 @@
 pub mod asking;
 pub mod chase;
 pub mod component_model;
+pub mod drive_controls;
 pub mod drive_link;
 pub mod fault;
 pub mod filters;
