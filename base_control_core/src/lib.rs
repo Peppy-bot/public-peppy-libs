@@ -1,0 +1,48 @@
+//! The control of a differential mobile base, as its backbone runs it: the node drives the two
+//! wheels over joint_link, reports the base's odometry and its limits (base_state, drive_link's
+//! drive_states) and the transforms it measures (transforms), follows its leader's velocity
+//! setpoints (drive_link), and runs the base's planned moves (base_motion) and the robot stop
+//! (robot_stop). The node holds its contracts' generated types and the glue around them: it
+//! hands this crate its parameters ([`config::BaseParams`]), each goal's request
+//! ([`goal::DriveGoal`], [`goal::MoveGoal`]) and each event of its streams
+//! ([`control::Event`]), and the control loop sends every message and goal reply back through
+//! the node's port ([`port::BasePort`]).
+//!
+//! One velocity path carries every motion: the leader's setpoint that the base follows, or the
+//! setpoint a goal plans each step, passes control_core's limiter, stepped once per
+//! `1 / smoothing_frequency_hz` on the node's clock, and the limited body velocity is mixed into
+//! the two wheel rates. Each step the limiter gives a velocity streams one wheel setpoint by
+//! control_core's `WheelSetpoint::next`, its anchor bound one step of travel at the fastest
+//! wheel rate the base's limits allow. The measured wheel angles feed control_core's wheel
+//! odometry.
+//!
+//! - [`config`]: the node's parameters, parsed once at setup, and the base's configuration for
+//!   the robot's model, with the limits describe_base answers and drive_states carries.
+//! - [`model`]: the differential base a robot model's URDF gives: its wheels and its outline.
+//! - [`control`]: the control loop, its events and its run.
+//! - [`port`]: what the control loop sends through its node: the messages of the base's
+//!   streams and the replies of its goals.
+//! - [`goal`]: the base_motion goals, parsed off the wire, then held to the floor plane and to
+//!   the base's limits once placed.
+//! - [`status`]: what the goal handlers admit a goal on, and the admitted goal's claim on the
+//!   base.
+//! - [`failure`]: why the base refuses or fails a goal.
+//! - [`transforms`]: the odometry frame and the robot frame, and the transforms the base
+//!   measures as the transforms contract carries them.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod control;
+pub mod failure;
+mod follower;
+pub mod goal;
+pub mod model;
+mod move_control;
+pub mod port;
+mod reports;
+mod rest;
+pub mod status;
+#[cfg(test)]
+mod test_rig;
+pub mod transforms;
