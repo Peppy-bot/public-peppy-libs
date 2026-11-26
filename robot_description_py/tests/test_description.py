@@ -316,6 +316,12 @@ def test_the_platform_gives_its_lift_and_an_arm_on_its_stand_none():
     assert lift is not None
     assert (lift.name, lift.joint) == ("lift", "lift_joint")
     assert (lift.lower, lift.upper, lift.max_velocity, lift.max_effort) == pytest.approx((0.0, 0.35, 0.018, 800.0))
+    assert [(state.name, state.joint_position) for state in lift.named_states] == [
+        ("L1000", 0.0),
+        ("L1175", 0.175),
+        ("L1350", 0.35),
+    ]
+    assert lift.step_length == 0.175
     assert model("openarm_v2").description().lift() is None
 
 

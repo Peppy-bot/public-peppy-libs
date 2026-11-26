@@ -3,7 +3,7 @@
 //! carriage.
 
 use robot_description::chain_kinematics::Tree;
-use robot_description::{Arm, DisabledReason, Lift, RobotDescription, model};
+use robot_description::{Arm, DisabledReason, RobotDescription, model};
 
 const PLATFORM: &str = "botshare_openarm_v2";
 
@@ -31,16 +31,17 @@ fn the_platform_stands_on_two_wheels_with_a_lift_and_two_arms() {
             .differential_base()
             .expect("botshare's base")
     );
+    let lift = platform
+        .lift()
+        .expect("a lift the description gives")
+        .expect("the platform's lift");
     assert_eq!(
-        platform.lift(),
-        Ok(Some(Lift {
-            name: "lift".to_owned(),
-            joint: "lift_joint".to_owned(),
-            lower: 0.0,
-            upper: 0.350,
-            max_velocity: 0.018,
-            max_effort: 800.0,
-        }))
+        (lift.name.as_str(), lift.joint.as_str()),
+        ("lift", "lift_joint")
+    );
+    assert_eq!(
+        [lift.lower, lift.upper, lift.max_velocity, lift.max_effort],
+        [0.0, 0.350, 0.018, 800.0]
     );
     let arms: Vec<(&str, usize, &str)> = platform
         .arms()
@@ -146,6 +147,24 @@ fn each_shoulder_stands_1_000_m_up_at_the_lifts_lowest_and_1_350_m_at_its_highes
             );
         }
     }
+}
+
+// The platform's lift names the stops of botshare's calibration, L1000, L1175 and L1350,
+// from lowest to highest, and its step is their spacing, 0.175 m.
+#[test]
+fn the_platforms_lift_names_its_three_stops_and_steps_between_them() {
+    let lift = description(PLATFORM)
+        .lift()
+        .expect("a lift the description gives")
+        .expect("the platform's lift");
+    let named: Vec<(&str, f64)> = lift
+        .named_states
+        .as_slice()
+        .iter()
+        .map(|state| (state.name.as_str(), state.joint_position))
+        .collect();
+    assert_eq!(named, [("L1000", 0.0), ("L1175", 0.175), ("L1350", 0.350)]);
+    assert_eq!(lift.step_length(), Some(0.175));
 }
 
 // The platform's SRDF disables each arm's link1 against the tablet as never touching: a

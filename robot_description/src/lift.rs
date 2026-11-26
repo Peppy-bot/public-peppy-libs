@@ -1,6 +1,7 @@
 //! The lift a description gives ([`RobotDescription::lift`]): the part that carries other
 //! parts of the robot, such as its arms, on one prismatic joint along the vertical, as the
-//! lift_state contract defines it, read in the frame of the root link, the robot frame.
+//! lift_state contract defines it, read in the frame of the root link, the robot frame,
+//! with the named states the SRDF gives its group.
 
 use chain_kinematics::nalgebra::{Unit, Vector3};
 
@@ -11,7 +12,7 @@ use crate::base::{VERTICAL, same};
 /// is no end effector's group, the joint hanging from a link that fixed joints alone join
 /// to the root link and moving along +z of the root link's frame. The lift carries every
 /// link below its joint.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Lift {
     /// The group's name, the lift's part name.
     pub name: String,
@@ -26,6 +27,64 @@ pub struct Lift {
     pub max_velocity: f64,
     /// The largest force of the joint (N), the effort of its URDF limit, above 0.
     pub max_effort: f64,
+    /// The states the SRDF gives the group (e.g. "L1000"), each within `lower` and `upper`.
+    pub named_states: NamedStates,
+}
+
+impl Lift {
+    /// The least spacing between adjacent named states (m), above 0; none on a lift with
+    /// fewer than two.
+    pub fn step_length(&self) -> Option<f64> {
+        self.named_states
+            .as_slice()
+            .windows(2)
+            .map(|pair| pair[1].joint_position - pair[0].joint_position)
+            .reduce(f64::min)
+    }
+}
+
+/// A state the SRDF gives a lift's group: its name and the position of the lift's joint
+/// (m) it sets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedState {
+    pub name: String,
+    pub joint_position: f64,
+}
+
+/// A lift's named states, by joint position from lowest to highest, each at a position of
+/// its own.
+#[derive(Debug, PartialEq)]
+pub struct NamedStates(Vec<NamedState>);
+
+impl NamedStates {
+    /// The states `states` by joint position from lowest to highest; two at one position
+    /// are refused, naming both.
+    fn new(mut states: Vec<NamedState>) -> Result<Self, SharedPosition> {
+        states.sort_by(|a, b| a.joint_position.total_cmp(&b.joint_position));
+        match states
+            .windows(2)
+            .find(|pair| pair[0].joint_position == pair[1].joint_position)
+        {
+            Some([first, second]) => Err(SharedPosition {
+                first: first.name.clone(),
+                second: second.name.clone(),
+                joint_position: first.joint_position,
+            }),
+            _ => Ok(Self(states)),
+        }
+    }
+
+    /// The states, by joint position from lowest to highest.
+    pub fn as_slice(&self) -> &[NamedState] {
+        &self.0
+    }
+}
+
+/// Two named states of a lift at one joint position.
+struct SharedPosition {
+    first: String,
+    second: String,
+    joint_position: f64,
 }
 
 /// A group of the SRDF that a lift may be: of the joints it holds, one moves, a prismatic
@@ -41,7 +100,7 @@ pub(crate) struct LiftGroup {
 }
 
 /// Why a description gives no lift it can run.
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum LiftError {
     #[error(
         "the groups {first} and {second} of the SRDF are each a lift, a group of one \
@@ -83,16 +142,37 @@ pub enum LiftError {
         velocity: f64,
         effort: f64,
     },
+    #[error(
+        "lift {group}: its joint {joint} mimics the joint {leader}; a lift's joint moves of \
+         its own: drop its <mimic>"
+    )]
+    Mimics {
+        group: String,
+        joint: String,
+        leader: String,
+    },
+    #[error(
+        "lift {group}: its named states {first} and {second} both set its joint to \
+         {joint_position} m; each named state of a lift stands at a position of its own: \
+         remove one of them or move it"
+    )]
+    SharedPosition {
+        group: String,
+        first: String,
+        second: String,
+        joint_position: f64,
+    },
 }
 
 impl RobotDescription {
     /// The robot's lift: the SRDF group of one prismatic joint that no arm group holds and
     /// that is no end effector's group, with its joint's limits as the URDF's `<limit>`
-    /// gives them; none for a robot that has no such group. Two such groups, a joint that
-    /// hangs from a link a moving joint carries, a joint that moves other than along +z of
-    /// the root link's frame, and a limit that is not finite, whose upper is not above its
-    /// lower or whose velocity or effort is not above 0, are refused, naming the group and
-    /// the cause.
+    /// gives them and the group's states; none for a robot that has no such group. Two
+    /// such groups, a joint that hangs from a link a moving joint carries, a joint that
+    /// moves other than along +z of the root link's frame, a joint that mimics another, a
+    /// limit that is not finite, whose upper is not above its lower or whose velocity or
+    /// effort is not above 0, and two states at one position are refused, naming the group
+    /// and the cause.
     pub fn lift(&self) -> Result<Option<Lift>, LiftError> {
         let group = match self.lift_groups.as_slice() {
             [] => return Ok(None),
@@ -129,7 +209,16 @@ impl RobotDescription {
             let (group, joint) = names();
             return Err(LiftError::Axis { group, joint, axis });
         }
-        let limit = &self.robot().joints[group.joint].limit;
+        let urdf_joint = &self.robot().joints[group.joint];
+        if let Some(mimic) = &urdf_joint.mimic {
+            let (group, joint) = names();
+            return Err(LiftError::Mimics {
+                group,
+                joint,
+                leader: mimic.joint.clone(),
+            });
+        }
+        let limit = &urdf_joint.limit;
         let finite = [limit.lower, limit.upper, limit.velocity, limit.effort]
             .iter()
             .all(|value| value.is_finite());
@@ -144,6 +233,25 @@ impl RobotDescription {
                 effort: limit.effort,
             });
         }
+        let named_states = NamedStates::new(
+            self.states_of(&group.name)
+                .map(|(name, values)| {
+                    let [joint_position] = values else {
+                        unreachable!("a state of the lift's group sets its one joint")
+                    };
+                    NamedState {
+                        name: name.to_owned(),
+                        joint_position: *joint_position,
+                    }
+                })
+                .collect(),
+        )
+        .map_err(|shared| LiftError::SharedPosition {
+            group: group.name.clone(),
+            first: shared.first,
+            second: shared.second,
+            joint_position: shared.joint_position,
+        })?;
         Ok(Some(Lift {
             name: group.name.clone(),
             joint: joint.name.clone(),
@@ -151,6 +259,7 @@ impl RobotDescription {
             upper: limit.upper,
             max_velocity: limit.velocity,
             max_effort: limit.effort,
+            named_states,
         }))
     }
 }
@@ -227,7 +336,29 @@ mod tests {
             upper: 0.35,
             max_velocity: 0.018,
             max_effort: 800.0,
+            named_states: NamedStates(Vec::new()),
         }
+    }
+
+    /// The lift group with the states `states`, each its name and the position it sets.
+    fn lift_with_states(states: &[(&str, &str)]) -> String {
+        states
+            .iter()
+            .map(|(name, value)| {
+                format!(
+                    r#"<group_state name="{name}" group="lift"><joint name="lift_joint" value="{value}"/></group_state>"#
+                )
+            })
+            .fold(LIFT.to_owned(), |groups, state| groups + &state)
+    }
+
+    /// Each named state of `lift`, its name and its position.
+    fn named(lift: &Lift) -> Vec<(&str, f64)> {
+        lift.named_states
+            .as_slice()
+            .iter()
+            .map(|state| (state.name.as_str(), state.joint_position))
+            .collect()
     }
 
     // A group of one prismatic joint is the lift, with the URDF's limit, whether the group
@@ -310,6 +441,63 @@ mod tests {
                 "lift lift: its joint lift_joint hangs from the link column, which the joint \
                  column_joint moves; a lift's joint hangs from a link that fixed joints alone \
                  join to the root link"
+                    .to_owned()
+            )
+        );
+    }
+
+    // The lift's named states are its group's states alone, by position from lowest to
+    // highest whatever the SRDF's order, and its step the least spacing between adjacent
+    // ones; a lift of one state or of none has no step.
+    #[test]
+    fn a_lifts_named_states_run_from_lowest_to_highest_and_its_step_is_their_least_spacing() {
+        let groups = format!(
+            "{ARM}{}",
+            lift_with_states(&[("top", "0.35"), ("bottom", "0"), ("middle", "0.1")])
+        );
+        let lift = lift_of(unedited, &groups)
+            .expect("a lift")
+            .expect("the lift group");
+        assert_eq!(
+            named(&lift),
+            [("bottom", 0.0), ("middle", 0.1), ("top", 0.35)]
+        );
+        assert_eq!(lift.step_length(), Some(0.1));
+        let alone = lift_of(unedited, &lift_with_states(&[("middle", "0.1")]))
+            .expect("a lift")
+            .expect("the lift group");
+        assert_eq!(named(&alone), [("middle", 0.1)]);
+        assert_eq!(alone.step_length(), None);
+        assert_eq!(the_lift("lift").step_length(), None);
+    }
+
+    // Two named states at one position are refused, naming both and the position.
+    #[test]
+    fn two_named_states_of_a_lift_at_one_position_are_refused() {
+        let twice = lift_with_states(&[("low", "0.1"), ("high", "0.3"), ("also_low", "0.10")]);
+        assert_eq!(
+            lift_of(unedited, &twice).map_err(|error| error.to_string()),
+            Err(
+                "lift lift: its named states low and also_low both set its joint to 0.1 m; each \
+                 named state of a lift stands at a position of its own: remove one of them or \
+                 move it"
+                    .to_owned()
+            )
+        );
+    }
+
+    // A lift whose joint mimics another is refused, naming the joint it follows.
+    #[test]
+    fn a_lift_whose_joint_mimics_another_is_refused() {
+        let following = replaced(
+            r#"<axis xyz="0 0 1"/><limit"#,
+            r#"<axis xyz="0 0 1"/><mimic joint="slide_joint"/><limit"#,
+        );
+        assert_eq!(
+            lift_of(following, LIFT).map_err(|error| error.to_string()),
+            Err(
+                "lift lift: its joint lift_joint mimics the joint slide_joint; a lift's joint \
+                 moves of its own: drop its <mimic>"
                     .to_owned()
             )
         );
