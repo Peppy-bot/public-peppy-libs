@@ -1327,11 +1327,12 @@ fn published_velocity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lift::LIFT_GOAL_RUNS;
     use crate::planner::Outcome;
     use crate::test_support::{
-        ARMS_WOULD_MEET, BOTH_HELD, LIFT_HOLDS, OpenGuard, Refusing, distance_to_segment,
-        measured_at, measured_at_setpoints, path_goal_through, planner_holding, share_reply,
-        standing_at, test_guard, test_settle,
+        ARMS_WOULD_MEET, BOTH_HELD, OpenGuard, Refusing, distance_to_segment, measured_at,
+        measured_at_setpoints, path_goal_through, planner_holding, share_reply, standing_at,
+        test_guard, test_settle,
     };
     use crate::test_support::{LEFT, RIGHT};
 
@@ -2775,11 +2776,14 @@ mod tests {
         };
         let held = channels[RIGHT]
             .move_slot
-            .hold(LIFT_HOLDS)
+            .hold(LIFT_GOAL_RUNS)
             .expect("a free arm");
         assert_eq!(
             check(&mut channels, &mut planners).await,
-            Err(Failure::new(FailureKind::PreconditionFailed, LIFT_HOLDS))
+            Err(Failure::new(
+                FailureKind::PreconditionFailed,
+                LIFT_GOAL_RUNS
+            ))
         );
         drop(held);
         assert_eq!(check(&mut channels, &mut planners).await, asked);
@@ -2805,10 +2809,10 @@ mod tests {
                 )
             })
         };
-        let _arm_held = channels[LEFT].move_slot.hold(LIFT_HOLDS).expect("free");
+        let _arm_held = channels[LEFT].move_slot.hold(LIFT_GOAL_RUNS).expect("free");
         let _gripper_held = channels[LEFT]
             .gripper_move_slot
-            .hold(LIFT_HOLDS)
+            .hold(LIFT_GOAL_RUNS)
             .expect("free");
         let _arm_goal = channels[RIGHT].move_slot.claim().expect("free");
         let _gripper_goal = channels[RIGHT].gripper_move_slot.claim().expect("free");

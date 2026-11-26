@@ -172,7 +172,8 @@ pub(crate) async fn collect_ends<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LEFT, LIFT_HOLDS, RIGHT};
+    use crate::lift::LIFT_GOAL_RUNS;
+    use crate::test_support::{LEFT, RIGHT};
 
     /// A limb with no fresh state is unavailable whatever its leader does;
     /// a fresh limb a leader streams is the leader's.
@@ -206,10 +207,13 @@ mod tests {
         drop(release);
         assert!(!move_slot.is_claimed(), "the release frees the limb");
 
-        let held = move_slot.hold(LIFT_HOLDS).expect("a free limb");
+        let held = move_slot.hold(LIFT_GOAL_RUNS).expect("a free limb");
         assert_eq!(
             admit_limb(&fresh, &idle, &move_slot, &GRIPPER_WORDS).err(),
-            Some(Failure::new(FailureKind::PreconditionFailed, LIFT_HOLDS)),
+            Some(Failure::new(
+                FailureKind::PreconditionFailed,
+                LIFT_GOAL_RUNS
+            )),
             "a held limb refuses in its holder's words"
         );
         drop(held);
@@ -249,12 +253,12 @@ mod tests {
             "the refusal frees the left arm"
         );
         drop(busy);
-        let _held = move_slots[RIGHT].hold(LIFT_HOLDS).expect("a free slot");
+        let _held = move_slots[RIGHT].hold(LIFT_GOAL_RUNS).expect("a free slot");
         assert_eq!(
             claim_slots(&[LEFT, RIGHT], &move_slots, &GRIPPER_WORDS).err(),
             Some((
                 RIGHT,
-                Failure::new(FailureKind::PreconditionFailed, LIFT_HOLDS)
+                Failure::new(FailureKind::PreconditionFailed, LIFT_GOAL_RUNS)
             ))
         );
         assert!(

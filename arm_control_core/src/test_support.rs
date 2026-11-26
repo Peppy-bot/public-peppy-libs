@@ -8,7 +8,7 @@
 //! stands from a segment, a placer over a tree of one fixed frame and a pose
 //! setpoint it places, move slots claimed as at a goal's admission, a goal
 //! context that sees whether its slot is free when each end is built, the
-//! words a goal of lift_motion holds them by, the goals of joint paths and where their shares report, a path guard that
+//! goals of joint paths and where their shares report, a path guard that
 //! lets every path through and one that holds every path short, the guard
 //! the tests judge paths against, the stop of a judgment that runs to its
 //! end, and the paths of a step no joint path moves.
@@ -255,10 +255,6 @@ pub fn pose_setpoint(
         orientation,
     }
 }
-
-/// The words a goal of lift_motion holds the slot of a limb by.
-pub const LIFT_HOLDS: &str =
-    "a goal of lift_motion runs on the lift: wait for it to end, then retry";
 
 /// A move slot claimed as an action handler claims it when it admits a goal,
 /// and the release of the claim, which the goal carries.
