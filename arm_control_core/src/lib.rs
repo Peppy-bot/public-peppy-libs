@@ -7,9 +7,15 @@
 //!   [`robot::LIMBS`]), the limb a request names, and each arm's posture of a
 //!   state.
 //! - [`types`]: every arm's joints in one vector, and the limb name tables.
+//! - [`config`]: the arms' parameters as the launcher gives them, parsed once
+//!   at setup.
+//! - [`bringup`]: the arms' control built from the robot's description once
+//!   its initializer names the model: the models, the governor, the planners
+//!   and the channels between the loop and the node.
 //! - [`streams`]: what the streams the loop reads deliver: each arm's measured
-//!   joints, each gripper's measured opening and a leader's gripper command,
-//!   the runtime governor controls, and when a leader last streamed a limb.
+//!   joints, each gripper's measured opening and a leader's command, the
+//!   runtime governor controls, and when a leader last streamed a limb; the
+//!   parse of each message and the receive policy of a paired stream.
 //! - [`upstream`]: what a leader commands an arm with, and which kind a
 //!   backbone follows.
 //! - [`failure`]: why a move is refused or fails, and the kind of the same
@@ -28,6 +34,8 @@
 //! - [`coordinator`]: the coordination loop, and the requests it answers.
 //! - [`outputs`]: the output port the loop sends through, which a node
 //!   implements over its publishers.
+//! - [`transforms`]: the transforms of the joints the loop measures, as each
+//!   snapshot's message on transforms.
 //!
 //! Each arm's poses in the robot frame come from its planner
 //! ([`planner::Planner::root_ee_pose`]), on the base frame the planner holds,
@@ -38,6 +46,8 @@
 
 pub mod actions;
 pub mod arm_order;
+pub mod bringup;
+pub mod config;
 pub mod coordinator;
 pub mod failure;
 pub mod governor;
@@ -51,5 +61,6 @@ pub mod settle;
 pub mod streams;
 #[cfg(any(test, feature = "testing"))]
 pub mod test_support;
+pub mod transforms;
 pub mod types;
 pub mod upstream;
