@@ -32,7 +32,8 @@
 //!   sends.
 //! - [`governor`]: the self-collision governor over both arms and grippers.
 //! - [`path_checks`]: the judgments of joint paths beside the loop.
-//! - [`liveness`]: each follower's delivery watchdog and cadence.
+//! - [`liveness`]: each follower's delivery watchdog and cadence, and each
+//!   limb's readiness for a move.
 //! - [`arm_order`]: the arms a goal names, in its order.
 //! - [`coordinator`]: the coordination loop, and the requests it answers.
 //! - [`outputs`]: the output port the loop sends through, which a node

@@ -32,7 +32,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use control_core::asking::ask_loop;
@@ -52,6 +52,7 @@ use crate::actions::{
 use crate::coordinator::{CoordinatorRequest, GraspMeasurement, MeasuredGrasp, newest_of};
 use crate::failure::{Failure, FailureKind};
 use crate::gripper_move::GripperGoal;
+use crate::liveness::{Readiness, SharedReadiness};
 use crate::planner::{Goal, JointReply, Outcome, PostureShare, Unmeasured, clock_now};
 use crate::robot::{ARMS, arm_name};
 use crate::streams::LeaderActivity;
@@ -111,7 +112,7 @@ pub struct PostureClaims<'g> {
 /// in the same words:
 /// - a duration the robot does not take: `rejected`;
 /// - an arm that cannot take a move ([`check_limb_free`] over both arms,
-///   `arms_fresh` telling whether their followers deliver fresh state);
+///   `arms_readiness` telling whether they can take it);
 /// - a leader that streams a gripper the goal closes: `leader_streaming`.
 ///   A gripper whose follower delivers no fresh state refuses nothing: the
 ///   coordinator gives it no command
@@ -123,13 +124,13 @@ pub struct PostureClaims<'g> {
 pub fn admit_posture<'g>(
     duration_s: f64,
     arms: &Limbs<Goal>,
-    arms_fresh: &PerArm<Arc<AtomicBool>, ARMS>,
+    arms_readiness: &PerArm<SharedReadiness, ARMS>,
     grippers: Option<&'g Limbs<GripperGoal>>,
 ) -> std::result::Result<PostureClaims<'g>, Failure> {
     MoveSeconds::from_wire("duration_s", duration_s)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
-    let fresh = arms_fresh.iter().all(|fresh| fresh.load(Ordering::Acquire));
-    check_limb_free(fresh, arms.leader_streams(), &ARM_WORDS)?;
+    let readiness = Readiness::of_all(arms_readiness.iter().map(SharedReadiness::get));
+    check_limb_free(readiness, arms.leader_streams(), &ARM_WORDS)?;
     let Some(grippers) = grippers else {
         return Ok(PostureClaims {
             arms: arms.claim_both(&ARM_WORDS)?,
@@ -417,7 +418,7 @@ mod tests {
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::robot::gripper_name;
-    use crate::test_support::{LEFT, RIGHT, V2, postures};
+    use crate::test_support::{LEFT, RIGHT, V2, postures, shared};
 
     /// The limbs of one kind, each with no leader and a free move slot, and
     /// the queues that take their goals.
@@ -432,8 +433,8 @@ mod tests {
     }
 
     /// The followers of both arms, each delivering fresh state.
-    fn fresh_arms() -> PerArm<Arc<AtomicBool>, ARMS> {
-        PerArm::from_fn(|_| Arc::new(AtomicBool::new(true)))
+    fn fresh_arms() -> PerArm<SharedReadiness, ARMS> {
+        PerArm::from_fn(|_| shared(Readiness::Fresh))
     }
 
     /// [`admit_posture`] on a robot whose arms deliver fresh state.
@@ -577,7 +578,7 @@ mod tests {
     #[test]
     fn an_arm_with_no_fresh_state_refuses_the_goal() {
         let arms_fresh = fresh_arms();
-        arms_fresh[RIGHT].store(false, Ordering::Release);
+        arms_fresh[RIGHT].set(Readiness::Stale);
         for grippers in [None, Some(admitted_limbs::<GripperGoal>())] {
             let arms = admitted_limbs();
             assert_eq!(

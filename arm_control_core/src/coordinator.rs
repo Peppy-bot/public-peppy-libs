@@ -12,7 +12,8 @@
 //! the loop reads its measurement once each tick and stands each planner on
 //! the frame of that position, every governor query of the tick takes it as
 //! the mount's position, and the lift's command is judged with the arms where
-//! the tick governed them.
+//! the tick governed them. While the lift's sensing is silent with the lift away from
+//! its command, the arms are held where they stand.
 //!
 //! An arm whose follower has stopped delivering state is frozen at its held
 //! setpoint and its wire goes silent, and the first delivery after the gap
@@ -31,8 +32,6 @@
 //!   of each arm.
 
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use srs_model::nalgebra::Isometry3;
@@ -55,8 +54,11 @@ use crate::gripper_move::{
     CommandedOpening, GripperGoal, GripperMove, GripperTerminal, MeasuredOpening, end_gripper_move,
     service_gripper_move,
 };
-use crate::lift::{Lift, LiftCheck, LiftCommand, LiftOutputs, LiftSent, LiftState, LiftTick};
-use crate::liveness::{Admission, Cadence, CadenceChange, Liveness};
+use crate::lift::{
+    LIFT_SILENT, Lift, LiftCheck, LiftCommand, LiftOutputs, LiftSent, LiftState, LiftTick,
+    lift_silent_failure,
+};
+use crate::liveness::{Admission, Cadence, CadenceChange, Liveness, Readiness, SharedReadiness};
 use crate::outputs::{LimbStateSnapshot, Outputs, Publishers};
 use crate::path_checks::PathChecks;
 use crate::planner::{
@@ -95,11 +97,12 @@ pub struct ArmChannels {
     pub move_slot: MoveSlot,
     pub gripper_goals: mpsc::Receiver<GripperGoal>,
     pub gripper_move_slot: MoveSlot,
-    /// Whether the arm's and the gripper's followers deliver fresh state,
-    /// written every tick for the goal handlers, which refuse a goal on a
-    /// limb whose follower is stale or has not reported yet.
-    pub fresh: Arc<AtomicBool>,
-    pub gripper_fresh: Arc<AtomicBool>,
+    /// Whether the arm and the gripper can take a move, written every tick
+    /// for the goal handlers, which refuse a goal on a limb whose follower is
+    /// stale or has not reported yet, and on an arm the loop holds for the
+    /// lift's silence.
+    pub readiness: SharedReadiness,
+    pub gripper_readiness: SharedReadiness,
 }
 
 /// The coordinator's run parameters. A *leading node* that stops streaming is
@@ -254,6 +257,9 @@ pub async fn run(
         .expect("velocity_filter_cutoff_hz is bringup-validated in (0, Nyquist)");
     let mut dq_filters: PerArm<_, ARMS> = PerArm::from_fn(|_| [filter; ARM_DOF]);
     let mut lift_dq_filter = [filter];
+    // What each arm's readiness was on the last tick: an arm that turns
+    // held for the lift's silence on this one fails its move and holds.
+    let mut last_readiness: PerArm<Readiness, ARMS> = PerArm::from_fn(|_| Readiness::Fresh);
     // The proximity readout is for human eyes, so publish it at ~20 Hz rather than
     // the control rate: one extra distance query every `readout_every` ticks.
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
@@ -299,6 +305,7 @@ pub async fn run(
             let base = planners[arm].base_frame_at(mount);
             planners[arm].stand(&base);
         }
+        let lift_held = lift_tick.is_some_and(|reading| reading.holds_arms(governor.d_stop()));
 
         let gripper_delivered = take_gripper_deliveries(&mut channels);
         let gripper_admission = admit_grippers(
@@ -327,17 +334,20 @@ pub async fn run(
             stale_limit,
         )
         .await;
+        let arm_readiness = PerArm::from_fn(|arm| readiness_of(arm_admission[arm], lift_held));
         for arm in PerArm::<(), ARMS>::ids() {
             let channel = &channels[arm];
-            let fresh = |admission: Admission| admission != Admission::Stale;
+            channel.readiness.set(arm_readiness[arm]);
             channel
-                .fresh
-                .store(fresh(arm_admission[arm]), Ordering::Release);
-            channel
-                .gripper_fresh
-                .store(fresh(gripper_admission[arm]), Ordering::Release);
+                .gripper_readiness
+                .set(readiness_of(gripper_admission[arm], false));
         }
-        let arm_ticks = advance_arms(&mut channels, &mut planners, arm_admission, now).await;
+        let held = PerArm::from_fn(|arm| {
+            (arm_readiness[arm] == Readiness::LiftHeld)
+                .then_some(last_readiness[arm] != Readiness::LiftHeld)
+        });
+        last_readiness = arm_readiness;
+        let arm_ticks = advance_arms(&mut channels, &mut planners, arm_admission, held, now).await;
         let paths = paths_of(PerArm::from_fn(|arm| arm_ticks[arm].on_path));
         let holding: PerArm<_, ARMS> = PerArm::from_fn(|arm| arm_ticks[arm].holds);
         let (arm_candidate, hands) = arm_ticks
@@ -509,6 +519,24 @@ impl LiftReading {
             reporting: lift.reporting(now_ns).is_some(),
             commanded: lift.commanded(),
         }
+    }
+
+    /// Whether the loop holds the arms for the lift's silence under a guard
+    /// that stops at `d_stop`: the lift is silent, and its last measurement
+    /// lies `d_stop` or farther from its last command, so it may still move.
+    fn holds_arms(&self, d_stop: f64) -> bool {
+        !self.reporting && (self.newest.position - self.commanded).abs() >= d_stop
+    }
+}
+
+/// The readiness of a limb its follower's `admission` admits: stale for a
+/// stale follower, held for the lift's silence for an arm while
+/// `lift_held`, and fresh otherwise.
+fn readiness_of(admission: Admission, lift_held: bool) -> Readiness {
+    match (admission, lift_held) {
+        (Admission::Stale, _) => Readiness::Stale,
+        (_, true) => Readiness::LiftHeld,
+        (Admission::Live | Admission::Reanchor, false) => Readiness::Fresh,
     }
 }
 
@@ -1111,25 +1139,35 @@ fn paths_of(on_path: PerArm<Option<PathArms>, ARMS>) -> Vec<PathArms> {
 }
 
 /// Advance both planners to this tick's candidate setpoints and hand bases.
-/// The share of a path of an arm whose follower is stale fails before either
-/// arm advances, so it ends the other arm's share of a path of both arms on
-/// the same tick; any other move of a stale arm fails as its arm ticks
-/// ([`tick_arm`]).
+/// The share of a path of an arm whose follower is stale, or that turns held
+/// for the lift's silence on this tick (`lift_held`, `Some` for an arm held,
+/// true on the tick it turns held), fails before either arm advances, so it
+/// ends the other arm's share of a path of both arms on the same tick; any
+/// other move of such an arm fails as its arm ticks ([`tick_arm`]).
 async fn advance_arms(
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     admission: PerArm<Admission, ARMS>,
+    lift_held: PerArm<Option<bool>, ARMS>,
     now: Instant,
 ) -> PerArm<planner::Tick, ARMS> {
     for arm in PerArm::<(), ARMS>::ids() {
         if admission[arm] == Admission::Stale {
             planners[arm].fail_path_share(stale_failure());
+        } else if lift_held[arm] == Some(true) {
+            planners[arm].fail_path_share(lift_silent_failure());
         }
     }
     let mut ticks = PerArm::from_fn(|_| None);
     for arm in PerArm::<(), ARMS>::ids() {
-        ticks[arm] =
-            Some(tick_arm(&mut channels[arm], &mut planners[arm], admission[arm], now).await);
+        let tick = tick_arm(
+            &mut channels[arm],
+            &mut planners[arm],
+            admission[arm],
+            lift_held[arm],
+            now,
+        );
+        ticks[arm] = Some(tick.await);
     }
     ticks.transpose().expect("every arm ticked")
 }
@@ -1463,10 +1501,17 @@ async fn wait_for_first<T>(
 /// goal. An arm whose follower recovered this tick was re-anchored as the tick
 /// admitted it ([`admit_arms`]). Runs only after the seed, which gated on the
 /// arm's first measurement.
+///
+/// An arm the loop holds for the lift's silence (`lift_held`, `Some` while
+/// it holds, true on the tick it turns held) follows no leader and takes no
+/// goal: on the tick it turns held its move fails and its command sets out
+/// for the joints it measures ([`Planner::hold_failing`]), and each queued
+/// goal is refused as an admission would refuse it.
 async fn tick_arm(
     channels: &mut ArmChannels,
     planner: &mut Planner,
     admission: Admission,
+    lift_held: Option<bool>,
     now: Instant,
 ) -> planner::Tick {
     // A stale limb holds exactly where it was last governed. Advancing the
@@ -1495,6 +1540,26 @@ async fn tick_arm(
         .measured
         .borrow()
         .expect("seed gated on the first state");
+    if let Some(turned) = lift_held {
+        if turned {
+            planner
+                .hold_failing(lift_silent_failure(), measured.positions)
+                .await;
+        }
+        while let Ok(goal) = channels.goals.try_recv() {
+            let refusal = Failure::new(FailureKind::ResourceUnavailable, LIFT_SILENT);
+            goal.fail(refusal, planner).await;
+        }
+        return planner
+            .tick(
+                measured,
+                None,
+                &mut channels.goals,
+                &channels.move_slot,
+                now,
+            )
+            .await;
+    }
     // Read out so no watch borrow guard is held across the await below. A
     // leader that has stopped streaming leaves nothing to follow: its last
     // command is dropped and the limb holds its setpoint.
@@ -1593,17 +1658,21 @@ mod tests {
     use super::*;
     use crate::lift::{LIFT_GOAL_RUNS, LiftControl, LiftGoal, LiftStep, NoLift};
     use crate::planner::{GoalEnd, Outcome};
+    use crate::settle::{ContactGap, Settle};
     use crate::test_support::{
         ARMS_WOULD_MEET, BOTH_HELD, OpenGuard, Refusing, distance_to_segment, measured_at,
         measured_at_setpoints, path_goal_through, planner_holding, share_reply, standing_at,
         test_guard, test_settle,
     };
     use crate::test_support::{LEFT, RIGHT};
-    use crate::test_support::{Witness, WitnessedEnd, lift_at, lift_goal, platform_lift, seen};
+    use crate::test_support::{
+        Witness, WitnessedEnd, claimed_move_slot, lift_at, lift_goal, platform_lift, seen,
+    };
     use control_core::port::PortError;
     use srs_model::JointVec;
 
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use control_core::move_slot::SlotRelease;
     use control_core::path_timing::RoundedPath;
@@ -1631,6 +1700,9 @@ mod tests {
     }
 
     const DT: f64 = 0.01;
+
+    /// Neither arm held for the lift's silence.
+    const NOT_HELD: PerArm<Option<bool>, ARMS> = PerArm::new([None, None]);
     // The node default; well below the 50 Hz Nyquist so it actually attenuates.
     const CUTOFF_HZ: f64 = 15.0;
 
@@ -1777,8 +1849,8 @@ mod tests {
             move_slot: MoveSlot::default(),
             gripper_goals,
             gripper_move_slot: MoveSlot::default(),
-            fresh: Arc::new(AtomicBool::new(false)),
-            gripper_fresh: Arc::new(AtomicBool::new(false)),
+            readiness: SharedReadiness::default(),
+            gripper_readiness: SharedReadiness::default(),
         };
         (channels, measured_tx, goal_tx)
     }
@@ -1812,6 +1884,7 @@ mod tests {
             &mut channels,
             &mut planner,
             Admission::Stale,
+            None,
             Instant::now(),
         )
         .await;
@@ -1842,12 +1915,25 @@ mod tests {
             .command
             .send_replace(Some(Upstream::Joints(target)));
 
-        let silent = tick_arm(&mut channels, &mut planner, Admission::Live, Instant::now()).await;
+        let silent = tick_arm(
+            &mut channels,
+            &mut planner,
+            Admission::Live,
+            None,
+            Instant::now(),
+        )
+        .await;
         assert_eq!(silent.candidate, held, "no leader streaming: the arm holds");
 
         channels.leader.note();
-        let streaming =
-            tick_arm(&mut channels, &mut planner, Admission::Live, Instant::now()).await;
+        let streaming = tick_arm(
+            &mut channels,
+            &mut planner,
+            Admission::Live,
+            None,
+            Instant::now(),
+        )
+        .await;
         assert!(
             streaming.candidate[0] > held[0],
             "a streaming leader's command is chased: {:?}",
@@ -1866,7 +1952,14 @@ mod tests {
         measured_tx.send_replace(Some(standing_at(held)));
         assert!(take_arm_delivery(&mut channels.measured), "the first state");
         measured_tx.send_replace(Some(standing_at(held)));
-        tick_arm(&mut channels, &mut planner, Admission::Live, Instant::now()).await;
+        tick_arm(
+            &mut channels,
+            &mut planner,
+            Admission::Live,
+            None,
+            Instant::now(),
+        )
+        .await;
         assert!(
             take_arm_delivery(&mut channels.measured),
             "the next tick counts the state that came after the judge"
@@ -1889,7 +1982,7 @@ mod tests {
             .expect("queue the goal");
 
         let start = Instant::now();
-        tick_arm(&mut channels, &mut planner, Admission::Live, start).await;
+        tick_arm(&mut channels, &mut planner, Admission::Live, None, start).await;
         assert!(done_rx.try_recv().is_err(), "the share is in flight");
         assert!(channels.move_slot.is_claimed());
 
@@ -1897,6 +1990,7 @@ mod tests {
             &mut channels,
             &mut planner,
             Admission::Stale,
+            None,
             start + Duration::from_millis(100),
         )
         .await;
@@ -1939,7 +2033,7 @@ mod tests {
         let start = Instant::now();
         for arm in PerArm::<(), ARMS>::ids() {
             let (arm, planner) = (&mut channels[arm], &mut planners[arm]);
-            tick_arm(arm, planner, Admission::Live, start).await;
+            tick_arm(arm, planner, Admission::Live, None, start).await;
         }
         assert!(done_rx.try_recv().is_err(), "both shares are in flight");
         left_measured.send_replace(Some(standing_at([0.3; ARM_DOF])));
@@ -1948,6 +2042,7 @@ mod tests {
             &mut channels[LEFT],
             &mut planners[LEFT],
             Admission::Live,
+            None,
             late,
         )
         .await;
@@ -1955,6 +2050,7 @@ mod tests {
             &mut channels[RIGHT],
             &mut planners[RIGHT],
             Admission::Stale,
+            None,
             late,
         )
         .await;
@@ -2016,6 +2112,7 @@ mod tests {
             &mut channels[LEFT],
             &mut planners[LEFT],
             Admission::Live,
+            None,
             start,
         )
         .await;
@@ -2293,6 +2390,7 @@ mod tests {
             &mut channels[LEFT],
             &mut planners[LEFT],
             Admission::Live,
+            None,
             now + Duration::from_millis(10),
         )
         .await;
@@ -2452,7 +2550,7 @@ mod tests {
                 GuardAt::disabled(GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0]))),
             );
             checks.resume_once_judged(&mut planners, start).await;
-            let ticks = advance_arms(&mut channels, &mut planners, LIVE, start).await;
+            let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, start).await;
             commit_both(&mut planners, &ticks.map(|_, tick| tick.candidate));
             assert!(done_rx.try_recv().is_err(), "both shares are in flight");
 
@@ -2469,6 +2567,7 @@ mod tests {
                 &mut channels,
                 &mut planners,
                 admission,
+                NOT_HELD,
                 start + Duration::from_millis(20),
             )
             .await;
@@ -2623,7 +2722,7 @@ mod tests {
             channels[RIGHT].leader.note();
             let held = measured_at_setpoints(&planners);
             path_checks.resume_judged_by_test_guard(&mut planners, &held, now);
-            let ticks = advance_arms(&mut channels, &mut planners, LIVE, now).await;
+            let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, now).await;
             assert_eq!(
                 ticks[LEFT].candidate, BOTH_HELD[LEFT],
                 "the path's arm holds"
@@ -2645,7 +2744,7 @@ mod tests {
             .expect("the checker waits at the gate");
         path_checks.resume_once_judged(&mut planners, now).await;
         assert_eq!(probes.try_recv(), Ok(Probed::Opened));
-        let ticks = advance_arms(&mut channels, &mut planners, LIVE, now + period).await;
+        let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, now + period).await;
         assert_eq!(ticks[LEFT].on_path, Some(PathArms::One(LEFT)));
         assert_ne!(
             ticks[LEFT].candidate, BOTH_HELD[LEFT],
@@ -2726,6 +2825,7 @@ mod tests {
             &mut channels,
             &mut planners,
             LIVE,
+            NOT_HELD,
             now + Duration::from_millis(10),
         )
         .await;
@@ -2814,7 +2914,7 @@ mod tests {
         let mut now = start;
         for _ in 0..10 {
             path_checks.resume_judged_by_test_guard(&mut planners, &measured, now);
-            let ticks = advance_arms(&mut channels, &mut planners, LIVE, now).await;
+            let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, now).await;
             assert_eq!(
                 ticks[LEFT].candidate, lagging,
                 "the command holds while the path is judged"
@@ -2837,7 +2937,7 @@ mod tests {
             BOTH_HELD[LEFT],
             "the command moves onto the path's run start"
         );
-        let ticks = advance_arms(&mut channels, &mut planners, LIVE, now + period).await;
+        let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, now + period).await;
         assert_eq!(ticks[LEFT].on_path, Some(PathArms::One(LEFT)));
         let mut to = BOTH_HELD[LEFT];
         to[0] += 0.3;
@@ -2874,7 +2974,7 @@ mod tests {
         assert_eq!(report.outcome, Outcome::Failed(refused));
         assert!(!channels[LEFT].move_slot.is_claimed(), "the arm is freed");
         assert!(!path_checks.is_judging(), "no path waits for a judgment");
-        let ticks = advance_arms(&mut channels, &mut planners, LIVE, start).await;
+        let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, start).await;
         assert_eq!(
             ticks[LEFT].candidate, lagging,
             "the command holds where it held"
@@ -3317,7 +3417,8 @@ mod tests {
         let mut tick_admission = admission;
         for k in 0..10 {
             let at = now + period * k;
-            let ticks = advance_arms(&mut channels, &mut planners, tick_admission, at).await;
+            let ticks =
+                advance_arms(&mut channels, &mut planners, tick_admission, NOT_HELD, at).await;
             tick_admission = LIVE;
             let candidates = chase_together(&planners, ticks.map(|_, tick| tick.candidate));
             commit_both(&mut planners, &candidates);
@@ -3400,6 +3501,126 @@ mod tests {
             Unsent,
         );
         (lift, goals_tx, slot)
+    }
+
+    /// A limb is stale for a stale follower, held for the lift's silence for
+    /// an arm while the lift holds the arms, and fresh otherwise.
+    #[test]
+    fn a_limbs_readiness_is_its_followers_then_the_lifts() {
+        for admission in [Admission::Live, Admission::Reanchor] {
+            assert_eq!(readiness_of(admission, false), Readiness::Fresh);
+            assert_eq!(readiness_of(admission, true), Readiness::LiftHeld);
+        }
+        assert_eq!(readiness_of(Admission::Stale, true), Readiness::Stale);
+        assert_eq!(readiness_of(Admission::Stale, false), Readiness::Stale);
+    }
+
+    /// The lift holds the arms while it is silent with its last measurement
+    /// the stop distance or farther from its last command, and never while it
+    /// reports.
+    #[test]
+    fn a_silent_lift_away_from_its_command_holds_the_arms() {
+        let reading = |reporting, position| LiftReading {
+            newest: lift_at(position, measured_at()),
+            reporting,
+            commanded: 0.2,
+        };
+        let d_stop = 0.005;
+        assert!(reading(false, 0.2 + d_stop).holds_arms(d_stop));
+        assert!(reading(false, 0.2 - 0.01).holds_arms(d_stop));
+        assert!(!reading(false, 0.2 + 0.004).holds_arms(d_stop));
+        assert!(!reading(true, 0.3).holds_arms(d_stop));
+    }
+
+    /// On the tick an arm turns held for the lift's silence its running move
+    /// fails `attempt_failed`, its slot freed before the end is built, and its
+    /// command sets out for the joints it measures; while it stays held a
+    /// leader's command is not followed and a queued goal is refused in the
+    /// lift's words.
+    #[tokio::test]
+    async fn an_arm_held_for_the_lifts_silence_fails_its_move_and_holds_where_it_stands() {
+        let held = [0.0, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0];
+        let measured = [0.1, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0];
+        let mut planner = planner_holding(LEFT, held);
+        let (mut channels, measured_tx, goal_tx, claim) = claimed_arm_channels();
+        measured_tx.send_replace(Some(standing_at(held)));
+        let (witness, ends) = Witness::of(&channels.move_slot, None);
+        goal_tx
+            .send(Goal::Joint {
+                target: [0.5; ARM_DOF],
+                duration: Duration::from_secs(1),
+                reply: planner::JointReply::MoveArmJoints {
+                    ctx: Box::new(witness),
+                    settle: Settle {
+                        tolerance: [0.01; ARM_DOF],
+                        timeout: Duration::from_secs(1),
+                    },
+                    contact: ContactGap::NONE,
+                },
+                move_slot: claim,
+            })
+            .await
+            .expect("queue the goal");
+        let start = Instant::now();
+        tick_arm(&mut channels, &mut planner, Admission::Live, None, start).await;
+        assert!(seen(&ends).is_empty(), "the move runs");
+
+        measured_tx.send_replace(Some(standing_at(measured)));
+        channels.leader.note();
+        channels
+            .command
+            .send_replace(Some(Upstream::Joints([0.3; ARM_DOF])));
+        let turned = tick_arm(
+            &mut channels,
+            &mut planner,
+            Admission::Live,
+            Some(true),
+            start + Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(seen(&ends), [(WitnessedEnd::Failed, false)]);
+        assert!(!channels.move_slot.is_claimed());
+        assert!(turned.holds, "the command steps as a hold");
+        let toward = |q: &JointVec| distance_to_segment(q, &measured, &measured);
+        assert!(
+            toward(&turned.candidate) < toward(&held),
+            "the command sets out for the measured joints: {:?}",
+            turned.candidate
+        );
+        planner.commit(turned.candidate);
+
+        let (queued_slot, queued_claim) = claimed_move_slot();
+        let (done_tx, mut done_rx) = mpsc::channel(1);
+        goal_tx
+            .send(Goal::posture_share([0.5; ARM_DOF], done_tx, queued_claim))
+            .await
+            .expect("queue the goal");
+        let stays = tick_arm(
+            &mut channels,
+            &mut planner,
+            Admission::Live,
+            Some(false),
+            start + Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(
+            done_rx.try_recv().expect("the queued goal ends"),
+            Outcome::Failed(
+                Failure::new(FailureKind::ResourceUnavailable, LIFT_SILENT)
+                    .labelled(arm_name(LEFT))
+            )
+        );
+        assert!(!queued_slot.is_claimed());
+        assert!(
+            stays
+                .candidate
+                .iter()
+                .zip(&measured)
+                .zip(&held)
+                .all(|((c, m), h)| { (c - m).abs() <= (h - m).abs() + 1e-12 }),
+            "the leader's command is not followed: {:?}",
+            stays.candidate
+        );
     }
 
     /// A goal of the lift that a stop came before, after its admission, ends

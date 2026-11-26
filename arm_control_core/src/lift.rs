@@ -26,7 +26,7 @@ use control_core::stream_window::{SILENT_AFTER_NS, fresh_at};
 use tokio::sync::{mpsc, watch};
 use tracing::error;
 
-use crate::failure::PathFailure;
+use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::path_checks::Verdict;
 use crate::planner::GoalEnd;
 use crate::settle::Settle;
@@ -36,10 +36,24 @@ use crate::settle::Settle;
 pub const LIFT_GOAL_RUNS: &str =
     "a goal of lift_motion runs on the lift: wait for it to end, then retry";
 
+/// The refusal of a goal of an arm, and of a plan check, while the arm is
+/// held for the lift's silence ([`crate::liveness::Readiness::LiftHeld`]).
+pub const LIFT_SILENT: &str = "the lift's position sensing is silent and the lift may still move: retry once lift_states reports";
+
 /// The spacing of the probes of a move of the lift that the loop judges
 /// before the lift moves, as a fraction of the lift's range: lift_motion's
 /// 0.005, MoveIt's longest valid segment fraction.
 const CHECK_SPACING_OF_RANGE: f64 = 0.005;
+
+/// The failure of a running move of an arm the loop holds for the lift's
+/// silence.
+pub fn lift_silent_failure() -> Failure {
+    Failure::new(
+        FailureKind::AttemptFailed,
+        "the lift's position sensing fell silent with the lift away from its command: the arm \
+         holds where it stands",
+    )
+}
 
 /// One measurement of the lift: the position (m) and the velocity (m/s) of
 /// its joint, at the time its follower stamped them.

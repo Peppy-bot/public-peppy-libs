@@ -428,6 +428,11 @@ impl Governor {
         self.model.mount_joints()
     }
 
+    /// The stop distance (m) of the band applied now.
+    pub fn d_stop(&self) -> f64 {
+        self.d_stop
+    }
+
     /// Disposition of the last governed cycle, for the status readout. Clear
     /// while disabled (the collision machinery stands down; the speed caps
     /// still shape motion but are not collision events), except the non-finite

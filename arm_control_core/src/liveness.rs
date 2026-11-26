@@ -14,8 +14,16 @@
 //! re-anchoring, so the held setpoint is reset to the measured pose before the
 //! limb moves again, leaving the ordinary per-joint velocity limit to walk it
 //! back to the operator's command.
+//!
+//! What the goal handlers read of each limb is its [`Readiness`], which the
+//! loop writes every tick ([`SharedReadiness`]): its follower's freshness, and
+//! for an arm whether the loop holds it for the silence of the lift that
+//! carries it.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use control_core::sync::lock_ignoring_poison;
 
 /// How many follower state periods of silence before a limb is declared
 /// stale. A healthy follower delivers every period, so this tolerates four
@@ -145,6 +153,53 @@ impl Cadence {
         };
         self.restart(degraded, now);
         change
+    }
+}
+
+/// Whether a limb can take a move, as the loop judged it on its last tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Readiness {
+    /// Its follower delivers fresh state.
+    Fresh,
+    /// Its follower delivers no fresh state: before its first state, or
+    /// after it stopped.
+    #[default]
+    Stale,
+    /// An arm whose follower delivers fresh state, held where it stands: the
+    /// lift that carries it is silent, and its last measurement lies the
+    /// governor's stop distance or farther from its last command, so the lift
+    /// may still move.
+    LiftHeld,
+}
+
+impl Readiness {
+    /// The readiness of limbs that take a move together, `each` theirs: stale
+    /// when one is, else held for the lift's silence when one is, else fresh.
+    pub fn of_all(each: impl IntoIterator<Item = Readiness>) -> Readiness {
+        each.into_iter()
+            .fold(Readiness::Fresh, |all, one| match (all, one) {
+                (Readiness::Stale, _) | (_, Readiness::Stale) => Readiness::Stale,
+                (Readiness::LiftHeld, _) | (_, Readiness::LiftHeld) => Readiness::LiftHeld,
+                (Readiness::Fresh, Readiness::Fresh) => Readiness::Fresh,
+            })
+    }
+}
+
+/// A limb's [`Readiness`], shared by the loop that writes it every tick and
+/// the goal handlers that read it; stale until the loop first writes it.
+/// Clones share it.
+#[derive(Clone, Debug, Default)]
+pub struct SharedReadiness(Arc<Mutex<Readiness>>);
+
+impl SharedReadiness {
+    /// The readiness the loop wrote last.
+    pub fn get(&self) -> Readiness {
+        *lock_ignoring_poison(&self.0)
+    }
+
+    /// Write `readiness`, this tick's.
+    pub fn set(&self, readiness: Readiness) {
+        *lock_ignoring_poison(&self.0) = readiness;
     }
 }
 
