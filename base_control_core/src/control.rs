@@ -675,13 +675,23 @@ impl<P: BasePort> Base<P> {
     }
 
     /// Whether the wheels report, as of `now_ns`: base_state's motion sensing
-    /// is not silent. The follower holds the base while it is.
+    /// is not silent. While it is, the follower holds the base, and the goal
+    /// handlers read the base as moving until the next base_states
+    /// ([`BaseStatus::at_rest`]).
     fn set_reporting(&mut self, reporting: bool, now_ns: i64) {
         self.status.set_wheels_report(reporting);
         match reporting {
             true => self.follower.silence_ends(now_ns),
             false => self.follower.silence_starts(now_ns),
         }
+    }
+
+    /// base_states' rest starts over: the rest window forgets every
+    /// base_states, and the goal handlers read the base as moving until the
+    /// next base_states ([`BaseStatus::at_rest`]).
+    fn start_rest_over(&mut self) {
+        self.rest.clear();
+        self.status.set_at_rest(false);
     }
 
     /// The odometry_start_timestamp of a new epoch: the wall clock now, or
@@ -821,7 +831,7 @@ impl<P: BasePort> Base<P> {
         self.silent = false;
         self.pending.clear();
         self.published = None;
-        self.rest.clear();
+        self.start_rest_over();
         // A follower can still run the last setpoint of a node that ended
         // before this one started: the hold stops it before any goal.
         self.send_wheel_setpoint(PlanarTwist::ZERO, true, held_ns)
@@ -961,7 +971,7 @@ impl<P: BasePort> Base<P> {
         {
             epoch.closed = true;
             self.published = None;
-            self.rest.clear();
+            self.start_rest_over();
             self.set_reporting(false, now_ns);
         }
     }
@@ -1115,7 +1125,9 @@ impl<P: BasePort> Base<P> {
     /// base_states is so placed by the odometry it reports. The mode is
     /// standing while the base rests by base_state's rule as of the report and
     /// moving otherwise: the node senses no state of the base's drives. The
-    /// base carries no limb, so its parts stand within its footprint.
+    /// goal handlers read the base's rest from this base_states on
+    /// ([`BaseStatus::at_rest`]). The base carries no limb, so its parts stand
+    /// within its footprint.
     async fn publish(&mut self, report: StateReport, now_ns: i64) {
         self.published = Some(Published {
             report,
@@ -1134,7 +1146,9 @@ impl<P: BasePort> Base<P> {
             self.status.set_odometry_start(odometry_start);
         }
         let (position, orientation) = transforms::position_and_orientation(pose);
-        let mode = match self.rest.rests(self.config.rest.bounds()) {
+        let at_rest = self.rest.rests(self.config.rest.bounds());
+        self.status.set_at_rest(at_rest);
+        let mode = match at_rest {
             true => BaseMode::Standing,
             false => BaseMode::Moving,
         };
