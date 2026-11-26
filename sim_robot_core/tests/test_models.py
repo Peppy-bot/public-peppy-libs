@@ -1,6 +1,6 @@
-"""One entry per model: the limbs, cameras and start posture a robot's
-description gives it, what the entry checks, and how an engine's own entries
-pair with the ones this package ships."""
+"""One entry per model: the limbs, base, lift, cameras and start posture a
+robot's description gives it, what the entry checks, and how an engine's own
+entries pair with the ones this package ships."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from robot_description_py import HOME, NoDifferentialBase, RobotDescription, mod
 
 from sim_robot_core import models as models_module
 from sim_robot_core.errors import ModelEntryError
-from sim_robot_core.models import Base, Models, hold_to_bundled, shipped_entry
-from sim_robot_core.pairs import Held
+from sim_robot_core.models import Base, Lift, Models, hold_to_bundled, shipped_entry
+from sim_robot_core.pairs import LIFTS, Held
 
 OPENARM_LIMBS = Held(
     arms=frozenset({"left_arm", "right_arm"}),
@@ -20,6 +20,7 @@ OPENARM_LIMBS = Held(
 )
 SO101_LIMBS = Held(arms=frozenset({"arm"}), grippers=frozenset({"gripper"}))
 BASE = Held(bases=frozenset({"base"}))
+LIFT = Held(lifts=frozenset({"lift"}))
 
 
 def bundled(name: str):
@@ -41,6 +42,21 @@ def so101_with(*, urdf: tuple[str, str] | None = None, srdf: tuple[str, str] | N
     edit (old, new) given for it."""
     so101 = model("so101")
     return RobotDescription.parse(_rewritten(so101.urdf, urdf), _rewritten(so101.srdf, srdf))
+
+
+def so101_on_a_mast(axis: str) -> RobotDescription:
+    """The SO-101's description with a mast `mast` that the prismatic joint
+    `mast_slide` moves from its base link along `axis`, 0 to 0.35 m at up to
+    0.018 m/s with up to 800 N, which the SRDF's group `lift` holds."""
+    mast = (
+        '<link name="mast"/><joint name="mast_slide" type="prismatic">'
+        '<origin rpy="0 0 0" xyz="0 0 0"/><parent link="base_link"/><child link="mast"/>'
+        f'<axis xyz="{axis}"/><limit lower="0" upper="0.35" effort="800" velocity="0.018"/></joint>'
+    )
+    return so101_with(
+        urdf=("</robot>", f"{mast}</robot>"),
+        srdf=("</robot>", '<group name="lift"><joint name="mast_slide"/></group></robot>'),
+    )
 
 
 def _wheel(joint: str, y: float, axis: str = "0 1 0") -> str:
@@ -112,6 +128,7 @@ class TestShippedEntries:
         assert platform.rgbd_camera_names() == ["base_camera", "head_camera"]
         assert platform.rgb_camera_names() == ["wrist_left", "wrist_right"]
         assert platform.lidar_names() == ["lidar"]
+        assert platform.lift_names() == ["lift"]
 
     def test_the_platform_renders_and_sweeps_each_device_as_the_model_it_comes_from_does(self):
         # Each camera and the lidar of the platform is a device another
@@ -200,6 +217,53 @@ class TestFromTheDescription:
         assert base.rolls
         assert base.joints() == ["left_wheel_joint", "right_wheel_joint"]
         assert base.start_posture == {}
+
+    def test_the_lift_is_the_descriptions_lift_group_with_the_limit_of_its_joint(self):
+        description = model("botshare_openarm_v2").description()
+        described = description.lift()
+        limit = description.joint_limits(described.joint)
+        platform = bundled("botshare_openarm_v2")
+        assert platform.lift == Lift(
+            name="lift",
+            joint="lift_joint",
+            lower=limit.lower,
+            upper=limit.upper,
+            max_velocity=limit.velocity,
+            max_effort=limit.effort,
+        )
+        assert (limit.lower, limit.upper, limit.velocity, limit.effort) == pytest.approx(
+            (0.0, 0.35, 0.018, 800.0)
+        )
+        assert platform.lift_joints() == ["lift_joint"]
+        assert platform.joints()[-1] == "lift_joint"
+        assert "lift_joint" not in platform.start_posture, "the lift starts where it stands"
+        assert platform.joints_of(LIFTS, "lift") == ("lift_joint",)
+        assert platform.joints_of(LIFTS, "mast") is None
+
+    @pytest.mark.parametrize("name", ["openarm_v1", "openarm_v2", "so101", "botshare_base"])
+    def test_a_robot_whose_description_gives_no_lift_has_none(self, name):
+        entry = bundled(name)
+        assert entry.lift is None
+        assert (entry.lift_names(), entry.lift_joints()) == ([], [])
+        assert entry.joints_of(LIFTS, "lift") is None
+
+    def test_a_lift_on_a_robot_of_any_model_is_its_lift_group(self):
+        entry = shipped_entry("so101", so101_on_a_mast("0 0 1"))
+        assert entry.lift == Lift(
+            name="lift",
+            joint="mast_slide",
+            lower=0.0,
+            upper=0.35,
+            max_velocity=0.018,
+            max_effort=800.0,
+        )
+        assert entry.has().lifts == frozenset({"lift"})
+
+    def test_a_lift_the_description_cannot_run_is_refused_naming_the_model_and_why(self):
+        stated = re.escape("model so101: lift lift: its joint mast_slide moves along [0.0, 1.0, 0.0]")
+        with pytest.raises(ModelEntryError, match=f"^{stated}") as refused:
+            shipped_entry("so101", so101_on_a_mast("0 1 0"))
+        assert isinstance(refused.value.__cause__, ValueError)
 
     def test_a_part_is_moved_by_its_joints_in_the_order_its_pair_carries_them(self):
         so101, base = bundled("so101"), bundled("botshare_base")
@@ -291,9 +355,10 @@ class TestTheMatch:
         one_arm = Held(arms=frozenset({"left_arm"}), grippers=OPENARM_LIMBS.grippers)
         assert bundled("openarm_v2").mismatch(one_arm) == (
             "its pairs name arms ['left_arm'], grippers ['left_gripper', 'right_gripper'], "
-            "bases [], rgb_cameras [], rgbd_cameras [], lidars [], and the model openarm_v2 has "
-            "arms ['left_arm', 'right_arm'], grippers ['left_gripper', 'right_gripper'], bases [], "
-            "rgb_cameras ['wrist_left', 'wrist_right'], rgbd_cameras ['chest'], lidars []"
+            "bases [], rgb_cameras [], rgbd_cameras [], lidars [], lifts [], and the model "
+            "openarm_v2 has arms ['left_arm', 'right_arm'], grippers ['left_gripper', "
+            "'right_gripper'], bases [], rgb_cameras ['wrist_left', 'wrist_right'], rgbd_cameras "
+            "['chest'], lidars [], lifts []"
         )
 
     def test_an_so101_paired_as_an_openarm_matches_nothing(self):
@@ -317,10 +382,28 @@ class TestTheMatch:
         assert not base.holds_every_driven_part(viewed)
         assert base.mismatch(viewed) == (
             "its pairs name arms [], grippers [], bases [], rgb_cameras [], rgbd_cameras "
-            "['base_camera'], lidars ['lidar'], and the model botshare_base has arms [], "
-            "grippers [], bases ['base'], rgb_cameras [], rgbd_cameras ['base_camera'], "
-            "lidars ['lidar']"
+            "['base_camera'], lidars ['lidar'], lifts [], and the model botshare_base has "
+            "arms [], grippers [], bases ['base'], rgb_cameras [], rgbd_cameras ['base_camera'], "
+            "lidars ['lidar'], lifts []"
         )
+
+    def test_the_platform_is_a_match_once_its_lift_is_paired_too(self):
+        platform = bundled("botshare_openarm_v2")
+        unlifted = Held(arms=OPENARM_LIMBS.arms, grippers=OPENARM_LIMBS.grippers, bases=BASE.bases)
+        assert not platform.holds_every_driven_part(unlifted)
+        refused = platform.mismatch(unlifted)
+        assert "lidars [], lifts [], and the model botshare_openarm_v2" in refused
+        assert refused.endswith("lidars ['lidar'], lifts ['lift']")
+        lifted = Held(arms=unlifted.arms, grippers=unlifted.grippers, bases=unlifted.bases, lifts=LIFT.lifts)
+        assert platform.holds_every_driven_part(lifted)
+        assert platform.mismatch(lifted) is None, "its cameras and its lidar may go unpaired"
+
+    def test_a_lift_the_model_lacks_is_foreign(self):
+        base = bundled("botshare_base")
+        lifted = Held(bases=BASE.bases, lifts=LIFT.lifts)
+        assert base.holds_every_driven_part(lifted)
+        assert base.foreign(lifted) == LIFT
+        assert base.mismatch(lifted) is not None
 
     def test_a_lidar_the_model_lacks_is_foreign(self):
         base = bundled("botshare_base")
