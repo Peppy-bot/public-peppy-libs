@@ -104,7 +104,7 @@ pub fn check_limb_free(fresh: bool, streaming: bool, words: &LimbWords) -> Resul
 /// naming who holds it: `precondition_failed`, in `words` while the limb
 /// executes another move, and in the holder's words while a holder that is
 /// no goal holds it.
-fn busy_refusal(busy: Busy, words: &LimbWords) -> Failure {
+pub(crate) fn busy_refusal(busy: Busy, words: &LimbWords) -> Failure {
     Failure::new(FailureKind::PreconditionFailed, busy.words(words.busy))
 }
 

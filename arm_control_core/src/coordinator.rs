@@ -36,12 +36,13 @@ use tracing::{error, info, warn};
 
 use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
-use control_core::move_slot::MoveSlot;
+use control_core::move_slot::{Busy, MoveSlot};
 use control_core::pacer::Pacer;
 use control_core::stop_reason::stop_reason;
 use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 
+use crate::actions::{ARM_WORDS, busy_refusal};
 use crate::failure::{Failure, FailureKind, stale_failure};
 use crate::governor::{GovState, Governor, Guard, GuardAt, PathArms};
 use crate::gripper_move::{
@@ -640,7 +641,12 @@ async fn serve_request(
             None
         }
         CoordinatorRequest::CheckArmMove { request, reply } => {
-            let _ = reply.send(planners[request.arm].check_cartesian(&request));
+            let arm = request.arm;
+            let _ = reply.send(check_arm_move(
+                &channels[arm].move_slot,
+                &mut planners[arm],
+                &request,
+            ));
             None
         }
         CoordinatorRequest::MeasureGrasps { reply } => {
@@ -711,20 +717,36 @@ fn stop_unstarted_path(
     let _ = started.send(Ok(()));
 }
 
-/// Wipe the streamed command of any arm or gripper running a discrete move.
+/// Whether a `move_arm` goal of `request` has a plan from where its arm is
+/// commanded, as its planner answers ([`Planner::check_cartesian`]), or the
+/// refusal such a goal gets: `precondition_failed` in the holder's words
+/// while a holder that is no goal holds the arm's `slot`, read once here.
+fn check_arm_move(
+    slot: &MoveSlot,
+    planner: &mut Planner,
+    request: &ArmMoveRequest,
+) -> Result<PlanCheck, Failure> {
+    if let Some(holder) = slot.held_by() {
+        return Err(busy_refusal(Busy::Held(holder), &ARM_WORDS));
+    }
+    planner.check_cartesian(request)
+}
+
+/// Wipe the streamed command of any arm or gripper a goal holds.
 ///
 /// A setpoint still in flight when the move was fired (the leading node streams
 /// at the control rate, so one is almost always queued) would otherwise survive in
 /// the watch and re-target the arm, or snap the grippers, the moment the move ends
 /// and Follow resumes. Streaming and discrete moves are mutually exclusive per
-/// limb, so this never drops a command the operator still wants.
+/// limb, so this never drops a command the operator still wants. A holder that
+/// is no goal of the limb leaves its stream running.
 fn consume_streams_of_busy_arms(channels: &PerArm<ArmChannels, ARMS>) {
     for arm in PerArm::<(), ARMS>::ids() {
         let ch = &channels[arm];
-        if ch.move_slot.is_claimed() {
+        if ch.move_slot.goal_holds() {
             ch.command.send_replace(None);
         }
-        if ch.gripper_move_slot.is_claimed() {
+        if ch.gripper_move_slot.goal_holds() {
             ch.gripper_command.send_replace(None);
         }
     }
@@ -1307,9 +1329,9 @@ mod tests {
     use super::*;
     use crate::planner::Outcome;
     use crate::test_support::{
-        ARMS_WOULD_MEET, BOTH_HELD, OpenGuard, Refusing, distance_to_segment, measured_at,
-        measured_at_setpoints, path_goal_through, planner_holding, share_reply, standing_at,
-        test_guard, test_settle,
+        ARMS_WOULD_MEET, BOTH_HELD, LIFT_HOLDS, OpenGuard, Refusing, distance_to_segment,
+        measured_at, measured_at_setpoints, path_goal_through, planner_holding, share_reply,
+        standing_at, test_guard, test_settle,
     };
     use crate::test_support::{LEFT, RIGHT};
 
@@ -2724,6 +2746,76 @@ mod tests {
         )
         .await;
         assert_eq!(answer.await.expect("the loop answers"), from_recovered);
+    }
+
+    // A plan check of an arm a holder that is no goal holds is refused in
+    // the holder's words, and one of a free arm asks its planner.
+    #[tokio::test]
+    async fn a_plan_check_of_an_arm_a_holder_holds_is_refused_in_its_words() {
+        let (mut channels, mut planners) = both_arms();
+        let pose = planners[RIGHT].root_ee_pose(&BOTH_HELD[RIGHT]);
+        let request = ArmMoveRequest {
+            arm: RIGHT,
+            position: pose.translation,
+            orientation: Some(pose.rotation),
+            duration: Duration::ZERO,
+        };
+        let asked = planner_holding(RIGHT, BOTH_HELD[RIGHT]).check_cartesian(&request);
+        assert!(matches!(asked, Ok(PlanCheck::Reachable(_))), "{asked:?}");
+        let check = async |channels: &mut PerArm<ArmChannels, ARMS>,
+                           planners: &mut PerArm<Planner, ARMS>| {
+            let (requests_tx, mut requests) = mpsc::channel(1);
+            let (reply, answer) = oneshot::channel();
+            requests_tx
+                .try_send(CoordinatorRequest::CheckArmMove { request, reply })
+                .expect("queue the check");
+            let live = PerArm::from_fn(|_| Admission::Live);
+            serve_all(&mut requests, channels, planners, live, Instant::now()).await;
+            answer.await.expect("the loop answers")
+        };
+        let held = channels[RIGHT]
+            .move_slot
+            .hold(LIFT_HOLDS)
+            .expect("a free arm");
+        assert_eq!(
+            check(&mut channels, &mut planners).await,
+            Err(Failure::new(FailureKind::PreconditionFailed, LIFT_HOLDS))
+        );
+        drop(held);
+        assert_eq!(check(&mut channels, &mut planners).await, asked);
+    }
+
+    // A goal's slot clears its limb's streamed command each tick; a holder
+    // that is no goal leaves the stream to run.
+    #[test]
+    fn a_holder_that_is_no_goal_leaves_the_streams_of_its_limbs() {
+        let (channels, _planners) = both_arms();
+        let streams = |channels: &PerArm<ArmChannels, ARMS>| {
+            for arm in PerArm::<(), ARMS>::ids() {
+                channels[arm]
+                    .command
+                    .send_replace(Some(Upstream::Joints(BOTH_HELD[arm])));
+                channels[arm].gripper_command.send_replace(cmd(0.4));
+            }
+            consume_streams_of_busy_arms(channels);
+            PerArm::from_fn(|arm| {
+                (
+                    channels[arm].command.borrow().is_some(),
+                    channels[arm].gripper_command.borrow().is_some(),
+                )
+            })
+        };
+        let _arm_held = channels[LEFT].move_slot.hold(LIFT_HOLDS).expect("free");
+        let _gripper_held = channels[LEFT]
+            .gripper_move_slot
+            .hold(LIFT_HOLDS)
+            .expect("free");
+        let _arm_goal = channels[RIGHT].move_slot.claim().expect("free");
+        let _gripper_goal = channels[RIGHT].gripper_move_slot.claim().expect("free");
+        assert_eq!(
+            streams(&channels),
+            PerArm::new([(true, true), (false, false)])
+        );
     }
 
     /// A checker that lets every path through, recording the guard each
