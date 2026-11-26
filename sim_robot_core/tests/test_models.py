@@ -104,6 +104,30 @@ class TestShippedEntries:
         )
         assert (camera.depth.min_depth_m, camera.depth.max_range_m) == (0.17, 20.0)
 
+    def test_the_platform_is_the_base_on_its_wheels_with_two_arms_and_its_cameras_and_lidar(self):
+        platform = bundled("botshare_openarm_v2")
+        assert platform.arm_names() == ["left_arm", "right_arm"]
+        assert platform.gripper_names() == ["left_gripper", "right_gripper"]
+        assert platform.base == Base(name="base", wheels=("left_wheel_joint", "right_wheel_joint"))
+        assert platform.rgbd_camera_names() == ["base_camera", "head_camera"]
+        assert platform.rgb_camera_names() == ["wrist_left", "wrist_right"]
+        assert platform.lidar_names() == ["lidar"]
+
+    def test_the_platform_renders_and_sweeps_each_device_as_the_model_it_comes_from_does(self):
+        # Each camera and the lidar of the platform is a device another
+        # model carries: the base's camera and lidar, and openarm_v2's ZED
+        # Mini, its chest camera, and its wrists' cameras.
+        _, renders, sweeps = models_module._shipped("botshare_openarm_v2")
+        _, base_renders, base_sweeps = models_module._shipped("botshare_base")
+        _, openarm_renders, _ = models_module._shipped("openarm_v2")
+        assert renders == {
+            "base_camera": base_renders["base_camera"],
+            "head_camera": openarm_renders["chest"],
+            "wrist_left": openarm_renders["wrist_left"],
+            "wrist_right": openarm_renders["wrist_right"],
+        }
+        assert sweeps == base_sweeps
+
     def test_a_model_with_no_shipped_entry_renders_no_camera(self):
         assert shipped_entry("aloha", model("openarm_v1").description()).cameras == ()
 
@@ -420,7 +444,7 @@ class TestTheShippedEntryReadsAtTheEnginesStart:
 
 
 class TestHeldToTheBundledDescription:
-    @pytest.mark.parametrize("name", ["openarm_v1", "openarm_v2", "so101", "botshare_base"])
+    @pytest.mark.parametrize("name", ["openarm_v1", "openarm_v2", "so101", "botshare_base", "botshare_openarm_v2"])
     def test_the_bundled_description_of_its_model_is_held(self, name):
         hold_to_bundled(name, model(name).description())
 
