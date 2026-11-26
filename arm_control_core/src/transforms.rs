@@ -1,7 +1,8 @@
 //! The transforms a backbone publishes on transforms: at each limb_states
 //! snapshot, under the snapshot's timestamp, the transform of every arm joint
-//! at its measured position and of every finger joint at the position its
-//! gripper's measured opening puts it, from the robot's model, as one
+//! at its measured position, of every finger joint at the position its
+//! gripper's measured opening puts it and of the lift's joint, on a robot with
+//! a lift, at the snapshot's lift position, from the robot's model, as one
 //! frame_tree [`MovingMessage`]. Composed from the robot frame with the
 //! transforms of the fixed joints, which the robot's initializer publishes,
 //! they place each arm's grasp link where the snapshot places its grasp
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use frame_tree::{MessageError, MovingMessage};
-use robot_description::{LinkTransform, LinkTransformError, PerArm, RobotDescription};
+use robot_description::{Lift, LinkTransform, LinkTransformError, PerArm, RobotDescription};
 use srs_model::JointVec;
 
 use crate::robot::ARMS;
@@ -31,16 +32,26 @@ pub enum TransformsError {
 /// model.
 pub struct JointTransforms {
     description: &'static RobotDescription,
+    /// The lift's joint, on a robot with a lift.
+    lift_joint: Option<String>,
     /// When this process brought the backbone up, on the wall clock: the
     /// start of every transform the backbone publishes.
     start: SystemTime,
 }
 
 impl JointTransforms {
-    /// The transforms of the robot `description` models, every one started at
-    /// `start`.
-    pub fn new(description: &'static RobotDescription, start: SystemTime) -> Self {
-        Self { description, start }
+    /// The transforms of the robot `description` models, with `lift`, its
+    /// lift, on a robot with one, every one started at `start`.
+    pub fn new(
+        description: &'static RobotDescription,
+        lift: Option<&Lift>,
+        start: SystemTime,
+    ) -> Self {
+        Self {
+            description,
+            lift_joint: lift.map(|lift| lift.joint.clone()),
+            start,
+        }
     }
 
     /// The robot frame, the root link of the model, which the transforms are
@@ -50,18 +61,20 @@ impl JointTransforms {
     }
 
     /// The message of the transforms measured at `timestamp`: of every arm
-    /// joint at `joints` and of every finger joint at the opening `openings`
-    /// gives its gripper, in the URDF's order of joints. A joint whose
-    /// transform the transforms contract does not take, such as one at a
-    /// position that is no number, makes no message, and the error names it.
+    /// joint at `joints`, of every finger joint at the opening `openings`
+    /// gives its gripper and of the lift's joint at `lift`, in the URDF's
+    /// order of joints. A joint whose transform the transforms contract does
+    /// not take, such as one at a position that is no number, makes no
+    /// message, and the error names it.
     pub fn message_at(
         &self,
         timestamp: SystemTime,
         joints: &PerArm<JointVec, ARMS>,
         openings: &PerArm<f64, ARMS>,
+        lift: Option<f64>,
     ) -> Result<MovingMessage, TransformsError> {
         let transforms = self
-            .at(joints, openings)
+            .at(joints, openings, lift)
             .iter()
             .map(LinkTransform::frame_transform)
             .collect::<Result<Vec<_>, _>>()?;
@@ -72,13 +85,14 @@ impl JointTransforms {
         )?)
     }
 
-    /// The transform of every arm joint at `joints` and of every finger joint
-    /// at the opening `openings` gives its gripper, in the URDF's order of
-    /// joints.
+    /// The transform of every arm joint at `joints`, of every finger joint at
+    /// the opening `openings` gives its gripper and of the lift's joint at
+    /// `lift`, in the URDF's order of joints.
     fn at(
         &self,
         joints: &PerArm<JointVec, ARMS>,
         openings: &PerArm<f64, ARMS>,
+        lift: Option<f64>,
     ) -> Vec<LinkTransform<'static>> {
         let arms = self.description.arms();
         let positions: HashMap<&str, f64> = PerArm::<(), ARMS>::ids()
@@ -91,6 +105,7 @@ impl JointTransforms {
                     .zip(joints[arm])
                     .chain(described.gripper.finger_positions_at(openings[arm]))
             })
+            .chain(self.lift_joint.as_deref().zip(lift))
             .collect();
         self.description.transforms_at(&positions)
     }
@@ -107,7 +122,9 @@ mod tests {
 
     use super::*;
     use crate::robot::arm_name;
-    use crate::test_support::{V1, V2, bundled_arm, description, fixed_base};
+    use crate::test_support::{
+        PLATFORM, V1, V2, bundled_arm, description, fixed_base, platform_lift,
+    };
 
     /// When the transforms of the tests start: a time of its own, apart from
     /// [`MEASURED`].
@@ -173,8 +190,8 @@ mod tests {
         let openings =
             PerArm::from_fn(|_| tc.draw(hegel::generators::floats().min_value(0.0).max_value(1.0)));
         let description = description(model);
-        let message = JointTransforms::new(description, start())
-            .message_at(MEASURED, &joints, &openings)
+        let message = JointTransforms::new(description, None, start())
+            .message_at(MEASURED, &joints, &openings, None)
             .expect("the transforms of a measurement within the joints' limits");
         for arm in PerArm::<(), ARMS>::ids() {
             let built = bundled_arm(model, arm);
@@ -192,14 +209,48 @@ mod tests {
         }
     }
 
+    // On botshare's platform, the message at a drawn lift position also
+    // carries the lift's joint, and down each arm it places the grasp link
+    // where the arm model places the grasp point on the frame of that lift.
+    #[hegel::test(test_cases = 20)]
+    fn composed_through_the_lift_the_transforms_place_each_grasp_point(tc: hegel::TestCase) {
+        let lift = platform_lift();
+        let at = tc.draw(
+            hegel::generators::floats()
+                .min_value(lift.lower)
+                .max_value(lift.upper),
+        );
+        let joints = PerArm::from_fn(|arm| drawn_posture(&tc, PLATFORM, arm));
+        let openings = PerArm::from_fn(|_| 0.5);
+        let description = description(PLATFORM);
+        let message = JointTransforms::new(description, Some(&lift), start())
+            .message_at(MEASURED, &joints, &openings, Some(at))
+            .expect("the transforms of a measurement within the joints' limits");
+        for arm in PerArm::<(), ARMS>::ids() {
+            let built = bundled_arm(PLATFORM, arm);
+            let base = built.base_frame_at(&[at]).expect("the lift's one position");
+            let reported = base.root_pose(&built.at(&base, &joints[arm]).ee_pose());
+            let grasp_link = &description.arms()[arm.place()].grasp_link;
+            let composed = place_of(grasp_link, &message, description);
+            let miss = (composed.translation.vector - reported.translation.vector).norm();
+            let turn = composed.rotation.angle_to(&reported.rotation);
+            assert!(
+                miss <= 1e-9 && turn <= 1e-9,
+                "lift {at} m, {}: {miss} m, {turn} rad",
+                arm_name(arm)
+            );
+        }
+    }
+
     #[test]
     fn the_message_carries_the_measurement_time_and_the_start() {
         let measured = SystemTime::UNIX_EPOCH + Duration::from_nanos(1_763_400_000_123_456_789);
-        let message = JointTransforms::new(description(V2), start())
+        let message = JointTransforms::new(description(V2), None, start())
             .message_at(
                 measured,
                 &PerArm::from_fn(|_| [0.0; 7]),
                 &PerArm::from_fn(|_| 0.5),
+                None,
             )
             .expect("a message");
         assert_eq!(message.timestamp, measured);
@@ -210,11 +261,12 @@ mod tests {
     fn every_arm_and_finger_joint_has_one_transform_and_no_fixed_joint_has_one() {
         for model in [V1, V2] {
             let description = description(model);
-            let message = JointTransforms::new(description, start())
+            let message = JointTransforms::new(description, None, start())
                 .message_at(
                     MEASURED,
                     &PerArm::from_fn(|_| [0.0; 7]),
                     &PerArm::from_fn(|_| 0.5),
+                    None,
                 )
                 .expect("a message");
             let mut children: Vec<&str> = message
@@ -257,13 +309,13 @@ mod tests {
     #[test]
     fn a_gripper_opening_moves_the_fingers_of_that_gripper_alone() {
         let description = description(V2);
-        let transforms = JointTransforms::new(description, start());
+        let transforms = JointTransforms::new(description, None, start());
         let joints = PerArm::from_fn(|_| [0.0; 7]);
         let shut = transforms
-            .message_at(MEASURED, &joints, &PerArm::new([0.0, 1.0]))
+            .message_at(MEASURED, &joints, &PerArm::new([0.0, 1.0]), None)
             .expect("a message");
         let opened = transforms
-            .message_at(MEASURED, &joints, &PerArm::new([1.0, 1.0]))
+            .message_at(MEASURED, &joints, &PerArm::new([1.0, 1.0]), None)
             .expect("a message");
         let pose_of = |message: &MovingMessage, link: &str| {
             let record = message
@@ -287,8 +339,8 @@ mod tests {
     fn a_joint_at_no_number_makes_no_message_and_is_named() {
         let description = description(V2);
         let joints = PerArm::new([[f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0; 7]]);
-        let refused = JointTransforms::new(description, start())
-            .message_at(MEASURED, &joints, &PerArm::from_fn(|_| 0.5))
+        let refused = JointTransforms::new(description, None, start())
+            .message_at(MEASURED, &joints, &PerArm::from_fn(|_| 0.5), None)
             .expect_err("a joint at NaN");
         let first = description
             .robot()

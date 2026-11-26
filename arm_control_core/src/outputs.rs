@@ -22,6 +22,7 @@ use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
 use tracing::error;
 
+use crate::lift::LiftState;
 use crate::planner::clock_now;
 use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::streams::GripperState;
@@ -29,12 +30,14 @@ use crate::transforms::JointTransforms;
 
 /// One whole-robot state snapshot, gathered by the coordinator at the readout
 /// cadence: every limb's measured joints, grasp-point pose, and gripper
-/// opening, in place order like every [`PerArm`], and the time it holds at,
-/// the newest of the arms' joint-state times.
+/// opening, in place order like every [`PerArm`], the lift's measurement on a
+/// robot with a lift, the one each grasp-point pose stands on, and the time it
+/// holds at, the newest of the arms' joint-state times.
 pub struct LimbStateSnapshot {
     pub joints: PerArm<JointVec, ARMS>,
     pub poses: PerArm<Isometry3<f64>, ARMS>,
     pub openings: PerArm<f64, ARMS>,
+    pub lift: Option<LiftState>,
     pub measured_at: SystemTime,
 }
 
@@ -203,6 +206,12 @@ impl<O: Outputs> Publishers<O> {
         self.clock
     }
 
+    /// The node's port the outputs send through.
+    #[cfg(test)]
+    pub(crate) fn port(&self) -> &O {
+        &self.port
+    }
+
     /// Now on `clock`, the runtime clock, or `None` with the log on `slot`'s
     /// output while the clock gives no time: the message is not built, and
     /// the next tick tries again.
@@ -321,6 +330,7 @@ impl<O: Outputs> Publishers<O> {
             snapshot.measured_at,
             &snapshot.joints,
             &snapshot.openings,
+            snapshot.lift.map(|lift| lift.position),
         ) {
             Ok(message) => message,
             Err(e) => {
@@ -450,7 +460,7 @@ mod tests {
             Recording::default(),
             Stamping::new(
                 clock,
-                JointTransforms::new(description(V2), SystemTime::UNIX_EPOCH),
+                JointTransforms::new(description(V2), None, SystemTime::UNIX_EPOCH),
             ),
             Arc::new(tree),
             TreePublisher {
@@ -479,6 +489,7 @@ mod tests {
             joints: PerArm::from_fn(|_| [0.0; 7]),
             poses: PerArm::from_fn(|_| Isometry3::identity()),
             openings: PerArm::from_fn(|_| 0.5),
+            lift: None,
             measured_at: measured_at(),
         };
         publishers.limb_states(&snapshot).await;

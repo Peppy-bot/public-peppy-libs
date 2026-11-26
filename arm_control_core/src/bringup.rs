@@ -290,7 +290,10 @@ pub fn bringup(
             velocity_filter_cutoff_hz: launch.velocity_filter_cutoff_hz,
             upstream_mode: launch.upstream_mode,
         },
-        stamping: Stamping::new(clock, JointTransforms::new(description, started)),
+        stamping: Stamping::new(
+            clock,
+            JointTransforms::new(description, lift.as_ref(), started),
+        ),
         limits,
         bases,
         lift,
