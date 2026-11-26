@@ -16,3 +16,4 @@ tracing = "0.1"
 
 [dev-dependencies]
 hegeltest = { version = "0.51", features = ["static-engine"] }
+tokio = { version = "1", features = ["rt"] }

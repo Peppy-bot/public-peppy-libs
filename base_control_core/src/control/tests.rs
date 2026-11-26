@@ -1,6 +1,150 @@
 use super::*;
 
-use crate::test_rig::AXES;
+use std::cell::Cell;
+use std::sync::Mutex;
+
+use control_core::node_clock::NodeClock;
+use control_core::odometry::WheelSetpoint;
+use control_core::port::PortError;
+use control_core::stream_window::SILENT_AFTER_NS;
+use control_core::sync::lock_ignoring_poison;
+
+use crate::config::BaseParameters;
+use crate::port::MoveFeedback;
+use crate::test_rig::{AXES, params};
+
+thread_local! {
+    /// The rig's node clock (ns), which each test sets on its own thread.
+    static NOW_NS: Cell<i64> = const { Cell::new(0) };
+}
+
+/// The rig's node clock now.
+fn rig_clock() -> Result<i64, String> {
+    Ok(NOW_NS.get())
+}
+
+/// The goal context of the rig's loop, which takes no goal.
+enum NoGoal {}
+
+impl GoalContext for NoGoal {
+    fn cancel_reason(&self) -> Option<String> {
+        match *self {}
+    }
+
+    async fn end(&self, _end: GoalEnd) -> Result<(), String> {
+        match *self {}
+    }
+}
+
+impl MoveFeedback for NoGoal {
+    async fn publish_feedback(
+        &self,
+        _distance_remaining_m: f64,
+        _angle_remaining_rad: f64,
+    ) -> Result<(), String> {
+        match *self {}
+    }
+}
+
+/// The rig's port: it keeps each base_states it sends.
+#[derive(Clone, Default)]
+struct Sent {
+    base_states: Arc<Mutex<Vec<BaseState>>>,
+}
+
+impl Sent {
+    fn last_base_state(&self) -> BaseState {
+        *lock_ignoring_poison(&self.base_states)
+            .last()
+            .expect("a base_states went out")
+    }
+}
+
+impl BasePort for Sent {
+    type DriveContext = NoGoal;
+    type MoveContext = NoGoal;
+
+    async fn send_wheel_setpoint(
+        &self,
+        _timestamp: SystemTime,
+        _setpoint: WheelSetpoint,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn send_base_state(&self, state: BaseState) -> Result<(), PortError> {
+        lock_ignoring_poison(&self.base_states).push(state);
+        Ok(())
+    }
+
+    async fn send_drive_state(&self, _state: DriveState) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn send_transforms(&self, _message: MovingMessage) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+/// The control loop of the rig's base on botshare_base, whose wheels are
+/// 0.1 m in radius, with its port and the status it writes.
+struct Rig {
+    base: Base<Sent>,
+    sent: Sent,
+    status: BaseStatus,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let config = BaseParameters::parse(&params())
+            .expect("the rig's parameters")
+            .configure("botshare_base", SystemTime::UNIX_EPOCH)
+            .expect("the bundled base");
+        let tree =
+            RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0");
+        let measured_by = TreePublisher {
+            core_node: "core".to_string(),
+            instance_id: "base".to_string(),
+        };
+        let (sent, status) = (Sent::default(), BaseStatus::default());
+        let base = Base::new(
+            Arc::new(config),
+            status.clone(),
+            MoveSlot::default(),
+            Publishers::new(sent.clone(), Arc::new(tree), measured_by),
+            rig_clock,
+        );
+        Self { base, sent, status }
+    }
+
+    /// One step of the base's limiter (ns).
+    fn step_ns(&self) -> i64 {
+        self.base.config.step_ns
+    }
+
+    /// The loop takes a measurement of `follower` with each wheel at `angle`
+    /// (rad), taken at `at_ns`, the clock reading that time.
+    async fn wheels_of(&mut self, follower: &str, at_ns: i64, angle: f64) {
+        NOW_NS.set(at_ns);
+        let state = WheelState {
+            positions: [angle; 2],
+            timestamp_ns: at_ns,
+            follower: follower.to_string(),
+        };
+        self.base.handle(Event::Wheels(state)).await;
+    }
+
+    /// The loop takes a measurement of its wheels' follower ([`Rig::wheels_of`]).
+    async fn wheels(&mut self, at_ns: i64, angle: f64) {
+        self.wheels_of("wheels", at_ns, angle).await;
+    }
+
+    /// The clock reads `now_ns`, and the loop runs every step due.
+    async fn advance_to(&mut self, now_ns: i64) {
+        NOW_NS.set(now_ns);
+        self.base.advance().await;
+    }
+}
 
 #[test]
 fn grid_points_fall_on_whole_periods() {
@@ -124,4 +268,67 @@ fn a_goal_on_its_way_ends_for_a_stop_then_a_clock_back_then_an_odometry_start_ov
         Some(ODOMETRY_STARTED_OVER.to_string())
     );
     assert!(refusal_at_start(None, false, false).is_none());
+}
+
+// The goal handlers read the base's rest from each base_states as it goes out:
+// standing on the first report, moving from the report of a step of 0.1 rad,
+// 0.2 m/s on 0.1 m wheels, and standing again once 0.2 s of reports at rest
+// pass; then moving from when the wheels fall silent, a new epoch starts or the
+// clock goes back past the newest measurement, each until the next base_states.
+#[tokio::test]
+async fn the_status_reads_the_base_at_rest_as_the_newest_base_states_reports_it() {
+    let mut rig = Rig::new();
+    let step_ns = rig.step_ns();
+    let mut modes = Vec::new();
+    for (step, angle) in (0..).zip([0.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]) {
+        let at_ns = step * step_ns;
+        rig.wheels(at_ns, angle).await;
+        rig.advance_to(at_ns).await;
+        let mode = rig.sent.last_base_state().mode;
+        assert_eq!(
+            rig.status.at_rest(),
+            matches!(mode, BaseMode::Standing),
+            "step {step}"
+        );
+        modes.push(mode.as_str());
+    }
+    assert_eq!(
+        modes,
+        [
+            "standing", "moving", "moving", "moving", "moving", "moving", "standing"
+        ]
+    );
+
+    let newest_ns = 6 * step_ns;
+    let silent_ns = newest_ns + SILENT_AFTER_NS + step_ns;
+    rig.advance_to(silent_ns - step_ns).await;
+    assert!(
+        rig.status.at_rest(),
+        "the wheels report through 0.5 s after their newest measurement"
+    );
+    rig.advance_to(silent_ns).await;
+    assert!(!rig.status.reports() && !rig.status.at_rest(), "silent");
+    let resumed_ns = silent_ns + step_ns;
+    rig.wheels(resumed_ns, 0.1).await;
+    assert!(
+        rig.status.reports() && !rig.status.at_rest(),
+        "the wheels report again, and the base's rest waits for a base_states"
+    );
+    rig.advance_to(resumed_ns).await;
+    assert!(rig.status.at_rest());
+
+    let epoch_ns = resumed_ns + step_ns;
+    rig.wheels_of("other_wheels", epoch_ns, 0.0).await;
+    assert!(
+        rig.status.reports() && !rig.status.at_rest(),
+        "a new epoch starts its rest over"
+    );
+    rig.advance_to(epoch_ns).await;
+    assert!(rig.status.at_rest());
+
+    rig.advance_to(epoch_ns - step_ns).await;
+    assert!(
+        !rig.status.reports() && !rig.status.at_rest(),
+        "a clock that went back past the newest measurement closes its epoch"
+    );
 }
