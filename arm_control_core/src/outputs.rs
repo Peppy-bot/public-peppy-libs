@@ -23,7 +23,7 @@ use srs_model::nalgebra::Isometry3;
 use tracing::error;
 
 use crate::planner::clock_now;
-use crate::robot::{ARMS, LIMBS};
+use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::streams::GripperState;
 use crate::transforms::JointTransforms;
 
@@ -154,8 +154,8 @@ impl<O: Outputs> Publishers<O> {
         tree: Arc<RobotTree>,
         measured_by: TreePublisher,
     ) -> Self {
-        let arm = |arm| LIMBS.arm_name(arm);
-        let gripper = |arm| LIMBS.gripper_name(arm);
+        let arm = |arm| arm_name(arm);
+        let gripper = |arm| gripper_name(arm);
         Self {
             port,
             clock,

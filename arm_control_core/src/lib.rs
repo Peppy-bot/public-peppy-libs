@@ -4,8 +4,8 @@
 //! its publishers and the goal contexts over its generated ones.
 //!
 //! - [`robot`]: the arms this library drives ([`robot::ARMS`],
-//!   [`robot::LIMBS`]), the limb a request names, and each arm's posture of a
-//!   state.
+//!   [`robot::LIMB_NAMES`]), the limb a request names, and each arm's posture
+//!   of a state.
 //! - [`types`]: every arm's joints in one vector, and the limb name tables.
 //! - [`config`]: the arms' parameters as the launcher gives them, parsed once
 //!   at setup.

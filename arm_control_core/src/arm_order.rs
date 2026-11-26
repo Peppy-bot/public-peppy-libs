@@ -5,7 +5,7 @@ use control_core::requested_arms::{common_waypoint_count, places_in_order};
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec};
 
-use crate::robot::{ARMS, LIMBS};
+use crate::robot::{ARMS, arm_name, arm_names};
 
 /// The arms a request names, in its order, each once.
 #[derive(Clone, Debug)]
@@ -16,7 +16,7 @@ impl ArmOrder {
     /// of this robot's arm names, none named twice. A refusal names what is
     /// wrong in the words of the field.
     pub fn parse(arm_names_requested: &[&str]) -> Result<Self, String> {
-        let places = places_in_order(arm_names_requested, &LIMBS.arm_names())?;
+        let places = places_in_order(arm_names_requested, &arm_names())?;
         Ok(Self(places.into_iter().map(ArmId::new).collect()))
     }
 
@@ -42,7 +42,7 @@ impl ArmOrder {
         let named: Vec<(&str, usize)> = self
             .0
             .iter()
-            .map(|&arm| LIMBS.arm_name(arm))
+            .map(|&arm| arm_name(arm))
             .zip(counts.iter().copied())
             .collect();
         common_waypoint_count(&named)
@@ -104,7 +104,7 @@ mod tests {
     /// and of their waypoints are control_core's (`requested_arms`).
     #[test]
     fn a_request_names_this_robots_arms_in_its_order() {
-        let [left, right] = LIMBS.arm_names();
+        let [left, right] = arm_names();
         assert_eq!(order(&[right]).ids(), [RIGHT]);
         assert_eq!(order(&[right, left]).ids(), [RIGHT, LEFT]);
         assert_eq!(
@@ -128,7 +128,7 @@ mod tests {
     /// not name keep where they are held.
     #[test]
     fn an_array_holds_each_named_arm_in_the_order_of_the_requests_arms() {
-        let [left, right] = LIMBS.arm_names();
+        let [left, right] = arm_names();
         let right_first = order(&[right, left]);
         let array = array_of(&right_first, &TO);
         assert_eq!(array[..ARM_DOF], TO[RIGHT]);

@@ -124,17 +124,17 @@ pub fn stale_failure() -> Failure {
 mod tests {
     use super::*;
 
-    use crate::robot::LIMBS;
+    use crate::robot::arm_name;
     use crate::test_support::LEFT;
 
     #[test]
     fn a_labelled_failure_keeps_its_kind_and_names_the_label_first() {
         let failure = Failure::new(FailureKind::Timeout, "still 0.2 rad from the target");
         assert_eq!(
-            failure.labelled(LIMBS.arm_name(LEFT)),
+            failure.labelled(arm_name(LEFT)),
             Failure::new(
                 FailureKind::Timeout,
-                format!("{}: still 0.2 rad from the target", LIMBS.arm_name(LEFT))
+                format!("{}: still 0.2 rad from the target", arm_name(LEFT))
             )
         );
     }

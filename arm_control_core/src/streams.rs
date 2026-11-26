@@ -25,7 +25,7 @@ use srs_model::{ARM_DOF, JointVec};
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::robot::{ARMS, LIMBS};
+use crate::robot::{ARMS, arm_name};
 use crate::upstream::Upstream;
 
 /// The latest commanded opening for one gripper, fed by the upstream
@@ -268,7 +268,7 @@ pub async fn follow_pair<Raw, Parsed, Reason: Display, Parsing, E: Display>(
         next_message()
             .await
             .map_err(|Tagged { tag, error }| Tagged {
-                tag: LIMBS.arm_name(tag),
+                tag: arm_name(tag),
                 error,
             })
     };
@@ -282,10 +282,7 @@ pub async fn follow_pair<Raw, Parsed, Reason: Display, Parsing, E: Display>(
             }
             Err(reason) => {
                 if reject_warn.admit() {
-                    warn!(
-                        "{stream}: dropping {} message with {reason}",
-                        LIMBS.arm_name(arm)
-                    );
+                    warn!("{stream}: dropping {} message with {reason}", arm_name(arm));
                 }
             }
         }

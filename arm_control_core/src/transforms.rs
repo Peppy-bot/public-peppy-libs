@@ -106,7 +106,7 @@ mod tests {
     use srs_model::nalgebra::Isometry3;
 
     use super::*;
-    use crate::robot::LIMBS;
+    use crate::robot::arm_name;
     use crate::test_support::{V1, V2, bundled_arm, description, fixed_base};
 
     /// When the transforms of the tests start: a time of its own, apart from
@@ -187,7 +187,7 @@ mod tests {
             assert!(
                 miss <= 1e-9 && turn <= 1e-9,
                 "{model} {}: {miss} m, {turn} rad",
-                LIMBS.arm_name(arm)
+                arm_name(arm)
             );
         }
     }

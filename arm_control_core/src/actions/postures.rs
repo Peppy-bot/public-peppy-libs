@@ -53,7 +53,7 @@ use crate::coordinator::{CoordinatorRequest, GraspMeasurement, MeasuredGrasp, ne
 use crate::failure::{Failure, FailureKind};
 use crate::gripper_move::GripperGoal;
 use crate::planner::{Goal, JointReply, Outcome, PostureShare, Unmeasured, clock_now};
-use crate::robot::{ARMS, LIMBS};
+use crate::robot::{ARMS, arm_name};
 use crate::streams::LeaderActivity;
 use crate::types::limb_names;
 
@@ -262,7 +262,7 @@ async fn run_shares<G>(
             .await
             .is_err()
         {
-            error!("{action}: {} goal channel closed", LIMBS.arm_name(arm));
+            error!("{action}: {} goal channel closed", arm_name(arm));
             continue;
         }
         pending += 1;
@@ -357,7 +357,7 @@ fn measured_poses(answer: GraspAnswer) -> std::result::Result<PerArm<MeasuredGra
         let grasp: GraspMeasurement = grasps[arm];
         grasp.map_err(|unmeasured| match unmeasured {
             Unmeasured::NotYet => "the robot has not measured every limb yet".to_string(),
-            Unmeasured::Stale => format!("{} stopped reporting its joints", LIMBS.arm_name(arm)),
+            Unmeasured::Stale => format!("{} stopped reporting its joints", arm_name(arm)),
         })
     };
     PerArm::from_fn(pose).transpose()
@@ -415,7 +415,7 @@ mod tests {
     use srs_model::nalgebra::{Isometry3, Vector3};
 
     use crate::gripper_move::{EffortCap, GripperReply};
-    use crate::robot::LIMBS;
+    use crate::robot::gripper_name;
     use crate::test_support::{LEFT, LIFT_HOLDS, RIGHT, V2, postures};
 
     /// The limbs of one kind, each with no leader and a free move slot, and
@@ -688,7 +688,7 @@ mod tests {
         for expected in PerArm::<(), ARMS>::ids() {
             let (arm, share) = next_close(&mut queues[expected]).await;
             assert_eq!(arm, expected);
-            share.report(LIMBS.gripper_name(arm), outcome_of(arm)).await;
+            share.report(gripper_name(arm), outcome_of(arm)).await;
         }
     }
 
@@ -720,7 +720,7 @@ mod tests {
             for arm in PerArm::<(), ARMS>::ids() {
                 let (target, share) = next_arm_move(&mut arm_queues[arm]).await;
                 assert_eq!(target, postures(V2, states::HOME)[arm]);
-                share.report(LIMBS.arm_name(arm), Outcome::Complete).await;
+                share.report(arm_name(arm), Outcome::Complete).await;
             }
         };
         let (end, ()) = tokio::join!(run, robot);
@@ -745,7 +745,7 @@ mod tests {
             for arm in PerArm::<(), ARMS>::ids() {
                 let (target, share) = next_arm_move(&mut arm_queues[arm]).await;
                 assert_eq!(target, postures(V2, states::READY)[arm]);
-                share.report(LIMBS.arm_name(arm), Outcome::Complete).await;
+                share.report(arm_name(arm), Outcome::Complete).await;
             }
         };
         let (end, ()) = tokio::join!(run, robot);
@@ -840,7 +840,7 @@ mod tests {
                 }
                 let reason = share.cancel_reason().expect("the cancel reached the close");
                 share
-                    .report(LIMBS.gripper_name(arm), Outcome::Cancelled(reason))
+                    .report(gripper_name(arm), Outcome::Cancelled(reason))
                     .await;
             }
         };

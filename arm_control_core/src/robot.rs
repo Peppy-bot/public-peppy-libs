@@ -1,10 +1,11 @@
 //! The robot a backbone on this crate is built for: [`ARMS`] arms of [`ARM_DOF`] joints,
 //! each with a gripper, named as the pairing slots the backbone serves them on
-//! ([`LIMBS`]). A model's description drives the backbone only when its arms are these, on a
-//! fixed body ([`NodeArms::model`]).
+//! ([`LIMB_NAMES`]). A node declares the bodies it runs them on, as robot_description's
+//! `NodeArms` of these names, and a model's description drives it only when its arms are
+//! these on one of those bodies.
 
 use control_core::requested_arms::{place_of_arm, place_of_gripper};
-use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, UndrivenModel};
+use robot_description::{ArmId, Driven, PerArm, UndrivenModel};
 use srs_model::{ARM_DOF, JointVec};
 
 /// The arms a backbone on this crate drives.
@@ -15,21 +16,39 @@ pub const DUAL_DOF: usize = ARMS * ARM_DOF;
 
 /// The backbone's arms, in place order, each by the link ids of the pairing slots it
 /// serves the arm and its gripper on: the names the wire carries.
-pub const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(
-    [("left_arm", "left_gripper"), ("right_arm", "right_gripper")],
-    &[Body::Fixed],
-);
+pub const LIMB_NAMES: [(&str, &str); ARMS] =
+    [("left_arm", "left_gripper"), ("right_arm", "right_gripper")];
+
+/// The name of `arm`.
+pub fn arm_name(arm: ArmId) -> &'static str {
+    LIMB_NAMES[arm.place()].0
+}
+
+/// The name of `arm`'s gripper.
+pub fn gripper_name(arm: ArmId) -> &'static str {
+    LIMB_NAMES[arm.place()].1
+}
+
+/// The names of the arms, in place order.
+pub fn arm_names() -> [&'static str; ARMS] {
+    LIMB_NAMES.map(|(arm, _)| arm)
+}
+
+/// The names of the grippers, in place order.
+pub fn gripper_names() -> [&'static str; ARMS] {
+    LIMB_NAMES.map(|(_, gripper)| gripper)
+}
 
 /// The arm a request's `field` names by `name`, or the refusal that names the
 /// arms of this robot.
 pub fn arm_in(field: &str, name: &str) -> Result<ArmId, String> {
-    place_of_arm(field, name, &LIMBS.arm_names()).map(ArmId::new)
+    place_of_arm(field, name, &arm_names()).map(ArmId::new)
 }
 
 /// The arm whose gripper a request's `field` names by `name`, or the refusal
 /// that names the grippers of this robot.
 pub fn gripper_in(field: &str, name: &str) -> Result<ArmId, String> {
-    place_of_gripper(field, name, &LIMBS.gripper_names()).map(ArmId::new)
+    place_of_gripper(field, name, &gripper_names()).map(ArmId::new)
 }
 
 /// A model whose description the backbone does not drive.
@@ -64,16 +83,13 @@ mod tests {
     use robot_description::states;
 
     use super::*;
+    use crate::test_support::{V1, V2, driven};
 
-    // Both OpenArm models drive the backbone, and a request names each arm and gripper by its
-    // description's name; a model of other arms is refused, as botshare's platform is, whose
-    // arms are the OpenArm's on a lift on a differential base.
+    // A request names each arm and gripper of each OpenArm model by its description's name.
     #[test]
-    fn both_openarm_models_drive_this_node() {
-        for model in ["openarm_v1", "openarm_v2"] {
-            let driven = LIMBS.model(model).expect("an OpenArm drives the backbone");
-            assert_eq!(driven.model().id(), model);
-            for (place, arm) in driven.description().arms().iter().enumerate() {
+    fn a_request_names_each_limb_of_an_openarm_by_its_descriptions_name() {
+        for model in [V1, V2] {
+            for (place, arm) in driven(model).description().arms().iter().enumerate() {
                 let id = ArmId::new(place);
                 assert_eq!(arm_in("arm_name", &arm.name), Ok(id), "{model}");
                 assert_eq!(
@@ -83,21 +99,13 @@ mod tests {
                 );
             }
         }
-        assert!(matches!(
-            LIMBS.model("so101"),
-            Err(UndrivenModel::OtherArms { .. })
-        ));
-        assert!(matches!(
-            LIMBS.model("botshare_openarm_v2"),
-            Err(UndrivenModel::OtherBody { .. })
-        ));
     }
 
     /// A name that is no arm, or no gripper, of the robot is refused in the words of the
     /// field, naming the robot's arms or grippers.
     #[test]
     fn a_name_of_no_limb_is_refused_naming_the_limbs() {
-        let [left, right] = LIMBS.arm_names();
+        let [left, right] = arm_names();
         assert_eq!(
             arm_in("arm_name", "left"),
             Err(format!(
@@ -105,7 +113,7 @@ mod tests {
                  \"{right}\""
             ))
         );
-        let [left, right] = LIMBS.gripper_names();
+        let [left, right] = gripper_names();
         assert_eq!(
             gripper_in("gripper_name", "left"),
             Err(format!(
@@ -119,18 +127,18 @@ mod tests {
     /// gives no arm is refused naming the model and the state.
     #[test]
     fn a_posture_is_the_descriptions_and_a_missing_one_is_refused() {
-        let driven = LIMBS.model("openarm_v2").expect("an OpenArm");
-        let ready = postures_of(&driven, states::READY).expect("each arm's ready");
+        let driven = driven(V2);
+        let ready = postures_of(driven, states::READY).expect("each arm's ready");
         for arm in PerArm::<(), ARMS>::ids() {
             assert_eq!(
                 ready[arm].as_slice(),
                 driven
                     .description()
-                    .state(LIMBS.arm_name(arm), states::READY)
+                    .state(arm_name(arm), states::READY)
                     .expect("ready")
             );
         }
-        let refused = postures_of(&driven, "no_such_state")
+        let refused = postures_of(driven, "no_such_state")
             .expect_err("no arm has it")
             .to_string();
         assert_eq!(

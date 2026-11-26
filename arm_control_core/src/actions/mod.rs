@@ -27,7 +27,7 @@ use robot_description::{ArmId, PerArm};
 use tokio::sync::mpsc;
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, GRIPPER_BUSY};
-use crate::robot::{ARMS, LIMBS};
+use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::settle::ContactGap;
 use crate::streams::LeaderActivity;
 
@@ -66,7 +66,7 @@ pub struct LimbWords {
 
 /// The refusals of an arm goal, and of a plan check.
 pub const ARM_WORDS: LimbWords = LimbWords {
-    limb: |arm| LIMBS.arm_name(arm),
+    limb: |arm| arm_name(arm),
     no_fresh_state: "no fresh follower state to anchor the move from",
     leader_streaming: "a leader is streaming arm commands; release the headset's grip, switch off the browser panel's stream, or stop the leader node, then retry",
     busy: ARM_BUSY,
@@ -74,7 +74,7 @@ pub const ARM_WORDS: LimbWords = LimbWords {
 
 /// The refusals of a gripper goal.
 pub const GRIPPER_WORDS: LimbWords = LimbWords {
-    limb: |arm| LIMBS.gripper_name(arm),
+    limb: |arm| gripper_name(arm),
     no_fresh_state: "no fresh gripper state to anchor the move from",
     leader_streaming: "a leader is streaming gripper commands; release the headset's grip, switch off the browser panel's stream, or stop the leader node, then retry",
     busy: GRIPPER_BUSY,

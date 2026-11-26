@@ -22,7 +22,7 @@ use control_core::node_clock::NodeClock;
 use control_core::path_timing::RoundedPath;
 use control_core::robot_tree::{Placer, RobotTree};
 use frame_tree::{FrameName, Publisher, StaticMessage, TransformRecord};
-use robot_description::{ArmId, Driven, PerArm, RobotDescription};
+use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, BaseFrame, JointVec, Limit};
 use tokio::sync::mpsc;
 
@@ -46,7 +46,7 @@ const A_MAX: JointVec = [5.0; ARM_DOF];
 /// The control period of the test planners.
 const TEST_PERIOD: Duration = Duration::from_millis(10);
 
-/// The arms, in place order: the arm [`robot::LIMBS`] names first, then the second.
+/// The arms, in place order: the arm [`robot::LIMB_NAMES`] names first, then the second.
 pub const LEFT: ArmId = ArmId::new(0);
 pub const RIGHT: ArmId = ArmId::new(1);
 
@@ -54,10 +54,13 @@ pub const RIGHT: ArmId = ArmId::new(1);
 pub const V1: &str = "openarm_v1";
 pub const V2: &str = "openarm_v2";
 
+/// The backbone's arms on a fixed body, as an OpenArm's stand.
+const FIXED_ARMS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(robot::LIMB_NAMES, &[Body::Fixed]);
+
 /// [`V1`] and [`V2`], each held to the backbone's arms, read once per test binary.
 static DRIVEN: LazyLock<[Driven<ARM_DOF, ARMS>; 2]> = LazyLock::new(|| {
     [V1, V2].map(|model| {
-        robot::LIMBS
+        FIXED_ARMS
             .model(model)
             .expect("the backbone drives the model")
     })

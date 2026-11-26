@@ -27,7 +27,7 @@ use crate::governor::{Governor, GovernorError};
 use crate::gripper_move::GripperGoal;
 use crate::path_checks::PathChecks;
 use crate::planner::{Goal, PathGuard, PlanConfig, Planner};
-use crate::robot::{ARMS, LIMBS};
+use crate::robot::{ARMS, arm_name};
 use crate::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, LeaderActivity};
 use crate::transforms::JointTransforms;
 use crate::upstream::Upstream;
@@ -161,7 +161,7 @@ pub fn arm_models(description: &RobotDescription) -> Result<PerArm<Arm, ARMS>, B
     PerArm::from_fn(|arm| {
         Arm::from_description(description, &description.arms()[arm.place()]).map_err(|source| {
             BringupError::ArmModel {
-                arm: LIMBS.arm_name(arm),
+                arm: arm_name(arm),
                 source,
             }
         })
@@ -188,7 +188,7 @@ pub fn bringup(
         models[arm]
             .base_frame_at(&[])
             .map_err(|source| BringupError::ArmBase {
-                arm: LIMBS.arm_name(arm),
+                arm: arm_name(arm),
                 source,
             })
     })

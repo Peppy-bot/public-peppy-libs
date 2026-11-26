@@ -766,7 +766,7 @@ mod tests {
 
     use super::limiters::measured_tripwire::MONITOR_TRIP_FRACTION;
     use super::*;
-    use crate::robot::LIMBS;
+    use crate::robot::arm_name;
     use crate::test_support::{
         LEFT, NO_PATHS, NO_STOP, RIGHT, V1, V2, bundled_arm, description, fixed_base, postures,
         standing_at,
@@ -908,7 +908,7 @@ mod tests {
             assert!(
                 reached.iter().zip(ready).all(|(q, r)| (q - r).abs() < 1e-3),
                 "the governed move to Ready stalled {} at {reached:?}",
-                LIMBS.arm_name(arm)
+                arm_name(arm)
             );
         }
     }
@@ -959,7 +959,7 @@ mod tests {
                 assert!(
                     reached.iter().zip(rest).all(|(q, r)| (q - r).abs() < 1e-3),
                     "with the grippers at {opening} {} stalled at {reached:?}",
-                    LIMBS.arm_name(arm)
+                    arm_name(arm)
                 );
             }
         }
@@ -2947,7 +2947,7 @@ max={} us | over budget {over}/{}",
         // alone binds the clearance and its retreat opens it. Either arm can
         // be the one retreating.
         for (pushing, retreating) in [(LEFT, RIGHT), (RIGHT, LEFT)] {
-            let retreating_name = LIMBS.arm_name(retreating);
+            let retreating_name = arm_name(retreating);
             let mut g = governor(true);
             let mut parked = wrists_inward(0.6);
             parked[pushing] = wrists_inward(0.55)[pushing];
