@@ -48,7 +48,8 @@ pub(in crate::governor) struct Tripwire {
 
 impl Governor {
     /// Update the hysteresis latch from the measured clearance and, while it is
-    /// armed, sample the commanded-space clearances the gate needs.
+    /// armed, sample the commanded-space clearances the gate needs, on the mount
+    /// at `mount`.
     ///
     /// A failed measured query leaves the latch untouched and returns `None`
     /// (defer to the commanded barrier), so a bad measurement can neither block
@@ -58,8 +59,9 @@ impl Governor {
         prev: &GovState,
         cand: &GovState,
         measured: &GovState,
+        mount: &[f64],
     ) -> Option<Tripwire> {
-        let d_measured = self.distance_at(&concat(measured))?;
+        let d_measured = self.distance_at(&concat(measured), mount)?;
         let trip_floor = MONITOR_TRIP_FRACTION * self.d_stop;
         let threshold = if self.monitor_tripped {
             self.d_stop
@@ -81,7 +83,7 @@ impl Governor {
             return None;
         }
 
-        let d_cand = self.distance_at(&concat(cand))?;
+        let d_cand = self.distance_at(&concat(cand), mount)?;
         let solo = |arm: ArmId| {
             let state_of = |each: ArmId| if each == arm { cand } else { prev };
             GovState::new(
@@ -94,7 +96,7 @@ impl Governor {
         };
         let sample = |g: &mut Self, arm: ArmId| -> Option<f64> {
             moves(arm)
-                .then(|| g.distance_at(&concat(&solo(arm))))
+                .then(|| g.distance_at(&concat(&solo(arm)), mount))
                 .flatten()
         };
         let d_solo = PerArm::from_fn(|arm| sample(self, arm));

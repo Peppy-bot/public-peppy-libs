@@ -1,12 +1,14 @@
 //! The governor's only door to the collision model.
 //!
-//! The underlying model keys distance reads off an ambient finger placement
-//! (`set_gripper_openings` then `min_distance`), which makes "query at a stale
-//! placement" representable. This wrapper removes that state from the
-//! governor's vocabulary: the raw model is private, every query takes the
-//! whole governed configuration, and the placement happens inside the call
-//! that uses it. A read at the wrong placement is unrepresentable here, not
-//! merely avoided.
+//! The underlying model keys distance reads off an ambient finger and mount
+//! placement (`set_gripper_openings` and `set_mount_positions`, then
+//! `min_distance`), which makes "query at a stale placement" representable.
+//! This wrapper removes that state from the governor's vocabulary: the raw
+//! model is private, every query takes the whole governed configuration and
+//! the positions of the mount that carries the arms (`&[]` where fixed joints
+//! alone carry them, in [`SelfCollisionModel::mount_joints`]'s order), and the
+//! placement happens inside the call that uses it. A read at the wrong
+//! placement is unrepresentable here, not merely avoided.
 //!
 //! The model still takes `&mut self` (its query scratch is the library's), so
 //! queries are sequential by construction; what this boundary adds is that
@@ -47,9 +49,15 @@ impl ConfiguredModel {
     fn min_distance_at(
         &mut self,
         q: &[f64; GOV_DOF],
+        mount: &[f64],
     ) -> Option<self_collision_model::Proximity<'_>> {
         let s = split(q);
-        self.inner.set_gripper_openings(&s.grippers.into_array());
+        if let Err(e) = self.place(&s, mount) {
+            if self.query_error_log.admit() {
+                warn!("collision model query failed (treated as a breach): {e}");
+            }
+            return None;
+        }
         match self.inner.min_distance(&s.arms.into_array()) {
             Ok(p) => Some(p),
             Err(e) => {
@@ -61,29 +69,37 @@ impl ConfiguredModel {
         }
     }
 
-    /// Signed clearance at a governed configuration. `None` on a query error
-    /// so callers fail safe.
-    pub fn distance(&mut self, q: &[f64; GOV_DOF]) -> Option<f64> {
-        self.min_distance_at(q).map(|p| p.distance)
+    /// Place the fingers at the openings of `s` and the mount at `mount`.
+    fn place(&mut self, s: &GovState, mount: &[f64]) -> Result<(), CollisionError> {
+        self.inner.set_gripper_openings(&s.grippers.into_array());
+        self.inner.set_mount_positions(mount)
     }
 
-    /// The nearest checked pair at a governed configuration, for the readout.
-    pub fn proximity(&mut self, q: &[f64; GOV_DOF]) -> Option<NearestPair> {
-        self.min_distance_at(q).map(|p| NearestPair {
+    /// Signed clearance at a governed configuration, the mount at `mount`.
+    /// `None` on a query error so callers fail safe.
+    pub fn distance(&mut self, q: &[f64; GOV_DOF], mount: &[f64]) -> Option<f64> {
+        self.min_distance_at(q, mount).map(|p| p.distance)
+    }
+
+    /// The nearest checked pair at a governed configuration, the mount at
+    /// `mount`, for the readout.
+    pub fn proximity(&mut self, q: &[f64; GOV_DOF], mount: &[f64]) -> Option<NearestPair> {
+        self.min_distance_at(q, mount).map(|p| NearestPair {
             distance: p.distance,
             link_a: p.link_a.to_string(),
             link_b: p.link_b.to_string(),
         })
     }
 
-    /// `d(clearance)/d(dof)` at a governed configuration, with the proximity
-    /// it was taken at.
+    /// `d(clearance)/d(dof)` at a governed configuration, the mount at
+    /// `mount`, with the proximity it was taken at.
     pub fn gradient(
         &mut self,
         q: &[f64; GOV_DOF],
+        mount: &[f64],
     ) -> Result<DistanceGradient<'_, ARM_DOF, ARMS>, CollisionError> {
         let s = split(q);
-        self.inner.set_gripper_openings(&s.grippers.into_array());
+        self.place(&s, mount)?;
         self.inner.distance_gradient(&s.arms.into_array())
     }
 

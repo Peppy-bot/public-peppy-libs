@@ -6,7 +6,8 @@
 //! barrier holds every closing step. The check runs on a copy of the
 //! governor's collision model ([`PathChecker`]), so it runs beside the
 //! control loop, against the guard as the governor held it when the path
-//! started ([`GuardAt`]).
+//! started ([`GuardAt`]). A move of the lift that carries the arms is checked
+//! the same way along the lift's travel ([`PathChecker::check_lift`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,32 +22,39 @@ use super::{
     step_change,
 };
 
-/// The guard a joint path is checked against: where the governor holds the
-/// limbs when the path starts, where the check keeps each limb the path does
-/// not move, and the governor's stop distance then, none while the governor
-/// is disabled.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The guard a joint path or a move of the lift is checked against: where the
+/// governor holds the limbs when the move starts, where the check keeps each
+/// limb the move does not move, the positions of the mount that carries the
+/// arms then (`&[]` where fixed joints alone carry them), and the governor's
+/// stop distance then, none while the governor is disabled.
+#[derive(Clone, Debug, PartialEq)]
 pub struct GuardAt {
     held: GovState,
+    mount: Vec<f64>,
     d_stop: Option<f64>,
 }
 
 impl GuardAt {
-    /// A disabled guard with the limbs at `held`: the guard of a test whose
-    /// checker judges the path alone.
+    /// A disabled guard with the limbs at `held` on a mount that fixed joints
+    /// alone carry: the guard of a test whose checker judges the path alone.
     #[cfg(any(test, feature = "testing"))]
     pub fn disabled(held: GovState) -> Self {
-        Self { held, d_stop: None }
+        Self {
+            held,
+            mount: Vec::new(),
+            d_stop: None,
+        }
     }
 }
 
 impl Governor {
-    /// The guard a joint path that starts with the limbs at `held` is
-    /// checked against: the governor's stop distance now, none while it is
-    /// disabled.
-    pub fn guard_at(&self, held: GovState) -> GuardAt {
+    /// The guard a move that starts with the limbs at `held` and the mount at
+    /// `mount` is checked against: the governor's stop distance now, none
+    /// while it is disabled.
+    pub fn guard_at(&self, held: GovState, mount: &[f64]) -> GuardAt {
         GuardAt {
             held,
+            mount: mount.to_vec(),
             d_stop: self.enabled.then_some(self.d_stop),
         }
     }
@@ -99,40 +107,59 @@ fn apart(d: f64) -> String {
     }
 }
 
-impl std::fmt::Display for PathBlocked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// The words a refusal names the checked move and the part the guard would hold by.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MoveWords {
+    /// The move, such as "the path".
+    moving: &'static str,
+    /// The part the guard holds short, such as "the arm".
+    held: &'static str,
+}
+
+/// An arm's path, as `check_path` judges it.
+const ARM_PATH: MoveWords = MoveWords {
+    moving: "the path",
+    held: "the arm",
+};
+
+/// A move of the lift, as `check_lift` judges it.
+pub(crate) const LIFT_MOVE: MoveWords = MoveWords {
+    moving: "the lift's move",
+    held: "the lift",
+};
+
+impl PathBlocked {
+    /// The refusal in the words `words` names the move and the held part by.
+    pub(crate) fn text(&self, words: MoveWords) -> String {
+        let MoveWords { moving, held } = words;
         let mm = |m: f64| m * 1000.0;
         match self {
-            Self::Stopped => write!(f, "the check of the path stopped: its goal ended"),
-            Self::Unmeasured => write!(
-                f,
-                "the collision guard cannot measure the clearance at a point of the path"
-            ),
-            Self::UnderStop { pair, d_stop } => write!(
-                f,
-                "the path brings {} and {} to {:.1} mm apart, inside the collision guard's \
-                 {:.1} mm stop distance, where the guard would hold the arm short",
+            Self::Stopped => format!("the check of {moving} stopped: its goal ended"),
+            Self::Unmeasured => {
+                format!("the collision guard cannot measure the clearance at a point of {moving}")
+            }
+            Self::UnderStop { pair, d_stop } => format!(
+                "{moving} brings {} and {} to {:.1} mm apart, inside the collision guard's \
+                 {:.1} mm stop distance, where the guard would hold {held} short",
                 pair.link_a,
                 pair.link_b,
                 mm(pair.distance),
                 mm(*d_stop)
             ),
-            Self::ClosesInsideStop { pair, start } => write!(
-                f,
+            Self::ClosesInsideStop { pair, start } => format!(
                 "the robot starts with two of its links {}, inside the collision guard's stop \
-                 distance, where the guard holds every step that closes the gap, and the path \
+                 distance, where the guard holds every step that closes the gap, and {moving} \
                  closes the gap between {} and {} where they stand {}, so the guard would hold \
-                 the arm short",
+                 {held} short",
                 apart(*start),
                 pair.link_a,
                 pair.link_b,
                 apart(pair.distance)
             ),
-            Self::DeeperInContact { pair, depth } => write!(
-                f,
+            Self::DeeperInContact { pair, depth } => format!(
                 "the robot starts {:.1} mm deep in contact with itself, where the collision \
-                 guard lets a step lose clearance at up to {:.0} mm/s while the arm escapes and \
-                 the check lets it lose none, and the path closes the gap between {} and {} \
+                 guard lets a step lose clearance at up to {:.0} mm/s while {held} escapes and \
+                 the check lets it lose none, and {moving} closes the gap between {} and {} \
                  where they stand {}",
                 mm(*depth),
                 mm(RECOVERY_LOSS_M_PER_S),
@@ -141,6 +168,12 @@ impl std::fmt::Display for PathBlocked {
                 apart(pair.distance)
             ),
         }
+    }
+}
+
+impl std::fmt::Display for PathBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(ARM_PATH))
     }
 }
 
@@ -185,9 +218,10 @@ impl PathChecker {
             .iter()
             .map(|&s| concat(&arms.placed(&guard.held, &path.at(s))))
             .collect();
+        let mount = guard.mount.as_slice();
         let d_start = self
             .model
-            .distance(&probes[0])
+            .distance(&probes[0], mount)
             .ok_or(PathBlocked::Unmeasured)?;
         // The floor of the next probe, from the clearance of the last probe
         // measured, and how much clearance that probe had over it, less what
@@ -199,8 +233,8 @@ impl PathChecker {
         let mut margin = d_start - floor;
         let mut inside = d_start <= d_stop;
         for (w, &s) in probes.windows(2).zip(&arcs) {
-            if inside && self.barrier_holds(arms, &w[0], &path.heading_at(s)) {
-                return Err(self.blocked_at(&w[0], floor, d_start, d_stop));
+            if inside && self.barrier_holds(arms, &w[0], mount, &path.heading_at(s)) {
+                return Err(self.blocked_at(&w[0], mount, floor, d_start, d_stop));
             }
             margin -= self.model.step_bound(&step_change(&w[0], &w[1]));
             if margin > 0.0 {
@@ -209,13 +243,66 @@ impl PathChecker {
             if stop.load(Ordering::Acquire) {
                 return Err(PathBlocked::Stopped);
             }
-            match self.model.distance(&w[1]) {
+            match self.model.distance(&w[1], mount) {
                 Some(d) if d >= floor => {
                     floor = floor_from(d);
                     margin = d - floor;
                     inside = d <= d_stop;
                 }
-                _ => return Err(self.blocked_at(&w[1], floor, d_start, d_stop)),
+                _ => return Err(self.blocked_at(&w[1], mount, floor, d_start, d_stop)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `guard` lets the lift move from `from` to `to`, every limb
+    /// where the guard holds it: probes at most `spacing` apart along the
+    /// move, `from` and `to` among them, each against the floor the guard
+    /// holds a step at from the probe before it with no time to lose
+    /// clearance in, [`step_floor`]`(d_stop, d, 0)`: the stop distance, or the
+    /// clearance of the probe before inside it, so inside the stop distance
+    /// no probe loses clearance on the one before, and inside an overlap no
+    /// probe goes deeper. The lift moves every point it carries by its
+    /// travel, so a clear probe vouches for the probes within its margin
+    /// over the floor. A disabled guard lets every move through. Once `stop`
+    /// is raised, the check ends at its next measured probe.
+    pub fn check_lift(
+        &mut self,
+        guard: &GuardAt,
+        from: f64,
+        to: f64,
+        spacing: PositiveFinite,
+        stop: &AtomicBool,
+    ) -> Result<(), PathBlocked> {
+        let Some(d_stop) = guard.d_stop else {
+            return Ok(());
+        };
+        let q = concat(&guard.held);
+        let span = to - from;
+        let steps = ((span.abs() / spacing.get()).ceil() as usize).max(1);
+        let step_length = span.abs() / steps as f64;
+        let lift_at = |k: usize| from + span * (k as f64 / steps as f64);
+        let d_start = self
+            .model
+            .distance(&q, &[from])
+            .ok_or(PathBlocked::Unmeasured)?;
+        let mut floor = step_floor(d_stop, d_start, 0.0);
+        let mut margin = d_start - floor;
+        for k in 1..=steps {
+            margin -= step_length;
+            if margin > 0.0 {
+                continue;
+            }
+            if stop.load(Ordering::Acquire) {
+                return Err(PathBlocked::Stopped);
+            }
+            let mount = [lift_at(k)];
+            match self.model.distance(&q, &mount) {
+                Some(d) if d >= floor => {
+                    floor = step_floor(d_stop, d, 0.0);
+                    margin = d - floor;
+                }
+                _ => return Err(self.blocked_at(&q, &mount, floor, d_start, d_stop)),
             }
         }
         Ok(())
@@ -228,8 +315,14 @@ impl PathChecker {
     /// gradient, reduced to the step on the path's joints, is one the barrier
     /// steers on. At a touch the clearance has no gradient, and the barrier
     /// stands down.
-    fn barrier_holds(&mut self, arms: PathArms, q: &[f64; GOV_DOF], heading: &[f64]) -> bool {
-        let Ok(gradient) = self.model.gradient(q) else {
+    fn barrier_holds(
+        &mut self,
+        arms: PathArms,
+        q: &[f64; GOV_DOF],
+        mount: &[f64],
+        heading: &[f64],
+    ) -> bool {
+        let Ok(gradient) = self.model.gradient(q, mount) else {
             return false;
         };
         let change: [f64; GOV_DOF] =
@@ -242,18 +335,19 @@ impl PathChecker {
         dot(&along, &change) < 0.0 && dot(&along, &along) > MIN_GRADIENT_NORM_SQ
     }
 
-    /// The refusal of a path at its probe `q`, under `floor` or closing the
-    /// gap from it, the limbs starting `d_start` apart under a guard that
-    /// stops at `d_stop`. A floor under 0 is the clearance of a contact the
-    /// path has stayed in since its start.
+    /// The refusal of a move at its probe `q` on the mount at `mount`, under
+    /// `floor` or closing the gap from it, the limbs starting `d_start` apart
+    /// under a guard that stops at `d_stop`. A floor under 0 is the clearance
+    /// of a contact the move has stayed in since its start.
     fn blocked_at(
         &mut self,
         q: &[f64; GOV_DOF],
+        mount: &[f64],
         floor: f64,
         d_start: f64,
         d_stop: f64,
     ) -> PathBlocked {
-        let Some(pair) = self.model.proximity(q) else {
+        let Some(pair) = self.model.proximity(q, mount) else {
             return PathBlocked::Unmeasured;
         };
         if floor < 0.0 {
@@ -269,5 +363,40 @@ impl PathChecker {
         } else {
             PathBlocked::UnderStop { pair, d_stop }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A refusal names the move it judges and the part the guard would hold: an arm's path
+    // and the arm, or the lift's move and the lift.
+    #[test]
+    fn a_refusal_names_the_move_it_judges_and_the_part_the_guard_holds() {
+        let blocked = PathBlocked::UnderStop {
+            pair: NearestPair {
+                distance: 0.003,
+                link_a: "openarm_left_link7".to_owned(),
+                link_b: "lift_column_base_link".to_owned(),
+            },
+            d_stop: 0.005,
+        };
+        assert_eq!(
+            blocked.to_string(),
+            "the path brings openarm_left_link7 and lift_column_base_link to 3.0 mm apart, \
+             inside the collision guard's 5.0 mm stop distance, where the guard would hold the \
+             arm short"
+        );
+        assert_eq!(
+            blocked.text(LIFT_MOVE),
+            "the lift's move brings openarm_left_link7 and lift_column_base_link to 3.0 mm \
+             apart, inside the collision guard's 5.0 mm stop distance, where the guard would \
+             hold the lift short"
+        );
+        assert_eq!(
+            PathBlocked::Stopped.text(LIFT_MOVE),
+            "the check of the lift's move stopped: its goal ended"
+        );
     }
 }

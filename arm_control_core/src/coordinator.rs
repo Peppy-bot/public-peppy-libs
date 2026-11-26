@@ -296,7 +296,7 @@ pub async fn run(
         let arm_admission = admit_and_serve(
             tick_state,
             &gripper_fraction,
-            |held| governor.guard_at(held),
+            |held| governor.guard_at(held, &[]),
             now,
             stale_limit,
         )
@@ -354,7 +354,7 @@ pub async fn run(
             PerArm::from_fn(|arm| chase_gripper(prev.grippers[arm], targets[arm], gripper_rate)),
         );
         let measured = measured_config(&channels, &prev, measured_grippers);
-        let governed = governor.govern_along(&prev, &cand, &measured, &hands, &paths, dt);
+        let governed = governor.govern_along(&prev, &cand, &measured, &hands, &paths, &[], dt);
         commanded_grippers = PerArm::from_fn(|arm| {
             CommandedOpening::published(
                 governed.grippers[arm],
@@ -416,7 +416,7 @@ pub async fn run(
             // The nearest checked pair's signed distance and link names, live
             // regardless of the governor state, plus the governor's current
             // disposition of the commanded motion.
-            if let Some(p) = governor.proximity(&prev) {
+            if let Some(p) = governor.proximity(&prev, &[]) {
                 let guard = governor.guard();
                 publishers
                     .status(
@@ -1343,8 +1343,10 @@ mod tests {
 
     use crate::arm_order::ArmOrder;
     use crate::failure::PathFailure;
+    use crate::governor::PathBlocked;
     use crate::planner::{PathGuard, ShareReport};
     use crate::types::dual_joints;
+    use control_core::positive_finite::PositiveFinite;
     use srs_model::nalgebra::Vector3;
 
     fn cmd(opening: f64) -> Option<GripperCommand> {
@@ -2271,6 +2273,17 @@ mod tests {
                 }
             }
         }
+
+        fn check_lift(
+            &mut self,
+            _guard: &GuardAt,
+            _from: f64,
+            _to: f64,
+            _spacing: PositiveFinite,
+            _stop: &AtomicBool,
+        ) -> Result<(), PathBlocked> {
+            unreachable!("a test of joint paths judges no move of the lift")
+        }
     }
 
     /// The judgments of a [`Gated`] checker: where the test hands it a gate
@@ -2385,7 +2398,10 @@ mod tests {
         let (started, judgment) =
             start_path_of(goal, &mut channels, &mut planners, LIVE, now).await;
         assert_eq!(started, Ok(()));
-        path_checks.judge(judgment.expect("the path waits for its judgment"), guard);
+        path_checks.judge(
+            judgment.expect("the path waits for its judgment"),
+            guard.clone(),
+        );
         gates
             .send(Gate::Shut)
             .expect("the checker waits at the gate");
@@ -2607,6 +2623,17 @@ mod tests {
             _stop: &AtomicBool,
         ) -> Result<(), String> {
             panic!("the test's checker panics");
+        }
+
+        fn check_lift(
+            &mut self,
+            _guard: &GuardAt,
+            _from: f64,
+            _to: f64,
+            _spacing: PositiveFinite,
+            _stop: &AtomicBool,
+        ) -> Result<(), PathBlocked> {
+            unreachable!("a test of joint paths judges no move of the lift")
         }
     }
 
@@ -2835,8 +2862,19 @@ mod tests {
             path: &RoundedPath,
             _stop: &AtomicBool,
         ) -> Result<(), String> {
-            self.0.push((*guard, path.at(0.0)));
+            self.0.push((guard.clone(), path.at(0.0)));
             Ok(())
+        }
+
+        fn check_lift(
+            &mut self,
+            _guard: &GuardAt,
+            _from: f64,
+            _to: f64,
+            _spacing: PositiveFinite,
+            _stop: &AtomicBool,
+        ) -> Result<(), PathBlocked> {
+            unreachable!("a test of joint paths judges no move of the lift")
         }
     }
 
@@ -2896,7 +2934,7 @@ mod tests {
             .map(|(_, path_start)| &path_start[..ARM_DOF])
             .collect();
         assert_eq!(starts, [&BOTH_HELD[LEFT][..], &moved[..]]);
-        let guards: Vec<GuardAt> = recorded.0.iter().map(|(guard, _)| *guard).collect();
+        let guards: Vec<GuardAt> = recorded.0.iter().map(|(guard, _)| guard.clone()).collect();
         let right_at = |right| {
             GuardAt::disabled(GovState::new(
                 PerArm::new([BOTH_HELD[LEFT], right]),
