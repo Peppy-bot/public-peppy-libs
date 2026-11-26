@@ -478,6 +478,18 @@ impl RobotDescription {
             })
     }
 
+    /// Each state the SRDF gives `group`, its name and its positions as [`Self::state`]
+    /// gives them, in the SRDF's order.
+    pub(crate) fn states_of<'d>(
+        &'d self,
+        group: &'d str,
+    ) -> impl Iterator<Item = (&'d str, &'d [f64])> {
+        self.states
+            .iter()
+            .filter(move |state| state.group == group)
+            .map(|state| (state.name.as_str(), state.values.as_slice()))
+    }
+
     /// The pairs of links whose collisions are disabled, each of two links with collision
     /// geometry, each pair once.
     pub fn disabled_pairs(&self) -> &[DisabledPair] {
