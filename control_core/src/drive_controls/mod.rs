@@ -29,7 +29,8 @@
 //! - [`BaseLine`]: whether the base follows the controls, or why not.
 //! - [`Stream`]: the stream of setpoints toward one pair at a time, and the release bursts.
 //! - [`Timeline`]: the node's clock in nanoseconds that never go back.
-//! - [`OneAxisStick`]: the stick that turns the base or steps the lift, one axis at a time.
+//! - [`OneAxisStick`]: the stick that turns the base or steps the lift, one axis at a time,
+//!   and [`STICK_REST_BAND`], how far a stick lies from its center while it rests.
 //! - [`LiftSteps`]: the goals of the steps of the lift, from what its describe_lift gives
 //!   ([`LiftDescription`]: its [`LiftLimits`] and its [`StepTargets`]) and its newest measured
 //!   position ([`LiftReport`]) as [`LiftView`] gives them, and the line of the steps.
@@ -52,6 +53,6 @@ pub use lift::{
 pub use limits::{BaseLimits, NotARange, VelocityRanges};
 pub use line::BaseLine;
 pub use report::{BaseReport, UnreadableStates};
-pub use stick::{OneAxisStick, StickAxis};
+pub use stick::{OneAxisStick, STICK_REST_BAND, StickAxis};
 pub use stream::Stream;
 pub use timeline::Timeline;
