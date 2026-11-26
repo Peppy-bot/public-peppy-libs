@@ -55,9 +55,9 @@ impl BaseStatus {
     /// the refusal, in base_motion's order: the wheels are silent, or
     /// base_states has reported none of their odometry yet
     /// (`resource_unavailable`), the leader streams, as drive_link defines it
-    /// (`leader_streaming`), the base comes to rest from an earlier goal, or
-    /// another goal holds the slot, running or coming to rest
-    /// (`precondition_failed`).
+    /// (`leader_streaming`), the base comes to rest from an earlier goal,
+    /// another goal holds the slot, running or coming to rest, or a holder
+    /// that is no goal holds it, in the holder's words (`precondition_failed`).
     pub fn admit(
         &self,
         now_ns: Option<i64>,
@@ -80,9 +80,9 @@ impl BaseStatus {
         if state.resting {
             return Err(Failure::new(FailureKind::PreconditionFailed, GOAL_RUNS));
         }
-        let Some(release) = slot.claim() else {
-            return Err(Failure::new(FailureKind::PreconditionFailed, GOAL_RUNS));
-        };
+        let release = slot
+            .claim()
+            .map_err(|busy| Failure::new(FailureKind::PreconditionFailed, busy.words(GOAL_RUNS)))?;
         Ok(Admitted {
             _release: release,
             admitted_ns: now_ns,
@@ -179,11 +179,28 @@ mod tests {
         assert_eq!(claim.admitted_ns(), free_ns);
         assert!(slot.is_claimed(), "the admitted goal holds the slot");
         assert_eq!(
-            kind(status.admit(Some(free_ns), REPORTED, &slot)),
-            Some(FailureKind::PreconditionFailed)
+            status.admit(Some(free_ns), REPORTED, &slot).err(),
+            Some(Failure::new(FailureKind::PreconditionFailed, GOAL_RUNS))
         );
         drop(claim);
         assert!(!slot.is_claimed(), "the dropped release frees the slot");
+    }
+
+    #[test]
+    fn a_base_a_holder_holds_refuses_a_goal_in_the_holders_words() {
+        const HOLDER: &str = "a goal of another part holds the base: wait for it to end";
+        let (status, slot) = (BaseStatus::default(), MoveSlot::default());
+        status.set_wheels_report(true);
+        let held = slot.hold(HOLDER).expect("a free slot is held");
+        assert_eq!(
+            status.admit(Some(1_000), REPORTED, &slot).err(),
+            Some(Failure::new(FailureKind::PreconditionFailed, HOLDER))
+        );
+        drop(held);
+        assert!(
+            status.admit(Some(1_000), REPORTED, &slot).is_ok(),
+            "the released hold frees the base"
+        );
     }
 
     // A goal placed before base_states reported an odometry, while the wheels
