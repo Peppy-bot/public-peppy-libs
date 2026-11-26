@@ -49,7 +49,7 @@ use crate::gripper_move::{
     service_gripper_move,
 };
 use crate::liveness::{Admission, Cadence, CadenceChange, Liveness};
-use crate::outputs::{LimbStateSnapshot, Outputs};
+use crate::outputs::{LimbStateSnapshot, Outputs, Publishers};
 use crate::path_checks::PathChecks;
 use crate::planner::{
     self, ArmMoveRequest, Goal, Measurement, PathGoal, PathJudgment, PlanCheck, Planner,
@@ -172,15 +172,15 @@ pub enum CoordinatorRequest {
     },
 }
 
-/// Run the coordination loop, sending through `outputs`. Holds the governor
-/// and both planners. Runs until `stopped` resolves, the node's stop; a node
-/// takes any return as its end.
+/// Run the coordination loop, sending through `publishers`. Holds the
+/// governor and both planners. Runs until `stopped` resolves, the node's
+/// stop; a node takes any return as its end.
 #[expect(
     clippy::too_many_arguments,
     reason = "one input per producer the loop reads, wired once by the node"
 )]
 pub async fn run(
-    outputs: impl Outputs,
+    mut publishers: Publishers<impl Outputs>,
     mut governor: Governor,
     mut planners: PerArm<Planner, ARMS>,
     channels: PerArm<ArmChannels, ARMS>,
@@ -383,7 +383,7 @@ pub async fn run(
             if arm_admission[arm] == Admission::Stale {
                 continue;
             }
-            outputs.send_arm_setpoint(arm, &governed_q, &dq).await;
+            publishers.arm_setpoint(arm, &governed_q, &dq).await;
         }
 
         // Publish each active arm's governed opening fraction on its pairing
@@ -392,15 +392,15 @@ pub async fn run(
         // opening.
         for arm in PerArm::<(), ARMS>::ids() {
             if let Some(target) = targets[arm] {
-                outputs
-                    .send_gripper_setpoint(arm, commanded_grippers[arm].frac, target.max_effort)
+                publishers
+                    .gripper_setpoint(arm, commanded_grippers[arm].frac, target.max_effort)
                     .await;
                 sent_efforts[arm] = target.max_effort;
             }
         }
 
         relay_upstream(
-            &outputs,
+            &mut publishers,
             &channels,
             &mut planners,
             arm_admission,
@@ -417,8 +417,8 @@ pub async fn run(
             // disposition of the commanded motion.
             if let Some(p) = governor.proximity(&prev) {
                 let guard = governor.guard();
-                outputs
-                    .send_status(
+                publishers
+                    .status(
                         p.distance,
                         p.link_a,
                         p.link_b,
@@ -433,7 +433,7 @@ pub async fn run(
             if let Some(snapshot) =
                 limb_state_snapshot(&channels, &mut planners, arm_admission, gripper_admission)
             {
-                outputs.send_limb_states(&snapshot).await;
+                publishers.limb_states(&snapshot).await;
             }
         }
         tick += 1;
@@ -1036,7 +1036,7 @@ fn limb_state_snapshot(
 /// for. Each watch is read out before its send, so no borrow guard is held
 /// across an await.
 async fn relay_upstream(
-    outputs: &impl Outputs,
+    publishers: &mut Publishers<impl Outputs>,
     channels: &PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     arm_admission: PerArm<Admission, ARMS>,
@@ -1049,18 +1049,16 @@ async fn relay_upstream(
     // that work is skipped.
     for arm in PerArm::<(), ARMS>::ids() {
         if let Some(m) = arms[arm] {
-            outputs
-                .relay_arm_state(arm, &m.positions, &m.velocities)
-                .await;
+            publishers.arm_state(arm, &m.positions, &m.velocities).await;
             if upstream_mode == UpstreamMode::Pose {
                 let pose = planners[arm].root_ee_pose(&m.positions);
-                outputs.relay_arm_pose(arm, m.timestamp, &pose).await;
+                publishers.arm_pose(arm, m.timestamp, &pose).await;
             }
         }
     }
     for arm in PerArm::<(), ARMS>::ids() {
         if let Some(g) = grippers[arm] {
-            outputs.relay_gripper_state(arm, &g).await;
+            publishers.gripper_state(arm, &g).await;
         }
     }
 }

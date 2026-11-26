@@ -14,7 +14,7 @@ glue its contracts generate.
 |---|---|
 | the parameters | `config::ArmParams`, field for field from its generated parameters, which `config::ArmLaunch::parse` parses at setup |
 | the streams | `bringup::bringup`'s `NodeEnds`: the leader's commands, the measured arm and gripper, the queues of admitted goals and the move slots, which the node's listeners fill with what `streams`' parsers give and `streams::follow_pair` follows, and its handlers claim and send |
-| the output port | `outputs::Outputs` over its publishers: each governed setpoint, each relayed measurement, the proximity readout and the limb state snapshot |
+| the output port | `outputs::Outputs` over its publishers: each governed setpoint, each relayed measurement, the proximity readout, the limb state snapshot and its transforms, each built under the timestamp the loop gives it and published, or the `control_core::port::PortError` of why not; the node hands it to `outputs::Publishers::new` with the runtime clock, the transforms `bringup` gives, the robot's tree and its own publisher of the tree |
 | the goal contexts | `planner::MoveArmJointsContext`, `planner::MoveArmContext`, `gripper_move::MoveGripperContext` and `actions::postures::PostureContext` over its generated contexts: the cancel a goal received, and its end |
 | the fields of each request | `actions::*::*Fields`, field for field from the generated request; each generated member takes the kind of the same name (`Failure::for_member`, `TargetFailure::for_member`, `PathFailure::for_member`) |
 | the clock | the clock peppy's runtime binds the node to, as control_core's `node_clock::RuntimeClock`, which `bringup::bringup` takes: the time of a result that has no measurement, which fails `attempt_failed` with the clock's error while it gives no time |
@@ -51,7 +51,7 @@ toward.
 | `governor/path_check.rs` | `PathChecker`, a joint path walked against the step floor before the move starts on a copy of the governor's collision model, and `GuardAt`, the guard it is walked against | the floor scan's resolution and floor, over a whole path |
 | `governor/barrier.rs` | the projection and the floor scan | the two stages that are not per-DOF fractions |
 | `streams.rs` | what the loop's streams deliver: `JointState` of a part of any joint count (`ArmState` an arm's), `GripperState`, `GripperCommand`, `GovernorConfig`, and `LeaderActivity`, when a leader last streamed a limb; the parse of each message, a pose setpoint placed by the robot's tree, and `follow_pair`, the receive policy of a paired stream | the node's listeners hand each message over field for field at the boundary |
-| `outputs.rs` | `Outputs`, the output port the loop sends through, and `LimbStateSnapshot` | the node implements it over its publishers |
+| `outputs.rs` | `Outputs`, the output port the loop sends through, `Publishers`, every output with its throttled failure log (control_core's `Slot`), its stamp on the runtime clock and the take of each snapshot's transforms into the robot's tree, and `LimbStateSnapshot` | the node implements the port over its publishers; one stamp and one failure log for every backbone |
 | `transforms.rs` | `JointTransforms`, the message on transforms of every arm and finger joint at a snapshot's measurement | the joints the loop measures are the library's |
 | `test_support.rs` | the fixtures the tests of this crate and of a node on it share, behind the `testing` feature for a node's | one set of bundled arms, planners and guards for every suite |
 
