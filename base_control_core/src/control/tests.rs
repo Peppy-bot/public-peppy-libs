@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::sync::Mutex;
 
 use control_core::drive_link::FollowState;
+use control_core::footprint::{PartsWithinFootprint, StampedFlags};
 use control_core::node_clock::NodeClock;
 use control_core::odometry::WheelSetpoint;
 use control_core::port::PortError;
@@ -106,7 +107,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn new() -> Self {
+    fn new(parts: PartsWithinFootprint) -> Self {
         let config = BaseParameters::parse(&params())
             .expect("the rig's parameters")
             .configure("botshare_base", SystemTime::UNIX_EPOCH)
@@ -122,6 +123,7 @@ impl Rig {
             Arc::new(config),
             status.clone(),
             slot.clone(),
+            parts,
             Publishers::new(sent.clone(), Arc::new(tree), measured_by),
             rig_clock,
         );
@@ -133,10 +135,10 @@ impl Rig {
         }
     }
 
-    /// The rig's base standing at 0 on the clock: its wheels' first
-    /// measurement taken and reported.
+    /// The rig's base of a robot with no limb, standing at 0 on the clock:
+    /// its wheels' first measurement taken and reported.
     async fn standing() -> Self {
-        let mut rig = Self::new();
+        let mut rig = Self::new(PartsWithinFootprint::NoLimbs);
         rig.wheels(0, 0.0).await;
         rig.advance_to(0).await;
         assert!(rig.status.at_rest(), "the first report stands");
@@ -315,7 +317,7 @@ fn a_goal_on_its_way_ends_for_a_stop_then_a_clock_back_then_an_odometry_start_ov
 // clock goes back past the newest measurement, each until the next base_states.
 #[tokio::test]
 async fn the_status_reads_the_base_at_rest_as_the_newest_base_states_reports_it() {
-    let mut rig = Rig::new();
+    let mut rig = Rig::new(PartsWithinFootprint::NoLimbs);
     let step_ns = rig.step_ns();
     let mut modes = Vec::new();
     for (step, angle) in (0..).zip([0.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]) {
@@ -413,4 +415,29 @@ async fn a_setpoint_before_a_hold_refuses_it_and_one_after_it_is_dropped() {
         "the follower drops the setpoint"
     );
     assert_eq!(after.sent.last_follow_state(), FollowState::FollowerGoal);
+}
+
+// Each base_states carries the parts flag at its timestamp: on a robot with
+// limbs, false before their readout records one, then the newest it recorded
+// at or before the timestamp, a flag recorded later than it left out; on a
+// robot with no limb, true.
+#[tokio::test]
+async fn base_states_carries_the_parts_flag_at_its_timestamp() {
+    let flags = StampedFlags::new(Duration::from_secs(1));
+    let mut rig = Rig::new(PartsWithinFootprint::Limbs(flags.clone()));
+    let step_ns = rig.step_ns();
+    let mut carried = Vec::new();
+    for (step, recorded) in (0..).zip([None, Some((0, false)), Some((0, true)), Some((1, false))]) {
+        let at_ns = step * step_ns;
+        if let Some((after_ns, within)) = recorded {
+            flags.record(at_ns + after_ns, within);
+        }
+        rig.wheels(at_ns, 0.0).await;
+        rig.advance_to(at_ns).await;
+        carried.push(rig.sent.last_base_state().parts_within_footprint);
+    }
+    assert_eq!(carried, [false, false, true, true]);
+
+    let no_limbs = Rig::standing().await;
+    assert!(no_limbs.sent.last_base_state().parts_within_footprint);
 }
