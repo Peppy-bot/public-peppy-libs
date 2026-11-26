@@ -1,5 +1,5 @@
 """What a simulation engine node knows about the robots it stands, whatever
-its physics: the registry of standing robots (registry), the six pairing
+its physics: the registry of standing robots (registry), the seven pairing
 slots and what each pair names (pairs), one entry per robot model with its
 checks (models), the setpoints an engine takes on a pair (setpoints), each
 object's and robot's record on object_state and a snapshot of both
