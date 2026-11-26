@@ -1,10 +1,12 @@
 //! What the unit tests of this crate and of the nodes on it share, behind the
 //! `testing` feature for a node's: the arms by their places, the bundled
-//! descriptions, the arms and the postures built from them, the planner
+//! descriptions, the arms and the postures built from them, the arms'
+//! parameters of a launch and their parse, the planner
 //! config and the planners of the tests, the poses the tests hold the arms
 //! at, an arm's joint state measured standing still at a time of its own,
 //! each arm measured where its planner holds it, how far a point
-//! stands from a segment, move slots claimed as at a goal's admission, the
+//! stands from a segment, a placer over a tree of one fixed frame and a pose
+//! setpoint it places, move slots claimed as at a goal's admission, the
 //! words a goal of lift_motion holds them by, the goals of joint paths and where their shares report, a path guard that
 //! lets every path through and one that holds every path short, the guard
 //! the tests judge paths against, the stop of a judgment that runs to its
@@ -15,19 +17,23 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use control_core::move_slot::{MoveSlot, SlotRelease};
+use control_core::node_clock::NodeClock;
 use control_core::path_timing::RoundedPath;
+use control_core::robot_tree::{Placer, RobotTree};
+use frame_tree::{FrameName, Publisher, StaticMessage, TransformRecord};
 use robot_description::{ArmId, Driven, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, BaseFrame, JointVec, Limit};
 use tokio::sync::mpsc;
 
 use crate::arm_order::ArmOrder;
+use crate::config::{ArmLaunch, ArmParams};
 use crate::governor::{GovState, GuardAt, PathArms};
 use crate::planner::{
     JointPath, Measurement, PathGoal, PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
 };
 use crate::robot::{self, ARMS};
 use crate::settle::{ContactGap, Settle};
-use crate::streams::ArmState;
+use crate::streams::{ArmState, PoseSetpoint};
 
 /// The per-joint acceleration limits of the test planners: above the node's
 /// default (peppy.json5), so a move a test plays takes few ticks.
@@ -84,6 +90,36 @@ pub fn fixed_base(model: &Arm) -> BaseFrame {
 /// Each arm's posture in the state `state` of `model`'s description.
 pub fn postures(model: &str, state: &'static str) -> PerArm<JointVec, ARMS> {
     robot::postures_of(driven(model), state).expect("each arm's posture")
+}
+
+/// The arms' parameters of the tests: openarm_backbone's test launch, a
+/// 50 Hz loop and followers, the joint velocity caps of its manifest, and
+/// the governor's band of 5 mm to 20 mm.
+pub fn arm_params() -> ArmParams {
+    ArmParams {
+        control_rate_hz: 50,
+        follower_state_rate_hz: 50,
+        max_joint_velocity_rad_s: [
+            16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
+        ],
+        max_joint_acceleration_rad_s2: [5.0; ARM_DOF],
+        max_stream_ee_velocity_m_s: 2.0,
+        start_tolerance_rad: 0.01,
+        stop_answer_timeout_s: 5.0,
+        velocity_filter_cutoff_hz: 15.0,
+        upstream_mode: "joints".to_string(),
+        d_stop_m: 0.005,
+        d_safe_m: 0.02,
+        max_gripper_rate_frac_s: 6.0,
+        collision_governor_enabled: true,
+        cache_window_s: 10.0,
+        lookup_timeout_s: 1.0,
+    }
+}
+
+/// [`arm_params`], parsed.
+pub fn arm_launch() -> ArmLaunch {
+    ArmLaunch::parse(&arm_params()).expect("the tests' launch")
 }
 
 /// The planner config of the tests: a 10 ms period, 10 rad/s on every
@@ -170,6 +206,47 @@ pub fn distance_to_segment(q: &[f64], a: &[f64], b: &[f64]) -> f64 {
         .map(|((q, a), r)| (q - a - t * r).powi(2))
         .sum::<f64>()
         .sqrt()
+}
+
+/// A placer on the wall clock whose tree holds the frame `mount` fixed 1 m
+/// above the robot frame, `base_link`, and that waits `wait` for the tree.
+pub fn placer_waiting(wait: Duration) -> Placer {
+    let tree = RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window");
+    let fixed = StaticMessage {
+        transforms: vec![TransformRecord {
+            frame: "base_link".to_string(),
+            child_frame: "mount".to_string(),
+            position: [0.0, 0.0, 1.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        }],
+    };
+    let initializer = Publisher {
+        core_node: "core".to_string(),
+        instance_id: "init_inst".to_string(),
+    };
+    tree.take_static(&initializer, &fixed)
+        .expect("a fixed transform");
+    Placer::new(
+        Arc::new(tree),
+        FrameName::parse("base_link").expect("a frame name"),
+        wait,
+    )
+}
+
+/// A pose setpoint in `frame` at `timestamp`, or at the latest time for
+/// none, at `position` with `orientation`.
+pub fn pose_setpoint(
+    frame: &str,
+    timestamp: Option<SystemTime>,
+    position: [f64; 3],
+    orientation: [f64; 4],
+) -> PoseSetpoint {
+    PoseSetpoint {
+        frame: Some(frame.to_string()),
+        timestamp,
+        position,
+        orientation,
+    }
 }
 
 /// The words a goal of lift_motion holds the slot of a limb by.

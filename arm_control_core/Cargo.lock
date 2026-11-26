@@ -37,6 +37,7 @@ name = "arm_control_core"
 version = "0.1.0"
 dependencies = [
  "control_core",
+ "frame_tree",
  "hegeltest",
  "robot_description",
  "self_collision_model",
