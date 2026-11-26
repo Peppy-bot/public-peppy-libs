@@ -3,7 +3,8 @@
 //! footprint, its body velocity, its limiter and its wheel odometry, where a
 //! frame sits on the floor plane, the geometry types of the contracts, the
 //! setpoint stream, the single-flight move slot of a goal, the service,
-//! receive and ask loops, the fault that ends a node, the model a component is
+//! receive and ask loops, the fault that ends a node, the tasks a node runs
+//! for its life, whose first to end ends it, the model a component is
 //! configured for, latched failure logging, a node's wall or simulation clock,
 //! a robot's tree of frames with the lookups that wait on that clock, waiting
 //! and locking from synchronous code, the reason a robot stop gives each move
@@ -87,6 +88,8 @@
 //!   node's own within a timeout ([`ask_loop`](asking::ask_loop)).
 //! - [`fault`]: the fault that ends a node after its setup has returned, the
 //!   error the node exits with for it, and the task whose panic raises it.
+//! - [`supervision`]: the tasks a node runs for its whole life as one set,
+//!   whose first to end, by returning, failing or panicking, ends the node.
 //! - [`component_model`]: the model of the robot a component is a part of, as
 //!   the robot's initializer names it on each readiness call.
 //! - [`setpoint_stream`]: the latest setpoint, published to a sink on a fixed
@@ -151,6 +154,7 @@ pub mod serving;
 pub mod setpoint_stream;
 pub mod stop_reason;
 pub mod stream_window;
+pub mod supervision;
 pub mod sync;
 #[cfg(test)]
 mod test_support;
