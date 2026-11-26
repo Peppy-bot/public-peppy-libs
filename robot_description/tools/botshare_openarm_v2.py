@@ -146,6 +146,8 @@ URDF_HEADER = f"""<!--
   changes in the base:
   - the robot's name, {MODEL};
   - upstream's <ros2_control> elements are left out;
+  - upstream's <gazebo> elements of the upper body, the Gazebo materials of its links, are
+    left out, as {botshare_base.MODEL}'s tool leaves out the base's;
   - botshare's wrist cameras, {" and ".join(BOTSHARE_WRIST_CAMERAS)}, are left out: their
     poses are placeholders in botshare's config/datums.yaml. The wrist cameras are those
     of {OPENARM_MODEL}, {OPENARM_FRAMES[2]} and {OPENARM_FRAMES[3]}, where Enactic's
@@ -161,7 +163,8 @@ URDF_HEADER = f"""<!--
 
 SRDF_HEADER = f"""<!--
   robot_description/tools/botshare_openarm_v2.py writes this file. The lift is the group
-  {LIFT_GROUP} of botshare's openamrobot.srdf with its states, the stops of its calibration.
+  {LIFT_GROUP} of botshare's openamrobot.srdf of openAMRobot/openamr-upperbody-sw at commit
+  {UPPERBODY_COMMIT}, with its states, the stops of its calibration.
   The arms, the grippers, their end effectors and their states are those of
   {OPENARM_MODEL}.srdf. The disabled pairs: those of {OPENARM_MODEL}.srdf between links of
   the arms and the grippers, with their reasons; Adjacent for two links that one joint
@@ -596,14 +599,17 @@ def urdf_diff(expansion: ET.Element, root: ET.Element) -> str:
 
 def model_files(root: ET.Element, upperbody_srdf: ET.Element, openarm_srdf: ET.Element) -> dict[str, str]:
     """The model's URDF of `root` and its SRDF."""
+    upperbody_licence = botshare_base.license_comment("openamr-upperbody-sw", botshare_base.license_of(UPPERBODY))
     licences = [
-        botshare_base.license_comment("openamr-upperbody-sw", botshare_base.license_of(UPPERBODY)),
+        upperbody_licence,
         botshare_base.license_comment("openamr-platform-sw", botshare_base.license_of(botshare_base.REPOSITORY)),
     ]
     body = srdf_body(upperbody_srdf, openarm_srdf, disabled_pairs(root, openarm_srdf))
     return {
         f"{MODEL}.urdf": botshare_base.urdf_text(URDF_HEADER, licences, root),
-        f"{MODEL}.srdf": botshare_base.srdf_text(f"{SRDF_HEADER}\n{enactic_notice()}", MODEL, body),
+        f"{MODEL}.srdf": botshare_base.srdf_text(
+            f"{SRDF_HEADER}\n{upperbody_licence}\n{enactic_notice()}", MODEL, body
+        ),
     }
 
 

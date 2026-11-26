@@ -14,6 +14,8 @@
   changes in the base:
   - the robot's name, botshare_openarm_v2;
   - upstream's <ros2_control> elements are left out;
+  - upstream's <gazebo> elements of the upper body, the Gazebo materials of its links, are
+    left out, as botshare_base's tool leaves out the base's;
   - botshare's wrist cameras, left_wrist_camera and right_wrist_camera, are left out: their
     poses are placeholders in botshare's config/datums.yaml. The wrist cameras are those
     of openarm_v2, wrist_left_optical_frame and wrist_right_optical_frame, where Enactic's
