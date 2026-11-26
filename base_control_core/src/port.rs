@@ -8,18 +8,11 @@ use std::time::SystemTime;
 
 use control_core::drive_link::FollowState;
 use control_core::odometry::WheelSetpoint;
+use control_core::port::PortError;
 use frame_tree::MovingMessage;
 
 use crate::config::MotionLimits;
 use crate::control::Outcome;
-
-/// Why a message of the base did not go out: the node did not build it from its generated
-/// types, or did not publish it.
-#[derive(Debug)]
-pub enum PortError {
-    Build(String),
-    Publish(String),
-}
 
 /// base_states' mode: standing while the base rests by base_state's rule, moving otherwise.
 #[derive(Clone, Copy, Debug)]
