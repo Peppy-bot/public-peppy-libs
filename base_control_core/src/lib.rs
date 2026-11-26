@@ -24,8 +24,8 @@
 //!   streams and the replies of its goals.
 //! - [`goal`]: the base_motion goals, parsed off the wire, then held to the floor plane and to
 //!   the base's limits once placed.
-//! - [`status`]: what the goal handlers admit a goal on, and the admitted goal's claim on the
-//!   base.
+//! - [`status`]: what the goal handlers admit a goal on, the admitted goal's claim on the
+//!   base, and the hold of the resting base by a goal of another part of the robot.
 //! - [`failure`]: why the base refuses or fails a goal.
 //! - [`transforms`]: the odometry frame and the robot frame, and the transforms the base
 //!   measures as the transforms contract carries them.

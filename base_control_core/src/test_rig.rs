@@ -13,6 +13,9 @@ use crate::config::{AxisSpec, BaseAxes, BaseParams, SlowestSpeeds};
 use crate::move_control::MoveAxes;
 use crate::transforms::robot_frame;
 
+/// The words of a goal of another part that holds the base.
+pub const HOLDER: &str = "a goal of another part holds the base: wait for it to end";
+
 pub const MAX_LINEAR_SPEED_M_S: f64 = 0.5;
 pub const MAX_ANGULAR_SPEED_RAD_S: f64 = 1.5;
 /// The base's acceleration and deceleration limits, each pair apart, so a
