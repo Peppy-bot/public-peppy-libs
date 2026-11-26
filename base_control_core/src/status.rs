@@ -1,9 +1,10 @@
 //! What the goal handlers place and admit a goal on: whether the wheels
-//! report, when the leader's newest setpoint arrived, whether the base comes
-//! to rest from an earlier goal and the odometry the robot's tree places by,
-//! all written by the control loop, and the base's move slot. A goal handler
-//! claims the slot when it admits a goal, at the time the admission read; the
-//! goal releases it when it ends.
+//! report, whether the newest base_states reported the base standing, when
+//! the leader's newest setpoint arrived, whether the base comes to rest from
+//! an earlier goal and the odometry the robot's tree places by, all written by
+//! the control loop, and the base's move slot. A goal handler claims the slot
+//! when it admits a goal, at the time the admission read; the goal releases it
+//! when it ends.
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -23,6 +24,10 @@ const GOAL_RUNS: &str =
 #[derive(Debug, Default)]
 struct BaseStatusState {
     wheels_report: bool,
+    /// Whether the newest base_states reported the base standing, by
+    /// base_state's rest: false before the first, and from when the wheels
+    /// fall silent or base_states' rest starts over until the next.
+    at_rest: bool,
     /// When the leader's newest setpoint arrived on the node's clock (ns),
     /// followed or dropped.
     setpoint_ns: Option<i64>,
@@ -47,6 +52,20 @@ impl BaseStatus {
     /// placement used, or one before it.
     pub fn odometry_start(&self) -> Option<SystemTime> {
         lock_ignoring_poison(&self.0).odometry_start
+    }
+
+    /// Whether the wheels report, as of the control loop's last step or
+    /// measurement: base_state's motion sensing is not silent.
+    pub fn reports(&self) -> bool {
+        lock_ignoring_poison(&self.0).wheels_report
+    }
+
+    /// Whether the base rests, as base_state defines rest, by the newest
+    /// base_states: true from a base_states that reported the base standing
+    /// until the next base_states, the wheels' silence or the start over of
+    /// base_states' rest.
+    pub fn at_rest(&self) -> bool {
+        lock_ignoring_poison(&self.0).at_rest
     }
 
     /// Admit a goal at `now_ns` (`None` while the clock reads no time),
@@ -96,8 +115,18 @@ impl BaseStatus {
         lock_ignoring_poison(&self.0).odometry_start = Some(start);
     }
 
+    /// Whether the wheels report. Wheels that fall silent leave the base read
+    /// as moving until the next base_states.
     pub(crate) fn set_wheels_report(&self, report: bool) {
-        lock_ignoring_poison(&self.0).wheels_report = report;
+        let mut state = lock_ignoring_poison(&self.0);
+        state.wheels_report = report;
+        state.at_rest &= report;
+    }
+
+    /// Whether the newest base_states reported the base standing, or
+    /// base_states' rest started over (`false`).
+    pub(crate) fn set_at_rest(&self, at_rest: bool) {
+        lock_ignoring_poison(&self.0).at_rest = at_rest;
     }
 
     /// A setpoint of the leader arrived at `received_ns`.
