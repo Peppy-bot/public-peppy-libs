@@ -194,9 +194,9 @@ fn joints_above<'d>(description: &'d RobotDescription, link: &str) -> Vec<&'d ur
 /// Whether the joint `joint` carries the link `link`: whether the joint stands on the path
 /// from the root link down to the link.
 pub fn carries(description: &RobotDescription, joint: &str, link: &str) -> bool {
-    joints_above(description, link)
-        .iter()
-        .any(|above| above.name == joint)
+    description
+        .carries(joint, link)
+        .unwrap_or_else(|unknown| panic!("{unknown}"))
 }
 
 /// Whether the links `a` and `b` are rigid to one another: whether each joint above one of

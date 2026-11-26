@@ -543,6 +543,20 @@ impl RobotDescription {
                 self.arms.iter().find(|arm| arm.joints.contains(joint))
             }))
     }
+
+    /// Whether the joint `joint` carries the link `link`: whether it stands on the path
+    /// from the root link down to the link, as a lift's joint carries every link that
+    /// rides it. A link the URDF lacks is refused ([`UnknownLink`]).
+    pub fn carries(&self, joint: &str, link: &str) -> Result<bool, UnknownLink> {
+        let index = self.tree.link_index(link).ok_or_else(|| UnknownLink {
+            link: link.to_string(),
+        })?;
+        Ok(self
+            .tree
+            .path_to(index)
+            .into_iter()
+            .any(|above| self.tree.joint(above).name == joint))
+    }
 }
 
 /// The URDF and its tree of links and joints (chain_kinematics' [`Tree`]), from which
@@ -2154,6 +2168,25 @@ mod tests {
         assert_eq!(carrier(&description, "base"), None);
         assert_eq!(
             description.arm_carrying("nowhere"),
+            Err(UnknownLink {
+                link: "nowhere".to_string()
+            })
+        );
+    }
+
+    // A joint carries every link below it, and neither the link above it nor a link
+    // beside it; a link the URDF lacks is refused.
+    #[test]
+    fn a_joint_carries_the_links_below_it_alone() {
+        let description = RobotDescription::parse(URDF, SRDF).expect("the description");
+        for link in ["hand", "grasp", "finger_a", "eye_optical_frame"] {
+            assert_eq!(description.carries("turn", link), Ok(true), "{link}");
+        }
+        assert_eq!(description.carries("turn", "upper"), Ok(false));
+        assert_eq!(description.carries("pinch", "finger_b"), Ok(false));
+        assert_eq!(description.carries("lift", "base"), Ok(false));
+        assert_eq!(
+            description.carries("turn", "nowhere"),
             Err(UnknownLink {
                 link: "nowhere".to_string()
             })
