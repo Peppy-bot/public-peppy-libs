@@ -177,10 +177,8 @@ pub fn admit_arms(
         )
         .map_err(|refusal| arms.failure_of(arm, refusal))?;
     }
-    claim_slots(arms.ids(), move_slots).map_err(|busy| {
-        let refusal = Failure::new(FailureKind::PreconditionFailed, ARM_WORDS.busy);
-        arms.failure_of(busy, refusal)
-    })
+    claim_slots(arms.ids(), move_slots, &ARM_WORDS)
+        .map_err(|(arm, refusal)| arms.failure_of(arm, refusal))
 }
 
 /// How an execute_joint_path goal ends: completed or cancelled for a reason,
@@ -339,7 +337,7 @@ pub async fn run_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LEFT, RIGHT};
+    use crate::test_support::{LEFT, LIFT_HOLDS, RIGHT};
 
     use control_core::positive_finite::PositiveFinite;
 
@@ -549,10 +547,11 @@ mod tests {
         assert_eq!(parsed(&request).contact, ContactGap::of(gap));
     }
 
-    /// A goal on an arm whose follower is stale, that a leader streams, or
-    /// that runs another move is refused, naming the arm on a goal of both
-    /// arms and in the words of one arm on a goal of that arm alone, and
-    /// leaves every slot as it found it; a goal of free arms claims them.
+    /// A goal on an arm whose follower is stale, that a leader streams, that
+    /// runs another move or that a holder holds is refused, naming the arm
+    /// on a goal of both arms and in the words of one arm on a goal of that
+    /// arm alone, and leaves every slot as it found it; a goal of free arms
+    /// claims them.
     #[test]
     fn a_goal_on_an_arm_that_is_not_free_is_refused_naming_the_arm() {
         let both = ArmOrder::parse(&["left_arm", "right_arm"]).expect("both arms");
@@ -610,6 +609,17 @@ mod tests {
                 FailureKind::PreconditionFailed,
                 ARM_WORDS.busy
             ))
+        );
+
+        let left_held = PerArm::from_fn(|_| MoveSlot::default());
+        let _held = left_held[LEFT].hold(LIFT_HOLDS).expect("a free arm");
+        assert_eq!(
+            admit_arms(&both, &fresh, &idle, &left_held).err(),
+            Some(Failure::new(
+                FailureKind::PreconditionFailed,
+                format!("left_arm: {LIFT_HOLDS}")
+            )),
+            "a held arm refuses in its holder's words"
         );
 
         let claims = admit_arms(&both, &fresh, &idle, &move_slots).expect("free arms");
