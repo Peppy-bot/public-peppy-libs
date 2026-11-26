@@ -45,7 +45,7 @@ use super::{
 use crate::arm_order::ArmOrder;
 use crate::failure::{Failure, FailureKind, PathFailure, stale_failure};
 use crate::governor::{GuardAt, PathArms, PathBlocked};
-use crate::robot::{ARMS, DUAL_DOF, LIMBS};
+use crate::robot::{ARMS, DUAL_DOF, arm_name};
 use crate::settle::{ContactGap, Settle, farthest_outside, joint_shortfall, verdict};
 use crate::streams::ArmState;
 use crate::types::{DualJointVec, arm_joints, dual_joints};
@@ -349,7 +349,7 @@ impl ShareReply {
     /// each arm of the path, and each share reports once, so the send finds
     /// room while the action waits.
     fn send(&self, report: ShareReport) {
-        let arm = LIMBS.arm_name(report.arm);
+        let arm = arm_name(report.arm);
         if self.done_tx.try_send(report).is_err() {
             error!("{arm}: the action of the joint path stopped waiting for its shares");
         }
@@ -361,7 +361,7 @@ impl ShareReply {
 /// one, whose goal names that arm.
 fn share_failure(failure: Failure, arm: ArmId, arms: PathArms) -> Failure {
     match arms {
-        PathArms::Both => failure.labelled(LIMBS.arm_name(arm)),
+        PathArms::Both => failure.labelled(arm_name(arm)),
         PathArms::One(_) => failure,
     }
 }
@@ -1020,7 +1020,7 @@ fn unsettled(arm: ArmId, joint: usize, off: f64, judgments: u32) -> Failure {
         format!(
             "{} still moved {off:.3} rad at joint {} while its path was judged {judgments} \
              times; let the arm settle and send the path again",
-            LIMBS.arm_name(arm),
+            arm_name(arm),
             joint + 1
         ),
     )
@@ -1064,7 +1064,7 @@ fn check_start(
     let Some((joint, off)) = farthest_outside(joints, reference, &[tolerance; ARM_DOF]) else {
         return Ok(());
     };
-    let (arm, joint) = (LIMBS.arm_name(arm), joint + 1);
+    let (arm, joint) = (arm_name(arm), joint + 1);
     let message = match check {
         StartCheck::Expected => format!(
             "{arm} stands {off:.3} rad from expected_start_joint_positions at joint {joint}, past \
@@ -2135,7 +2135,7 @@ mod tests {
             failed,
             Err(
                 Failure::new(FailureKind::PreconditionFailed, ANOTHER_MOVE_IN_FLIGHT)
-                    .labelled(LIMBS.arm_name(LEFT))
+                    .labelled(arm_name(LEFT))
                     .into()
             )
         );
@@ -2149,7 +2149,7 @@ mod tests {
         let goal = path_goal(&both, &BOTH_TO, Duration::ZERO, reply, claims);
         let measured = PerArm::new([Ok(standing_at(BOTH_HELD[LEFT])), Err(Unmeasured::Stale)]);
         let failed = start_path(&mut planners, goal, &measured).map(|_| ());
-        assert_eq!(failed, Err(stale_failure().labelled(LIMBS.arm_name(RIGHT))));
+        assert_eq!(failed, Err(stale_failure().labelled(arm_name(RIGHT))));
         assert!(!planners[LEFT].moving() && !planners[RIGHT].moving());
         assert!(move_slots.iter().all(|slot| !slot.is_claimed()));
 
@@ -2660,7 +2660,7 @@ mod tests {
         let Some(Outcome::Failed(PathFailure::Failed(stale))) = outcome(done_rx.try_recv()) else {
             panic!("the stale share fails");
         };
-        assert_eq!(stale, stale_failure().labelled(LIMBS.arm_name(RIGHT)));
+        assert_eq!(stale, stale_failure().labelled(arm_name(RIGHT)));
         let held_left = planners[LEFT].setpoint();
         let tick = tick_both(&mut planners, start_at + Duration::from_millis(300)).await;
         let Some(Outcome::Failed(PathFailure::Failed(ended))) = outcome(done_rx.try_recv()) else {
@@ -2668,8 +2668,7 @@ mod tests {
         };
         assert_eq!(
             ended,
-            Failure::new(FailureKind::AttemptFailed, OTHER_SHARE_FAILED)
-                .labelled(LIMBS.arm_name(LEFT))
+            Failure::new(FailureKind::AttemptFailed, OTHER_SHARE_FAILED).labelled(arm_name(LEFT))
         );
         assert_eq!(tick[LEFT].candidate, held_left, "the other arm holds");
         assert!(move_slots.iter().all(|slot| !slot.is_claimed()));
@@ -2685,12 +2684,7 @@ mod tests {
                 outcome(done_rx.try_recv()),
                 Some(Outcome::Cancelled(SHARE_CANCELLED.to_string()))
             );
-            assert_eq!(
-                ticks[arm].candidate,
-                held[arm],
-                "{} holds",
-                LIMBS.arm_name(arm)
-            );
+            assert_eq!(ticks[arm].candidate, held[arm], "{} holds", arm_name(arm));
         }
     }
 

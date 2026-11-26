@@ -4,7 +4,7 @@
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec};
 
-use crate::robot::{ARMS, DUAL_DOF, LIMBS};
+use crate::robot::{ARMS, DUAL_DOF, arm_names, gripper_names};
 
 /// Every arm's joints, in place order.
 pub type DualJointVec = [f64; DUAL_DOF];
@@ -31,9 +31,9 @@ pub struct LimbNames {
 /// snapshot and the answer get_limb_names gives.
 pub fn limb_names() -> LimbNames {
     LimbNames {
-        arm_names: LIMBS.arm_names().map(str::to_owned).to_vec(),
+        arm_names: arm_names().map(str::to_owned).to_vec(),
         joints_per_arm: vec![ARM_DOF as u32; ARMS],
-        gripper_names: LIMBS.gripper_names().map(str::to_owned).to_vec(),
+        gripper_names: gripper_names().map(str::to_owned).to_vec(),
     }
 }
 

@@ -56,7 +56,7 @@ use crate::planner::{
     self, ArmMoveRequest, Goal, Measurement, PathGoal, PathJudgment, PlanCheck, Planner,
     Unmeasured, chase_together, commit_both, start_path,
 };
-use crate::robot::{ARMS, LIMBS};
+use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, LeaderActivity};
 use crate::upstream::{Upstream, UpstreamMode};
 
@@ -605,11 +605,11 @@ async fn serve_request(
                 let planner = &mut planners[arm];
                 let measured = seeded_measurement(channel, arm_admission[arm]);
                 if planner.stop_active(&reason, measured, now).await {
-                    stopped.push(LIMBS.arm_name(arm).to_string());
+                    stopped.push(arm_name(arm).to_string());
                 }
                 while let Ok(goal) = channel.goals.try_recv() {
                     goal.stop(&reason, measured, planner).await;
-                    stopped.push(LIMBS.arm_name(arm).to_string());
+                    stopped.push(arm_name(arm).to_string());
                 }
                 let measured_frac = gripper_fraction(&channel.gripper);
                 if let Some(m) = gripper_moves[arm].take() {
@@ -620,19 +620,19 @@ async fn serve_request(
                         now,
                     )
                     .await;
-                    stopped.push(LIMBS.gripper_name(arm).to_string());
+                    stopped.push(gripper_name(arm).to_string());
                 }
                 while let Ok(goal) = channel.gripper_goals.try_recv() {
                     goal.stop(&reason, measured_frac).await;
-                    stopped.push(LIMBS.gripper_name(arm).to_string());
+                    stopped.push(gripper_name(arm).to_string());
                 }
                 // Every goal the loop held is ended and its slot freed, so a
                 // slot still claimed holds a goal the loop has not taken.
                 if channel.move_slot.stop_unstarted(&reason) {
-                    stopped.push(LIMBS.arm_name(arm).to_string());
+                    stopped.push(arm_name(arm).to_string());
                 }
                 if channel.gripper_move_slot.stop_unstarted(&reason) {
-                    stopped.push(LIMBS.gripper_name(arm).to_string());
+                    stopped.push(gripper_name(arm).to_string());
                 }
             }
             stopped.sort_unstable();
@@ -835,7 +835,7 @@ fn report_cadence(arm: ArmId, limb: &str, change: Option<CadenceChange>) {
         }) => warn!(
             "{} {limb} follower delivered {delivered} states in the last second, under its \
              declared {expected}",
-            LIMBS.arm_name(arm)
+            arm_name(arm)
         ),
         Some(CadenceChange::Recovered {
             delivered,
@@ -843,7 +843,7 @@ fn report_cadence(arm: ArmId, limb: &str, change: Option<CadenceChange>) {
         }) => {
             info!(
                 "{} {limb} follower delivery back to {delivered} of its declared {expected}",
-                LIMBS.arm_name(arm)
+                arm_name(arm)
             )
         }
         None => {}
@@ -1182,13 +1182,13 @@ async fn wait_for_first<T>(
             Ok(Err(_)) => {
                 error!(
                     "{} {what} channel closed before its first value",
-                    LIMBS.arm_name(arm)
+                    arm_name(arm)
                 );
                 return Err(Shutdown);
             }
             Err(_) => warn!(
                 "{} {what} not reported yet; backbone waiting to stream",
-                LIMBS.arm_name(arm)
+                arm_name(arm)
             ),
         }
     }
@@ -1549,7 +1549,7 @@ mod tests {
         let outcome = done_rx.recv().await.expect("a failed goal must report");
         assert_eq!(
             outcome,
-            Outcome::Failed(stale_failure().labelled(LIMBS.arm_name(LEFT)))
+            Outcome::Failed(stale_failure().labelled(arm_name(LEFT)))
         );
         assert!(
             !channels.move_slot.is_claimed(),
@@ -1633,7 +1633,7 @@ mod tests {
         let outcome = done_rx.try_recv().expect("the stale tick ends the share");
         assert_eq!(
             outcome,
-            Outcome::Failed(stale_failure().labelled(LIMBS.arm_name(LEFT)))
+            Outcome::Failed(stale_failure().labelled(arm_name(LEFT)))
         );
         assert!(
             !channels.move_slot.is_claimed(),
@@ -1693,7 +1693,7 @@ mod tests {
         let right_end = done_rx.try_recv().expect("the right share ends");
         assert_eq!(
             right_end,
-            Outcome::Failed(stale_failure().labelled(LIMBS.arm_name(RIGHT)))
+            Outcome::Failed(stale_failure().labelled(arm_name(RIGHT)))
         );
 
         let recovered = [0.2, -0.6, 0.1, 1.0, 0.0, 0.0, 0.0];
@@ -2071,7 +2071,7 @@ mod tests {
         let (goal, _done_rx) = path_goal(&channels, &both);
         let (failed, judgment) =
             start_path_of(goal, &mut channels, &mut planners, right_stale, now).await;
-        assert_eq!(failed, Err(stale_failure().labelled(LIMBS.arm_name(RIGHT))));
+        assert_eq!(failed, Err(stale_failure().labelled(arm_name(RIGHT))));
         assert!(judgment.is_none());
         assert!(channels.iter().all(|arm| !arm.move_slot.is_claimed()));
 
@@ -2205,7 +2205,7 @@ mod tests {
             assert_eq!(first.arm, stale, "the stale arm's share reports first");
             assert_eq!(
                 first.outcome,
-                Outcome::Failed(stale_failure().labelled(LIMBS.arm_name(stale)).into())
+                Outcome::Failed(stale_failure().labelled(arm_name(stale)).into())
             );
             let second = done_rx.try_recv().expect("both shares end on this tick");
             assert_eq!(second.arm, live);

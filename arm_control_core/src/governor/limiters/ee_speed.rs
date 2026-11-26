@@ -102,7 +102,7 @@ impl Limiter for EeSpeed<'_> {
 mod tests {
     use super::super::super::{GOV_DOF, Step, split};
     use super::*;
-    use crate::robot::LIMBS;
+    use crate::robot::arm_name;
     use crate::test_support::{LEFT, RIGHT};
 
     const DT: f64 = 0.01;
@@ -269,15 +269,10 @@ mod tests {
                     assert!(
                         (first_joint - 0.25 * DT).abs() < 1e-12,
                         "streamed {} not scaled to the cap: {first_joint}",
-                        LIMBS.arm_name(arm)
+                        arm_name(arm)
                     );
                 } else {
-                    assert_eq!(
-                        first_joint,
-                        0.2,
-                        "planned {} is not capped",
-                        LIMBS.arm_name(arm)
-                    );
+                    assert_eq!(first_joint, 0.2, "planned {} is not capped", arm_name(arm));
                 }
             }
         }
