@@ -7,8 +7,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::collections::BTreeSet;
 
 use chain_kinematics::{Chain, ChainSpec, JointSelection};
 use collision_geometry::chain::ChainGeometry;
@@ -38,38 +37,15 @@ fn bundled(id: &str) -> &'static robot_description::Model {
 }
 
 /// The directory of the collision meshes the URDF of the model `id` names, the meshes
-/// robot_description bundles for it ([`MESHES`]).
+/// robot_description bundles for it ([`robot_description::Model::meshes_folder`]).
 pub fn meshes(id: &str) -> String {
-    MESHES
-        .get(id)
-        .unwrap_or_else(|| panic!("robot_description bundles no model {id}"))
-        .clone()
+    bundled(id)
+        .meshes_folder()
+        .unwrap_or_else(|error| panic!("the meshes of {id}: {error}"))
+        .to_str()
+        .expect("the temporary directory is UTF-8")
+        .to_owned()
 }
-
-/// The directory of each bundled model's collision meshes, by model id, written once in a
-/// test process: a folder of the system's temporary directory named by the model's digest,
-/// so every process that writes it writes the same files. A process writes its copy beside
-/// the folder and moves the copy in place only where no other process has.
-static MESHES: LazyLock<BTreeMap<&'static str, String>> = LazyLock::new(|| {
-    robot_description::models()
-        .map(|bundled| {
-            let named = format!("robot_description_meshes_{}", bundled.digest());
-            let dir = std::env::temp_dir().join(&named);
-            if !dir.is_dir() {
-                let copy = std::env::temp_dir().join(format!("{named}_{}", std::process::id()));
-                bundled
-                    .write_meshes_to(&copy)
-                    .unwrap_or_else(|error| panic!("{}: {error}", copy.display()));
-                if std::fs::rename(&copy, &dir).is_err() {
-                    std::fs::remove_dir_all(&copy)
-                        .unwrap_or_else(|error| panic!("{}: {error}", copy.display()));
-                }
-            }
-            let dir = dir.to_str().expect("the temporary directory is UTF-8");
-            (bundled.id(), dir.to_owned())
-        })
-        .collect()
-});
 
 /// The self model of the model `id`, of `K` arms of `N` joints each.
 pub fn model<const N: usize, const K: usize>(id: &str) -> SelfCollisionModel<N, K> {
@@ -169,18 +145,18 @@ pub fn unordered(a: &str, b: &str) -> (String, String) {
 }
 
 /// The grid's step over each joint, in radians.
-pub const GRID_STEP_RAD: f64 = 0.05;
+const GRID_STEP_RAD: f64 = 0.05;
 
 /// The gripper openings on the grid, for a pair that holds a finger.
-pub const OPENINGS: [f64; 3] = [0.0, 0.5, 1.0];
+const OPENINGS: [f64; 3] = [0.0, 0.5, 1.0];
 
 /// The positions on the grid of a mount joint that carries one body of a pair and not the
 /// other, such as a lift, each a fraction of the way from its lower limit to its upper.
-pub const MOUNT_FRACTIONS: [f64; 3] = [0.0, 0.5, 1.0];
+const MOUNT_FRACTIONS: [f64; 3] = [0.0, 0.5, 1.0];
 
 /// The most joints between two bodies the grid walks: its configurations grow as a
 /// power of them.
-pub const MOST_GRID_JOINTS: usize = 3;
+const MOST_GRID_JOINTS: usize = 3;
 
 /// The joints that turn the body `link` in the root frame, each by its arm and its index, and
 /// whether the body is a finger, which its gripper's opening moves too. A fixed body turns

@@ -75,8 +75,8 @@ impl Model {
     /// The directory of `models/` the build bundled the model from, on the machine that
     /// built this crate, which holds `<id>.urdf` and `<id>.srdf`, for a reader there that
     /// takes the two files from disk. A reader of the collision meshes takes them from
-    /// [`Self::meshes`] or [`Self::write_meshes_to`], behind the `meshes` feature, since a
-    /// model's meshes may lie in another model's folder.
+    /// [`Self::meshes`], [`Self::write_meshes_to`] or [`Self::meshes_folder`], behind the
+    /// `meshes` feature, since a model's meshes may lie in another model's folder.
     pub fn directory(&self) -> &'static Path {
         Path::new(self.directory)
     }
@@ -132,6 +132,27 @@ impl Model {
     /// Writes the collision meshes into `dir`, as [`write_meshes`] writes them.
     pub fn write_meshes_to(&self, dir: &Path) -> std::io::Result<()> {
         write_meshes(dir, self.meshes.iter().copied())
+    }
+
+    /// A folder of the system's temporary directory that holds the collision meshes, for a
+    /// reader that takes them from disk and outlives no process: named by the model's
+    /// digest, so every writer writes the same files, and written once. A writer writes its
+    /// own copy beside the folder and moves the copy in place only where no other writer
+    /// has.
+    pub fn meshes_folder(&self) -> std::io::Result<std::path::PathBuf> {
+        static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let named = format!("robot_description_meshes_{}", self.digest);
+        let folder = std::env::temp_dir().join(&named);
+        if folder.is_dir() {
+            return Ok(folder);
+        }
+        let copy = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let copy = std::env::temp_dir().join(format!("{named}_{}_{copy}", std::process::id()));
+        self.write_meshes_to(&copy)?;
+        if std::fs::rename(&copy, &folder).is_err() {
+            std::fs::remove_dir_all(&copy)?;
+        }
+        Ok(folder)
     }
 }
 
@@ -425,6 +446,24 @@ mod tests {
                 bundled.id()
             );
         }
+    }
+
+    // A model's meshes folder holds each of its meshes under its name with its bytes, and
+    // a second call gives the same folder, written once.
+    #[cfg(feature = "meshes")]
+    #[test]
+    fn a_models_meshes_folder_holds_its_meshes_and_is_written_once() {
+        let model = model("openarm_v2").expect("a bundled model");
+        let folder = model.meshes_folder().expect("the folder writes");
+        assert!(folder.ends_with(format!("robot_description_meshes_{}", model.digest())));
+        for (name, bytes) in model.meshes() {
+            assert_eq!(
+                &std::fs::read(folder.join(name)).expect("a mesh"),
+                bytes,
+                "{name}"
+            );
+        }
+        assert_eq!(model.meshes_folder().expect("the folder stands"), folder);
     }
 
     #[cfg(feature = "meshes")]
