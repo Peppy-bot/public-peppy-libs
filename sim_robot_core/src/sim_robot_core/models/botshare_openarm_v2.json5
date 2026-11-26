@@ -1,0 +1,38 @@
+// How the engines render the cameras and sweep the lidar of botshare's
+// OpenArm-ready platform, each by the name it has in the description, whose
+// frames place them. Each is a device another model of this folder carries,
+// and renders and sweeps as that model's entry gives it:
+//
+// - base_camera and lidar: the base's Orbbec Gemini 336L and RPLIDAR S3, as
+//   botshare_base.json5 gives them, where each value's source is named;
+// - head_camera: the ZED Mini on the lift's carriage, the camera openarm_v2
+//   carries on its chest, as openarm_v2.json5 gives its chest camera;
+// - wrist_left and wrist_right: the cameras of openarm_v2's wrists, which the
+//   platform's arms carry where openarm_v2's do, as openarm_v2.json5 gives
+//   them.
+{
+  cameras: {
+    base_camera: {
+      fovy_deg: 65.0,
+      color: { width: 640, height: 400 },
+      depth: { width: 640, height: 400 },
+      fps: 15,
+    },
+    head_camera: {
+      fovy_deg: 52.0,
+      color: { width: 1280, height: 720 },
+      depth: { width: 640, height: 360 },
+      fps: 15,
+    },
+    wrist_left: { fovy_deg: 66.0, color: { width: 960, height: 600 }, fps: 15 },
+    wrist_right: { fovy_deg: 66.0, color: { width: 960, height: 600 }, fps: 15 },
+  },
+  lidars: {
+    lidar: {
+      min_angle_rad: -3.141592653589793,
+      angle_increment_rad: 0.001939853444637106,
+      rays: 3240,
+      scan_rate_hz: 10,
+    },
+  },
+}
