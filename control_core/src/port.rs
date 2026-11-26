@@ -18,14 +18,14 @@ pub enum PortError {
 /// failure log: a message that fails to build or to publish fails at every
 /// step, and the log says so once per [`LOG_WINDOW`] per output.
 pub struct Slot {
-    what: &'static str,
+    what: String,
     error_log: Throttle,
 }
 
 impl Slot {
-    pub fn new(what: &'static str) -> Self {
+    pub fn new(what: impl Into<String>) -> Self {
         Self {
-            what,
+            what: what.into(),
             error_log: Throttle::new(LOG_WINDOW),
         }
     }
@@ -41,11 +41,16 @@ impl Slot {
     /// The log naming the output and why when a message `sent` through the
     /// port was not built or not published.
     pub fn log_unsent(&mut self, sent: Result<(), PortError>) {
-        let what = self.what;
-        match sent {
-            Ok(()) => {}
-            Err(PortError::Build(e)) => self.log_throttled(|| error!("{what} build: {e}")),
-            Err(PortError::Publish(e)) => self.log_throttled(|| warn!("{what} publish: {e}")),
+        let Err(unsent) = sent else {
+            return;
+        };
+        if !self.error_log.admit() {
+            return;
+        }
+        let what = &self.what;
+        match unsent {
+            PortError::Build(e) => error!("{what} build: {e}"),
+            PortError::Publish(e) => warn!("{what} publish: {e}"),
         }
     }
 }
@@ -57,7 +62,8 @@ mod tests {
     use crate::test_support::Logged;
 
     // A message that went out logs nothing; the first that did not logs the
-    // output's name and why, and each output logs its own.
+    // output's name and why, and each output logs its own, a name built while
+    // the loop runs as one written in the source.
     #[test]
     fn a_slot_logs_a_message_that_did_not_go_out_by_its_output_and_why() {
         let (logged, _guard) = Logged::capture();
@@ -65,14 +71,17 @@ mod tests {
         base_states.log_unsent(Ok(()));
         assert_eq!(logged.lines_holding("base_states"), 0);
         base_states.log_unsent(Err(PortError::Build("a field is missing".to_string())));
-        let mut drive_states = Slot::new("drive_states");
-        drive_states.log_unsent(Err(PortError::Publish("no route".to_string())));
+        let arm = "left_arm";
+        let mut setpoints = Slot::new(format!("{arm} joint_setpoints"));
+        setpoints.log_unsent(Err(PortError::Publish("no route".to_string())));
         assert_eq!(
             logged.lines_holding("ERROR control_core::port: base_states build: a field is missing"),
             1
         );
         assert_eq!(
-            logged.lines_holding("WARN control_core::port: drive_states publish: no route"),
+            logged.lines_holding(
+                "WARN control_core::port: left_arm joint_setpoints publish: no route"
+            ),
             1
         );
     }
