@@ -111,20 +111,16 @@ pub fn piece_element(name: &str) -> String {
 }
 
 /// The `meshes/` folder of robot_description's models that holds the file `file`, which
-/// every model that names the file reads: refused unless one folder holds it.
+/// every model that names the file reads: robot_description's build refuses a file of one
+/// name in two folders.
 pub fn holding_folder(file: &str) -> Result<PathBuf, String> {
-    let holders: Vec<PathBuf> = robot_description::models()
+    robot_description::models()
         .map(|model| model.directory().join("meshes"))
-        .filter(|folder| folder.join(file).is_file())
-        .collect();
-    match holders.as_slice() {
-        [folder] => Ok(folder.clone()),
-        [] => Err(format!(
-            "no models/*/meshes/ folder of robot_description holds {file}: put it in the \
-             folder of one model that names it"
-        )),
-        _ => Err(format!(
-            "the folders {holders:?} each hold {file}: keep it in one of them"
-        )),
-    }
+        .find(|folder| folder.join(file).is_file())
+        .ok_or_else(|| {
+            format!(
+                "no models/*/meshes/ folder of robot_description holds {file}: put it in the \
+                 folder of one model that names it"
+            )
+        })
 }
