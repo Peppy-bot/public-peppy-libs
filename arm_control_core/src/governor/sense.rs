@@ -38,20 +38,21 @@ pub(super) struct Sensed {
 
 impl Governor {
     /// Sample the model at `prev` and, while the tripwire is armed, at the
-    /// commanded configurations it needs. `None` when the clearance at `prev`
+    /// commanded configurations it needs, every one on the mount at `mount`. `None` when the clearance at `prev`
     /// cannot be obtained at all, which the caller turns into a hold.
     pub(super) fn sense(
         &mut self,
         prev: &GovState,
         cand: &GovState,
         measured: &GovState,
+        mount: &[f64],
     ) -> Option<Sensed> {
         // The tripwire samples the measured state first; every later query in
         // this function re-places the fingers, so nothing may read the model
         // between these calls and their use.
-        let tripwire = self.sense_tripwire(prev, cand, measured);
+        let tripwire = self.sense_tripwire(prev, cand, measured, mount);
 
-        match self.model.gradient(&concat(prev)) {
+        match self.model.gradient(&concat(prev), mount) {
             Ok(g) => Some(Sensed {
                 d_prev: g.proximity.distance,
                 grad: Some(governed_gradient(&g)),
@@ -67,7 +68,7 @@ impl Governor {
                 // steer on, but there is still a distance to hold, so report the
                 // reading without one: freezing here would trap the operator in
                 // the contact.
-                let pair = self.proximity(prev)?;
+                let pair = self.proximity(prev, mount)?;
                 Some(Sensed {
                     d_prev: pair.distance,
                     grad: None,

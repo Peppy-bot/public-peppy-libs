@@ -10,7 +10,9 @@
 //! the failure, running none of the path. The loop
 //! ticks on while a path is judged, which takes a long path many control
 //! ticks, and stops the judgment of a path whose goal ended, which frees the
-//! checker for the next path.
+//! checker for the next path. A move of the lift that carries the arms is
+//! judged on the same checker ([`PathChecks::judge_lift`]), its verdict taken
+//! on a later tick ([`PathChecks::lift_verdict`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,8 +25,10 @@ use tokio::sync::oneshot::error::TryRecvError;
 
 use control_core::path_timing::RoundedPath;
 
+use control_core::positive_finite::PositiveFinite;
+
 use crate::failure::{Failure, FailureKind, PathFailure};
-use crate::governor::{GuardAt, PathArms, PathChecker};
+use crate::governor::{GuardAt, LIFT_MOVE, PathArms, PathBlocked, PathChecker};
 use crate::planner::{
     Measurement, PathGuard, PathJudgment, Planner, Resumed, judge_path, resume_judged_path,
 };
@@ -39,6 +43,17 @@ impl PathGuard for PathChecker {
     ) -> Result<(), String> {
         self.check_path(arms, guard, path, stop)
             .map_err(|blocked| blocked.to_string())
+    }
+
+    fn check_lift(
+        &mut self,
+        guard: &GuardAt,
+        from: f64,
+        to: f64,
+        spacing: PositiveFinite,
+        stop: &AtomicBool,
+    ) -> Result<(), PathBlocked> {
+        PathChecker::check_lift(self, guard, from, to, spacing, stop)
     }
 }
 
@@ -160,15 +175,23 @@ impl Judging {
     }
 }
 
-/// The verdict on a path: whether the judgment lets the path run, or the
-/// failure of the path.
-type Verdict = Result<(), PathFailure>;
+/// The verdict on a path or a move of the lift: whether the judgment lets it
+/// run, or its failure.
+pub type Verdict = Result<(), PathFailure>;
 
-/// The paths being judged beside the loop, and the checker that judges
-/// them, one path at a time.
+/// The judgment of a move of the lift beside the loop: its stop, and the
+/// receiver of its verdict.
+struct LiftJudging {
+    stop: Arc<AtomicBool>,
+    verdict: oneshot::Receiver<Result<(), PathBlocked>>,
+}
+
+/// The paths and the move of the lift being judged beside the loop, and the
+/// checker that judges them, one at a time.
 pub struct PathChecks {
     checker: Arc<Mutex<dyn PathGuard>>,
     judging: Vec<Judging>,
+    lift: Option<LiftJudging>,
 }
 
 impl PathChecks {
@@ -176,7 +199,49 @@ impl PathChecks {
         Self {
             checker,
             judging: Vec::new(),
+            lift: None,
         }
+    }
+
+    /// Judge the move of the lift from `from` to `to`, probed at most
+    /// `spacing` apart, against `guard` on a blocking thread, and return at
+    /// once: the verdict comes to a later tick ([`PathChecks::lift_verdict`]).
+    /// A judgment of the lift still running stops.
+    pub fn judge_lift(&mut self, guard: GuardAt, from: f64, to: f64, spacing: PositiveFinite) {
+        self.stop_lift();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (answer, verdict) = oneshot::channel();
+        let (checker, stopped) = (self.checker.clone(), stop.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut checker = checker.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = answer.send(checker.check_lift(&guard, from, to, spacing, &stopped));
+        });
+        self.lift = Some(LiftJudging { stop, verdict });
+    }
+
+    /// Stop the judgment of the lift, if one runs: it ends at its next
+    /// measured probe, and its verdict is dropped.
+    pub fn stop_lift(&mut self) {
+        if let Some(judging) = self.lift.take() {
+            judging.stop.store(true, Ordering::Release);
+        }
+    }
+
+    /// The verdict on the move of the lift once it has come, taken once: the
+    /// move runs, or it fails with `unreachable` where the guard would hold
+    /// the lift short, with `attempt_failed` where a probe's clearance could
+    /// not be measured, and with `attempt_failed` when the checker failed.
+    /// `None` while the judgment runs, and with none.
+    pub fn lift_verdict(&mut self) -> Option<Verdict> {
+        let judging = self.lift.as_mut()?;
+        let verdict = match judging.verdict.try_recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(blocked)) => Err(lift_blocked(blocked)),
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Closed) => checker_failed(),
+        };
+        self.lift = None;
+        Some(verdict)
     }
 
     /// Judge the path of `judgment` against `guard` on a blocking thread,
@@ -203,7 +268,7 @@ impl PathChecks {
         let checker = self.checker.clone();
         self.judging = std::mem::take(&mut self.judging)
             .into_iter()
-            .filter_map(|judging| judging.resume(planners, measured, &checker, guard, now))
+            .filter_map(|judging| judging.resume(planners, measured, &checker, guard.clone(), now))
             .collect();
     }
 
@@ -255,6 +320,21 @@ impl Drop for PathChecks {
         for judging in &self.judging {
             judging.stop.store(true, Ordering::Release);
         }
+        self.stop_lift();
+    }
+}
+
+/// The failure of a move of the lift its judgment found `blocked`: a probe
+/// whose clearance could not be measured fails it with `attempt_failed`, and
+/// every other with `unreachable`, in the words of its refusal.
+fn lift_blocked(blocked: PathBlocked) -> PathFailure {
+    match blocked {
+        PathBlocked::Unmeasured | PathBlocked::Stopped => {
+            Failure::new(FailureKind::AttemptFailed, blocked.text(LIFT_MOVE)).into()
+        }
+        PathBlocked::UnderStop { .. }
+        | PathBlocked::ClosesInsideStop { .. }
+        | PathBlocked::DeeperInContact { .. } => PathFailure::Unreachable(blocked.text(LIFT_MOVE)),
     }
 }
 
