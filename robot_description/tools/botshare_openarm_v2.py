@@ -28,10 +28,12 @@ Run it from any directory:
 
     uv run robot_description/tools/botshare_openarm_v2.py          # writes the model
     uv run robot_description/tools/botshare_openarm_v2.py --check  # fails unless the model is what it writes
+    uv run robot_description/tools/botshare_openarm_v2.py --diff   # prints the URDF's differences from upstream's
 """
 
 import argparse
 import copy
+import difflib
 import functools
 import itertools
 import math
@@ -571,14 +573,29 @@ def enactic_notice() -> str:
     return notice
 
 
-def model_files() -> dict[str, str]:
-    openarm = ET.parse(MODELS / OPENARM_MODEL / f"{OPENARM_MODEL}.urdf").getroot()
-    openarm_srdf = ET.parse(MODELS / OPENARM_MODEL / f"{OPENARM_MODEL}.srdf").getroot()
+def upstream(openarm: ET.Element) -> tuple[ET.Element, ET.Element, ET.Element]:
+    """Upstream's URDF as xacro expands it, the model's URDF adapted from it with the frames
+    and limits of `openarm`, openarm_v2's URDF, and botshare's openamrobot.srdf."""
     with tempfile.TemporaryDirectory() as scratch:
         dirs = packages(Path(scratch))
-        root = adapted(expanded(dirs), dirs["openamrobot_description"], openarm)
+        expansion = expanded(dirs)
+        root = adapted(copy.deepcopy(expansion), dirs["openamrobot_description"], openarm)
         botshare_base.fetch(UPPERBODY, [UPPERBODY_SRDF], Path(scratch))
         upperbody_srdf = ET.parse(Path(scratch) / UPPERBODY_SRDF).getroot()
+    return expansion, root, upperbody_srdf
+
+
+def urdf_diff(expansion: ET.Element, root: ET.Element) -> str:
+    """The lines of the model's URDF that differ from upstream's expansion, each element on
+    lines of its own as the URDF writes it, in the unified format."""
+    def lines(element: ET.Element) -> list[str]:
+        ET.indent(element, space="  ")
+        return ET.tostring(element, encoding="unicode").splitlines(keepends=True)
+    return "".join(difflib.unified_diff(lines(expansion), lines(root), "upstream's expansion", f"{MODEL}.urdf"))
+
+
+def model_files(root: ET.Element, upperbody_srdf: ET.Element, openarm_srdf: ET.Element) -> dict[str, str]:
+    """The model's URDF of `root` and its SRDF."""
     licences = [
         botshare_base.license_comment("openamr-upperbody-sw", botshare_base.license_of(UPPERBODY)),
         botshare_base.license_comment("openamr-platform-sw", botshare_base.license_of(botshare_base.REPOSITORY)),
@@ -592,10 +609,18 @@ def model_files() -> dict[str, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", help="fail unless the model's files are what the tool writes")
-    check = parser.parse_args().check
-    files = model_files()
-    if check:
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="fail unless the model's files are what the tool writes")
+    modes.add_argument("--diff", action="store_true", help="print the URDF's differences from upstream's expansion")
+    arguments = parser.parse_args()
+    openarm = ET.parse(MODELS / OPENARM_MODEL / f"{OPENARM_MODEL}.urdf").getroot()
+    openarm_srdf = ET.parse(MODELS / OPENARM_MODEL / f"{OPENARM_MODEL}.srdf").getroot()
+    expansion, root, upperbody_srdf = upstream(openarm)
+    if arguments.diff:
+        print(urdf_diff(expansion, root), end="")
+        return
+    files = model_files(root, upperbody_srdf, openarm_srdf)
+    if arguments.check:
         stale = [name for name, text in files.items() if (MODEL_DIR / name).read_text() != text]
         if stale:
             sys.exit(f"{', '.join(stale)} under {MODEL_DIR} differ from what the tool writes: run it without --check")
