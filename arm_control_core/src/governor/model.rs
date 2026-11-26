@@ -103,6 +103,12 @@ impl ConfiguredModel {
         self.inner.distance_gradient(&s.arms.into_array())
     }
 
+    /// The joints that carry the arms' bases, in the order a query takes
+    /// their positions.
+    pub fn mount_joints(&self) -> &[String] {
+        self.inner.mount_joints()
+    }
+
     /// Every pair of bodies the model checks, by link name.
     #[cfg(test)]
     pub fn checked_pairs(&self) -> Vec<(&str, &str)> {

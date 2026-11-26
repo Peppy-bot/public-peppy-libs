@@ -8,6 +8,12 @@
 //! governed result is fed back so the next tick chases from where each DOF was
 //! actually allowed to go.
 //!
+//! A robot's lift, when it has one, runs beside the arms ([`crate::lift`]):
+//! the loop reads its measurement once each tick and stands each planner on
+//! the frame of that position, every governor query of the tick takes it as
+//! the mount's position, and the lift's command is judged with the arms where
+//! the tick governed them.
+//!
 //! An arm whose follower has stopped delivering state is frozen at its held
 //! setpoint and its wire goes silent, and the first delivery after the gap
 //! re-anchors that setpoint on the measured pose, so a follower that restarts
@@ -29,7 +35,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info, warn};
@@ -37,24 +42,26 @@ use tracing::{error, info, warn};
 use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
 use control_core::move_slot::{Busy, MoveSlot};
+use control_core::node_clock::RuntimeClock;
 use control_core::pacer::Pacer;
 use control_core::stop_reason::stop_reason;
 use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 
 use crate::actions::{ARM_WORDS, busy_refusal};
-use crate::failure::{Failure, FailureKind, stale_failure};
+use crate::failure::{Failure, FailureKind, PathFailure, stale_failure};
 use crate::governor::{GovState, Governor, Guard, GuardAt, PathArms};
 use crate::gripper_move::{
     CommandedOpening, GripperGoal, GripperMove, GripperTerminal, MeasuredOpening, end_gripper_move,
     service_gripper_move,
 };
+use crate::lift::{Lift, LiftCheck, LiftCommand, LiftOutputs, LiftSent, LiftState, LiftTick};
 use crate::liveness::{Admission, Cadence, CadenceChange, Liveness};
 use crate::outputs::{LimbStateSnapshot, Outputs, Publishers};
 use crate::path_checks::PathChecks;
 use crate::planner::{
     self, ArmMoveRequest, Goal, Measurement, PathGoal, PathJudgment, PlanCheck, Planner,
-    Unmeasured, chase_together, commit_both, start_path,
+    Unmeasured, chase_together, clock_now, commit_both, start_path,
 };
 use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, LeaderActivity};
@@ -174,8 +181,9 @@ pub enum CoordinatorRequest {
 }
 
 /// Run the coordination loop, sending through `publishers`. Holds the
-/// governor and both planners. Runs until `stopped` resolves, the node's
-/// stop; a node takes any return as its end.
+/// governor, both planners and `lift`, the lift that carries the arms, none
+/// on a robot without one. Runs until `stopped` resolves, the node's stop; a
+/// node takes any return as its end.
 #[expect(
     clippy::too_many_arguments,
     reason = "one input per producer the loop reads, wired once by the node"
@@ -185,6 +193,7 @@ pub async fn run(
     mut governor: Governor,
     mut planners: PerArm<Planner, ARMS>,
     channels: PerArm<ArmChannels, ARMS>,
+    mut lift: Option<Lift<impl LiftOutputs>>,
     mut requests: mpsc::Receiver<CoordinatorRequest>,
     mut path_checks: PathChecks,
     governor_config: watch::Receiver<GovernorConfig>,
@@ -201,10 +210,15 @@ pub async fn run(
     let mut stopped = std::pin::pin!(stopped);
 
     // Hold each arm's real pose, not a neutral zero: wait for the first measured
-    // state from both arms and seed the held setpoints there before publishing.
-    let Ok(mut channels) = seed_all(channels, &mut planners, &mut requests).await else {
+    // state from both arms, and from the lift, and seed the held setpoints and
+    // the lift's command there before publishing.
+    let Ok(mut channels) = seed_all(channels, &mut planners, &mut requests, lift.as_mut()).await
+    else {
         return;
     };
+    if let Some(lift) = lift.as_mut() {
+        lift.seed();
+    }
     info!("bimanual backbone: both arms reporting; governed streaming begins");
 
     // A gripper's latest measured gripper fraction. `seed_all` gated on each
@@ -239,6 +253,7 @@ pub async fn run(
     let filter = LowPassFilter::from_cutoff(velocity_filter_cutoff_hz, dt)
         .expect("velocity_filter_cutoff_hz is bringup-validated in (0, Nyquist)");
     let mut dq_filters: PerArm<_, ARMS> = PerArm::from_fn(|_| [filter; ARM_DOF]);
+    let mut lift_dq_filter = [filter];
     // The proximity readout is for human eyes, so publish it at ~20 Hz rather than
     // the control rate: one extra distance query every `readout_every` ticks.
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
@@ -274,6 +289,16 @@ pub async fn run(
         // the governor's own clamp agree on it within the tick.
         let gripper_rate = governor.max_gripper_rate_frac_s();
         let now = Instant::now();
+        let now_ns = publishers.clock()().ok();
+        // The lift's measurement, read once: every read of the tick, each
+        // planner's frame and each governor query, stands on it.
+        let lift_tick = lift.as_mut().map(|lift| LiftReading::of(lift, now_ns));
+        let lift_at = lift_tick.map(|reading| reading.newest.position);
+        let mount = lift_at.as_slice();
+        for arm in PerArm::<(), ARMS>::ids() {
+            let base = planners[arm].base_frame_at(mount);
+            planners[arm].stand(&base);
+        }
 
         let gripper_delivered = take_gripper_deliveries(&mut channels);
         let gripper_admission = admit_grippers(
@@ -292,11 +317,12 @@ pub async fn run(
             requests: &mut requests,
             gripper_moves: &mut gripper_moves,
             path_checks: &mut path_checks,
+            lift: lift.as_mut(),
         };
         let arm_admission = admit_and_serve(
             tick_state,
             &gripper_fraction,
-            |held| governor.guard_at(held, &[]),
+            |held| governor.guard_at(held, mount),
             now,
             stale_limit,
         )
@@ -354,7 +380,7 @@ pub async fn run(
             PerArm::from_fn(|arm| chase_gripper(prev.grippers[arm], targets[arm], gripper_rate)),
         );
         let measured = measured_config(&channels, &prev, measured_grippers);
-        let governed = governor.govern_along(&prev, &cand, &measured, &hands, &paths, &[], dt);
+        let governed = governor.govern_along(&prev, &cand, &measured, &hands, &paths, mount, dt);
         commanded_grippers = PerArm::from_fn(|arm| {
             CommandedOpening::published(
                 governed.grippers[arm],
@@ -400,6 +426,24 @@ pub async fn run(
             }
         }
 
+        if let (Some(lift), Some(reading)) = (lift.as_mut(), lift_tick) {
+            let lift_inputs = LiftInputs {
+                governed: &governed,
+                measured_arms: &measured,
+                reading,
+                clock: publishers.clock(),
+                dt,
+            };
+            step_lift(
+                lift,
+                &mut governor,
+                &mut path_checks,
+                &mut lift_dq_filter,
+                lift_inputs,
+            )
+            .await;
+        }
+
         relay_upstream(
             &mut publishers,
             &channels,
@@ -416,7 +460,7 @@ pub async fn run(
             // The nearest checked pair's signed distance and link names, live
             // regardless of the governor state, plus the governor's current
             // disposition of the commanded motion.
-            if let Some(p) = governor.proximity(&prev, &[]) {
+            if let Some(p) = governor.proximity(&prev, mount) {
                 let guard = governor.guard();
                 publishers
                     .status(
@@ -445,12 +489,35 @@ pub async fn run(
     }
 }
 
+/// The lift's measurement on a tick: the newest, which every read of the
+/// tick stands on, and whether its sensing reports, as lift_state defines
+/// silence.
+#[derive(Clone, Copy, Debug)]
+struct LiftReading {
+    newest: LiftState,
+    reporting: bool,
+    /// The command the loop sent last.
+    commanded: f64,
+}
+
+impl LiftReading {
+    /// The reading of `lift` this tick, at `now_ns` on the runtime clock.
+    fn of(lift: &mut Lift<impl LiftOutputs>, now_ns: Option<i64>) -> Self {
+        let newest = lift.read();
+        Self {
+            newest,
+            reporting: lift.reporting(now_ns).is_some(),
+            commanded: lift.commanded(),
+        }
+    }
+}
+
 /// The loop's state that the first half of a tick reads and writes
 /// ([`admit_and_serve`]), borrowed for that half: each arm follower's
 /// delivery watchdog and cadence, both arms' channels and planners, the
 /// openings the last tick commanded, the requests queued for the loop, the
-/// gripper moves in flight, and the judgments of joint paths.
-struct TickState<'a> {
+/// gripper moves in flight, the judgments of joint paths, and the lift.
+struct TickState<'a, L> {
     arm_liveness: &'a mut PerArm<Liveness, ARMS>,
     arm_cadence: &'a mut PerArm<Cadence, ARMS>,
     channels: &'a mut PerArm<ArmChannels, ARMS>,
@@ -459,6 +526,7 @@ struct TickState<'a> {
     requests: &'a mut mpsc::Receiver<CoordinatorRequest>,
     gripper_moves: &'a mut PerArm<Option<GripperMove>, ARMS>,
     path_checks: &'a mut PathChecks,
+    lift: Option<&'a mut Lift<L>>,
 }
 
 /// The first half of a tick at `now`, in its order, ahead of the arms'
@@ -477,8 +545,8 @@ struct TickState<'a> {
 ///   limbs where the last tick governed them ([`PathChecks::resume_judged`]).
 ///
 /// The arms' admissions this tick.
-async fn admit_and_serve(
-    state: TickState<'_>,
+async fn admit_and_serve<L: LiftOutputs>(
+    state: TickState<'_, L>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
     guard_at: impl Fn(GovState) -> GuardAt,
     now: Instant,
@@ -493,6 +561,7 @@ async fn admit_and_serve(
         requests,
         gripper_moves,
         path_checks,
+        lift,
     } = state;
     let arm_admission = admit_arms(
         arm_liveness,
@@ -507,6 +576,7 @@ async fn admit_and_serve(
         requests,
         channels,
         planners,
+        lift,
         arm_admission,
         gripper_moves,
         gripper_fraction,
@@ -528,10 +598,15 @@ async fn admit_and_serve(
 /// execute_joint_path goal admitted before it whose path has not started,
 /// when the loop takes that goal ([`stop_before_path`],
 /// [`stop_unstarted_path`]), as it ends the goals admitted for a limb.
-async fn serve_queued(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of the loop a request reads, borrowed from the tick"
+)]
+async fn serve_queued<L: LiftOutputs>(
     requests: &mut mpsc::Receiver<CoordinatorRequest>,
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
+    mut lift: Option<&mut Lift<L>>,
     arm_admission: PerArm<Admission, ARMS>,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
@@ -551,6 +626,7 @@ async fn serve_queued(
             request,
             channels,
             planners,
+            lift.as_deref_mut(),
             arm_admission,
             gripper_moves,
             gripper_fraction,
@@ -564,8 +640,9 @@ async fn serve_queued(
 }
 
 /// Answer one request:
-/// - A stop ends the moves in flight on both arms and the goals admitted
-///   but not started. The planner ends an arm's move; the gripper's
+/// - A stop ends the moves in flight on both arms and on the lift, and the
+///   goals admitted but not started; the lift's run ends its goal by its own
+///   rule ([`crate::lift::LiftControl::stop`]). The planner ends an arm's move; the gripper's
 ///   terminal ends a gripper's move. A goal that holds a limb and that the
 ///   loop has not taken yet is marked on its move slot
 ///   ([`MoveSlot::stop_unstarted`](control_core::move_slot::MoveSlot::stop_unstarted)),
@@ -586,10 +663,15 @@ async fn serve_queued(
 ///
 /// The results, the grasp poses and the measurement a path starts from come
 /// from each arm's [`seeded_measurement`] under `arm_admission`.
-async fn serve_request(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of the loop a request reads, borrowed from the tick"
+)]
+async fn serve_request<L: LiftOutputs>(
     request: CoordinatorRequest,
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
+    lift: Option<&mut Lift<L>>,
     arm_admission: PerArm<Admission, ARMS>,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
@@ -634,6 +716,11 @@ async fn serve_request(
                 if channel.gripper_move_slot.stop_unstarted(&reason) {
                     stopped.push(gripper_name(arm).to_string());
                 }
+            }
+            if let Some(lift) = lift
+                && stop_lift(lift, &reason).await
+            {
+                stopped.push(lift.name().to_string());
             }
             stopped.sort_unstable();
             stopped.dedup();
@@ -730,6 +817,123 @@ fn check_arm_move(
         return Err(busy_refusal(Busy::Held(holder), &ARM_WORDS));
     }
     planner.check_cartesian(request)
+}
+
+/// End the lift's goals for robot_stop's `reason`: each goal admitted and
+/// queued for the loop ends cancelled, the lift measured where it stands
+/// last, the run ends its goal by its own rule, and a goal admitted that the
+/// loop has not received is marked on the lift's slot, to end when the loop
+/// takes it. Whether the stop names the lift.
+async fn stop_lift(lift: &mut Lift<impl LiftOutputs>, reason: &str) -> bool {
+    let measured = lift.newest().position;
+    let mut stopped = false;
+    while let Some(goal) = lift.queued() {
+        goal.stop(reason, measured).await;
+        stopped = true;
+    }
+    let ran = lift.control().stop(reason);
+    let marked = lift.slot().stop_unstarted(reason);
+    stopped || ran || marked
+}
+
+/// What the lift's step of a tick reads: where the tick governed the arms
+/// and grippers and where they measure, the lift's reading, the runtime clock
+/// the lift's command is stamped on, and the loop's period (s).
+struct LiftInputs<'a> {
+    governed: &'a GovState,
+    measured_arms: &'a GovState,
+    reading: LiftReading,
+    clock: RuntimeClock,
+    dt: f64,
+}
+
+/// The lift's step of a tick, after the arms are governed:
+/// - the goal that arrived, ended cancelled when a stop came before the
+///   loop took it ([`MoveSlot::take_stop`]);
+/// - the run's tick, with the verdict of its move's judgment once it came;
+/// - the judgment the run asks for, against the guard with the limbs where
+///   they measure, or the stop of the one that runs;
+/// - the command the run wants, judged by the guard with the arms where this
+///   tick governed them ([`Governor::guard_lift_step`]), stamped on the runtime
+///   clock and sent with the filtered velocity of its step, none of a step of
+///   a hold;
+/// - what went out, to the run, and the reply of the goal that ends on it.
+async fn step_lift<L: LiftOutputs>(
+    lift: &mut Lift<L>,
+    governor: &mut Governor,
+    path_checks: &mut PathChecks,
+    velocity_filter: &mut [LowPassFilter; 1],
+    inputs: LiftInputs<'_>,
+) {
+    let LiftInputs {
+        governed,
+        measured_arms,
+        reading,
+        clock,
+        dt,
+    } = inputs;
+    let measured = reading.newest.position;
+    let arrived = take_lift_goal(lift, measured).await;
+    let now_ns = clock().ok();
+    let step = lift.control().tick(LiftTick {
+        now_ns,
+        measured: reading.reporting.then_some(reading.newest),
+        commanded: reading.commanded,
+        arrived,
+        verdict: path_checks.lift_verdict(),
+    });
+    match step.check {
+        Some(LiftCheck::Judge { from, to }) => {
+            let guard = governor.guard_at(*measured_arms, &[measured]);
+            path_checks.judge_lift(guard, from, to, lift.check_spacing());
+        }
+        Some(LiftCheck::Stop) => path_checks.stop_lift(),
+        None => {}
+    }
+    let sent = match step.command {
+        None => None,
+        Some(LiftCommand {
+            position: wanted,
+            holds,
+        }) => {
+            let from = reading.commanded;
+            let command = governor.guard_lift_step(governed, measured, from, wanted, dt);
+            let velocity = published_velocity(velocity_filter, &[command], &[from], holds, dt);
+            match clock_now(clock) {
+                Ok(now) => {
+                    lift.setpoint(now, command, velocity[0]).await;
+                    lift.command(command);
+                    Some(LiftSent { command, wanted })
+                }
+                Err(e) => {
+                    lift.setpoint_unstamped(&e);
+                    None
+                }
+            }
+        }
+    };
+    if let Some(reply) = lift.control().sent(sent)
+        && let Err(e) = reply.await
+    {
+        error!("move_lift end: {e}");
+    }
+}
+
+/// The goal of the lift that arrived since the last tick, `None` for none
+/// and for one a stop came before after its admission, which ends here
+/// cancelled for the stop's reason, the lift measured at `measured`.
+async fn take_lift_goal(
+    lift: &mut Lift<impl LiftOutputs>,
+    measured: f64,
+) -> Option<crate::lift::LiftGoal> {
+    let goal = lift.queued()?;
+    match lift.slot().take_stop() {
+        Some(reason) => {
+            goal.stop(&reason, measured).await;
+            None
+        }
+        None => Some(goal),
+    }
 }
 
 /// Wipe the streamed command of any arm or gripper a goal holds.
@@ -1098,30 +1302,91 @@ fn seed_failure() -> Failure {
     )
 }
 
-/// Wait for every arm's first measured state and every gripper's first
-/// gripper fraction, then seed each planner's held setpoint from its measured pose
-/// (clamped into the joint limits), and give the channels back. One wait over
-/// every goal queue: a goal accepted for ANY arm before its follower reports
-/// fails with [`seed_failure`], its move slot released, so a silent arm cannot
-/// strand another arm's goals. Warns periodically while a stream stays silent;
-/// `Err(Shutdown)` if a channel closes first.
+/// The failure of a goal of the lift that reaches the coordinator before
+/// every part has reported: `attempt_failed`, naming the parts `unreported`
+/// gives.
+fn lift_seed_failure(unreported: &[&str]) -> PathFailure {
+    Failure::new(
+        FailureKind::AttemptFailed,
+        format!(
+            "{} not reported a first state yet: retry once each reports",
+            match unreported {
+                [one] => format!("{one} has"),
+                many => format!("{} have", many.join(", ")),
+            }
+        ),
+    )
+    .into()
+}
+
+/// The parts that have not reported their first state: each arm and gripper
+/// of `first` and `second`, in place order, and the lift of `lift_measured`.
+fn unreported<'a>(
+    first: &ArmChannels,
+    second: &ArmChannels,
+    lift: Option<(&'a str, &watch::Receiver<Option<LiftState>>)>,
+) -> Vec<&'a str> {
+    let [first_arm, second_arm] = PerArm::from_fn(|arm| arm).into_array();
+    let limbs = [(first, first_arm), (second, second_arm)]
+        .into_iter()
+        .flat_map(|(channels, arm)| {
+            [
+                channels.measured.borrow().is_none().then(|| arm_name(arm)),
+                channels
+                    .gripper
+                    .borrow()
+                    .is_none()
+                    .then(|| gripper_name(arm)),
+            ]
+        });
+    let lift = lift.and_then(|(name, measured)| measured.borrow().is_none().then_some(name));
+    limbs.chain([lift]).flatten().collect()
+}
+
+/// Wait for every arm's first measured state, every gripper's first gripper
+/// fraction and the first measurement of `lift`, then seed each planner's held
+/// setpoint from its measured pose (clamped into the joint limits), and give
+/// the channels back. One wait over every goal queue: a goal accepted for ANY
+/// arm before its follower reports fails with [`seed_failure`], its move slot
+/// released, so a silent arm cannot strand another arm's goals, and a goal of
+/// the lift fails with `attempt_failed`, naming every part that has not
+/// reported ([`lift_seed_failure`]). A stop marks the lift's slot when a goal
+/// holds it ([`MoveSlot::stop_unstarted`]) and names the lift then. Warns
+/// periodically while a stream stays silent; `Err(Shutdown)` if a channel
+/// closes first.
 async fn seed_all(
     channels: PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     requests: &mut mpsc::Receiver<CoordinatorRequest>,
+    mut lift: Option<&mut Lift<impl LiftOutputs>>,
 ) -> Result<PerArm<ArmChannels, ARMS>, Shutdown> {
     let [first_arm, second_arm] = PerArm::from_fn(|arm| arm).into_array();
     let [mut first, mut second] = channels.into_array();
+    let lift_name = lift.as_ref().map(|lift| lift.name().to_string());
+    let mut lift_measured = lift.as_ref().map(|lift| lift.measured().clone());
     loop {
         tokio::select! {
             firsts = async {
-                wait_for_first(&mut first.measured, first_arm, "arm measured state").await?;
-                wait_for_first(&mut first.gripper, first_arm, "gripper opening").await?;
-                wait_for_first(&mut second.measured, second_arm, "arm measured state").await?;
-                wait_for_first(&mut second.gripper, second_arm, "gripper opening").await
+                wait_for_first(&mut first.measured, arm_name(first_arm), "arm measured state").await?;
+                wait_for_first(&mut first.gripper, arm_name(first_arm), "gripper opening").await?;
+                wait_for_first(&mut second.measured, arm_name(second_arm), "arm measured state").await?;
+                wait_for_first(&mut second.gripper, arm_name(second_arm), "gripper opening").await?;
+                match (&mut lift_measured, &lift_name) {
+                    (Some(measured), Some(name)) => wait_for_first(measured, name, "measured state").await,
+                    _ => Ok(()),
+                }
             } => {
                 firsts?;
                 break;
+            }
+            Some(goal) = async {
+                match lift.as_deref_mut() {
+                    Some(lift) => lift.queued_wait().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let lift_reported = lift_name.as_deref().zip(lift_measured.as_ref());
+                goal.fail(lift_seed_failure(&unreported(&first, &second, lift_reported))).await;
             }
             Some(goal) = first.goals.recv() => {
                 goal.fail(seed_failure(), &planners[first_arm]).await;
@@ -1135,13 +1400,18 @@ async fn seed_all(
             Some(goal) = second.gripper_goals.recv() => {
                 goal.fail(seed_failure()).await;
             }
-            // Nothing moves before the seed, so a stop stops nothing, and a
-            // check or a joint path has no held pose to start from. The seed
+            // Nothing moves before the seed, so a stop stops nothing but marks
+            // a goal of the lift its slot holds, and a check or a joint path
+            // has no held pose to start from. The seed
             // judges no liveness, so no measurement is known to be fresh: a
             // grasp request gets no pose for either arm.
             Some(request) = requests.recv() => match request {
-                CoordinatorRequest::Stop { reply, .. } => {
-                    let _ = reply.send(Vec::new());
+                CoordinatorRequest::Stop { reason, reply } => {
+                    let marked = lift
+                        .as_deref()
+                        .filter(|lift| lift.slot().stop_unstarted(&stop_reason(&reason)))
+                        .map(|lift| lift.name().to_string());
+                    let _ = reply.send(marked.into_iter().collect());
                 }
                 CoordinatorRequest::CheckArmMove { reply, .. } => {
                     let _ = reply.send(Err(seed_failure()));
@@ -1169,27 +1439,21 @@ async fn seed_all(
 }
 
 /// Block until `latest` holds its first value, warning every
-/// [`SEED_WAIT_WARN_PERIOD`] while `what` stays silent; `Err(Shutdown)` if the
-/// channel closes first (its listener task died).
+/// [`SEED_WAIT_WARN_PERIOD`] while the `what` of `part` stays silent;
+/// `Err(Shutdown)` if the channel closes first (its listener task died).
 async fn wait_for_first<T>(
     latest: &mut watch::Receiver<Option<T>>,
-    arm: ArmId,
+    part: &str,
     what: &str,
 ) -> Result<(), Shutdown> {
     loop {
         match tokio::time::timeout(SEED_WAIT_WARN_PERIOD, latest.wait_for(Option::is_some)).await {
             Ok(Ok(_)) => return Ok(()),
             Ok(Err(_)) => {
-                error!(
-                    "{} {what} channel closed before its first value",
-                    arm_name(arm)
-                );
+                error!("{part} {what} channel closed before its first value");
                 return Err(Shutdown);
             }
-            Err(_) => warn!(
-                "{} {what} not reported yet; backbone waiting to stream",
-                arm_name(arm)
-            ),
+            Err(_) => warn!("{part} {what} not reported yet; backbone waiting to stream"),
         }
     }
 }
@@ -1299,27 +1563,27 @@ fn follow_gripper_target(command: &Option<GripperCommand>) -> Option<GripperTarg
 /// and low-passed. `filters` carries the per-joint state across ticks, so the smoothing is
 /// over time, not within a tick. Only the velocity is shaped; the position (`governed_q`)
 /// is published as-is.
-fn filtered_velocity(
-    filters: &mut [LowPassFilter; ARM_DOF],
-    governed_q: &JointVec,
-    prev_q: &JointVec,
+fn filtered_velocity<const N: usize>(
+    filters: &mut [LowPassFilter; N],
+    governed_q: &[f64; N],
+    prev_q: &[f64; N],
     dt: f64,
-) -> JointVec {
+) -> [f64; N] {
     std::array::from_fn(|j| filters[j].filter((governed_q[j] - prev_q[j]) / dt))
 }
 
-/// The velocity published with one arm's setpoint `governed_q`, which the
-/// last tick governed to `prev_q`: the filtered rate of that step
-/// ([`filtered_velocity`]). A step of a hold (`holds`) moves the command onto
-/// an arm that stands still, so it asks the arm for the filtered rate of no
-/// step.
-fn published_velocity(
-    filters: &mut [LowPassFilter; ARM_DOF],
-    governed_q: &JointVec,
-    prev_q: &JointVec,
+/// The velocity published with one arm's or the lift's setpoint
+/// `governed_q`, which the last tick governed to `prev_q`: the filtered rate
+/// of that step ([`filtered_velocity`]). A step of a hold (`holds`) moves the
+/// command onto a part that stands still, so it asks the part for the
+/// filtered rate of no step.
+fn published_velocity<const N: usize>(
+    filters: &mut [LowPassFilter; N],
+    governed_q: &[f64; N],
+    prev_q: &[f64; N],
     holds: bool,
     dt: f64,
-) -> JointVec {
+) -> [f64; N] {
     let step_from = if holds { governed_q } else { prev_q };
     filtered_velocity(filters, governed_q, step_from, dt)
 }
@@ -1327,14 +1591,17 @@ fn published_velocity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lift::LIFT_GOAL_RUNS;
-    use crate::planner::Outcome;
+    use crate::lift::{LIFT_GOAL_RUNS, LiftControl, LiftGoal, LiftStep, NoLift};
+    use crate::planner::{GoalEnd, Outcome};
     use crate::test_support::{
         ARMS_WOULD_MEET, BOTH_HELD, OpenGuard, Refusing, distance_to_segment, measured_at,
         measured_at_setpoints, path_goal_through, planner_holding, share_reply, standing_at,
         test_guard, test_settle,
     };
     use crate::test_support::{LEFT, RIGHT};
+    use crate::test_support::{Witness, WitnessedEnd, lift_at, lift_goal, platform_lift, seen};
+    use control_core::port::PortError;
+    use srs_model::JointVec;
 
     use std::sync::Mutex;
 
@@ -1706,6 +1973,7 @@ mod tests {
             CoordinatorRequest::MeasureGrasps { reply },
             &mut channels,
             &mut planners,
+            None::<&mut Lift<NoLift>>,
             PerArm::new([Admission::Stale, Admission::Reanchor]),
             &mut PerArm::new([None, None]),
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
@@ -1766,6 +2034,7 @@ mod tests {
             },
             &mut channels,
             &mut planners,
+            None::<&mut Lift<NoLift>>,
             PerArm::new([Admission::Live, Admission::Live]),
             &mut PerArm::new([None, None]),
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
@@ -1810,7 +2079,7 @@ mod tests {
             .expect("queue the request");
 
         tokio::select! {
-            _ = seed_all(channels, &mut planners, &mut requests) => {
+            _ = seed_all(channels, &mut planners, &mut requests, None::<&mut Lift<NoLift>>) => {
                 panic!("the seed ended while the grippers are silent");
             }
             grasps = answer => {
@@ -1933,6 +2202,7 @@ mod tests {
             requests,
             channels,
             planners,
+            None::<&mut Lift<NoLift>>,
             admission,
             &mut PerArm::new([None, None]),
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
@@ -2725,6 +2995,7 @@ mod tests {
             requests: &mut queued,
             gripper_moves: &mut PerArm::new([None, None]),
             path_checks,
+            lift: None::<&mut Lift<NoLift>>,
         };
         let admission = admit_and_serve(
             state,
@@ -3073,5 +3344,215 @@ mod tests {
             [PathArms::One(LEFT), PathArms::One(RIGHT)]
         );
         assert!(paths_of(PerArm::new([None, None])).is_empty());
+    }
+
+    /// The lift's sends of the tests, which go nowhere.
+    struct Unsent;
+
+    impl LiftOutputs for Unsent {
+        async fn send_lift_setpoint(&self, _: SystemTime, _: f64, _: f64) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_lift_states(&self, _: SystemTime, _: f64, _: f64) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    /// A run of the lift's goals that runs none and says whether a stop
+    /// names the lift: `running`.
+    struct Idle {
+        running: bool,
+    }
+
+    impl LiftControl for Idle {
+        fn tick(&mut self, _: LiftTick) -> LiftStep {
+            LiftStep {
+                command: None,
+                check: None,
+            }
+        }
+
+        fn sent(&mut self, _: Option<LiftSent>) -> Option<GoalEnd<'_>> {
+            None
+        }
+
+        fn stop(&mut self, _: &str) -> bool {
+            self.running
+        }
+    }
+
+    /// The platform's lift of the tests, measured on `measured`, its goals
+    /// sent on the sender this gives and admitted on the slot it gives, run
+    /// by an [`Idle`] run that `running` says runs a goal.
+    fn test_lift(
+        measured: watch::Receiver<Option<LiftState>>,
+        running: bool,
+    ) -> (Lift<Unsent>, mpsc::Sender<LiftGoal>, MoveSlot) {
+        let (goals_tx, goals) = mpsc::channel(1);
+        let slot = MoveSlot::default();
+        let lift = Lift::new(
+            &platform_lift(),
+            measured,
+            goals,
+            slot.clone(),
+            Box::new(Idle { running }),
+            Unsent,
+        );
+        (lift, goals_tx, slot)
+    }
+
+    /// A goal of the lift that a stop came before, after its admission, ends
+    /// cancelled for the stop's reason when the loop takes it, its slot freed
+    /// before its end is built; one with no stop before it goes to the run.
+    #[tokio::test]
+    async fn a_stop_before_the_tick_that_takes_a_lift_goal_ends_the_goal() {
+        let (_measured_tx, measured) = watch::channel(Some(lift_at(0.1, measured_at())));
+        let (mut lift, goals, slot) = test_lift(measured, false);
+        lift.seed();
+        let (witness, ends) = Witness::of(&slot, None);
+        let claim = slot.claim().expect("a free lift");
+        goals
+            .try_send(lift_goal(0.2, witness, vec![claim]))
+            .unwrap_or_else(|_| panic!("room for the goal"));
+        assert!(slot.stop_unstarted("stopped: the operator asked"));
+        assert!(take_lift_goal(&mut lift, 0.1).await.is_none());
+        assert_eq!(seen(&ends), [(WitnessedEnd::Cancelled, false)]);
+        assert!(!slot.is_claimed());
+
+        let (witness, ends) = Witness::of(&slot, None);
+        let claim = slot.claim().expect("a free lift");
+        goals
+            .try_send(lift_goal(0.2, witness, vec![claim]))
+            .unwrap_or_else(|_| panic!("room for the goal"));
+        let taken = take_lift_goal(&mut lift, 0.1)
+            .await
+            .expect("the goal arrives");
+        assert_eq!(taken.request.target, 0.2);
+        assert!(seen(&ends).is_empty());
+    }
+
+    /// A stop ends a goal of the lift queued for the loop, cancelled, its
+    /// slot freed before its end is built, and names the lift; it names the
+    /// lift for a goal the run ends and for a goal it marks on the slot, and
+    /// not for a lift with none.
+    #[tokio::test]
+    async fn a_stop_names_the_lift_for_each_goal_it_ends() {
+        let (_measured_tx, measured) = watch::channel(Some(lift_at(0.1, measured_at())));
+        let (mut lift, goals, slot) = test_lift(measured.clone(), false);
+        lift.seed();
+        assert!(!stop_lift(&mut lift, "stopped").await, "no goal");
+
+        let (witness, ends) = Witness::of(&slot, None);
+        goals
+            .try_send(lift_goal(0.2, witness, vec![slot.claim().expect("free")]))
+            .unwrap_or_else(|_| panic!("room for the goal"));
+        assert!(stop_lift(&mut lift, "stopped").await);
+        assert_eq!(seen(&ends), [(WitnessedEnd::Cancelled, false)]);
+
+        let held = slot.claim().expect("free");
+        assert!(stop_lift(&mut lift, "stopped").await, "the slot is marked");
+        assert_eq!(slot.take_stop(), Some("stopped".to_string()));
+        drop(held);
+
+        let (mut running, _goals, _slot) = test_lift(measured, true);
+        running.seed();
+        assert!(
+            stop_lift(&mut running, "stopped").await,
+            "the run ends its goal"
+        );
+    }
+
+    /// A goal of the lift during the seed fails `attempt_failed` at once,
+    /// naming each part that has not reported, its slot freed before its end
+    /// is built.
+    #[tokio::test]
+    async fn a_lift_goal_during_the_seed_fails_naming_the_parts_that_have_not_reported() {
+        let held = [0.0, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0];
+        let (mut left, left_measured, _left_goals) = arm_channels();
+        let (mut right, _right_measured, _right_goals) = arm_channels();
+        let (_left_gripper, silent) = watch::channel(None);
+        left.gripper = silent;
+        let (_right_gripper, silent) = watch::channel(None);
+        right.gripper = silent;
+        left_measured.send_replace(Some(standing_at(held)));
+        let channels = PerArm::new([left, right]);
+        let mut planners = PerArm::new([planner_holding(LEFT, held), planner_holding(RIGHT, held)]);
+        let (_requests_tx, mut requests) = mpsc::channel(1);
+        let (_measured_tx, measured) = watch::channel(None);
+        let (mut lift, goals, slot) = test_lift(measured, false);
+        let (witness, ends) = Witness::of(&slot, None);
+        goals
+            .try_send(lift_goal(0.2, witness, vec![slot.claim().expect("free")]))
+            .unwrap_or_else(|_| panic!("room for the goal"));
+        tokio::select! {
+            _ = seed_all(channels, &mut planners, &mut requests, Some(&mut lift)) => {
+                panic!("the seed ended while parts are silent");
+            }
+            () = async {
+                while seen(&ends).is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert_eq!(seen(&ends), [(WitnessedEnd::Failed, false)]);
+        let (left, left_measured, _) = arm_channels();
+        let (right, _, _) = arm_channels();
+        left_measured.send_replace(Some(standing_at(held)));
+        let (_silent_tx, silent) = watch::channel(None);
+        assert_eq!(
+            unreported(&left, &right, Some(("lift", &silent))),
+            ["left_gripper", "right_arm", "right_gripper", "lift"]
+        );
+        assert_eq!(
+            lift_seed_failure(&["left_gripper", "right_arm", "right_gripper", "lift"]),
+            PathFailure::Failed(Failure::new(
+                FailureKind::AttemptFailed,
+                "left_gripper, right_arm, right_gripper, lift have not reported a first state \
+                 yet: retry once each reports"
+            ))
+        );
+    }
+
+    /// The lift's setpoint of a hold step asks for no velocity, and that of
+    /// any other step for its rate.
+    #[test]
+    fn a_lift_hold_step_is_published_with_no_velocity() {
+        let mut filter = [LowPassFilter::from_cutoff(CUTOFF_HZ, DT).unwrap()];
+        assert_eq!(
+            published_velocity(&mut filter, &[0.2], &[0.1998], true, DT),
+            [0.0]
+        );
+        let mut filter = [LowPassFilter::from_cutoff(CUTOFF_HZ, DT).unwrap()];
+        let moved = published_velocity(&mut filter, &[0.2], &[0.1998], false, DT);
+        assert!((moved[0] - 0.02).abs() < 1e-9, "{moved:?}");
+    }
+
+    /// The judgment of a move of the lift comes back once, on a later tick:
+    /// a move the guard holds short fails `unreachable`, and a stopped
+    /// judgment gives no verdict.
+    #[tokio::test]
+    async fn the_lifts_judgment_comes_back_once_on_a_later_tick() {
+        let spacing = PositiveFinite::parse(0.00175).expect("a spacing");
+        let guard = GuardAt::disabled(GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0])));
+        let mut checks = PathChecks::new(Arc::new(Mutex::new(Refusing)));
+        assert_eq!(checks.lift_verdict(), None, "nothing judged");
+        checks.judge_lift(guard.clone(), 0.1, 0.0, spacing);
+        let verdict = loop {
+            if let Some(verdict) = checks.lift_verdict() {
+                break verdict;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(
+            matches!(verdict, Err(PathFailure::Unreachable(_))),
+            "{verdict:?}"
+        );
+        assert_eq!(checks.lift_verdict(), None, "the verdict is taken once");
+
+        let mut open = PathChecks::new(Arc::new(Mutex::new(OpenGuard)));
+        open.judge_lift(guard, 0.1, 0.0, spacing);
+        open.stop_lift();
+        assert_eq!(open.lift_verdict(), None, "a stopped judgment gives none");
     }
 }
