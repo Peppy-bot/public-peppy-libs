@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use control_core::drive_link;
+use control_core::footprint::PartsWithinFootprint;
 use control_core::limiter::Limiter;
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{RuntimeClock, wire_from_ns};
@@ -587,6 +588,9 @@ pub struct Base<P: BasePort> {
     /// The base's move slot, which an admitted goal holds on its way to the
     /// loop and while it runs.
     slot: MoveSlot,
+    /// base_state's parts_within_footprint, read at each base_states'
+    /// timestamp.
+    parts: PartsWithinFootprint,
     /// The last step the loop ran, on the node's clock (ns).
     last_step_ns: Option<i64>,
     /// The reports of the epoch's measurements that no publish has taken.
@@ -603,12 +607,14 @@ pub struct Base<P: BasePort> {
 
 impl<P: BasePort> Base<P> {
     /// The loop of the base `config` gives, which writes `status` for the
-    /// goal handlers and holds `slot`, publishes through `publishers`, and
+    /// goal handlers and holds `slot`, reads whether the robot's parts stand
+    /// within its footprint from `parts`, publishes through `publishers`, and
     /// reads the node's `clock`.
     pub fn new(
         config: Arc<BaseConfig>,
         status: BaseStatus,
         slot: MoveSlot,
+        parts: PartsWithinFootprint,
         publishers: Publishers<P>,
         clock: RuntimeClock,
     ) -> Self {
@@ -622,6 +628,7 @@ impl<P: BasePort> Base<P> {
             silent: false,
             goal: None,
             slot,
+            parts,
             last_step_ns: None,
             pending: PendingReports::default(),
             published: None,
@@ -1126,8 +1133,8 @@ impl<P: BasePort> Base<P> {
     /// standing while the base rests by base_state's rule as of the report and
     /// moving otherwise: the node senses no state of the base's drives. The
     /// goal handlers read the base's rest from this base_states on
-    /// ([`BaseStatus::at_rest`]). The base carries no limb, so its parts stand
-    /// within its footprint.
+    /// ([`BaseStatus::at_rest`]). Its parts_within_footprint is the robot's
+    /// flag at the report's timestamp ([`PartsWithinFootprint::at`]).
     async fn publish(&mut self, report: StateReport, now_ns: i64) {
         self.published = Some(Published {
             report,
@@ -1162,7 +1169,7 @@ impl<P: BasePort> Base<P> {
             linear_velocity: [linear, 0.0, 0.0],
             angular_velocity: [0.0, 0.0, angular],
             mode,
-            parts_within_footprint: true,
+            parts_within_footprint: self.parts.at(timestamp_ns),
         };
         let sent = self.publishers.port.send_base_state(state).await;
         self.publishers.base_states.log_unsent(sent);
