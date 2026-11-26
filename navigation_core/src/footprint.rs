@@ -44,7 +44,7 @@
 //! `CostmapTopicCollisionChecker::isCollisionFree`,
 //! src/costmap_topic_collision_checker.cpp:66), so on an unknown cell too.
 
-use control_core::footprint::{Footprint, FootprintError};
+use control_core::footprint::{Footprint, FootprintError, is_point_inside_polygon};
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::planar_pose::PlanarPose;
 
@@ -203,25 +203,6 @@ impl PaddedFootprint {
     pub(crate) fn outline_holds(&self, point: [f64; 2]) -> bool {
         is_point_inside_polygon(point[0], point[1], self.outline.points())
     }
-}
-
-/// nav2_util's `isPointInsidePolygon` (include/nav2_util/geometry_utils.hpp):
-/// whether a ray from (`px`, `py`) along +X crosses the polygon's edges an
-/// odd number of times.
-pub(crate) fn is_point_inside_polygon(px: f64, py: f64, polygon: &[[f64; 2]]) -> bool {
-    let mut inside = false;
-    let mut i = polygon.len() - 1;
-    for j in 0..polygon.len() {
-        let (a, b) = (polygon[i], polygon[j]);
-        if (py <= a[1]) == (py > b[1]) {
-            let x_inter = a[0] + (py - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
-            if x_inter > px {
-                inside = !inside;
-            }
-        }
-        i = j;
-    }
-    inside
 }
 
 /// costmap_math.hpp's `sign0`: -1, 0 or 1 by the sign of `x`.
@@ -469,24 +450,6 @@ mod tests {
             &unpadded(&RECTANGLE).placed_at(pose),
             &[[1.3, 1.8], [1.3, 2.4], [0.7, 2.4], [0.7, 1.8]],
         );
-    }
-
-    fn square() -> Vec<[f64; 2]> {
-        vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
-    }
-
-    // A point inside the square is inside, one beyond an edge is not, and
-    // on the edges the ray rule takes the left and upper edges in.
-    #[test]
-    fn a_point_is_inside_by_the_ray_rule() {
-        let square = square();
-        assert!(is_point_inside_polygon(0.0, 0.0, &square));
-        assert!(!is_point_inside_polygon(1.5, 0.0, &square));
-        assert!(!is_point_inside_polygon(0.0, 1.5, &square));
-        assert!(is_point_inside_polygon(-1.0, 0.0, &square));
-        assert!(!is_point_inside_polygon(1.0, 0.0, &square));
-        assert!(is_point_inside_polygon(0.0, 1.0, &square));
-        assert!(!is_point_inside_polygon(0.0, -1.0, &square));
     }
 
     // The outline a padding pads holds a point in the base's frame by its own

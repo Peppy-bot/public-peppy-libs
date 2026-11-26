@@ -72,7 +72,8 @@
 //!   limb_motion and base_motion state
 //!   ([`MAX_MOVE_DURATION_S`](move_seconds::MAX_MOVE_DURATION_S)), parsed off the wire.
 //! - [`footprint`]: a mobile base's footprint, the outline it covers about its
-//!   center.
+//!   center, whether a body's outline on the floor lies within it, and
+//!   base_state's parts_within_footprint as a base reads it.
 //! - [`positive_finite`]: a positive finite float, carried as proof it was checked,
 //!   and a field of a request parsed into one
 //!   ([`PositiveFinite::parse_field`](positive_finite::PositiveFinite::parse_field)).
