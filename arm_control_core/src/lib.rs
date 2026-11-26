@@ -33,7 +33,8 @@
 //! - [`arm_order`]: the arms a goal names, in its order.
 //! - [`coordinator`]: the coordination loop, and the requests it answers.
 //! - [`outputs`]: the output port the loop sends through, which a node
-//!   implements over its publishers.
+//!   implements over its publishers, and the outputs it sends on, each
+//!   message stamped and each failed send logged once per window.
 //! - [`transforms`]: the transforms of the joints the loop measures, as each
 //!   snapshot's message on transforms.
 //!
