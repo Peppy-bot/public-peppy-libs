@@ -66,17 +66,23 @@ def _part(model, actuator: int) -> str | None:
     return None
 
 
-def wheel_rate_loop(model, wheel: str, joint: int) -> RateLoopActuators:
-    """The rate loop of the wheel `wheel`, the joint of index `joint` of
-    `model`, as the rule holds its actuators to. Anything else raises
-    ValueError naming the wheel and what its MJCF needs."""
-    where = f"wheel '{wheel}'"
-    drivers = [
+def joint_actuators(model, joint: int) -> list[int]:
+    """The actuators of `model` that drive the joint of index `joint`
+    through a joint transmission, in the model's order."""
+    return [
         actuator
         for actuator in range(int(model.nu))
         if int(model.actuator_trntype[actuator]) == TRN_JOINT
         and int(model.actuator_trnid[actuator][0]) == joint
     ]
+
+
+def wheel_rate_loop(model, wheel: str, joint: int) -> RateLoopActuators:
+    """The rate loop of the wheel `wheel`, the joint of index `joint` of
+    `model`, as the rule holds its actuators to. Anything else raises
+    ValueError naming the wheel and what its MJCF needs."""
+    where = f"wheel '{wheel}'"
+    drivers = joint_actuators(model, joint)
     parts = {_part(model, actuator): actuator for actuator in drivers}
     if len(drivers) != 2 or set(parts) != {_PROPORTIONAL, _INTEGRAL}:
         raise ValueError(
