@@ -1,14 +1,24 @@
-"""The setpoints an engine takes on its three driven slots: an arm's, whose
+"""The setpoints an engine takes on its four driven slots: an arm's, whose
 joints follow their positions, a gripper's, whose fingers follow its
-opening, and a base's, whose wheels follow their velocities, as a wheel's
-driver runs them in velocity mode.
+opening, a base's, whose wheels follow their velocities, as a wheel's
+driver runs them in velocity mode, and a lift's, whose slide follows its
+position, as the lift's drive runs it in position mode.
 
 A joint setpoint carries one position per joint and either no velocities or
 one per joint, each a number from -MAX_VALUE to MAX_VALUE, the largest a
 simulation holds: one past it is dropped as one that is not a number is. A
 base's carries one velocity per wheel, which joint_link's leader of a
-velocity-mode follower always sends. A gripper setpoint carries an opening
-and a max effort of at least 0, each a number from -MAX_VALUE to MAX_VALUE.
+velocity-mode follower always sends, and a lift's the one position of its
+slide. A gripper setpoint carries an opening and a max effort of at least 0,
+each a number from -MAX_VALUE to MAX_VALUE.
+
+An arm and a lift hold their last setpoint. A lift's slide runs a position
+servo whose target moves toward the setpoint's position, held within the
+lift's travel, by at most the lift's top speed times the length of each
+physics step, as the lift's drive limits its speed, from where the step
+before left it, or from the slide's measured position on the step an engine
+starts the servo on (`lift_command`); the setpoint's velocity rides as the
+servo's velocity feedforward.
 
 `Setpoints` takes each setpoint a pair carries for a part the robot's model
 has, keeps the latest of each part, and drops one the parse refuses, the log
@@ -38,7 +48,8 @@ from typing import TypeVar
 
 from control_core_py.runtime import CancellationToken, messages
 
-from sim_robot_core.pairs import ARMS, BASE_NAME, BASES, GRIPPERS, PairTable
+from sim_robot_core.models import Lift
+from sim_robot_core.pairs import ARMS, BASE_NAME, BASES, GRIPPERS, LIFTS, PairTable
 from sim_robot_core.registry import Registry
 
 logger = logging.getLogger(__name__)
@@ -111,6 +122,12 @@ class JointSetpoint:
             )
         return setpoint
 
+    @staticmethod
+    def parse_lift(positions: Sequence[float], velocities: Sequence[float]) -> JointSetpoint:
+        """The setpoint of a lift, as `parse` takes an arm's, of the one
+        prismatic joint a lift moves on."""
+        return JointSetpoint.parse(positions, velocities, 1, "joint")
+
 
 @dataclass(frozen=True)
 class GripperSetpoint:
@@ -133,6 +150,40 @@ class GripperSetpoint:
                 f"was commanded a max effort of {max_effort:g}, and a max effort is at least 0"
             )
         return GripperSetpoint(opening=opening, max_effort=max_effort)
+
+
+@dataclass(frozen=True)
+class LiftCommand:
+    """What the servo of a lift's slide runs on one physics step: its target
+    (m) and the velocity its setpoint feeds forward (m/s)."""
+
+    target: float
+    velocity: float
+
+
+def lift_command(
+    lift: Lift,
+    setpoint: JointSetpoint,
+    step_s: float,
+    last: LiftCommand | None,
+    measured_m: float,
+) -> LiftCommand:
+    """The command of `lift`'s servo for a physics step `step_s` long: its
+    target moved toward `setpoint`'s position, held within the lift's travel,
+    by at most the distance the lift's top speed covers in the step, from
+    `last`'s target, the command of the step before, or from `measured_m`,
+    the slide's measured position, on the first step (`last` None); and the
+    setpoint's velocity, 0 for one that carries none. A step that is not a
+    finite time of 0 s or more raises ValueError."""
+    if not step_s >= 0.0 or math.isinf(step_s):
+        raise ValueError(f"a physics step lasts a finite time of 0 s or more, not {step_s!r} s")
+    aim = min(max(setpoint.positions[0], lift.lower), lift.upper)
+    start = measured_m if last is None else last.target
+    reach = lift.max_velocity * step_s
+    return LiftCommand(
+        target=start + min(max(aim - start, -reach), reach),
+        velocity=setpoint.velocities[0] if setpoint.velocities else 0.0,
+    )
 
 
 class _BaseSetpoints:
@@ -256,9 +307,9 @@ class _BaseSetpoints:
 
 
 class Setpoints:
-    """The latest setpoint of each arm, gripper and base of each robot, as an
-    engine takes them on its three driven slots: the node's loop takes them
-    (`consume`), and the thread that steps the scene reads them. Every
+    """The latest setpoint of each arm, gripper, base and lift of each robot,
+    as an engine takes them on its four driven slots: the node's loop takes
+    them (`consume`), and the thread that steps the scene reads them. Every
     method holds a lock while it reads or writes a store, so any thread may
     call any of them.
 
@@ -270,9 +321,10 @@ class Setpoints:
         self._pairs = pairs
         self._robots = robots
         self._lock = threading.Lock()
-        # The latest setpoint of each arm and gripper, by (robot, part).
+        # The latest setpoint of each arm, gripper and lift, by (robot, part).
         self._arms: dict[tuple[str, str], JointSetpoint] = {}
         self._grippers: dict[tuple[str, str], GripperSetpoint] = {}
+        self._lifts: dict[tuple[str, str], JointSetpoint] = {}
         self._bases = _BaseSetpoints()
         # The parts whose setpoints the parse refuses since one of them last
         # fit, by (robot, part): each is logged once.
@@ -281,14 +333,19 @@ class Setpoints:
     async def consume(
         self, slot: str, subscribe: Callable[[], Awaitable], token: CancellationToken
     ) -> None:
-        """Takes each setpoint that arrives on `slot` (ARMS, GRIPPERS or
-        BASES) through the subscription `subscribe` opens, a node's generated
-        `subscribe(node_runner)`, until the subscription ends or `token`, the
-        node's cancellation token, cancels. A setpoint from a pair the slot
+        """Takes each setpoint that arrives on `slot` (ARMS, GRIPPERS, BASES
+        or LIFTS) through the subscription `subscribe` opens, a node's
+        generated `subscribe(node_runner)`, until the subscription ends or
+        `token`, the node's cancellation token, cancels. A setpoint from a pair the slot
         does not hold, or that no robot answers for, goes nowhere. A frame
         that does not read is dropped, and logged once a run of them
         (control_core_py.runtime.messages)."""
-        take = {ARMS: self._take_arm, GRIPPERS: self._take_gripper, BASES: self._take_base}[slot]
+        take = {
+            ARMS: self._take_arm,
+            GRIPPERS: self._take_gripper,
+            BASES: self._take_base,
+            LIFTS: self._take_lift,
+        }[slot]
         subscription = await subscribe()
         async for peer, msg in messages(subscription, token, f"{slot} setpoints", logger.warning):
             named = self._pairs.pair_of(slot, peer)
@@ -328,6 +385,15 @@ class Setpoints:
         )
         if setpoint is not None and self._bases.put(robot, peer, setpoint):
             logger.info(f"first setpoint for '{robot}' {base}")
+
+    def _take_lift(self, _peer, robot: str, lift: str, msg) -> None:
+        if self._joints_of(robot, LIFTS, lift) is None:
+            return
+        setpoint = self._parsed(
+            robot, lift, lambda: JointSetpoint.parse_lift(msg.positions, msg.velocities)
+        )
+        if setpoint is not None:
+            self._keep(self._lifts, robot, lift, setpoint)
 
     def _joints_of(self, robot: str, slot: str, part: str) -> tuple[str, ...] | None:
         """The joints the part `part` of `robot` on `slot` moves, or None for
@@ -376,6 +442,12 @@ class Setpoints:
         with self._lock:
             return self._grippers.get((robot, gripper))
 
+    def lift(self, robot: str, lift: str) -> JointSetpoint | None:
+        """The latest setpoint of `robot`'s `lift`, or None before its first:
+        a lift holds its last setpoint, as an arm does."""
+        with self._lock:
+            return self._lifts.get((robot, lift))
+
     def base(self, robot: str, now_s: float) -> JointSetpoint | None:
         """The setpoint `robot`'s wheels follow at `now_s`, the engine time of
         this step, or None while they hold at rate 0: none arrived since they
@@ -416,7 +488,7 @@ class Setpoints:
         that joins under the same name drives nothing until its own leaders
         send."""
         with self._lock:
-            for store in (self._arms, self._grippers):
+            for store in (self._arms, self._grippers, self._lifts):
                 for key in [key for key in store if key[0] == robot]:
                     del store[key]
             self._refusing = {key for key in self._refusing if key[0] != robot}
