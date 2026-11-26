@@ -316,19 +316,22 @@ impl JointReply {
     }
 
     /// End the move of `planner`'s arm on `outcome`, with `measured`, the
-    /// joints the arm measured when the move ended. A move_arm_joints goal
-    /// completes, saying whether on contact, or ends cancelled with what
+    /// joints the arm measured when the move ended, `claim` freed first, so
+    /// a goal sent on the end finds the arm's slot free. A move_arm_joints
+    /// goal completes, saying whether on contact, or ends cancelled with what
     /// [`Planner::reported_joints`] gives, and fails with no result. A
     /// posture share reports its outcome
     /// and no joints: the posture action measures both arms when its goal
     /// ends.
     async fn finish(
         self,
+        claim: SlotRelease,
         planner: &Planner,
         outcome: Outcome,
         measured: Measurement,
         elapsed_s: f64,
     ) {
+        drop(claim);
         let arm = planner.arm;
         let ctx = match self {
             Self::MoveArmJoints { ctx, .. } => ctx,
@@ -353,8 +356,9 @@ impl JointReply {
     }
 
     /// Fail the move of the arm `arm` with `failure`, which reports no
-    /// joints.
-    async fn fail(self, arm: ArmId, failure: Failure) {
+    /// joints, `claim` freed first.
+    async fn fail(self, claim: SlotRelease, arm: ArmId, failure: Failure) {
+        drop(claim);
         match self {
             Self::MoveArmJoints { ctx, .. } => {
                 if let Err(e) = ctx.fail(failure).await {
@@ -444,23 +448,37 @@ impl Goal {
         }
     }
 
-    /// Fail unstarted with `failure`, with no result, freeing the move slot.
+    /// Fail unstarted with `failure`, with no result, freeing the move slot
+    /// before the failure is built.
     pub async fn fail(self, failure: Failure, planner: &Planner) {
         match self {
-            Goal::Joint { reply, .. } => reply.fail(planner.arm, failure).await,
-            Goal::Cartesian { ctx, .. } => planner.fail_cartesian(&*ctx, failure.into()).await,
+            Goal::Joint {
+                reply, move_slot, ..
+            } => reply.fail(move_slot, planner.arm, failure).await,
+            Goal::Cartesian { ctx, move_slot, .. } => {
+                planner
+                    .fail_cartesian(move_slot, &*ctx, failure.into())
+                    .await
+            }
         }
     }
 
     /// End unstarted as cancelled by the robot stop, for `reason`, which
-    /// names the stop, reporting `measured`, freeing the move slot.
+    /// names the stop, reporting `measured`, freeing the move slot before the
+    /// end is built.
     pub async fn stop(self, reason: &str, measured: Measurement, planner: &Planner) {
         let outcome = Outcome::Cancelled(reason.to_string());
         match self {
-            Goal::Joint { reply, .. } => reply.finish(planner, outcome, measured, 0.0).await,
-            Goal::Cartesian { ctx, .. } => {
+            Goal::Joint {
+                reply, move_slot, ..
+            } => {
+                reply
+                    .finish(move_slot, planner, outcome, measured, 0.0)
+                    .await
+            }
+            Goal::Cartesian { ctx, move_slot, .. } => {
                 planner
-                    .finish_cartesian(&*ctx, outcome, measured, 0.0)
+                    .finish_cartesian(move_slot, &*ctx, outcome, measured, 0.0)
                     .await
             }
         }
@@ -482,7 +500,9 @@ enum Mode {
 struct JointMove {
     traj: JointTrajectory<ARM_DOF>,
     reply: JointReply,
-    _move_slot: SlotRelease,
+    /// The release of the goal's claim on the arm's move slot, freed before
+    /// the move's end is built.
+    claim: SlotRelease,
 }
 
 struct CartesianMove {
@@ -492,7 +512,9 @@ struct CartesianMove {
     target: Isometry3<f64>,
     settle: Settle<PoseTolerance>,
     contact: ContactGap,
-    _move_slot: SlotRelease,
+    /// The release of the goal's claim on the arm's move slot, freed before
+    /// the move's end is built.
+    claim: SlotRelease,
 }
 
 /// Where this tick's joint target came from. Only a streamed target carries a
@@ -833,12 +855,16 @@ impl Planner {
     /// Fail the active move with `failure` and answer its caller, with no
     /// result: for a follower gone stale, where the move can neither
     /// progress nor be verified. Ambient Follow mode is untouched; the move
-    /// slot releases with the mode.
+    /// slot releases with the mode, before the failure is built.
     pub async fn fail_active(&mut self, failure: Failure) {
         match std::mem::replace(&mut self.mode, Mode::Follow) {
             Mode::Follow => {}
-            Mode::JointMove(JointMove { reply, .. }) => reply.fail(self.arm, failure).await,
-            Mode::CartesianMove(m) => self.fail_cartesian(&*m.ctx, failure.into()).await,
+            Mode::JointMove(JointMove { reply, claim, .. }) => {
+                reply.fail(claim, self.arm, failure).await
+            }
+            Mode::CartesianMove(CartesianMove { ctx, claim, .. }) => {
+                self.fail_cartesian(claim, &*ctx, failure.into()).await
+            }
             Mode::PathShare(m) => m.fail(self, failure),
         }
     }
@@ -849,23 +875,21 @@ impl Planner {
     /// a cancel ([`Planner::hold_where_it_stands`]); the command of an arm
     /// with no fresh measurement, and of a share whose path had not started
     /// to play, stays where it was last governed. The move slot releases
-    /// with the mode. Whether a move was in flight.
+    /// with the mode, before the end is built. Whether a move was in flight.
     pub async fn stop_active(&mut self, reason: &str, measured: Measurement, now: Instant) -> bool {
         let outcome = Outcome::Cancelled(reason.to_string());
         let played = match std::mem::replace(&mut self.mode, Mode::Follow) {
             Mode::Follow => return false,
-            Mode::JointMove(JointMove {
-                traj,
-                reply,
-                _move_slot,
-            }) => {
+            Mode::JointMove(JointMove { traj, reply, claim }) => {
                 let elapsed = traj.clock().elapsed_secs(now);
-                reply.finish(self, outcome, measured, elapsed).await;
+                reply.finish(claim, self, outcome, measured, elapsed).await;
                 true
             }
-            Mode::CartesianMove(m) => {
-                let elapsed = m.traj.clock().elapsed_secs(now);
-                self.finish_cartesian(&*m.ctx, outcome, measured, elapsed)
+            Mode::CartesianMove(CartesianMove {
+                traj, ctx, claim, ..
+            }) => {
+                let elapsed = traj.clock().elapsed_secs(now);
+                self.finish_cartesian(claim, &*ctx, outcome, measured, elapsed)
                     .await;
                 true
             }
@@ -989,15 +1013,11 @@ impl Planner {
     /// One joint-trajectory tick: sample the trajectory, and end the goal on
     /// cancel, or as the reply judges the measured arm ([`verdict`]): against
     /// the trajectory's end from the planned end on, and against the goal's
-    /// contact gap on every tick. Any terminal drops `m` (and with it the
-    /// slot release), releasing the move slot.
+    /// contact gap on every tick. Any terminal frees the move slot before
+    /// the end is built.
     async fn advance_joint(&mut self, m: JointMove, measured: ArmState, now: Instant) -> Advance {
         let measured_q = measured.positions;
-        let JointMove {
-            traj,
-            reply,
-            _move_slot,
-        } = m;
+        let JointMove { traj, reply, claim } = m;
         let q_des = traj.sample(now);
         let outcome = match reply.cancel_reason() {
             Some(reason) => Some(Outcome::Cancelled(reason)),
@@ -1010,25 +1030,22 @@ impl Planner {
         let Some(outcome) = outcome else {
             return Advance {
                 target: q_des,
-                next_mode: Mode::JointMove(JointMove {
-                    traj,
-                    reply,
-                    _move_slot,
-                }),
+                next_mode: Mode::JointMove(JointMove { traj, reply, claim }),
                 origin: Origin::PlannedMove,
             };
         };
         let elapsed = traj.clock().elapsed_secs(now);
         let end = self.end_move(&outcome, q_des, Some(measured_q));
-        reply.finish(self, outcome, Ok(measured), elapsed).await;
+        reply
+            .finish(claim, self, outcome, Ok(measured), elapsed)
+            .await;
         end
     }
 
     /// One Cartesian tick: sample the trajectory, and end the goal on cancel, or
     /// as [`verdict`] judges the measured grasp point: against the commanded
     /// pose from the planned end on, and against the goal's contact gap on
-    /// every tick. Any terminal drops `m` (and with it the slot release),
-    /// releasing the move slot.
+    /// every tick. Any terminal frees the move slot before the end is built.
     async fn advance_cartesian(
         &mut self,
         m: CartesianMove,
@@ -1061,9 +1078,12 @@ impl Planner {
                 origin: Origin::PlannedMove,
             };
         };
-        let elapsed = m.traj.clock().elapsed_secs(now);
+        let CartesianMove {
+            traj, ctx, claim, ..
+        } = m;
+        let elapsed = traj.clock().elapsed_secs(now);
         let end = self.end_move(&outcome, q_des, Some(measured_q));
-        self.finish_cartesian(&*m.ctx, outcome, Ok(measured), elapsed)
+        self.finish_cartesian(claim, &*ctx, outcome, Ok(measured), elapsed)
             .await;
         end
     }
@@ -1129,14 +1149,14 @@ impl Planner {
                     JointReply::Posture(_) => ("posture move", RAISE_THE_JOINT_LIMITS),
                 };
                 if let Err(failure) = path::check_move_time(&traj, what, remedy) {
-                    reply.fail(self.arm, failure).await;
+                    reply.fail(move_slot, self.arm, failure).await;
                     return Mode::Follow;
                 }
                 info!("{}: joint move start", LIMBS.arm_name(self.arm));
                 Mode::JointMove(JointMove {
                     traj,
                     reply,
-                    _move_slot: move_slot,
+                    claim: move_slot,
                 })
             }
             Goal::Cartesian {
@@ -1168,16 +1188,14 @@ impl Planner {
         let target = self.line_goal(&request);
         let Some(walk) = plan_line(&self.model, &self.base, &target, self.setpoint) else {
             let failure = PathFailure::Unreachable(NOT_PLANNED.to_string());
-            self.fail_cartesian(&*ctx, failure).await;
-            // `move_slot` drops here: the slot is released even on this early
-            // exit.
+            self.fail_cartesian(move_slot, &*ctx, failure).await;
             return Mode::Follow;
         };
         // The clock starts once the plan is ready: the time planning took is no part
         // of the motion.
         let traj = self.line_trajectory(&walk, request.duration, now + planning.elapsed());
         if let Err(failure) = path::check_move_time(&traj, "move", SPLIT_INTO_SHORTER_MOVES) {
-            self.fail_cartesian(&*ctx, failure.into()).await;
+            self.fail_cartesian(move_slot, &*ctx, failure.into()).await;
             return Mode::Follow;
         }
         info!(
@@ -1191,7 +1209,7 @@ impl Planner {
             target,
             settle,
             contact,
-            _move_slot: move_slot,
+            claim: move_slot,
         })
     }
 
@@ -1222,19 +1240,22 @@ impl Planner {
         })
     }
 
-    /// End a Cartesian goal on `outcome`: it completes, saying whether on
-    /// contact, or ends cancelled with the [`Planner::final_pose`] of
-    /// `measured`, and fails with no result.
+    /// End a Cartesian goal on `outcome`, `claim` freed first, so a goal
+    /// sent on the end finds the arm's slot free: it completes, saying
+    /// whether on contact, or ends cancelled with the
+    /// [`Planner::final_pose`] of `measured`, and fails with no result.
     async fn finish_cartesian(
         &self,
+        claim: SlotRelease,
         ctx: &dyn MoveArmContext,
         outcome: Outcome,
         measured: Measurement,
         elapsed: f64,
     ) {
+        drop(claim);
         let ended = match (outcome, self.final_pose(&measured)) {
             (Outcome::Failed(failure), _) | (_, Err(failure)) => {
-                return self.fail_cartesian(ctx, failure.into()).await;
+                return self.send_cartesian_failure(ctx, failure.into()).await;
             }
             (Outcome::Cancelled(reason), Ok(pose)) => {
                 let reason = cancelled_reason(reason, &measured);
@@ -1250,8 +1271,20 @@ impl Planner {
         }
     }
 
-    /// Fail a Cartesian goal with `failure`, with no result.
-    async fn fail_cartesian(&self, ctx: &dyn MoveArmContext, failure: PathFailure) {
+    /// Fail a Cartesian goal with `failure`, with no result, `claim` freed
+    /// first.
+    async fn fail_cartesian(
+        &self,
+        claim: SlotRelease,
+        ctx: &dyn MoveArmContext,
+        failure: PathFailure,
+    ) {
+        drop(claim);
+        self.send_cartesian_failure(ctx, failure).await;
+    }
+
+    /// Send the failure of a Cartesian goal whose claim is freed.
+    async fn send_cartesian_failure(&self, ctx: &dyn MoveArmContext, failure: PathFailure) {
         if let Err(e) = ctx.fail(failure).await {
             error!("{}: move_arm end: {e}", LIMBS.arm_name(self.arm));
         }
@@ -1337,8 +1370,9 @@ mod tests {
 
     use crate::robot::ARMS;
     use crate::test_support::{
-        LEFT, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, claimed_move_slot, fixed_base, plan_config,
-        planner_holding, postures, standing_at,
+        LEFT, POSE_TEST_Q, RIGHT, V1, V2, Witness, Witnessed, WitnessedEnd, bundled_arm,
+        claimed_move_slot, fixed_base, frees_before_it_reports, plan_config, planner_holding,
+        postures, seen, standing_at,
     };
 
     /// The slack the stream test reads its arrival against.
@@ -1376,6 +1410,190 @@ mod tests {
     /// measure the seed correction instead of the motion.
     fn pose_planner() -> Planner {
         planner_holding(LEFT, POSE_TEST_Q)
+    }
+
+    /// A move_arm_joints goal to `target` over 0.1 s, settling within 0.01
+    /// rad in a second, ended through a [`Witness`] of `slot`, whose caller
+    /// cancels it for `cancel`, holding `claim`; and what the witness sees.
+    fn witnessed_joint_goal(
+        target: JointVec,
+        slot: &MoveSlot,
+        claim: SlotRelease,
+        cancel: Option<&str>,
+    ) -> (Goal, Witnessed) {
+        let (witness, seen) = Witness::of(slot, cancel);
+        let goal = Goal::Joint {
+            target,
+            duration: Duration::from_millis(100),
+            reply: JointReply::MoveArmJoints {
+                ctx: Box::new(witness),
+                settle: Settle {
+                    tolerance: [0.01; ARM_DOF],
+                    timeout: Duration::from_secs(1),
+                },
+                contact: ContactGap::NONE,
+            },
+            move_slot: claim,
+        };
+        (goal, seen)
+    }
+
+    /// A move_arm goal of `request`, settling within [`ARRIVED`] in a second,
+    /// ended through a [`Witness`] of `slot`, holding `claim`; and what the
+    /// witness sees.
+    fn witnessed_cartesian_goal(
+        request: ArmMoveRequest,
+        slot: &MoveSlot,
+        claim: SlotRelease,
+    ) -> (Goal, Witnessed) {
+        let (witness, seen) = Witness::of(slot, None);
+        let goal = Goal::Cartesian {
+            request,
+            settle: Settle {
+                tolerance: ARRIVED,
+                timeout: Duration::from_secs(1),
+            },
+            contact: ContactGap::NONE,
+            ctx: Box::new(witness),
+            move_slot: claim,
+        };
+        (goal, seen)
+    }
+
+    /// `planner` ticked at `now` with its arm standing at `held`, taking
+    /// `goal`.
+    async fn tick_taking(
+        planner: &mut Planner,
+        goal: Goal,
+        held: JointVec,
+        slot: &MoveSlot,
+        now: Instant,
+    ) {
+        let (goal_tx, mut goals) = mpsc::channel(1);
+        goal_tx.send(goal).await.expect("queue the goal");
+        planner
+            .tick(standing_at(held), None, &mut goals, slot, now)
+            .await;
+    }
+
+    // Every end of a move_arm_joints goal frees the arm's slot before the end
+    // is built, so a goal its caller sends on the end finds the slot free:
+    // settled, cancelled by its caller, stopped, failed on a stale follower,
+    // stopped before the planner took it, and refused behind another move.
+    #[tokio::test]
+    async fn every_end_of_a_joint_goal_frees_its_slot_before_the_end_is_built() {
+        use WitnessedEnd::{Cancelled, Completed, Failed};
+        let held = [0.0; ARM_DOF];
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+
+        let mut planner = test_planner(held);
+        let (slot, claim) = claimed_move_slot();
+        let (goal, settled) = witnessed_joint_goal(held, &slot, claim, None);
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        tick_measuring(&mut planner, held, &slot, later).await;
+        assert_eq!(seen(&settled), [(Completed, false)], "settled");
+
+        let (slot, claim) = claimed_move_slot();
+        let (goal, cancelled) = witnessed_joint_goal(held, &slot, claim, Some("caller"));
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        assert_eq!(seen(&cancelled), [(Cancelled, false)], "cancelled");
+
+        let (slot, claim) = claimed_move_slot();
+        let (goal, stopped) = witnessed_joint_goal([0.5; ARM_DOF], &slot, claim, None);
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        planner
+            .stop_active("stopped: operator", Ok(standing_at(held)), start)
+            .await;
+        assert_eq!(seen(&stopped), [(Cancelled, false)], "stopped");
+
+        let (slot, claim) = claimed_move_slot();
+        let (goal, stale) = witnessed_joint_goal([0.5; ARM_DOF], &slot, claim, None);
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        planner.fail_active(crate::failure::stale_failure()).await;
+        assert_eq!(seen(&stale), [(Failed, false)], "stale");
+
+        let (slot, claim) = claimed_move_slot();
+        slot.stop_unstarted("stopped: operator");
+        let (goal, unstarted) = witnessed_joint_goal([0.5; ARM_DOF], &slot, claim, None);
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        assert_eq!(
+            seen(&unstarted),
+            [(Cancelled, false)],
+            "stopped before taken"
+        );
+
+        let (slot, claim) = claimed_move_slot();
+        let (goal, _) = witnessed_joint_goal([0.5; ARM_DOF], &slot, claim, None);
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        let (behind_slot, behind_claim) = claimed_move_slot();
+        let (behind, refused) = witnessed_joint_goal(held, &behind_slot, behind_claim, None);
+        tick_taking(&mut planner, behind, held, &slot, start).await;
+        assert_eq!(seen(&refused), [(Failed, false)], "behind another move");
+    }
+
+    // Every end of a move_arm goal frees the arm's slot before the end is
+    // built: refused at its start with no line to its pose, stopped, and
+    // stopped before the planner took it.
+    #[tokio::test]
+    async fn every_end_of_a_cartesian_goal_frees_its_slot_before_the_end_is_built() {
+        use WitnessedEnd::{Cancelled, Failed};
+        let mut planner = pose_planner();
+        let held = POSE_TEST_Q;
+        let here = planner.root_ee_pose(&held);
+        let start = Instant::now();
+
+        let far = Isometry3::from_parts(Translation3::new(10.0, 0.0, 0.0), here.rotation);
+        let (slot, claim) = claimed_move_slot();
+        let (goal, unreachable) = witnessed_cartesian_goal(request_to(far), &slot, claim);
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        assert_eq!(seen(&unreachable), [(Failed, false)], "unreachable");
+
+        let (slot, claim) = claimed_move_slot();
+        let (goal, stopped) = witnessed_cartesian_goal(request_to(here), &slot, claim);
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        planner
+            .stop_active("stopped: operator", Ok(standing_at(held)), start)
+            .await;
+        assert_eq!(seen(&stopped), [(Cancelled, false)], "stopped");
+
+        let (slot, claim) = claimed_move_slot();
+        slot.stop_unstarted("stopped: operator");
+        let (goal, unstarted) = witnessed_cartesian_goal(request_to(here), &slot, claim);
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        assert_eq!(
+            seen(&unstarted),
+            [(Cancelled, false)],
+            "stopped before taken"
+        );
+    }
+
+    // A posture share frees its arm's slot before it reports to its posture
+    // goal: stopped, its report waits on a full channel with the slot free.
+    #[tokio::test]
+    async fn a_posture_share_frees_its_slot_before_it_reports() {
+        let held = [0.0; ARM_DOF];
+        let mut planner = test_planner(held);
+        let (done_tx, _done_rx) = mpsc::channel(1);
+        done_tx
+            .send(Outcome::Complete)
+            .await
+            .expect("fill the channel");
+        let (slot, claim) = claimed_move_slot();
+        let start = Instant::now();
+        let goal = Goal::posture_share([0.5; ARM_DOF], done_tx, claim);
+        tick_taking(&mut planner, goal, held, &slot, start).await;
+        assert!(slot.is_claimed(), "the share runs");
+        let stop = planner.stop_active("stopped: operator", Ok(standing_at(held)), start);
+        assert!(
+            frees_before_it_reports(
+                async {
+                    stop.await;
+                },
+                &slot
+            )
+            .await
+        );
     }
 
     /// The failure of a follower gone stale fails the move with its kind,

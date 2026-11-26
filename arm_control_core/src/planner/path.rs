@@ -134,15 +134,23 @@ pub struct PathGoal {
 
 impl PathGoal {
     /// End the goal before its path starts, cancelled by the robot stop for
-    /// `reason`: each arm reports the joints `measured` gives it, as an arm
-    /// move stopped before it starts does, and its move slot is freed.
+    /// `reason`: each arm's move slot is freed, then each arm reports the
+    /// joints `measured` gives it, as an arm move stopped before it starts
+    /// does.
     pub fn stop(
         self,
         reason: &str,
         measured: &PerArm<Measurement, ARMS>,
         planners: &PerArm<Planner, ARMS>,
     ) {
-        for &arm in self.path.arms.ids() {
+        let PathGoal {
+            path,
+            reply,
+            move_slots,
+            ..
+        } = self;
+        drop(move_slots);
+        for &arm in path.arms.ids() {
             let report = ShareReport::ended(
                 arm,
                 Outcome::Cancelled(reason.to_string()),
@@ -150,7 +158,7 @@ impl PathGoal {
                 &measured[arm],
                 0.0,
             );
-            self.reply.send(report);
+            reply.send(report);
         }
     }
 }
@@ -367,7 +375,9 @@ pub(super) struct PathShare {
     reply: ShareReply,
     settle: Settle<JointVec>,
     contact: ContactGap,
-    _move_slot: SlotRelease,
+    /// The release of the goal's claim on the arm's move slot, freed before
+    /// the share's report is sent.
+    claim: SlotRelease,
 }
 
 /// Where a share of a joint path stands on its path.
@@ -427,7 +437,15 @@ impl PathShare {
     /// [`ShareReply::share_failed`] gives it, with no result.
     pub(super) fn fail(self, planner: &Planner, failure: Failure) {
         let failure = self.reply.share_failed(failure, planner.arm, self.arms);
-        self.reply.send(ShareReport::failed(planner, failure));
+        self.report(ShareReport::failed(planner, failure));
+    }
+
+    /// Free the arm's move slot, then send `report`, so a goal sent on the
+    /// path's end finds the slot free.
+    fn report(self, report: ShareReport) {
+        let PathShare { reply, claim, .. } = self;
+        drop(claim);
+        reply.send(report);
     }
 
     /// End the share of `planner`'s arm on `outcome` at `now`, its failure as
@@ -448,7 +466,7 @@ impl PathShare {
         let outcome =
             outcome.map_failure(|failure| self.reply.share_failed(failure, planner.arm, self.arms));
         let report = ShareReport::ended(planner.arm, outcome, planner, &measured, elapsed_s);
-        self.reply.send(report);
+        self.report(report);
     }
 }
 
@@ -676,7 +694,7 @@ impl Planner {
             return;
         }
         if let Mode::PathShare(m) = std::mem::replace(&mut self.mode, Mode::Follow) {
-            m.reply.send(ShareReport::failed(self, failure.clone()));
+            m.report(ShareReport::failed(self, failure.clone()));
         }
     }
 
@@ -827,7 +845,7 @@ pub fn start_path(
                 timeout: settle.timeout,
             },
             contact,
-            _move_slot: move_slot,
+            claim: move_slot,
         });
     }
     Ok(PathJudgment {
