@@ -47,7 +47,8 @@
 //! - [`motor_health`]: judging one motor's load, temperature and condition
 //!   against its ratings.
 //! - [`move_slot`]: the single-flight move slot a goal claims on its admission and
-//!   releases on its end, which a stop marks for a goal its loop has not taken.
+//!   releases on its end, which a stop marks for a goal its loop has not taken, and
+//!   which a holder that is no goal of it holds by its words.
 //! - [`planar_pose`]: where one frame sits in another on the floor plane, composed with another
 //!   as tf2 composes two transforms, and seen from another with its heading read as Nav2's
 //!   controller reads it, each in frame_tree's arithmetic.
