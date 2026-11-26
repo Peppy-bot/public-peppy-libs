@@ -41,6 +41,7 @@ use tracing::{error, info, warn};
 
 use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
+use control_core::footprint::{Footprint, StampedFlags};
 use control_core::move_slot::{Busy, MoveSlot};
 use control_core::node_clock::{RuntimeClock, ns_from_wire};
 use control_core::pacer::Pacer;
@@ -126,6 +127,45 @@ pub struct RunConfig {
     /// Which upstream kind this instance follows. Joints mode has no pose_link
     /// peer, so the upstream relay skips the per-tick FK and pose publish.
     pub upstream_mode: UpstreamMode,
+    /// On a robot with a base, the readout of base_state's
+    /// parts_within_footprint; none on a robot that stands where it is put.
+    pub parts: Option<PartsReadout>,
+}
+
+/// The readout of base_state's parts_within_footprint the loop records: the
+/// base's footprint, and the flags the loop records for the base's loop to
+/// read at the timestamp of each base_states.
+pub struct PartsReadout {
+    pub footprint: Footprint,
+    pub flags: StampedFlags,
+}
+
+impl PartsReadout {
+    /// Record whether every limb stands within the footprint, judged by
+    /// `governor` at `arms` and `grippers`, every limb's live measurement, the
+    /// mount at `mount`, and stamped with the newest of the arms' times
+    /// ([`newest_of`]). A tick with a limb that is not live records nothing, so
+    /// the base reads false once the flags' span passes with no live limbs.
+    fn record(
+        &self,
+        governor: &mut Governor,
+        arms: Option<PerArm<ArmState, ARMS>>,
+        grippers: Option<PerArm<GripperState, ARMS>>,
+        mount: &[f64],
+    ) {
+        let (Some(arms), Some(grippers)) = (arms, grippers) else {
+            return;
+        };
+        let Some(stamp_ns) = ns_from_wire(newest_of(arms.map(|_, arm| arm.timestamp))) else {
+            return;
+        };
+        let measured = GovState::new(
+            arms.map(|_, arm| arm.positions),
+            grippers.map(|_, gripper| gripper.fraction),
+        );
+        let within = governor.limbs_within(&self.footprint, &measured, mount);
+        self.flags.record(stamp_ns, within);
+    }
 }
 
 /// The grasp pose of one arm in the robot frame, from the joints it
@@ -210,6 +250,7 @@ pub async fn run(
         follower_state_rate_hz,
         velocity_filter_cutoff_hz,
         upstream_mode,
+        parts,
     } = config;
     let mut stopped = std::pin::pin!(stopped);
 
@@ -457,6 +498,12 @@ pub async fn run(
                 lift_inputs,
             )
             .await;
+        }
+
+        // The parts flag of each tick whose limbs are all live, at any lift.
+        if let Some(parts) = &parts {
+            let (arms, grippers) = live_limbs(&channels, arm_admission, gripper_admission);
+            parts.record(&mut governor, arms.transpose(), grippers.transpose(), mount);
         }
 
         relay_upstream(
@@ -1820,8 +1867,8 @@ mod tests {
     };
     use crate::test_support::{LEFT, RIGHT};
     use crate::test_support::{
-        PLATFORM, Witness, WitnessedEnd, bundled_arm, claimed_move_slot, description, lift_at,
-        lift_goal, plan_config, platform_lift, postures, seen,
+        PLATFORM, Witness, WitnessedEnd, arm_launch, bundled_arm, claimed_move_slot, description,
+        lift_at, lift_goal, plan_config, platform_lift, platform_meshes, postures, seen,
     };
     use control_core::port::PortError;
     use robot_description::states;
@@ -4028,6 +4075,44 @@ mod tests {
             );
         }
         drop(gripper_txs);
+    }
+
+    /// The parts flag is recorded on a tick whose limbs are all live, at the
+    /// newest of the arms' times, and not on one with a limb that is not, so
+    /// the base reads false once the flags' span passes with an arm stale.
+    #[test]
+    fn the_parts_flag_goes_false_once_an_arm_stays_stale_past_its_span() {
+        let mut governor = Governor::build(
+            description(PLATFORM),
+            platform_meshes(),
+            arm_launch().governor,
+        )
+        .expect("the platform's governor");
+        let outline = description(PLATFORM).outline().expect("an outline");
+        let span = Duration::from_millis(80);
+        let parts = PartsReadout {
+            footprint: Footprint::parse(&outline.corners()).expect("a footprint"),
+            flags: StampedFlags::new(span),
+        };
+        let home = postures(PLATFORM, states::HOME);
+        let at = measured_at();
+        let arms = PerArm::from_fn(|arm| standing_at(home[arm]));
+        let grippers = PerArm::from_fn(|_| GripperState {
+            fraction: 0.5,
+            effort: 0.0,
+            max_effort: 0.0,
+        });
+        parts.record(&mut governor, Some(arms), Some(grippers), &[0.1]);
+        assert!(
+            parts.flags.at(ns_of(at)),
+            "the arms at home stand within it"
+        );
+        parts.record(&mut governor, None, Some(grippers), &[0.1]);
+        assert!(parts.flags.at(ns_of(at + span)), "within the span");
+        assert!(
+            !parts.flags.at(ns_of(at + span + Duration::from_millis(1))),
+            "a stale arm records nothing, and the span passes"
+        );
     }
 
     /// The lift's setpoint of a hold step asks for no velocity, and that of

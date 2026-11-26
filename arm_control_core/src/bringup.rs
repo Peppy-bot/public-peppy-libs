@@ -289,6 +289,7 @@ pub fn bringup(
             follower_state_rate_hz: launch.follower_state_rate_hz,
             velocity_filter_cutoff_hz: launch.velocity_filter_cutoff_hz,
             upstream_mode: launch.upstream_mode,
+            parts: None,
         },
         stamping: Stamping::new(
             clock,

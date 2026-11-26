@@ -41,6 +41,7 @@
 //! holds, the other limbs where they stand ([`GuardAt`]), on a copy of the
 //! governor's collision model.
 
+use control_core::footprint::Footprint;
 use control_core::positive_finite::PositiveFinite;
 use robot_description::{ArmId, PerArm, RobotDescription};
 use self_collision_model::{DistanceGradient, SelfCollisionModel};
@@ -426,6 +427,16 @@ impl Governor {
     /// carry them.
     pub fn mount_joints(&self) -> &[String] {
         self.model.mount_joints()
+    }
+
+    /// Whether every body that rides an arm, its gripper's fingers among them,
+    /// stands within `footprint` on the floor at `state`, the mount at
+    /// `mount`, as base_state's parts_within_footprint reads the robot's
+    /// parts; false when the collision model cannot place them.
+    pub fn limbs_within(&mut self, footprint: &Footprint, state: &GovState, mount: &[f64]) -> bool {
+        self.model
+            .limbs_within(&concat(state), mount, footprint)
+            .unwrap_or(false)
     }
 
     /// The stop distance (m) of the band applied now.
@@ -4474,4 +4485,29 @@ max={} us | over budget {over}/{}",
         }
     }
 
+    /// The platform's arms at home, their grippers shut as move_to_home
+    /// leaves them, stand within the base's footprint at either end of the
+    /// lift, and an arm stretched out sideways, its shoulder turned out, does
+    /// not.
+    #[test]
+    fn the_platforms_arms_stand_within_its_footprint_at_home_and_not_stretched_out() {
+        let mut g = platform_governor(true);
+        let outline = description(PLATFORM)
+            .outline()
+            .expect("the platform's outline");
+        let footprint = Footprint::parse(&outline.corners()).expect("a footprint");
+        let lift = platform_lift();
+        let home = postures(PLATFORM, states::HOME);
+        let shut = PerArm::new([0.0, 0.0]);
+        for at_lift in [lift.lower, lift.upper] {
+            let parked = GovState::new(home, shut);
+            assert!(
+                g.limbs_within(&footprint, &parked, &[at_lift]),
+                "{at_lift} m"
+            );
+        }
+        let mut stretched = home;
+        stretched[LEFT] = [0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(!g.limbs_within(&footprint, &GovState::new(stretched, shut), &[lift.lower]));
+    }
 }

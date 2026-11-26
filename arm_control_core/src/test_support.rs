@@ -87,6 +87,20 @@ pub fn driven(model: &str) -> &'static Driven<ARM_DOF, ARMS> {
         .expect("the tests drive V1, V2 and the platform")
 }
 
+/// The collision meshes of [`PLATFORM`], written once per test binary into a
+/// directory of their own: the directory.
+pub fn platform_meshes() -> &'static str {
+    static DIR: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
+        let dir = tempfile::tempdir().expect("a scratch dir for the meshes");
+        driven(PLATFORM)
+            .model()
+            .write_meshes_to(dir.path())
+            .expect("the platform's meshes written");
+        dir
+    });
+    DIR.path().to_str().expect("a UTF-8 path")
+}
+
 /// The lift of [`PLATFORM`].
 pub fn platform_lift() -> robot_description::Lift {
     description(PLATFORM)
