@@ -198,6 +198,11 @@ impl<O: Outputs> Publishers<O> {
         }
     }
 
+    /// The runtime clock each message is stamped on.
+    pub(crate) fn clock(&self) -> RuntimeClock {
+        self.clock
+    }
+
     /// Now on `clock`, the runtime clock, or `None` with the log on `slot`'s
     /// output while the clock gives no time: the message is not built, and
     /// the next tick tries again.

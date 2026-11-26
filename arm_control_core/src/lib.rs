@@ -27,6 +27,9 @@
 //!   setpoint each tick, and the joint paths of both arms.
 //! - [`settle`]: how a move settles, and the contact gap it ends on.
 //! - [`gripper_move`]: the gripper moves the loop runs.
+//! - [`lift`]: the lift that carries the arms on a robot with one: its
+//!   measurements, its goals, the run of each goal a node implements, and its
+//!   sends.
 //! - [`governor`]: the self-collision governor over both arms and grippers.
 //! - [`path_checks`]: the judgments of joint paths beside the loop.
 //! - [`liveness`]: each follower's delivery watchdog and cadence.
@@ -39,8 +42,9 @@
 //!   snapshot's message on transforms.
 //!
 //! Each arm's poses in the robot frame come from its planner
-//! ([`planner::Planner::root_ee_pose`]), on the base frame the planner holds,
-//! which every pose the loop reports, a result gives and a leader's pose stream
+//! ([`planner::Planner::root_ee_pose`]), on the base frame the planner stands
+//! on, the lift's measured position of the tick on a robot with a lift, which
+//! every pose the loop reports, a result gives and a leader's pose stream
 //! steps toward passes through.
 
 #![forbid(unsafe_code)]

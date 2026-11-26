@@ -421,6 +421,13 @@ impl Governor {
         self.model.proximity(&concat(state), mount)
     }
 
+    /// The joints that carry the arms' bases, such as a lift, in the order every
+    /// query takes their positions as its `mount`; none where fixed joints alone
+    /// carry them.
+    pub fn mount_joints(&self) -> &[String] {
+        self.model.mount_joints()
+    }
+
     /// Disposition of the last governed cycle, for the status readout. Clear
     /// while disabled (the collision machinery stands down; the speed caps
     /// still shape motion but are not collision events), except the non-finite
