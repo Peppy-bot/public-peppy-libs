@@ -99,17 +99,20 @@ impl GripperGoal {
         }
     }
 
-    /// Fail unstarted with `failure`, with no result, freeing the move slot.
+    /// Fail unstarted with `failure`, with no result, freeing the move slot
+    /// before the failure is built.
     pub async fn fail(self, failure: Failure) {
-        self.reply.fail(failure).await;
+        self.reply.fail(self.move_slot, failure).await;
     }
 
     /// End unstarted on a follower that delivers no fresh state. A
     /// `move_gripper` goal fails with the failure of a stale limb. The close
     /// of a `move_to_home` goal completes with no command sent: the goal
     /// leaves a gripper it cannot see as it stands, so a robot with a silent
-    /// gripper still parks its arms. The move slot is freed.
+    /// gripper still parks its arms. The move slot is freed before the end is
+    /// built.
     pub async fn end_on_stale_follower(self) {
+        drop(self.move_slot);
         match self.reply {
             GripperReply::MoveGripper(ctx) => fail_gripper_goal(&*ctx, stale_failure()).await,
             GripperReply::Close { arm, share } => {
@@ -121,10 +124,13 @@ impl GripperGoal {
     }
 
     /// End unstarted as cancelled by the robot stop, for `reason`, which
-    /// names the stop, reporting `reported_frac`, freeing the move slot.
+    /// names the stop, reporting `reported_frac`, freeing the move slot
+    /// before the end is built.
     pub async fn stop(self, reason: &str, reported_frac: f64) {
         let stopped = GripperTerminal::Cancelled(reason.to_string());
-        self.reply.finish(stopped, reported_frac, 0.0).await;
+        self.reply
+            .finish(self.move_slot, stopped, reported_frac, 0.0)
+            .await;
     }
 }
 
@@ -178,8 +184,16 @@ impl GripperReply {
     /// as `final_opening` and `action_time`, and `settled` true only when
     /// the jaws stood still; a follower gone stale, or a travel that ran out
     /// of its timeout, fails it with no result. A close reports its
-    /// [`Outcome`] to its `move_to_home` goal, and no opening.
-    async fn finish(self, terminal: GripperTerminal, measured_frac: f64, elapsed_s: f64) {
+    /// [`Outcome`] to its `move_to_home` goal, and no opening. `claim` is
+    /// freed first, so a goal sent on the end finds the gripper's slot free.
+    async fn finish(
+        self,
+        claim: SlotRelease,
+        terminal: GripperTerminal,
+        measured_frac: f64,
+        elapsed_s: f64,
+    ) {
+        drop(claim);
         let ctx = match self {
             Self::MoveGripper(ctx) => ctx,
             Self::Close { arm, share } => {
@@ -207,8 +221,9 @@ impl GripperReply {
         }
     }
 
-    /// Fail the move with `failure`, with no result.
-    async fn fail(self, failure: Failure) {
+    /// Fail the move with `failure`, with no result, `claim` freed first.
+    async fn fail(self, claim: SlotRelease, failure: Failure) {
+        drop(claim);
         match self {
             Self::MoveGripper(ctx) => fail_gripper_goal(&*ctx, failure).await,
             Self::Close { arm, share } => {
@@ -268,7 +283,9 @@ pub struct GripperMove {
     motion: GripperMotion,
     effort: EffortCap,
     reply: GripperReply,
-    _move_slot: SlotRelease,
+    /// The release of the goal's claim on the gripper's move slot, freed
+    /// before the move's end is built.
+    claim: SlotRelease,
 }
 
 impl GripperMove {
@@ -536,7 +553,7 @@ pub async fn service_gripper_move(
                 },
                 effort: goal.effort,
                 reply: goal.reply,
-                _move_slot: goal.move_slot,
+                claim: goal.move_slot,
             });
         } else {
             let failure = Failure::new(
@@ -559,7 +576,8 @@ pub async fn service_gripper_move(
 
 /// End a gripper move on `terminal` at `now` ([`GripperReply::finish`]), with
 /// `measured_frac`, the opening the gripper measured then, and the time
-/// since the move's admission. The move slot releases with the move.
+/// since the move's admission. The move slot releases with the move, before
+/// the end is built.
 pub async fn end_gripper_move(
     m: GripperMove,
     terminal: GripperTerminal,
@@ -569,11 +587,13 @@ pub async fn end_gripper_move(
     let GripperMove {
         motion,
         reply,
-        _move_slot,
+        claim,
         ..
     } = m;
     let elapsed_s = now.duration_since(motion.admitted).as_secs_f64();
-    reply.finish(terminal, measured_frac, elapsed_s).await;
+    reply
+        .finish(claim, terminal, measured_frac, elapsed_s)
+        .await;
 }
 
 #[cfg(test)]
@@ -584,7 +604,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use crate::test_support::claimed_move_slot;
+    use crate::test_support::{
+        Witness, Witnessed, WitnessedEnd, claimed_move_slot, frees_before_it_reports, seen,
+    };
 
     // The gripper move's terminal decision. Every instant is handed to the
     // decision as an offset from one anchor, so no test waits on a clock.
@@ -1315,5 +1337,110 @@ mod tests {
             !move_slot.is_claimed(),
             "the stopped close frees its gripper"
         );
+    }
+
+    /// A move_gripper goal to `opening`, ended through a [`Witness`] of
+    /// `slot`, whose caller cancels it for `cancel`, holding `claim`; and
+    /// what the witness sees.
+    fn witnessed_gripper_goal(
+        opening: f64,
+        slot: &MoveSlot,
+        claim: SlotRelease,
+        cancel: Option<&str>,
+    ) -> (GripperGoal, Witnessed) {
+        let (witness, seen) = Witness::of(slot, cancel);
+        let goal = GripperGoal {
+            opening,
+            effort: EffortCap::Named(None),
+            settle_timeout: MOVE_TIMEOUT,
+            travel_timeout: None,
+            reply: GripperReply::MoveGripper(Box::new(witness)),
+            move_slot: claim,
+        };
+        (goal, seen)
+    }
+
+    /// The move in flight of `goal`, admitted at `now`.
+    async fn admitted(goal: GripperGoal, slot: &MoveSlot, now: Instant) -> GripperMove {
+        let (goal_tx, mut goals) = mpsc::channel(1);
+        goal_tx.send(goal).await.expect("queue the goal");
+        let mut mv = None;
+        tick_close(&mut mv, &mut goals, slot, free(1.0), fresh(1.0), now).await;
+        mv.expect("the goal is admitted")
+    }
+
+    // Every end of a move_gripper goal frees the gripper's slot before the
+    // end is built, so a goal its caller sends on the end finds the slot
+    // free: each end of a move in flight, and each end of a goal before the
+    // loop took it.
+    #[tokio::test]
+    async fn every_end_of_a_gripper_goal_frees_its_slot_before_the_end_is_built() {
+        use WitnessedEnd::{Cancelled, Completed, Failed};
+        let now = Instant::now();
+        for (terminal, end) in [
+            (GripperTerminal::Settled, Completed),
+            (GripperTerminal::SettleTimedOut, Completed),
+            (GripperTerminal::FollowerStale, Failed),
+            (GripperTerminal::TravelTimedOut(MOVE_TIMEOUT), Failed),
+            (
+                GripperTerminal::Cancelled("stopped: operator".to_string()),
+                Cancelled,
+            ),
+        ] {
+            let (slot, claim) = claimed_move_slot();
+            let (goal, seen_ends) = witnessed_gripper_goal(MOVE_TARGET, &slot, claim, None);
+            let m = admitted(goal, &slot, now).await;
+            let named = format!("{terminal:?}");
+            end_gripper_move(m, terminal, 0.5, now).await;
+            assert_eq!(seen(&seen_ends), [(end, false)], "{named}");
+        }
+
+        let (slot, claim) = claimed_move_slot();
+        let (goal, stopped) = witnessed_gripper_goal(MOVE_TARGET, &slot, claim, None);
+        goal.stop("stopped: operator", 1.0).await;
+        assert_eq!(seen(&stopped), [(Cancelled, false)], "stopped before taken");
+
+        let (slot, claim) = claimed_move_slot();
+        let (goal, stale) = witnessed_gripper_goal(MOVE_TARGET, &slot, claim, None);
+        goal.end_on_stale_follower().await;
+        assert_eq!(seen(&stale), [(Failed, false)], "stale before taken");
+
+        let (slot, claim) = claimed_move_slot();
+        let (goal, failed) = witnessed_gripper_goal(MOVE_TARGET, &slot, claim, None);
+        goal.fail(stale_failure()).await;
+        assert_eq!(seen(&failed), [(Failed, false)], "failed before taken");
+    }
+
+    // The close of a gripper frees its slot before it reports to its posture
+    // goal: stopped before the loop took it and ended in flight, its report
+    // waits on a full channel with the slot free.
+    #[tokio::test]
+    async fn a_close_frees_its_slot_before_it_reports() {
+        let filled = |share_tx: &mpsc::Sender<Outcome>| {
+            share_tx
+                .try_send(Outcome::Complete)
+                .expect("fill the channel");
+        };
+        let (slot, claim) = claimed_move_slot();
+        let (done_tx, _done_rx) = mpsc::channel(1);
+        filled(&done_tx);
+        let share = PostureShare {
+            done_tx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let goal = GripperGoal::close(LEFT, share, claim);
+        assert!(frees_before_it_reports(goal.stop("stopped: operator", 1.0), &slot).await);
+
+        let (slot, claim) = claimed_move_slot();
+        let (done_tx, _done_rx) = mpsc::channel(1);
+        let share = PostureShare {
+            done_tx: done_tx.clone(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let now = Instant::now();
+        let m = admitted(GripperGoal::close(LEFT, share, claim), &slot, now).await;
+        filled(&done_tx);
+        let ended = end_gripper_move(m, GripperTerminal::Settled, 0.0, now);
+        assert!(frees_before_it_reports(ended, &slot).await);
     }
 }
