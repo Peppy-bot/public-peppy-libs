@@ -85,14 +85,13 @@ impl<G> Limbs<G> {
     }
 
     /// Claim the move slots of both limbs, giving the release of each in the
-    /// order of the arms, or refuse with `precondition_failed`, naming the
-    /// busy limb in `words`. A failure on the second claim drops the release
-    /// of the first, so a refusal never leaves a slot held.
+    /// order of the arms, or the refusal of [`claim_slots`], labelled with
+    /// the busy limb's name in `words`. A failure on the second claim drops
+    /// the release of the first, so a refusal never leaves a slot held.
     fn claim_both(&self, words: &LimbWords) -> std::result::Result<Vec<SlotRelease>, Failure> {
         let arms: Vec<ArmId> = PerArm::<(), ARMS>::ids().collect();
-        claim_slots(&arms, &self.move_slots).map_err(|arm| {
-            Failure::new(FailureKind::PreconditionFailed, words.busy).labelled((words.limb)(arm))
-        })
+        claim_slots(&arms, &self.move_slots, words)
+            .map_err(|(arm, refusal)| refusal.labelled((words.limb)(arm)))
     }
 }
 
@@ -417,7 +416,7 @@ mod tests {
 
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::robot::LIMBS;
-    use crate::test_support::{LEFT, RIGHT, V2, postures};
+    use crate::test_support::{LEFT, LIFT_HOLDS, RIGHT, V2, postures};
 
     /// The limbs of one kind, each with no leader and a free move slot, and
     /// the queues that take their goals.
@@ -533,6 +532,25 @@ mod tests {
             assert_eq!(held(&grippers), other_move, "the other move keeps it");
             assert_eq!(held(&arms), NONE_HELD);
         }
+    }
+
+    #[test]
+    fn a_held_arm_refuses_the_goal_by_name_in_its_holders_words() {
+        let (arms, grippers) = (admitted_limbs(), admitted_limbs::<GripperGoal>());
+        let _held = arms.move_slots[RIGHT].hold(LIFT_HOLDS).expect("a free arm");
+        assert_eq!(
+            admit(1.0, &arms, Some(&grippers)).err(),
+            refused(
+                FailureKind::PreconditionFailed,
+                &format!("right_arm: {LIFT_HOLDS}")
+            )
+        );
+        assert_eq!(
+            held(&arms),
+            PerArm::new([false, true]),
+            "the holder keeps its arm"
+        );
+        assert_eq!(held(&grippers), NONE_HELD);
     }
 
     /// A leader that streams a gripper refuses the goal that closes it, and

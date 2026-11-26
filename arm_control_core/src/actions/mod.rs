@@ -21,7 +21,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use control_core::move_slot::{MoveSlot, SlotRelease};
+use control_core::move_slot::{Busy, MoveSlot, SlotRelease};
 use control_core::positive_finite::PositiveFinite;
 use robot_description::{ArmId, PerArm};
 use tokio::sync::mpsc;
@@ -100,23 +100,38 @@ pub fn check_limb_free(fresh: bool, streaming: bool, words: &LimbWords) -> Resul
     Ok(())
 }
 
+/// The refusal of a move on a limb whose slot refused its claim, `busy`
+/// naming who holds it: `precondition_failed`, in `words` while the limb
+/// executes another move, and in the holder's words while a holder that is
+/// no goal holds it.
+fn busy_refusal(busy: Busy, words: &LimbWords) -> Failure {
+    Failure::new(FailureKind::PreconditionFailed, busy.words(words.busy))
+}
+
 /// Claim the move slot of the limb on each arm of `arms`, in their order,
-/// `move_slots` being the slots of the arms or of the grippers: the release
-/// of each claim in that order, or the first arm whose slot another move
-/// holds. A refusal drops the releases of the claims before it, so it never
-/// leaves a slot held.
+/// `move_slots` being the slots of the arms or of the grippers, `words`
+/// their limb's: the release of each claim in that order, or the first arm
+/// whose slot another move or a holder holds, with its refusal
+/// ([`busy_refusal`]). A refusal drops the releases of the claims before it,
+/// so it never leaves a slot held.
 pub(crate) fn claim_slots(
     arms: &[ArmId],
     move_slots: &PerArm<MoveSlot, ARMS>,
-) -> Result<Vec<SlotRelease>, ArmId> {
+    words: &LimbWords,
+) -> Result<Vec<SlotRelease>, (ArmId, Failure)> {
     arms.iter()
-        .map(|&arm| move_slots[arm].claim().ok_or(arm))
+        .map(|&arm| {
+            move_slots[arm]
+                .claim()
+                .map_err(|busy| (arm, busy_refusal(busy, words)))
+        })
         .collect()
 }
 
 /// Admit a move on one limb: [`check_limb_free`], then claim the limb's
-/// move slot, or `precondition_failed` while the limb executes another move.
-/// The goal carries the release of the claim, and the move that runs it then.
+/// move slot, or its refusal while another move or a holder holds it
+/// ([`busy_refusal`]). The goal carries the release of the claim, and the
+/// move that runs it then.
 pub fn admit_limb(
     fresh: &AtomicBool,
     leader: &LeaderActivity,
@@ -124,9 +139,7 @@ pub fn admit_limb(
     words: &LimbWords,
 ) -> Result<SlotRelease, Failure> {
     check_limb_free(fresh.load(Ordering::Acquire), leader.streaming(), words)?;
-    move_slot
-        .claim()
-        .ok_or_else(|| Failure::new(FailureKind::PreconditionFailed, words.busy))
+    move_slot.claim().map_err(|busy| busy_refusal(busy, words))
 }
 
 /// The ends the shares of a goal report on `ends`, once `pending` have
@@ -159,7 +172,7 @@ pub(crate) async fn collect_ends<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LEFT, RIGHT};
+    use crate::test_support::{LEFT, LIFT_HOLDS, RIGHT};
 
     /// A limb with no fresh state is unavailable whatever its leader does;
     /// a fresh limb a leader streams is the leader's.
@@ -193,6 +206,14 @@ mod tests {
         drop(release);
         assert!(!move_slot.is_claimed(), "the release frees the limb");
 
+        let held = move_slot.hold(LIFT_HOLDS).expect("a free limb");
+        assert_eq!(
+            admit_limb(&fresh, &idle, &move_slot, &GRIPPER_WORDS).err(),
+            Some(Failure::new(FailureKind::PreconditionFailed, LIFT_HOLDS)),
+            "a held limb refuses in its holder's words"
+        );
+        drop(held);
+
         let stale = AtomicBool::new(false);
         let free = MoveSlot::default();
         assert_eq!(
@@ -205,19 +226,40 @@ mod tests {
     }
 
     /// The claims of a goal on several limbs come back in their order; a busy
-    /// limb refuses the goal, naming it, and frees the limbs claimed before it.
+    /// limb refuses the goal, naming it, in the limb's words while another
+    /// move holds it and in the holder's while a holder does, and frees the
+    /// limbs claimed before it.
     #[test]
     fn claiming_the_slots_of_a_goal_frees_them_all_on_a_busy_one() {
         let move_slots = PerArm::<MoveSlot, ARMS>::from_fn(|_| MoveSlot::default());
-        let both = claim_slots(&[LEFT, RIGHT], &move_slots).expect("free slots");
+        let both = claim_slots(&[LEFT, RIGHT], &move_slots, &ARM_WORDS).expect("free slots");
         assert_eq!(both.len(), 2);
         assert!(move_slots.iter().all(MoveSlot::is_claimed));
         drop(both);
-        let _busy = move_slots[RIGHT].claim().expect("a free slot");
-        assert_eq!(claim_slots(&[LEFT, RIGHT], &move_slots).err(), Some(RIGHT));
+        let busy = move_slots[RIGHT].claim().expect("a free slot");
+        assert_eq!(
+            claim_slots(&[LEFT, RIGHT], &move_slots, &ARM_WORDS).err(),
+            Some((
+                RIGHT,
+                Failure::new(FailureKind::PreconditionFailed, ARM_BUSY)
+            ))
+        );
         assert!(
             !move_slots[LEFT].is_claimed(),
             "the refusal frees the left arm"
+        );
+        drop(busy);
+        let _held = move_slots[RIGHT].hold(LIFT_HOLDS).expect("a free slot");
+        assert_eq!(
+            claim_slots(&[LEFT, RIGHT], &move_slots, &GRIPPER_WORDS).err(),
+            Some((
+                RIGHT,
+                Failure::new(FailureKind::PreconditionFailed, LIFT_HOLDS)
+            ))
+        );
+        assert!(
+            !move_slots[LEFT].is_claimed(),
+            "the refusal frees the left limb"
         );
     }
 
