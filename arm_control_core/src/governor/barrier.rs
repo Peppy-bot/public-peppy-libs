@@ -2,7 +2,9 @@
 //! the exact floor scan.
 //!
 //! These are the only stages that are not independent per-DOF limits, and they
-//! run in this order for a reason.
+//! run in this order for a reason. The lift's command passes the same two
+//! stages along its own span ([`Governor::guard_lift_step`]): the barrier's cap
+//! on the clearance's loss, and the floor's walk ([`vouching_walk`]).
 //!
 //! [`Governor::project_closing`] is a *directional* transform: it removes just
 //! enough of the gap-closing component that the clearance loses no more than
@@ -20,9 +22,9 @@
 use robot_description::{ArmId, PerArm};
 
 use super::{
-    APPROACH_VELOCITY_AT_SAFE_M_S, Clip, GOV_DOF, Governor, MAX_PROBE_ARC_RAD,
-    MAX_PROBE_GRIPPER_FRAC, MIN_GRADIENT_NORM_SQ, PathArms, RECOVERY_LOSS_M_PER_S,
-    SEGMENT_SAMPLES_MIN, dof_arm, dot, step_change,
+    APPROACH_VELOCITY_AT_SAFE_M_S, Clip, GOV_DOF, GovState, Governor, LIFT_PROBE_M,
+    MAX_PROBE_ARC_RAD, MAX_PROBE_GRIPPER_FRAC, MIN_GRADIENT_NORM_SQ, PathArms,
+    RECOVERY_LOSS_M_PER_S, SEGMENT_SAMPLES_MIN, concat, dof_arm, dot, step_change,
 };
 use crate::robot::{ARMS, DUAL_DOF};
 
@@ -91,7 +93,7 @@ impl Governor {
     /// approach one. Leaving it at zero there makes the projection itself the
     /// trap: an escape whose first move goes deeper is a closing step, so it
     /// would be projected away and the arms could never leave the collision.
-    fn allowed_closing(&self, d: f64) -> f64 {
+    pub(super) fn allowed_closing(&self, d: f64) -> f64 {
         if d < 0.0 {
             RECOVERY_LOSS_M_PER_S
         } else if d <= self.d_stop {
@@ -131,6 +133,7 @@ impl Governor {
         target: &[f64; GOV_DOF],
         d_prev: f64,
         paths: &[PathArms],
+        mount: &[f64],
     ) -> [bool; GOV_DOF] {
         let holdable = holdable(paths);
         let arm_dofs =
@@ -144,7 +147,7 @@ impl Governor {
         };
         let moves = |arm: ArmId| arm_dofs(arm).any(|i| target[i] != prev[i]);
         let separates =
-            |g: &mut Self, q: &[f64; GOV_DOF]| g.distance_at(q).is_some_and(|d| d >= d_prev);
+            |g: &mut Self, q: &[f64; GOV_DOF]| g.distance_at(q, mount).is_some_and(|d| d >= d_prev);
         let held = held_arm(PerArm::from_fn(|arm| {
             moves(arm) && separates(self, &solo(arm))
         }));
@@ -171,48 +174,50 @@ impl Governor {
     /// The arms of each path in `paths` step along their path: the hold
     /// never parts the joints of a path of both arms ([`holdable`]), since
     /// the scan moves them by one share of their step, so a clip keeps both
-    /// arms on their path.
+    /// arms on their path. Every probe stands on the mount at `mount`.
     pub(super) fn clip_to_floor_along(
         &mut self,
         prev: &[f64; GOV_DOF],
         target: &[f64; GOV_DOF],
         paths: &[PathArms],
+        mount: &[f64],
         d_now: f64,
         dt: f64,
     ) -> Clip {
         const NO_HOLD: [bool; GOV_DOF] = [false; GOV_DOF];
-        let strict = match self.scan_to_floor(prev, target, &NO_HOLD, d_now, dt) {
+        let strict = match self.scan_to_floor(prev, target, &NO_HOLD, mount, d_now, dt) {
             Clip::Clear => return Clip::Clear,
             Clip::Clipped(q) => q,
         };
-        let hold = self.separating_hold(prev, target, d_now, paths);
+        let hold = self.separating_hold(prev, target, d_now, paths, mount);
         if hold == NO_HOLD {
             return Clip::Clipped(strict);
         }
-        let exempted = match self.scan_to_floor(prev, target, &hold, d_now, dt) {
+        let exempted = match self.scan_to_floor(prev, target, &hold, mount, d_now, dt) {
             // The exemption reaches `target`, so the re-scan below would repeat
             // the strict scan argument for argument, and that scan clipped.
             Clip::Clear => return Clip::Clipped(strict),
             Clip::Clipped(q) => q,
         };
-        match self.scan_to_floor(prev, &exempted, &NO_HOLD, d_now, dt) {
+        match self.scan_to_floor(prev, &exempted, &NO_HOLD, mount, d_now, dt) {
             Clip::Clipped(q) => Clip::Clipped(q),
             Clip::Clear => Clip::Clipped(exempted),
         }
     }
 
-    /// Walk from `prev` toward `target` and return [`Clip::Clipped`] at the first
-    /// point where the straight segment drops below the step floor, or
-    /// [`Clip::Clear`] if every probed point stays at or above it. `d_now` is the
-    /// clearance at `prev`; the floor is [`step_floor`]`(d_stop, d_now, dt)`,
-    /// so `prev` itself is at or above it by construction. Bimanual distance is
-    /// not monotone along a joint-space segment, so this probes interior points
-    /// (one per `MAX_PROBE_ARC_RAD` of joint motion, at least
-    /// `SEGMENT_SAMPLES_MIN`) to find the first breach (an endpoint check alone
-    /// can step over a pocket, and a fixed grid can step over one on a large
-    /// jump) and retracts to the last point it proved clear. A failed query
-    /// counts as a breach (so a model-rejected configuration is never
-    /// returned), retracting conservatively.
+    /// Walk from `prev` toward `target`, the mount at `mount`, and return
+    /// [`Clip::Clipped`] at the first point where the straight segment drops
+    /// below the step floor, or [`Clip::Clear`] if every probed point stays at
+    /// or above it. `d_now` is the clearance at `prev`; the floor is
+    /// [`step_floor`]`(d_stop, d_now, dt)`, so `prev` itself is at or above it
+    /// by construction. Bimanual distance is not monotone along a joint-space
+    /// segment, so this probes interior points (one per `MAX_PROBE_ARC_RAD` of
+    /// joint motion, at least `SEGMENT_SAMPLES_MIN`) to find the first breach
+    /// (an endpoint check alone can step over a pocket, and a fixed grid can
+    /// step over one on a large jump) and retracts to the last point it proved
+    /// clear ([`vouching_walk`]). A failed query counts as a breach (so a
+    /// model-rejected configuration is never returned), retracting
+    /// conservatively.
     ///
     /// The retraction is to a proven point, never an interpolated one, so
     /// refining the breach any further would only recover motion the next tick
@@ -220,22 +225,18 @@ impl Governor {
     /// a fraction of a probe short is made up immediately, and the arms park in
     /// the same place either way.
     ///
-    /// A clear probe vouches for the span it covers: the model's Lipschitz
-    /// step bound caps how fast the clearance can change along the segment, so
-    /// clearance `d` at blend `t` proves everything up to
-    /// `t + (d - floor) / bound` cannot cross the floor, and those probes are
-    /// skipped. Ample clearance clears the whole segment from its starting
-    /// clearance alone (holding still, slow motion far apart), while in-band
-    /// margins are small, so the region where clipping actually happens keeps
-    /// its full probe density. The vouching base at `t = 0` is `d_now` only
-    /// when nothing is held (a hold starts the scan from a different
-    /// configuration); every later base is a probe on the scanned path itself,
-    /// so advancement is sound under a hold too.
+    /// The model's Lipschitz step bound caps how fast the clearance can change
+    /// along the segment, so a clear probe vouches for the span its margin
+    /// covers. The vouching base at `t = 0` is `d_now` only when nothing is held
+    /// (a hold starts the scan from a different configuration); every later
+    /// base is a probe on the scanned path itself, so advancement is sound
+    /// under a hold too.
     pub(super) fn scan_to_floor(
         &mut self,
         prev: &[f64; GOV_DOF],
         target: &[f64; GOV_DOF],
         hold: &[bool; GOV_DOF],
+        mount: &[f64],
         d_now: f64,
         dt: f64,
     ) -> Clip {
@@ -265,56 +266,157 @@ impl Governor {
             };
             max_probe_ratio = max_probe_ratio.max(excursion / probe_resolution);
         }
-        // The bound scales linearly along the straight segment, so clearance
-        // `d` vouches for `(d - floor) / bound` of blend beyond its own point.
-        // A zero bound means the step cannot change the clearance at all, and
-        // vouches for everything.
+        // The bound scales linearly along the straight segment: the bound of
+        // the whole step is the bound per unit of blend.
         let bound = self.model.step_bound(&step_change(prev, target));
-        let vouches_until = |t: f64, d: f64| -> f64 {
-            if bound > 0.0 {
-                t + (d - floor) / bound
-            } else {
-                f64::INFINITY
-            }
-        };
         // One probe per resolution unit of the fastest-moving DOF (floored for
         // tiny steps); no fixed ceiling, so the spacing guarantee holds for any
         // step the limit stage admits.
         let samples = (max_probe_ratio.ceil() as usize).max(SEGMENT_SAMPLES_MIN);
         let unheld_base = hold.iter().all(|&h| !h);
-        // `last_clear` is the furthest blend PROVEN at or above the floor, by a
-        // probe or by a vouched span; the retraction below may only return a
-        // proven point.
-        let mut vouched = if unheld_base {
-            vouches_until(0.0, d_now)
-        } else {
-            0.0
-        };
-        if vouched >= 1.0 {
-            return Clip::Clear;
+        let start = unheld_base.then_some(d_now);
+        match vouching_walk(samples, bound, floor, start, |t| {
+            self.distance_at(&point_at(t), mount)
+        }) {
+            Walk::Clear => Clip::Clear,
+            Walk::Breached { proven } => Clip::Clipped(point_at(proven)),
         }
-        let mut last_clear = vouched;
-        let mut s = 1;
-        while s <= samples {
-            let t = s as f64 / samples as f64;
-            if t <= vouched {
-                s += 1;
-                continue;
-            }
-            match self.distance_at(&point_at(t)) {
-                Some(d) if d >= floor => {
-                    vouched = vouches_until(t, d);
-                    if vouched >= 1.0 {
-                        return Clip::Clear;
-                    }
-                    last_clear = t.max(vouched);
-                    s += 1;
-                }
-                _ => return Clip::Clipped(point_at(last_clear)),
-            }
-        }
-        Clip::Clear
     }
+
+    /// The lift's command this tick, from `from`, the command sent last,
+    /// toward `to`, judged as the guard judges an arm's step, with the arms
+    /// and grippers at `governed`, where this tick governed them, and the
+    /// lift measured at `measured`: the span from `measured` to `to`, which
+    /// holds `from` while the lift lags its command. A prismatic mount moves
+    /// every point it carries by its travel, so along the span the clearance
+    /// changes by at most the distance travelled.
+    ///
+    /// 1. The clearance at the measured lift. Below the safe distance, the
+    ///    clearance at `to` too: a step that loses more of it than
+    ///    `allowed_closing` gives over `dt` is scaled toward `from` by that
+    ///    loss's share, as the barrier caps an arm's loss. Inside the stop
+    ///    distance only an opening step passes, and inside an overlap the
+    ///    recovery rate's loss.
+    /// 2. The floor: the walk from the measured lift to the step's end,
+    ///    probed [`LIFT_PROBE_M`] apart at most, each clear probe vouching up to
+    ///    its margin over [`step_floor`]; a breach retracts to the last proven
+    ///    point.
+    /// 3. The command stays between `from` and `to`: a breach before `from`
+    ///    gives `from`, so the guard never reverses the command.
+    ///
+    /// A failed query, or a closing step while the measured-state tripwire
+    /// holds, gives `from`. A disabled governor gives `to`. Free space costs
+    /// one query, the band two.
+    pub fn guard_lift_step(
+        &mut self,
+        governed: &GovState,
+        measured: f64,
+        from: f64,
+        to: f64,
+        dt: f64,
+    ) -> f64 {
+        if !self.enabled || from == to {
+            return to;
+        }
+        let q = concat(governed);
+        let Some(d_measured) = self.distance_at(&q, &[measured]) else {
+            return from;
+        };
+        let capped = if d_measured < self.d_safe {
+            let Some(d_to) = self.distance_at(&q, &[to]) else {
+                return from;
+            };
+            let loss = d_measured - d_to;
+            if loss > 0.0 && self.monitor_tripped {
+                return from;
+            }
+            let max_loss = self.allowed_closing(d_measured) * dt;
+            if loss > max_loss {
+                from + (to - from) * (max_loss / loss)
+            } else {
+                to
+            }
+        } else {
+            to
+        };
+        let span = capped - measured;
+        let floor = step_floor(self.d_stop, d_measured, dt);
+        let samples = lift_samples(span);
+        let lift_at = |t: f64| measured + t * span;
+        let reached = match vouching_walk(samples, span.abs(), floor, Some(d_measured), |t| {
+            self.distance_at(&q, &[lift_at(t)])
+        }) {
+            Walk::Clear => capped,
+            Walk::Breached { proven } => lift_at(proven),
+        };
+        reached.clamp(from.min(to), from.max(to))
+    }
+}
+
+/// The probes of the lift's floor walk along `span` (m): one per
+/// [`LIFT_PROBE_M`] of it, at least [`SEGMENT_SAMPLES_MIN`].
+pub(super) fn lift_samples(span: f64) -> usize {
+    ((span.abs() / LIFT_PROBE_M).ceil() as usize).max(SEGMENT_SAMPLES_MIN)
+}
+
+/// How a [`vouching_walk`] of a segment ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Walk {
+    /// Every probe stood at or above the floor.
+    Clear,
+    /// A probe stood under the floor, or its query failed: `proven` is the
+    /// furthest parameter the walk proved at or above it.
+    Breached { proven: f64 },
+}
+
+/// Walk a segment of parameter `t` from 0 to 1 by `samples` probes, each at
+/// or above `floor` by `distance_at(t)`, the clearance changing by at most
+/// `bound` per unit of `t` along it: a clear probe at `t` with clearance `d`
+/// vouches for everything up to `t + (d - floor) / bound`, and the probes
+/// there are skipped. `start`, the clearance at `t = 0` where the segment
+/// starts on a measured point, vouches from there. A zero bound means the
+/// clearance cannot change along the segment, and vouches for all of it.
+/// Ample clearance clears the whole segment from its start alone, while
+/// margins inside the band are small, so the region where a breach happens
+/// keeps its full probe density.
+pub(super) fn vouching_walk(
+    samples: usize,
+    bound: f64,
+    floor: f64,
+    start: Option<f64>,
+    mut distance_at: impl FnMut(f64) -> Option<f64>,
+) -> Walk {
+    let vouches_until = |t: f64, d: f64| -> f64 {
+        if bound > 0.0 {
+            t + (d - floor) / bound
+        } else {
+            f64::INFINITY
+        }
+    };
+    // `proven` is the furthest blend PROVEN at or above the floor, by a probe
+    // or by a vouched span; a breach may only retract to a proven point.
+    let mut vouched = start.map_or(0.0, |d| vouches_until(0.0, d));
+    if vouched >= 1.0 {
+        return Walk::Clear;
+    }
+    let mut proven = vouched;
+    for s in 1..=samples {
+        let t = s as f64 / samples as f64;
+        if t <= vouched {
+            continue;
+        }
+        match distance_at(t) {
+            Some(d) if d >= floor => {
+                vouched = vouches_until(t, d);
+                if vouched >= 1.0 {
+                    return Walk::Clear;
+                }
+                proven = t.max(vouched);
+            }
+            _ => return Walk::Breached { proven },
+        }
+    }
+    Walk::Clear
 }
 
 /// The DOF the separating hold may pin at their target: every DOF but the

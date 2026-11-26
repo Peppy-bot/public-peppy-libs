@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use control_core::move_slot::SlotRelease;
 use control_core::path_timing::{JointTrajectory, MIN_JOINT_CHANGE_RAD, RoundedPath};
+use control_core::positive_finite::PositiveFinite;
 use control_core::time::ticks_within;
 use control_core::timing::{MotionClock, Pace};
 use robot_description::{ArmId, PerArm};
@@ -63,9 +64,10 @@ pub(crate) const OTHER_SHARE_FAILED: &str = "the other arm's share of the move f
 /// words of its `timeout` failure: the collision guard held it back.
 const PATH_UNFINISHED: &str = "short of the end of its path";
 
-/// The check of a joint path against the robot's own body, before any arm
-/// moves along it, against the guard as the governor held it when the path
-/// started, the limbs the path does not move held where they stood then.
+/// The check of a joint path, or of a move of the lift that carries the arms,
+/// against the robot's own body, before any arm or the lift moves along it,
+/// against the guard as the governor held it when the move started, the limbs
+/// the move does not move held where they stood then.
 pub trait PathGuard: Send {
     /// Whether `guard` lets `arms` along `path`, whose points carry both
     /// arms' joints; the words of the failure when it would hold an arm
@@ -78,6 +80,19 @@ pub trait PathGuard: Send {
         path: &RoundedPath,
         stop: &AtomicBool,
     ) -> Result<(), String>;
+
+    /// Whether `guard` lets the lift that carries the arms move from `from`
+    /// to `to`, probed at most `spacing` apart, every limb where the guard
+    /// holds it; why it would hold the lift short when it would. Once `stop`
+    /// is raised, the check ends at its next measured probe, stopped.
+    fn check_lift(
+        &mut self,
+        guard: &GuardAt,
+        from: f64,
+        to: f64,
+        spacing: PositiveFinite,
+        stop: &AtomicBool,
+    ) -> Result<(), PathBlocked>;
 }
 
 /// What the backbone reads of the arms a goal names besides their order: the
@@ -1177,8 +1192,6 @@ mod tests {
 
     use std::sync::atomic::AtomicBool;
 
-    use control_core::positive_finite::PositiveFinite;
-
     use crate::planner::Goal;
     use crate::planner::Tick;
     use crate::test_support::{
@@ -1955,6 +1968,17 @@ mod tests {
             ) -> Result<(), String> {
                 self.0.push((arms, path.at(0.0), path.end().to_vec()));
                 Ok(())
+            }
+
+            fn check_lift(
+                &mut self,
+                _guard: &GuardAt,
+                _from: f64,
+                _to: f64,
+                _spacing: PositiveFinite,
+                _stop: &AtomicBool,
+            ) -> Result<(), PathBlocked> {
+                unreachable!("a test of joint paths judges no move of the lift")
             }
         }
         let mut planners = planners_holding(BOTH_HELD);

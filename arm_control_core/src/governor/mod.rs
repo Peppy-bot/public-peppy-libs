@@ -60,6 +60,7 @@ mod sense;
 pub use limiters::HandBasis;
 use limiters::{DofSpeed, EeSpeed, Limiter, Limits, MeasuredTripwire};
 use model::ConfiguredModel;
+pub(crate) use path_check::LIFT_MOVE;
 pub use path_check::{GuardAt, PathBlocked, PathChecker};
 use sense::Sensed;
 
@@ -195,6 +196,10 @@ const MIN_GRIPPER_RATE_FRAC_S: f64 = 0.01;
 /// analog of `MAX_PROBE_ARC_RAD`: one probe per this much opening travel, ~0.7 mm
 /// of gripper motion, comparable surface resolution to the joint arc.
 const MAX_PROBE_GRIPPER_FRAC: f64 = 0.01;
+
+/// Probe resolution of the floor walk along the lift's span (m): the surface
+/// resolution [`MAX_PROBE_GRIPPER_FRAC`] carries for a gripper, about 0.7 mm.
+const LIFT_PROBE_M: f64 = 0.0007;
 
 /// Clearance an already-overlapping configuration may give up per second while
 /// recovering. Escaping an interpenetration routinely sweeps deeper before it
@@ -408,12 +413,12 @@ impl Governor {
     }
 
     /// The nearest checked pair's signed surface distance and link names at this
-    /// configuration (fingers placed at its grippers), for the operator readout.
-    /// Excluded pairs are never returned (the model drops them), and this is
-    /// independent of the enabled state so the readout is live even in
-    /// passthrough. `None` if the distance query fails.
-    pub fn proximity(&mut self, state: &GovState) -> Option<NearestPair> {
-        self.model.proximity(&concat(state))
+    /// configuration (fingers placed at its grippers), the mount at `mount`, for
+    /// the operator readout. Excluded pairs are never returned (the model drops
+    /// them), and this is independent of the enabled state so the readout is
+    /// live even in passthrough. `None` if the distance query fails.
+    pub fn proximity(&mut self, state: &GovState, mount: &[f64]) -> Option<NearestPair> {
+        self.model.proximity(&concat(state), mount)
     }
 
     /// Disposition of the last governed cycle, for the status readout. Clear
@@ -491,7 +496,9 @@ impl Governor {
     ///    order-independence safe rather than merely convenient.
     ///
     /// `measured` is the real joint state and opening fractions, which only the
-    /// measured-state tripwire reads. `hands` carries each arm's [`HandBasis`]
+    /// measured-state tripwire reads. `prev`, `cand` and `measured` stand on one
+    /// mount, at `mount` (`&[]` where fixed joints alone carry the arms), which
+    /// every query of the step places. `hands` carries each arm's [`HandBasis`]
     /// while that arm follows the operator's stream; a planned move rides with
     /// `None` there, because the joint limits timed it and the cap covers streams.
     /// The arms of each path in `paths` are
@@ -503,6 +510,10 @@ impl Governor {
     /// governor skips stages 3 through 6; the stage 1 fault hold and the stage
     /// 2 speed caps still apply, so a non-finite candidate is never streamed
     /// and the speed controls do not vanish with the collision toggle.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the step, what shapes it and the mount it stands on, each its own input"
+    )]
     pub fn govern_along(
         &mut self,
         prev: &GovState,
@@ -510,6 +521,7 @@ impl Governor {
         measured: &GovState,
         hands: &PerArm<Option<HandBasis>, ARMS>,
         paths: &[PathArms],
+        mount: &[f64],
         dt: f64,
     ) -> GovState {
         // The tick period is an input like any other: a non-finite or
@@ -530,7 +542,7 @@ impl Governor {
             self.report(Guard::Clear, None, None);
             return split(&speed_limits.along_paths(paths).apply(&step));
         }
-        let Some(sensed) = self.sense(prev, cand, measured) else {
+        let Some(sensed) = self.sense(prev, cand, measured, mount) else {
             self.report(Guard::Stopped, None, None);
             return *prev;
         };
@@ -565,7 +577,8 @@ impl Governor {
         };
 
         let (governed, clipped) =
-            match self.clip_to_floor_along(&step.prev, &projected, paths, sensed.d_prev, dt) {
+            match self.clip_to_floor_along(&step.prev, &projected, paths, mount, sensed.d_prev, dt)
+            {
                 Clip::Clear => (projected, false),
                 Clip::Clipped(q) => (q, true),
             };
@@ -643,10 +656,10 @@ impl Governor {
         }
     }
 
-    /// Signed clearance at a governed configuration. `None` on a query error
-    /// so callers fail safe.
-    fn distance_at(&mut self, q: &[f64; GOV_DOF]) -> Option<f64> {
-        self.model.distance(q)
+    /// Signed clearance at a governed configuration, the mount at `mount`.
+    /// `None` on a query error so callers fail safe.
+    fn distance_at(&mut self, q: &[f64; GOV_DOF], mount: &[f64]) -> Option<f64> {
+        self.model.distance(q, mount)
     }
 
     /// Record and log this tick's disposition, once per transition rather than
@@ -768,8 +781,8 @@ mod tests {
     use super::*;
     use crate::robot::arm_name;
     use crate::test_support::{
-        LEFT, NO_PATHS, NO_STOP, RIGHT, V1, V2, bundled_arm, description, fixed_base, postures,
-        standing_at,
+        FIXED_MOUNT, LEFT, NO_PATHS, NO_STOP, PLATFORM, RIGHT, V1, V2, bundled_arm, description,
+        fixed_base, platform_lift, postures, standing_at,
     };
     use control_core::chase::{chase_step, rate_limited};
     use control_core::path_timing::RoundedPath;
@@ -784,9 +797,11 @@ mod tests {
     fn fixture_meshes_dir(model: &str) -> std::path::PathBuf {
         static V1_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         static V2_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        static PLATFORM_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         let cell = match model {
             V1 => &V1_DIR,
             V2 => &V2_DIR,
+            PLATFORM => &PLATFORM_DIR,
             other => panic!("no meshes dir for {other}"),
         };
         cell.get_or_init(|| {
@@ -894,7 +909,7 @@ mod tests {
         // Ready with it modeled.
         let mut g = v2_governor(true);
         for (name, arms) in [("home", home()), ("ready", ready())] {
-            let p = g.proximity(&at(arms)).expect("query");
+            let p = g.proximity(&at(arms), FIXED_MOUNT).expect("query");
             let names = format!("{} <-> {}", p.link_a, p.link_b);
             assert!(
                 !names.contains("head_camera"),
@@ -943,7 +958,7 @@ mod tests {
     #[test]
     fn the_v2_open_jaws_at_home_stand_outside_the_band_and_a_move_arrives() {
         let mut g = v2_governor(true);
-        let p = g.proximity(&at(home())).expect("query");
+        let p = g.proximity(&at(home()), FIXED_MOUNT).expect("query");
         assert!(
             p.distance > D_SAFE,
             "open jaws at Home sit {:+.5} m from {} <-> {}",
@@ -970,7 +985,7 @@ mod tests {
         let mut g = v2_governor(true);
         let target = over_the_head();
 
-        let reach = g.proximity(&at(target)).expect("query");
+        let reach = g.proximity(&at(target), FIXED_MOUNT).expect("query");
         let names = format!("{} <-> {}", reach.link_a, reach.link_b);
         assert!(
             reach.distance < 0.0 && names.contains("head_camera"),
@@ -982,7 +997,7 @@ mod tests {
         for _ in 0..250 {
             let prev = q;
             let cand = at(chase(&prev.arms, &target, 0.02));
-            q = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, DT);
+            q = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
             let d = distance(&mut g, &q);
             assert!(
                 d >= D_STOP,
@@ -993,7 +1008,7 @@ mod tests {
                 "the prev->governed path dipped below the stop"
             );
         }
-        let held = g.proximity(&q).expect("query");
+        let held = g.proximity(&q, FIXED_MOUNT).expect("query");
         let names = format!("{} <-> {}", held.link_a, held.link_b);
         assert!(
             names.contains("head_camera"),
@@ -1030,13 +1045,13 @@ mod tests {
         let pose = (0..=40)
             .map(|i| pose_at(i as f64 * 0.05))
             .find(|p| {
-                g.proximity(&at(*p))
+                g.proximity(&at(*p), FIXED_MOUNT)
                     .is_some_and(|n| n.link_a.contains("ee_link") || n.link_b.contains("ee_link"))
             })
             .expect("some wrists-inward pose has a finger as the nearest body when open");
-        let d_open = g.proximity(&at(pose)).expect("query").distance;
+        let d_open = g.proximity(&at(pose), FIXED_MOUNT).expect("query").distance;
         let d_closed = g
-            .proximity(&GovState::new(pose, PerArm::new([0.0, 0.0])))
+            .proximity(&GovState::new(pose, PerArm::new([0.0, 0.0])), FIXED_MOUNT)
             .expect("query")
             .distance;
         assert!(
@@ -1072,7 +1087,7 @@ mod tests {
         let mut cand = prev;
         cand.arms[LEFT][0] += 0.5; // 0.5 rad >> the 5e-4 rad velocity-limited bound
 
-        let governed = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, DT);
+        let governed = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         let bound = velocity * DT;
         let taken = governed.arms[LEFT][0] - prev.arms[LEFT][0];
         assert!(
@@ -1102,7 +1117,8 @@ mod tests {
 
     /// Signed clearance at a governed configuration (fingers placed at its grippers).
     fn distance(g: &mut Governor, s: &GovState) -> f64 {
-        g.distance_at(&concat(s)).expect("finite config")
+        g.distance_at(&concat(s), FIXED_MOUNT)
+            .expect("finite config")
     }
 
     /// Step `from` toward `to` by at most `max` rad on each joint: one tick of
@@ -1127,7 +1143,7 @@ mod tests {
                 break;
             }
             let cand = at(chase(&q.arms, &target, 0.05));
-            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT);
+            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         }
         q
     }
@@ -1159,7 +1175,7 @@ mod tests {
         let mut g = governor(true);
         let mut checker = g.path_checker();
         let held = at(home());
-        let guard = g.guard_at(held);
+        let guard = g.guard_at(held, FIXED_MOUNT);
         let folded = at(left_at(wrists_inward(1.2)[LEFT]));
         assert!(distance(&mut g, &held) > D_SAFE, "the arms start clear");
         assert!(
@@ -1181,7 +1197,7 @@ mod tests {
             "{blocked}"
         );
         assert!(blocked.to_string().contains("stop distance"), "{blocked}");
-        let disabled = governor(false).guard_at(held);
+        let disabled = governor(false).guard_at(held, FIXED_MOUNT);
         assert!(
             checker
                 .check_path(LEFT_ARM, &disabled, &into, &NO_STOP)
@@ -1192,13 +1208,23 @@ mod tests {
         assert!(distance(&mut g, &inside) < D_STOP, "the start is inside");
         let deeper = path_through(&[inside.arms, folded.arms]);
         assert!(matches!(
-            checker.check_path(LEFT_ARM, &g.guard_at(inside), &deeper, &NO_STOP),
+            checker.check_path(
+                LEFT_ARM,
+                &g.guard_at(inside, FIXED_MOUNT),
+                &deeper,
+                &NO_STOP
+            ),
             Err(PathBlocked::ClosesInsideStop { .. } | PathBlocked::DeeperInContact { .. })
         ));
         let back_out = path_through(&[inside.arms, home()]);
         assert!(
             checker
-                .check_path(LEFT_ARM, &g.guard_at(inside), &back_out, &NO_STOP)
+                .check_path(
+                    LEFT_ARM,
+                    &g.guard_at(inside, FIXED_MOUNT),
+                    &back_out,
+                    &NO_STOP
+                )
                 .is_ok()
         );
     }
@@ -1212,7 +1238,7 @@ mod tests {
         let mut checker = g.path_checker();
         let held = at(home());
         let into = path_through(&[home(), left_at(wrists_inward(1.2)[LEFT])]);
-        let enabled = g.guard_at(held);
+        let enabled = g.guard_at(held, FIXED_MOUNT);
         g.set_enabled(false);
         assert!(matches!(
             checker.check_path(LEFT_ARM, &enabled, &into, &NO_STOP),
@@ -1220,7 +1246,7 @@ mod tests {
         ));
         assert!(
             checker
-                .check_path(LEFT_ARM, &g.guard_at(held), &into, &NO_STOP)
+                .check_path(LEFT_ARM, &g.guard_at(held, FIXED_MOUNT), &into, &NO_STOP)
                 .is_ok()
         );
     }
@@ -1231,7 +1257,7 @@ mod tests {
     fn a_raised_stop_ends_the_path_check_at_its_next_probe() {
         let g = governor(true);
         let mut checker = g.path_checker();
-        let guard = g.guard_at(at(home()));
+        let guard = g.guard_at(at(home()), FIXED_MOUNT);
         let into = path_through(&[home(), left_at(wrists_inward(1.2)[LEFT])]);
         assert!(matches!(
             checker.check_path(LEFT_ARM, &guard, &into, &NO_STOP),
@@ -1261,7 +1287,7 @@ mod tests {
         let out = path_through(&[inside.arms, home()]);
         let deeper = path_through(&[inside.arms, left_at(wrists_inward(1.2)[LEFT])]);
         for held in [at(home()), inside] {
-            let guard = g.guard_at(held);
+            let guard = g.guard_at(held, FIXED_MOUNT);
             assert!(checker.check_path(LEFT_ARM, &guard, &out, &NO_STOP).is_ok());
             assert!(matches!(
                 checker.check_path(LEFT_ARM, &guard, &deeper, &NO_STOP),
@@ -1286,7 +1312,12 @@ mod tests {
         let clear_run = path_through(&[far.arms, farther.arms]);
         assert!(
             checker
-                .check_path(LEFT_ARM, &g.guard_at(at(home())), &clear_run, &NO_STOP)
+                .check_path(
+                    LEFT_ARM,
+                    &g.guard_at(at(home()), FIXED_MOUNT),
+                    &clear_run,
+                    &NO_STOP
+                )
                 .is_ok()
         );
     }
@@ -1306,7 +1337,7 @@ mod tests {
             distance(&mut g, &at(home())) > D_STOP,
             "home stands past it"
         );
-        let guard = g.guard_at(inside);
+        let guard = g.guard_at(inside, FIXED_MOUNT);
         let out = path_through(&[inside.arms, home()]);
         assert!(checker.check_path(LEFT_ARM, &guard, &out, &NO_STOP).is_ok());
         let out_and_back = path_through(&[inside.arms, home(), inside.arms]);
@@ -1350,12 +1381,20 @@ mod tests {
         let first_step = LEFT_ARM.placed(&inside, &path.at(1e-4));
         assert!(distance(&mut g, &first_step) < distance(&mut g, &inside));
         assert_eq!(
-            g.govern_along(&inside, &first_step, &inside, NO_HANDS, &[LEFT_ARM], DT),
+            g.govern_along(
+                &inside,
+                &first_step,
+                &inside,
+                NO_HANDS,
+                &[LEFT_ARM],
+                FIXED_MOUNT,
+                DT
+            ),
             inside,
             "the guard holds the path's first step"
         );
         let blocked = checker
-            .check_path(LEFT_ARM, &g.guard_at(inside), &path, &NO_STOP)
+            .check_path(LEFT_ARM, &g.guard_at(inside, FIXED_MOUNT), &path, &NO_STOP)
             .expect_err("the guard holds the path's first step");
         assert!(
             matches!(blocked, PathBlocked::ClosesInsideStop { .. }),
@@ -1365,7 +1404,12 @@ mod tests {
         let turned = at(wrist_in(t + 0.002));
         assert!(
             checker
-                .check_path(LEFT_ARM, &g.guard_at(turned), &from_turn, &NO_STOP)
+                .check_path(
+                    LEFT_ARM,
+                    &g.guard_at(turned, FIXED_MOUNT),
+                    &from_turn,
+                    &NO_STOP
+                )
                 .is_ok(),
             "the path out from its turn passes"
         );
@@ -1396,7 +1440,7 @@ mod tests {
             "the path stays inside the stop distance"
         );
         let blocked = checker
-            .check_path(LEFT_ARM, &g.guard_at(inside), &path, &NO_STOP)
+            .check_path(LEFT_ARM, &g.guard_at(inside, FIXED_MOUNT), &path, &NO_STOP)
             .expect_err("the path closes the gap inside the stop distance");
         let PathBlocked::ClosesInsideStop { pair, start } = &blocked else {
             panic!("{blocked}");
@@ -1431,7 +1475,7 @@ mod tests {
             .find(|&t| distance(&mut g, &at(wrist_in(t))) < -0.001)
             .expect("the wrist turns in to a contact 1 mm deep");
         let contact = at(wrist_in(t));
-        let guard = g.guard_at(contact);
+        let guard = g.guard_at(contact, FIXED_MOUNT);
         let deeper = path_through(&[contact.arms, wrist_in(t + 0.05)]);
         let blocked = checker
             .check_path(LEFT_ARM, &guard, &deeper, &NO_STOP)
@@ -1468,7 +1512,7 @@ mod tests {
             .expect("the wrist turns in to the stop distance");
         let inside = at(wrist_in(t));
         assert!(distance(&mut g, &inside) > 0.0, "the start is clear");
-        let guard = g.guard_at(inside);
+        let guard = g.guard_at(inside, FIXED_MOUNT);
         let rolled = |roll: f64| {
             let mut q = inside;
             q.arms[LEFT][6] += roll;
@@ -1503,7 +1547,7 @@ mod tests {
     fn a_path_is_checked_with_its_arms_where_it_puts_them_and_the_others_where_they_stand() {
         let mut g = governor(true);
         let mut checker = g.path_checker();
-        let guard = g.guard_at(at(home()));
+        let guard = g.guard_at(at(home()), FIXED_MOUNT);
         let folded = PerArm::new([home()[LEFT], wrists_inward(1.2)[RIGHT]]);
         assert!(
             distance(&mut g, &at(folded)) < D_STOP,
@@ -1571,7 +1615,7 @@ mod tests {
         let measuring = |q: &GovState| PerArm::from_fn(|arm| Ok(standing_at(q.arms[arm])));
         let judgment =
             start_path(&mut planners, goal, &measuring(&taken)).expect("the goal is taken");
-        let guard = g.guard_at(taken);
+        let guard = g.guard_at(taken, FIXED_MOUNT);
         let verdict = judge_path(
             &judgment.plan,
             judgment.arms,
@@ -1590,7 +1634,7 @@ mod tests {
         let Resumed::JudgeAgain(again) = resumed else {
             panic!("the path is judged again from where the arm stands");
         };
-        let guard = g.guard_at(run);
+        let guard = g.guard_at(run, FIXED_MOUNT);
         let verdict = judge_path(&again.plan, again.arms, &guard, &mut checker, &NO_STOP);
         let failure = verdict
             .clone()
@@ -1624,7 +1668,7 @@ mod tests {
         let mut g = v2_governor(true);
         let mut checker = g.path_checker();
         let start = wrists_inward(0.0);
-        let guard = g.guard_at(at(start));
+        let guard = g.guard_at(at(start), FIXED_MOUNT);
         let meet = wrists_inward(0.3);
         assert!(distance(&mut g, &at(meet)) < D_STOP, "the hands meet");
         let plan = PathPlan::through(
@@ -1682,7 +1726,7 @@ mod tests {
         let mut start = at(home());
         while distance(&mut g, &start) >= D_SAFE {
             let cand = at(chase(&start.arms, &folded, 0.01));
-            start = g.govern_along(&start, &cand, &start, NO_HANDS, NO_PATHS, DT);
+            start = g.govern_along(&start, &cand, &start, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         }
         // Closing on the wrist and moving two more joints, so the step is not
         // a single joint's and the gradient lies off it.
@@ -1705,14 +1749,16 @@ mod tests {
                 .fold(0.0, f64::max)
         };
         let on_left = &[PathArms::One(LEFT)];
-        let along = taken(&g.govern_along(&start, &cand, &start, NO_HANDS, on_left, DT));
+        let along =
+            taken(&g.govern_along(&start, &cand, &start, NO_HANDS, on_left, FIXED_MOUNT, DT));
         assert!(share_of(&along) < 1.0, "the barrier throttles the step");
         assert!(
             off_line(&along) <= 1e-12,
             "the path step turned by {}",
             off_line(&along)
         );
-        let streamed = taken(&g.govern_along(&start, &cand, &start, NO_HANDS, NO_PATHS, DT));
+        let streamed =
+            taken(&g.govern_along(&start, &cand, &start, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT));
         assert!(
             off_line(&streamed) > 1e-6,
             "the streamed step stayed on the line, so this case shows nothing"
@@ -1729,7 +1775,7 @@ mod tests {
         let mut start = at(home());
         while distance(&mut g, &start) >= D_SAFE {
             let cand = at(chase(&start.arms, &folded, 0.01));
-            start = g.govern_along(&start, &cand, &start, NO_HANDS, NO_PATHS, DT);
+            start = g.govern_along(&start, &cand, &start, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         }
         let mut cand = start;
         for (joint, by) in [(1, 0.005), (2, 0.04), (4, 0.03)] {
@@ -1739,7 +1785,15 @@ mod tests {
         let step = dual_joints(&PerArm::from_fn(|arm| {
             std::array::from_fn(|i| cand.arms[arm][i] - start.arms[arm][i])
         }));
-        let governed = g.govern_along(&start, &cand, &start, NO_HANDS, &[PathArms::Both], DT);
+        let governed = g.govern_along(
+            &start,
+            &cand,
+            &start,
+            NO_HANDS,
+            &[PathArms::Both],
+            FIXED_MOUNT,
+            DT,
+        );
         let taken = dual_joints(&PerArm::from_fn(|arm| {
             std::array::from_fn(|i| governed.arms[arm][i] - start.arms[arm][i])
         }));
@@ -1773,6 +1827,7 @@ mod tests {
             &concat(&prev),
             &concat(&target),
             paths,
+            FIXED_MOUNT,
             d_now,
             DT,
         ) {
@@ -1817,7 +1872,15 @@ mod tests {
         let mut g = governor(false);
         let deep = at(wrists_inward(1.2));
         assert_eq!(
-            g.govern_along(&at(home()), &deep, &at(home()), NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &at(home()),
+                &deep,
+                &at(home()),
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             deep
         );
         assert_eq!(g.guard(), Guard::Clear, "disabled restricts no collision");
@@ -1833,7 +1896,15 @@ mod tests {
             "home should sit outside the band"
         );
         assert_eq!(
-            g.govern_along(&at(home()), &cand, &at(home()), NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &at(home()),
+                &cand,
+                &at(home()),
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             cand
         );
         assert_eq!(g.guard(), Guard::Clear, "unrestricted motion reads clear");
@@ -1856,7 +1927,7 @@ mod tests {
              nothing: closed {closing:.4} m in {DT} s"
         );
         assert_eq!(
-            g.govern_along(&start, &cand, &start, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&start, &cand, &start, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             cand
         );
         assert_eq!(g.guard(), Guard::Clear, "outside the band reads clear");
@@ -1869,7 +1940,10 @@ mod tests {
         // (clearance increasing) is never throttled.
         let q = drive_into_band(&mut g);
         let cand = at(chase(&q.arms, &home(), 0.02));
-        assert_eq!(g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT), cand);
+        assert_eq!(
+            g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
+            cand
+        );
     }
 
     #[test]
@@ -1884,7 +1958,7 @@ mod tests {
         let d0 = distance(&mut g, &deep);
         let floor = d0.min(D_STOP);
         let clip_only = |g: &mut Governor, from: &GovState, to: &GovState| match g
-            .clip_to_floor_along(&concat(from), &concat(to), NO_PATHS, d0, DT)
+            .clip_to_floor_along(&concat(from), &concat(to), NO_PATHS, FIXED_MOUNT, d0, DT)
         {
             Clip::Clear => *to,
             Clip::Clipped(q) => split(&q),
@@ -1917,7 +1991,7 @@ mod tests {
         // the right exactly where it is.
         let pushed = chase(&q.arms, &wrists_inward(1.5), 0.02);
         let cand = GovState::new(PerArm::new([pushed[LEFT], q.arms[RIGHT]]), q.grippers);
-        let governed = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT);
+        let governed = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         // The held right arm must not be jogged by the barrier's correction.
         assert_eq!(
             governed.arms[RIGHT], q.arms[RIGHT],
@@ -1941,7 +2015,11 @@ mod tests {
         let q = drive_into_band(&mut g);
         // Build a step orthogonal to the distance gradient (purely tangential): it
         // does not change clearance, so the barrier must pass it unthrottled.
-        let grad = governed_gradient(&g.model.gradient(&concat(&q)).expect("gradient"));
+        let grad = governed_gradient(
+            &g.model
+                .gradient(&concat(&q), FIXED_MOUNT)
+                .expect("gradient"),
+        );
         let raw: [f64; GOV_DOF] = std::array::from_fn(|i| {
             if i < DUAL_DOF {
                 ((i % 3) as f64 - 1.0) * 0.01
@@ -1953,7 +2031,7 @@ mod tests {
         let tangential: [f64; GOV_DOF] = std::array::from_fn(|i| raw[i] - comp * grad[i]);
         let q16 = concat(&q);
         let cand = split(&std::array::from_fn(|i| q16[i] + tangential[i]));
-        let governed = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT);
+        let governed = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         for i in 0..ARM_DOF {
             assert!(
                 (governed.arms[LEFT][i] - cand.arms[LEFT][i]).abs() < 1e-9,
@@ -1998,7 +2076,14 @@ mod tests {
                 "scale {scale} does not straddle the skip predicate (margin {margin:.5}, bound {scaled_bound:.5})"
             );
             // No hold: this exercises the shared-segment skip predicate directly.
-            match g.scan_to_floor(&prev16, &target16, &[false; GOV_DOF], d_now, DT) {
+            match g.scan_to_floor(
+                &prev16,
+                &target16,
+                &[false; GOV_DOF],
+                FIXED_MOUNT,
+                d_now,
+                DT,
+            ) {
                 Clip::Clear => {
                     // Whether cleared by the skip or by the scan, no point of
                     // the accepted segment may sit below the stop floor.
@@ -2026,7 +2111,7 @@ mod tests {
         for _ in 0..250 {
             let prev = q;
             let cand = at(chase(&prev.arms, &target, 0.02));
-            q = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, DT);
+            q = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
             let d = distance(&mut g, &q);
             entered_band |= d < D_SAFE;
             // The exact backstop holds the realized clearance at the floor, so the
@@ -2062,7 +2147,7 @@ mod tests {
             let prev = q;
             let d_prev = distance(&mut g, &prev);
             let cand = at(chase(&prev.arms, &target, 0.25));
-            q = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, DT);
+            q = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
             let d = distance(&mut g, &q);
             // What makes this a fast entry rather than a slower rerun: the tick
             // that crosses d_safe closes faster than the in-band allowance.
@@ -2144,7 +2229,7 @@ mod tests {
                 }
                 let cand = GovState::new(chase(&q.arms, &target, J12_LIMIT_RAD_S * dt), q.grippers);
                 let t0 = Instant::now();
-                q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, dt);
+                q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, dt);
                 times.push(t0.elapsed().as_micros());
             }
             let over = times.iter().filter(|&&t| t as f64 > budget_us).count();
@@ -2186,7 +2271,7 @@ max={} us | over budget {over}/{}",
             "distance (far)",
             2000,
             Box::new(move || {
-                g2.model.distance(&far).unwrap();
+                g2.model.distance(&far, FIXED_MOUNT).unwrap();
             }),
         );
         let near = concat(&at(wrists_inward(1.05)));
@@ -2195,7 +2280,7 @@ max={} us | over budget {over}/{}",
             "distance (in band)",
             2000,
             Box::new(move || {
-                g3.model.distance(&near).unwrap();
+                g3.model.distance(&near, FIXED_MOUNT).unwrap();
             }),
         );
         let mut g4 = v2_governor(true);
@@ -2203,7 +2288,7 @@ max={} us | over budget {over}/{}",
             "gradient (in band)",
             2000,
             Box::new(move || {
-                g4.model.gradient(&near).map(|_| ()).unwrap();
+                g4.model.gradient(&near, FIXED_MOUNT).map(|_| ()).unwrap();
             }),
         );
 
@@ -2270,9 +2355,15 @@ max={} us | over budget {over}/{}",
                 "tick: governor disabled",
                 20000,
                 Box::new(move || {
-                    std::hint::black_box(
-                        g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, DT),
-                    );
+                    std::hint::black_box(g.govern_along(
+                        &prev,
+                        &cand,
+                        &prev,
+                        NO_HANDS,
+                        NO_PATHS,
+                        FIXED_MOUNT,
+                        DT,
+                    ));
                 }),
             );
         }
@@ -2302,7 +2393,8 @@ max={} us | over budget {over}/{}",
             let mut parked = at(wrists_inward(1.05));
             for _ in 0..250 {
                 let cand = at(chase(&parked.arms, &wrists_inward(1.5), 0.02));
-                parked = g.govern_along(&parked, &cand, &parked, NO_HANDS, NO_PATHS, DT);
+                parked =
+                    g.govern_along(&parked, &cand, &parked, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
             }
             let mut cand = parked;
             cand.arms[LEFT] = chase(&parked.arms, &home(), 0.02)[LEFT];
@@ -2311,9 +2403,15 @@ max={} us | over budget {over}/{}",
                 "tick: wall, one arm escaping (exemption)",
                 300,
                 Box::new(move || {
-                    std::hint::black_box(
-                        g.govern_along(&parked, &cand, &parked, NO_HANDS, NO_PATHS, DT),
-                    );
+                    std::hint::black_box(g.govern_along(
+                        &parked,
+                        &cand,
+                        &parked,
+                        NO_HANDS,
+                        NO_PATHS,
+                        FIXED_MOUNT,
+                        DT,
+                    ));
                 }),
             );
         }
@@ -2323,9 +2421,15 @@ max={} us | over budget {over}/{}",
                 label,
                 500,
                 Box::new(move || {
-                    std::hint::black_box(
-                        g.govern_along(&prev, &cand, &measured, NO_HANDS, NO_PATHS, DT),
-                    );
+                    std::hint::black_box(g.govern_along(
+                        &prev,
+                        &cand,
+                        &measured,
+                        NO_HANDS,
+                        NO_PATHS,
+                        FIXED_MOUNT,
+                        DT,
+                    ));
                 }),
             );
         }
@@ -2339,7 +2443,7 @@ max={} us | over budget {over}/{}",
         {
             let mut g = v2_governor(true);
             let mut checker = g.path_checker();
-            let guard = g.guard_at(closed(home()));
+            let guard = g.guard_at(closed(home()), FIXED_MOUNT);
             let fold = (0..=24)
                 .map(|k| wrists_inward(1.2 - 0.05 * k as f64))
                 .find(|arms| distance(&mut g, &closed(*arms)) > D_STOP + 0.003)
@@ -2381,7 +2485,7 @@ max={} us | over budget {over}/{}",
 
             let mut g = v2_governor(true);
             let mut checker = g.path_checker();
-            let guard = g.guard_at(closed(home()));
+            let guard = g.guard_at(closed(home()), FIXED_MOUNT);
             let fold = (0..=24)
                 .map(|k| wrists_inward(1.2 - 0.05 * k as f64))
                 .find(|arms| distance(&mut g, &closed(*arms)) > D_STOP + 0.003)
@@ -2451,7 +2555,7 @@ max={} us | over budget {over}/{}",
                 }
                 let cand = GovState::new(chase(&q.arms, &target, chase_rad), q.grippers);
                 let t0 = Instant::now();
-                q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT);
+                q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
                 times.push(t0.elapsed().as_micros());
             }
             times.sort_unstable();
@@ -2509,7 +2613,7 @@ max={} us | over budget {over}/{}",
         let mut q = wedge;
         for _ in 0..100 {
             let cand = GovState::new(chase(&q.arms, &tucked, 0.02), q.grippers);
-            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT);
+            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
             let d = distance(&mut g, &q);
             assert!(
                 d >= d0.min(D_STOP) - 1e-9,
@@ -2525,7 +2629,7 @@ max={} us | over budget {over}/{}",
                 q.arms,
                 PerArm::from_fn(|arm| rate_limited(q.grippers[arm], 0.0, rate, DT)),
             );
-            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT);
+            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         }
         let grippers_closed = distance(&mut g, &q);
         assert!(
@@ -2544,7 +2648,7 @@ max={} us | over budget {over}/{}",
         ]);
         for _ in 0..300 {
             let cand = GovState::new(chase(&q.arms, &outward, 0.02), q.grippers);
-            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT);
+            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         }
         let out = distance(&mut g, &q);
         assert!(
@@ -2585,7 +2689,7 @@ max={} us | over budget {over}/{}",
                     );
                 }
                 let prev = q;
-                let Some(d_prev) = g.distance_at(&concat(&prev)) else {
+                let Some(d_prev) = g.distance_at(&concat(&prev), FIXED_MOUNT) else {
                     q = at(home());
                     continue;
                 };
@@ -2595,7 +2699,7 @@ max={} us | over budget {over}/{}",
                         rate_limited(prev.grippers[arm], target.grippers[arm], rate, DT)
                     }),
                 );
-                q = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, DT);
+                q = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
                 if d_prev >= D_SAFE {
                     continue;
                 }
@@ -2606,7 +2710,9 @@ max={} us | over budget {over}/{}",
                     d_prev - RECOVERY_LOSS_M_PER_S * DT
                 };
 
-                let d_governed = g.distance_at(&concat(&q)).unwrap_or(f64::NEG_INFINITY);
+                let d_governed = g
+                    .distance_at(&concat(&q), FIXED_MOUNT)
+                    .unwrap_or(f64::NEG_INFINITY);
                 assert!(
                     d_governed >= floor - 1e-9,
                     "{model} k={k}: governed below the floor, {d_governed:+.6} < {floor:+.6}"
@@ -2620,7 +2726,9 @@ max={} us | over budget {over}/{}",
                 let commanded: f64 = (0..GOV_DOF)
                     .map(|i| (concat(&cand)[i] - concat(&prev)[i]).abs())
                     .fold(0.0, f64::max);
-                let d_cand = g.distance_at(&concat(&cand)).unwrap_or(f64::NEG_INFINITY);
+                let d_cand = g
+                    .distance_at(&concat(&cand), FIXED_MOUNT)
+                    .unwrap_or(f64::NEG_INFINITY);
                 assert!(
                     moved > 0.0 || commanded <= 1e-12 || d_cand < floor,
                     "{model} k={k}: frozen with a way out, d_cand={d_cand:+.6} floor={floor:+.6}"
@@ -2668,7 +2776,9 @@ max={} us | over budget {over}/{}",
             d0 < 0.0,
             "setup: the constructed pose should overlap, got {d0:+.6}"
         );
-        let pair = g.proximity(&overlapped).expect("a nearest pair");
+        let pair = g
+            .proximity(&overlapped, FIXED_MOUNT)
+            .expect("a nearest pair");
         let names = format!("{} <-> {}", pair.link_a, pair.link_b);
         assert!(
             names.contains("body") && names.contains("ee_link"),
@@ -2683,7 +2793,7 @@ max={} us | over budget {over}/{}",
                 q.arms,
                 PerArm::from_fn(|arm| rate_limited(q.grippers[arm], 0.0, rate, DT)),
             );
-            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT);
+            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         }
         assert!(
             distance(&mut g, &q) > 0.0,
@@ -2697,7 +2807,7 @@ max={} us | over budget {over}/{}",
         out[RIGHT][1] = 0.6;
         for _ in 0..200 {
             let cand = GovState::new(chase(&q.arms, &out, 0.02), q.grippers);
-            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, DT);
+            q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         }
         assert!(
             distance(&mut g, &q) > 0.0,
@@ -2721,7 +2831,7 @@ max={} us | over budget {over}/{}",
             distance(&mut g, &deep) < D_STOP,
             "target should be past the stop floor"
         );
-        let governed = g.govern_along(&start, &deep, &start, NO_HANDS, NO_PATHS, DT);
+        let governed = g.govern_along(&start, &deep, &start, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         assert_ne!(governed, deep, "oversized step passed unfloored");
         assert!(
             distance(&mut g, &governed) >= D_STOP,
@@ -2736,7 +2846,7 @@ max={} us | over budget {over}/{}",
         let cand = at(wrists_inward(0.4));
         for dt in [0.0, -0.01, f64::NAN, f64::INFINITY] {
             assert_eq!(
-                g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, dt),
+                g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, dt),
                 prev,
                 "dt={dt} must hold"
             );
@@ -2744,7 +2854,7 @@ max={} us | over budget {over}/{}",
         }
         // A valid tick immediately after is unaffected.
         assert_eq!(
-            g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             cand
         );
     }
@@ -2757,7 +2867,7 @@ max={} us | over budget {over}/{}",
         bad.arms[LEFT][0] = f64::NAN;
         // Enabled: the up-front guard holds prev rather than steering on NaN.
         assert_eq!(
-            g.govern_along(&prev, &bad, &prev, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &bad, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             prev
         );
         assert_eq!(g.guard(), Guard::Stopped, "a fault hold reads stopped");
@@ -2765,13 +2875,21 @@ max={} us | over budget {over}/{}",
         let mut bad_opening = at(wrists_inward(0.2));
         bad_opening.grippers[LEFT] = f64::NAN;
         assert_eq!(
-            g.govern_along(&prev, &bad_opening, &prev, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &prev,
+                &bad_opening,
+                &prev,
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             prev
         );
         // Disabled fast path: still never passes a non-finite candidate through.
         g.set_enabled(false);
         assert_eq!(
-            g.govern_along(&prev, &bad, &prev, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &bad, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             prev
         );
     }
@@ -2787,7 +2905,7 @@ max={} us | over budget {over}/{}",
             "near pose should be in the band"
         );
         assert_ne!(
-            g.govern_along(&near, &closer, &near, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&near, &closer, &near, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             closer
         );
         assert_ne!(
@@ -2797,7 +2915,7 @@ max={} us | over budget {over}/{}",
         );
         g.set_enabled(false);
         assert_eq!(
-            g.govern_along(&near, &closer, &near, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&near, &closer, &near, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             closer
         );
         assert_eq!(g.guard(), Guard::Clear, "disabling resets the readout");
@@ -2916,7 +3034,15 @@ max={} us | over budget {over}/{}",
             distance(&mut g, &retreat) > distance(&mut g, &measured),
             "retreat opens the gap"
         );
-        let governed = g.govern_along(&prev, &retreat, &measured, NO_HANDS, NO_PATHS, DT);
+        let governed = g.govern_along(
+            &prev,
+            &retreat,
+            &measured,
+            NO_HANDS,
+            NO_PATHS,
+            FIXED_MOUNT,
+            DT,
+        );
         assert_ne!(
             governed, prev,
             "separation was blocked while the monitor was tripped"
@@ -2984,6 +3110,7 @@ max={} us | over budget {over}/{}",
                 &q,
                 NO_HANDS,
                 NO_PATHS,
+                FIXED_MOUNT,
                 DT,
             );
             assert!(
@@ -3058,7 +3185,7 @@ max={} us | over budget {over}/{}",
         }
         let cand = found.expect("setup: some push/pull pair produces the mixed case");
 
-        let governed = g.govern_along(&prev, &cand, &measured, NO_HANDS, NO_PATHS, DT);
+        let governed = g.govern_along(&prev, &cand, &measured, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         assert_eq!(
             governed.arms[LEFT], prev.arms[LEFT],
             "the pushing arm must be held"
@@ -3099,7 +3226,7 @@ max={} us | over budget {over}/{}",
             "deep is a closing command"
         );
         assert_eq!(
-            g.govern_along(&prev, &deep, &measured, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &deep, &measured, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             prev,
             "a closing command was not held on a measured breach"
         );
@@ -3128,7 +3255,7 @@ max={} us | over budget {over}/{}",
             "setup: the candidate closes on the held setpoint"
         );
         assert_eq!(
-            g.govern_along(&prev, &cand, &measured, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &cand, &measured, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             prev,
             "a closing command passed the tripped monitor under a tracking offset"
         );
@@ -3140,7 +3267,15 @@ max={} us | over budget {over}/{}",
             "setup: the retreat opens on the held setpoint"
         );
         assert_ne!(
-            g.govern_along(&prev, &retreat, &measured, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &prev,
+                &retreat,
+                &measured,
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             prev,
             "a separating command was frozen by the cross-space baseline"
         );
@@ -3158,7 +3293,7 @@ max={} us | over budget {over}/{}",
             "precondition: home sits outside the band"
         );
         assert_eq!(
-            g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             cand,
             "monitor tripped under good tracking"
         );
@@ -3194,20 +3329,36 @@ max={} us | over budget {over}/{}",
 
         // Breach trips the latch: the closing command is held at prev.
         assert_eq!(
-            g.govern_along(&prev, &deep, &breaching, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &prev,
+                &deep,
+                &breaching,
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             prev,
             "closing command not held on a breach"
         );
         // In-band measurement (above the trip floor, below d_stop): still held (hysteresis).
         assert_eq!(
-            g.govern_along(&prev, &deep, &in_band, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &deep, &in_band, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             prev,
             "released before recovering past d_stop"
         );
         // Recovered past d_stop: the latch releases, so the command is governed
         // normally (clipped toward the floor), not force-held at prev.
         assert_ne!(
-            g.govern_along(&prev, &deep, &at(home()), NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &prev,
+                &deep,
+                &at(home()),
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             prev,
             "did not release after recovery"
         );
@@ -3216,7 +3367,7 @@ max={} us | over budget {over}/{}",
         // from the untripped threshold and not re-hold. A latch stuck set would
         // force-hold here forever.
         assert_ne!(
-            g.govern_along(&prev, &deep, &in_band, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &deep, &in_band, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             prev,
             "the latch did not clear on recovery"
         );
@@ -3230,7 +3381,15 @@ max={} us | over budget {over}/{}",
         let cand = at(wrists_inward(0.2));
         let breaching = at(wrists_inward(2.0));
         assert_eq!(
-            g.govern_along(&at(home()), &cand, &breaching, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &at(home()),
+                &cand,
+                &breaching,
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             cand
         );
     }
@@ -3246,7 +3405,7 @@ max={} us | over budget {over}/{}",
         let mut measured = at(home());
         measured.arms[LEFT][0] = f64::NAN;
         assert_eq!(
-            g.govern_along(&prev, &cand, &measured, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &cand, &measured, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             cand,
             "monitor blocked a command on a failed measured query"
         );
@@ -3270,7 +3429,15 @@ max={} us | over budget {over}/{}",
             "setup: in_band not in the hysteresis band"
         );
         assert_ne!(
-            g.govern_along(&at(home()), &deep, &in_band, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &at(home()),
+                &deep,
+                &in_band,
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             at(home()),
             "an in-band measurement tripped from a clear state"
         );
@@ -3299,7 +3466,15 @@ max={} us | over budget {over}/{}",
 
         // One velocity-limited tick toward home must not be frozen.
         let one = at(chase(&trapped.arms, &home(), 0.02));
-        let governed = g.govern_along(&trapped, &one, &trapped, NO_HANDS, NO_PATHS, DT);
+        let governed = g.govern_along(
+            &trapped,
+            &one,
+            &trapped,
+            NO_HANDS,
+            NO_PATHS,
+            FIXED_MOUNT,
+            DT,
+        );
         assert_ne!(
             governed, trapped,
             "escape frozen: a penetrated arm must never be trapped by the governor"
@@ -3311,7 +3486,7 @@ max={} us | over budget {over}/{}",
         for _ in 0..400 {
             let before = distance(&mut g, &state);
             let cand = GovState::new(chase(&state.arms, &home(), 0.02), state.grippers);
-            state = g.govern_along(&state, &cand, &state, NO_HANDS, NO_PATHS, DT);
+            state = g.govern_along(&state, &cand, &state, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
             let after = distance(&mut g, &state);
             assert!(
                 after >= before - budget,
@@ -3397,7 +3572,7 @@ max={} us | over budget {over}/{}",
 
         // Trusting the (clear) endpoints would pass `cand` through; the segment scan
         // must clip it to a setpoint that is itself clear of the stop.
-        let governed = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, DT);
+        let governed = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         assert_ne!(
             governed, cand,
             "a clear-ended segment with a sub-stop interior was passed unclipped"
@@ -3438,7 +3613,7 @@ max={} us | over budget {over}/{}",
                 chase(&s.arms, &target.arms, 0.02),
                 PerArm::from_fn(|arm| chase_frac(s.grippers[arm], target.grippers[arm])),
             );
-            s = g.govern_along(&s, &cand, &s, NO_HANDS, NO_PATHS, DT);
+            s = g.govern_along(&s, &cand, &s, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
             let d = distance(g, &s);
             assert!(d >= D_STOP - 1e-9, "floor breached mid-drive: d={d:+.6}");
         }
@@ -3598,13 +3773,21 @@ max={} us | over budget {over}/{}",
             "setup: at this pose opening must deepen and closing must recover"
         );
         // Opening further is fully frozen (the floor is the current clearance).
-        let held = g.govern_along(&stuck, &deeper, &stuck, NO_HANDS, NO_PATHS, DT);
+        let held = g.govern_along(&stuck, &deeper, &stuck, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         assert!(
             distance(&mut g, &held) >= d_stuck - 1e-9,
             "an opening below the floor deepened the breach"
         );
         // Closing recovers: the escape passes and clearance increases.
-        let governed = g.govern_along(&stuck, &closing, &stuck, NO_HANDS, NO_PATHS, DT);
+        let governed = g.govern_along(
+            &stuck,
+            &closing,
+            &stuck,
+            NO_HANDS,
+            NO_PATHS,
+            FIXED_MOUNT,
+            DT,
+        );
         assert_eq!(governed, closing, "the closing escape was throttled");
         assert!(
             distance(&mut g, &governed) > d_stuck,
@@ -3628,7 +3811,7 @@ max={} us | over budget {over}/{}",
             let mut cand = prev;
             cand.arms[LEFT][0] += 0.1;
             cand.arms[RIGHT][0] += 0.1;
-            let governed = g.govern_along(&prev, &cand, &prev, &hands, NO_PATHS, DT);
+            let governed = g.govern_along(&prev, &cand, &prev, &hands, NO_PATHS, FIXED_MOUNT, DT);
             let expected = prev.arms[LEFT][0] + TEST_EE_CAP_M_S * DT;
             assert!(
                 (governed.arms[LEFT][0] - expected).abs() < 1e-12,
@@ -3660,13 +3843,13 @@ max={} us | over budget {over}/{}",
         let prev = GovState::new(arms, PerArm::new([0.0, 0.0]));
         let open = GovState::new(arms, PerArm::new([legal_step, 0.0]));
         assert_eq!(
-            g.govern_along(&prev, &open, &prev, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(&prev, &open, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             open,
             "disabled governor throttled a rate-legal colliding opening"
         );
         let jump = GovState::new(arms, PerArm::new([1.0, 0.0]));
         assert_eq!(
-            g.govern_along(&prev, &jump, &prev, NO_HANDS, NO_PATHS, DT)
+            g.govern_along(&prev, &jump, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT)
                 .grippers[LEFT],
             legal_step,
             "an over-rate jump is rate-limited even while disabled"
@@ -3698,7 +3881,15 @@ max={} us | over budget {over}/{}",
             "setup: opening closes the gap"
         );
         assert_eq!(
-            g.govern_along(&prev, &open_more, &measured, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &prev,
+                &open_more,
+                &measured,
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             prev,
             "the monitor passed an opening during a measured finger breach"
         );
@@ -3706,7 +3897,15 @@ max={} us | over budget {over}/{}",
         // Closing (separation) still passes: the operator is never trapped.
         let close = GovState::new(arms, PerArm::new([0.1 - gripper_step, 0.0]));
         assert_ne!(
-            g.govern_along(&prev, &close, &measured, NO_HANDS, NO_PATHS, DT),
+            g.govern_along(
+                &prev,
+                &close,
+                &measured,
+                NO_HANDS,
+                NO_PATHS,
+                FIXED_MOUNT,
+                DT
+            ),
             prev,
             "the monitor froze the closing escape"
         );
@@ -3777,7 +3976,8 @@ max={} us | over budget {over}/{}",
             let mut candidate = held;
             candidate.arms[LEFT] = tick.candidate;
             let hands = PerArm::new([tick.streamed_hand, None]);
-            let governed = governor.govern_along(&held, &candidate, &held, &hands, NO_PATHS, DT);
+            let governed =
+                governor.govern_along(&held, &candidate, &held, &hands, NO_PATHS, FIXED_MOUNT, DT);
             for (i, limit) in VELOCITY_RAD_S.iter().enumerate() {
                 let speed = (governed.arms[LEFT][i] - held.arms[LEFT][i]).abs() / DT;
                 assert!(
@@ -3875,8 +4075,15 @@ max={} us | over budget {over}/{}",
                     let mut candidate = held;
                     candidate.arms[RIGHT] = tick.candidate;
                     let hands = PerArm::new([None, tick.streamed_hand]);
-                    let governed =
-                        governor.govern_along(&held, &candidate, &held, &hands, NO_PATHS, DT);
+                    let governed = governor.govern_along(
+                        &held,
+                        &candidate,
+                        &held,
+                        &hands,
+                        NO_PATHS,
+                        FIXED_MOUNT,
+                        DT,
+                    );
                     let steps = governed.arms[RIGHT]
                         .iter()
                         .zip(&held.arms[RIGHT])
@@ -3905,4 +4112,354 @@ max={} us | over budget {over}/{}",
             }
         }
     }
+
+    /// botshare's platform's governor, its lift carrying the arms.
+    fn platform_governor(enabled: bool) -> Governor {
+        governor_for(PLATFORM, enabled)
+    }
+
+    /// The platform's arms at home, both grippers open.
+    fn platform_home() -> GovState {
+        at(postures(PLATFORM, states::HOME))
+    }
+
+    /// A left arm of the platform reaching in toward the column, its fifth
+    /// link over lift_column_base_link: lowering the lift brings them
+    /// together, 13.6 mm apart with the lift at 0.1 m and 1.9 mm deep in each
+    /// other at 0, a sample of a Halton search of the arm's joints for the
+    /// clearance the lift changes most.
+    const REACHING_IN: JointVec = [
+        0.42271796875000023,
+        -0.055305720164609884,
+        0.9977721600000005,
+        1.617126822157434,
+        -0.581821487603306,
+        0.4236226672735549,
+        0.20110588235294102,
+    ];
+
+    /// The lift's position above which [`REACHING_IN`] stands clear of the
+    /// column's fixed parts by its most.
+    const REACHING_IN_CLEAR_M: f64 = 0.1;
+
+    /// The platform with its left arm [`REACHING_IN`], the right arm at
+    /// home, both grippers shut.
+    fn reaching_in() -> GovState {
+        let home = postures(PLATFORM, states::HOME);
+        GovState::new(
+            PerArm::new([REACHING_IN, home[RIGHT]]),
+            PerArm::new([0.0, 0.0]),
+        )
+    }
+
+    /// The clearance at `state` with the lift at `lift`.
+    fn lifted_distance(g: &mut Governor, state: &GovState, lift: f64) -> f64 {
+        g.distance_at(&concat(state), &[lift])
+            .expect("finite config")
+    }
+
+    /// The lift's position between `closer` and `clearer` where the clearance
+    /// at `state` is `d`, by bisection: the clearance at `closer` lies under
+    /// `d`, and at `clearer` over it.
+    fn lift_where(g: &mut Governor, state: &GovState, d: f64, closer: f64, clearer: f64) -> f64 {
+        assert!(
+            lifted_distance(g, state, closer) < d,
+            "under {d} m at {closer} m"
+        );
+        assert!(
+            lifted_distance(g, state, clearer) > d,
+            "over {d} m at {clearer} m"
+        );
+        let (mut under, mut over) = (closer, clearer);
+        for _ in 0..60 {
+            let mid = 0.5 * (under + over);
+            if lifted_distance(g, state, mid) < d {
+                under = mid;
+            } else {
+                over = mid;
+            }
+        }
+        over
+    }
+
+    /// Where [`reaching_in`]'s clearance is `d`, between the lift's lowest
+    /// and [`REACHING_IN_CLEAR_M`].
+    fn reaching_in_at(g: &mut Governor, d: f64) -> f64 {
+        let lift = platform_lift();
+        lift_where(g, &reaching_in(), d, lift.lower, REACHING_IN_CLEAR_M)
+    }
+
+    /// One tick's step of the lift at its top speed.
+    fn lift_step() -> f64 {
+        platform_lift().max_velocity * DT
+    }
+
+    /// In free space a step of the lift passes whole, up or down, at the
+    /// lift's ends and between them.
+    #[test]
+    fn a_lift_step_in_free_space_passes_whole() {
+        let mut g = platform_governor(true);
+        let home = platform_home();
+        let lift = platform_lift();
+        for at in [lift.lower + lift_step(), 0.175, lift.upper - lift_step()] {
+            assert!(lifted_distance(&mut g, &home, at) > D_SAFE, "{at} m");
+            for to in [at + lift_step(), at - lift_step()] {
+                assert_eq!(
+                    g.guard_lift_step(&home, at, at, to, DT),
+                    to,
+                    "{at} m to {to} m"
+                );
+            }
+        }
+    }
+
+    /// In the band a step of the lift that closes the gap loses no more of
+    /// the clearance than the barrier allows a tick, scaled toward where the
+    /// command stood, and a step that opens it passes whole.
+    #[test]
+    fn the_band_caps_the_clearance_a_lift_step_loses() {
+        let mut g = platform_governor(true);
+        let state = reaching_in();
+        let d_band = D_STOP + 0.004;
+        let from = reaching_in_at(&mut g, d_band);
+        let allowed = g.allowed_closing(d_band) * DT;
+        let to = from - 0.002;
+        let d_from = lifted_distance(&mut g, &state, from);
+        assert!(
+            d_from - lifted_distance(&mut g, &state, to) > allowed,
+            "the whole step loses more than the barrier allows"
+        );
+        let capped = g.guard_lift_step(&state, from, from, to, DT);
+        assert!(to < capped && capped < from, "{capped} m");
+        let lost = d_from - lifted_distance(&mut g, &state, capped);
+        assert!(
+            lost <= allowed * 1.05 && lost >= allowed * 0.5,
+            "lost {lost} m of an allowed {allowed} m"
+        );
+        assert_eq!(
+            g.guard_lift_step(&state, from, from, from + 0.002, DT),
+            from + 0.002
+        );
+    }
+
+    /// Inside the stop distance a step of the lift that closes the gap holds
+    /// where the command stands, and one that opens it passes whole.
+    #[test]
+    fn inside_the_stop_distance_only_an_opening_lift_step_passes() {
+        let mut g = platform_governor(true);
+        let state = reaching_in();
+        let inside = reaching_in_at(&mut g, 0.5 * D_STOP);
+        assert_eq!(
+            g.guard_lift_step(&state, inside, inside, inside - 0.0002, DT),
+            inside
+        );
+        assert_eq!(
+            g.guard_lift_step(&state, inside, inside, inside + 0.0002, DT),
+            inside + 0.0002
+        );
+    }
+
+    /// A step the band lets past the floor, over a long tick, is retracted
+    /// by the floor's walk to the last point it proves clear: at or above the
+    /// stop distance, within one probe of where the clearance reaches it.
+    #[test]
+    fn the_floor_retracts_a_lift_step_to_the_last_point_it_proves_clear() {
+        let mut g = platform_governor(true);
+        let state = reaching_in();
+        let long_tick = 1.0;
+        let from = reaching_in_at(&mut g, D_STOP + 0.004);
+        let crossing = reaching_in_at(&mut g, D_STOP);
+        let to = from - 0.02;
+        let reached = g.guard_lift_step(&state, from, from, to, long_tick);
+        assert!(to < reached && reached < from, "{reached} m");
+        assert!(lifted_distance(&mut g, &state, reached) >= D_STOP);
+        assert!(
+            reached - crossing <= LIFT_PROBE_M,
+            "{reached} m stops {} mm short of where the clearance reaches the stop distance",
+            (reached - crossing) * 1000.0
+        );
+    }
+
+    /// A lift that lags its command, its measured position farther from the
+    /// column than the command, holds the command where a breach comes
+    /// before it: the guard never reverses the command.
+    #[test]
+    fn a_breach_before_the_lifts_command_holds_the_command() {
+        let mut g = platform_governor(true);
+        let state = reaching_in();
+        let measured = reaching_in_at(&mut g, D_STOP + 0.0005);
+        let from = reaching_in_at(&mut g, 0.5 * D_STOP);
+        assert!(from < measured);
+        assert_eq!(
+            g.guard_lift_step(&state, measured, from, from - 0.0005, DT),
+            from
+        );
+    }
+
+    /// A disabled governor passes every step of the lift, and a query that
+    /// fails holds the command where it stands.
+    #[test]
+    fn a_disabled_governor_passes_a_lift_step_and_a_failed_query_holds_it() {
+        let mut g = platform_governor(true);
+        let inside = reaching_in_at(&mut g, 0.5 * D_STOP);
+        let state = reaching_in();
+        let mut disabled = platform_governor(false);
+        assert_eq!(
+            disabled.guard_lift_step(&state, inside, inside, inside - 0.001, DT),
+            inside - 0.001
+        );
+        let mut unmeasurable = state;
+        unmeasurable.arms[LEFT][0] = f64::NAN;
+        assert_eq!(
+            g.guard_lift_step(&unmeasurable, 0.2, 0.2, 0.2 + lift_step(), DT),
+            0.2
+        );
+    }
+
+    /// The probes of the lift's floor walk lie 0.7 mm apart at most, so the
+    /// walk of the longest span the lift covers before it reads silent, 9 mm,
+    /// finds a pocket 1 mm wide anywhere along it and retracts short of it.
+    #[test]
+    fn the_lift_walk_of_a_9_mm_span_finds_a_1_mm_pocket() {
+        let span = 0.009;
+        let floor = D_STOP;
+        let samples = barrier::lift_samples(span);
+        // A plateau 0.1 mm over the floor, and a pocket 1 mm wide whose walls
+        // change the clearance by the lift's travel, 0.4 mm under the floor at
+        // its deepest: under the floor for 0.8 mm of the span.
+        let clearance_at =
+            |x: f64, pocket: f64| floor + 0.0001 - (0.0005 - (x - pocket).abs()).max(0.0);
+        for pocket in [0.0015, 0.003, 0.0045, 0.0085] {
+            let at = |t: f64| t * span;
+            let walked = barrier::vouching_walk(samples, span, floor, Some(floor + 0.0001), |t| {
+                Some(clearance_at(at(t), pocket))
+            });
+            match walked {
+                barrier::Walk::Breached { proven } => assert!(
+                    clearance_at(at(proven), pocket) >= floor,
+                    "pocket at {pocket} m: the walk retracts to {} m, under the floor",
+                    at(proven)
+                ),
+                barrier::Walk::Clear => panic!("the walk steps over the pocket at {pocket} m"),
+            }
+        }
+    }
+
+    /// A move of the lift that brings the reaching arm onto the column fails
+    /// its check under the stop distance; the move of the arms at home over
+    /// the whole stroke, a move that opens the gap from inside the stop
+    /// distance, and any move under a disabled guard pass; a raised stop ends
+    /// the check.
+    #[test]
+    fn the_lifts_check_holds_a_move_the_guard_would_hold_short() {
+        let mut g = platform_governor(true);
+        let lift = platform_lift();
+        let spacing = PositiveFinite::parse(0.005 * (lift.upper - lift.lower)).expect("a spacing");
+        let mut checker = g.path_checker();
+        assert!(lifted_distance(&mut g, &reaching_in(), lift.upper) > D_STOP);
+        let reaching = g.guard_at(reaching_in(), &[lift.upper]);
+        assert!(matches!(
+            checker.check_lift(&reaching, lift.upper, lift.lower, spacing, &NO_STOP),
+            Err(PathBlocked::UnderStop { .. })
+        ));
+        let home = g.guard_at(platform_home(), &[lift.lower]);
+        assert!(
+            checker
+                .check_lift(&home, lift.lower, lift.upper, spacing, &NO_STOP)
+                .is_ok()
+        );
+        let inside = reaching_in_at(&mut g, 0.5 * D_STOP);
+        assert!(
+            checker
+                .check_lift(&reaching, inside, lift.upper, spacing, &NO_STOP)
+                .is_ok()
+        );
+        assert!(matches!(
+            checker.check_lift(&reaching, inside, lift.lower, spacing, &NO_STOP),
+            Err(PathBlocked::ClosesInsideStop { .. })
+        ));
+        let disabled = platform_governor(false).guard_at(reaching_in(), &[lift.upper]);
+        assert!(
+            checker
+                .check_lift(&disabled, lift.upper, lift.lower, spacing, &NO_STOP)
+                .is_ok()
+        );
+        let stop = AtomicBool::new(true);
+        assert!(matches!(
+            checker.check_lift(&reaching, lift.upper, lift.lower, spacing, &stop),
+            Err(PathBlocked::Stopped)
+        ));
+    }
+
+    /// At each end of the lift's stroke, an arm driven from home into the
+    /// column's fixed parts, onto a configuration self_collision_model's check
+    /// found in contact with them, stops where the governor holds it, at
+    /// least the stop distance apart: the smallest clearance over the move
+    /// stays at or above it.
+    #[test]
+    fn at_each_end_of_the_lift_the_governor_holds_an_arm_off_the_column() {
+        let lift = platform_lift();
+        let into_column: [(f64, JointVec, f64); 2] = [
+            (
+                lift.lower,
+                [
+                    -3.19719365234375,
+                    -2.575518235025149,
+                    -0.8952303359999999,
+                    1.8074369012911282,
+                    0.0462410217881295,
+                    0.24416395084205733,
+                    -0.06682214532871966,
+                ],
+                0.521,
+            ),
+            (
+                lift.upper,
+                [
+                    -2.964536181640625,
+                    -3.1671324035970128,
+                    -1.0641227519999998,
+                    0.1639952400785387,
+                    -1.0300697220135238,
+                    0.6467498546969647,
+                    -0.6960373702422143,
+                ],
+                0.682,
+            ),
+        ];
+        for (at_lift, target_arm, opening) in into_column {
+            let mut g = platform_governor(true);
+            let mount = [at_lift];
+            let home = postures(PLATFORM, states::HOME);
+            let target = GovState::new(
+                PerArm::new([target_arm, home[RIGHT]]),
+                PerArm::new([opening, 1.0]),
+            );
+            assert!(
+                g.distance_at(&concat(&target), &mount).expect("finite") < 0.0,
+                "the target at {at_lift} m stands in contact"
+            );
+            let mut q = GovState::new(home, PerArm::new([opening, 1.0]));
+            let mut smallest = f64::INFINITY;
+            for _ in 0..2000 {
+                let cand = GovState::new(
+                    PerArm::from_fn(|arm| {
+                        chase_step(&q.arms[arm], &target.arms[arm], &[1.0; ARM_DOF], DT)
+                    }),
+                    q.grippers,
+                );
+                q = g.govern_along(&q, &cand, &q, NO_HANDS, NO_PATHS, &mount, DT);
+                smallest = smallest.min(g.distance_at(&concat(&q), &mount).expect("finite"));
+            }
+            assert!(
+                smallest >= D_STOP - 1e-9,
+                "at lift {at_lift} m the arm came {smallest} m from the column"
+            );
+            assert_ne!(
+                q.arms[LEFT], target.arms[LEFT],
+                "the arm stops short at {at_lift} m"
+            );
+        }
+    }
+
 }

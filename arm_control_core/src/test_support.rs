@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::node_clock::NodeClock;
 use control_core::path_timing::RoundedPath;
+use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, RobotTree};
 use frame_tree::{FrameName, Publisher, StaticMessage, TransformRecord};
 use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, RobotDescription};
@@ -29,7 +30,7 @@ use tokio::sync::mpsc;
 use crate::arm_order::ArmOrder;
 use crate::config::{ArmLaunch, ArmParams};
 use crate::failure::{Failure, PathFailure};
-use crate::governor::{GovState, GuardAt, PathArms};
+use crate::governor::{GovState, GuardAt, NearestPair, PathArms, PathBlocked};
 use crate::gripper_move::MoveGripperContext;
 use crate::planner::{
     FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext, PathGoal,
@@ -50,31 +51,48 @@ const TEST_PERIOD: Duration = Duration::from_millis(10);
 pub const LEFT: ArmId = ArmId::new(0);
 pub const RIGHT: ArmId = ArmId::new(1);
 
-/// The models the tests drive, by their robot_identity model ids.
+/// The models the tests drive, by their robot_identity model ids: the two
+/// OpenArms, and botshare's platform, whose lift carries an OpenArm v2.
 pub const V1: &str = "openarm_v1";
 pub const V2: &str = "openarm_v2";
+pub const PLATFORM: &str = "botshare_openarm_v2";
 
 /// The backbone's arms on a fixed body, as an OpenArm's stand.
 const FIXED_ARMS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(robot::LIMB_NAMES, &[Body::Fixed]);
 
-/// [`V1`] and [`V2`], each held to the backbone's arms, read once per test binary.
-static DRIVEN: LazyLock<[Driven<ARM_DOF, ARMS>; 2]> = LazyLock::new(|| {
-    [V1, V2].map(|model| {
-        FIXED_ARMS
-            .model(model)
-            .expect("the backbone drives the model")
-    })
+/// The backbone's arms on a lift on a differential base, as botshare's
+/// platform carries them.
+const LIFTED_ARMS: NodeArms<ARM_DOF, ARMS> =
+    NodeArms::new(robot::LIMB_NAMES, &[Body::LiftOnDifferentialBase]);
+
+/// [`V1`] and [`V2`] on a fixed body and [`PLATFORM`] on its lift, each held to
+/// the backbone's arms, read once per test binary.
+static DRIVEN: LazyLock<[Driven<ARM_DOF, ARMS>; 3]> = LazyLock::new(|| {
+    [
+        (V1, &FIXED_ARMS),
+        (V2, &FIXED_ARMS),
+        (PLATFORM, &LIFTED_ARMS),
+    ]
+    .map(|(model, arms)| arms.model(model).expect("the backbone drives the model"))
 });
 
-/// `model`, one of [`V1`] and [`V2`], held to the backbone's arms.
+/// `model`, one of [`V1`], [`V2`] and [`PLATFORM`], held to the backbone's arms.
 pub fn driven(model: &str) -> &'static Driven<ARM_DOF, ARMS> {
     DRIVEN
         .iter()
         .find(|driven| driven.model().id() == model)
-        .expect("the tests drive V1 and V2")
+        .expect("the tests drive V1, V2 and the platform")
 }
 
-/// The bundled description of `model`, one of [`V1`] and [`V2`].
+/// The lift of [`PLATFORM`].
+pub fn platform_lift() -> robot_description::Lift {
+    description(PLATFORM)
+        .lift()
+        .expect("the platform's lift reads")
+        .expect("the platform has a lift")
+}
+
+/// The bundled description of `model`, one of [`V1`], [`V2`] and [`PLATFORM`].
 pub fn description(model: &str) -> &'static RobotDescription {
     driven(model).description()
 }
@@ -450,8 +468,8 @@ pub fn path_goal_through(
     }
 }
 
-/// A guard that lets every path through: the governor's own tests check
-/// paths against the robot's body.
+/// A guard that lets every path and every move of the lift through: the
+/// governor's own tests check them against the robot's body.
 pub struct OpenGuard;
 
 impl PathGuard for OpenGuard {
@@ -464,12 +482,24 @@ impl PathGuard for OpenGuard {
     ) -> Result<(), String> {
         Ok(())
     }
+
+    fn check_lift(
+        &mut self,
+        _guard: &GuardAt,
+        _from: f64,
+        _to: f64,
+        _spacing: PositiveFinite,
+        _stop: &AtomicBool,
+    ) -> Result<(), PathBlocked> {
+        Ok(())
+    }
 }
 
 /// The words of every failure of [`Refusing`].
 pub const ARMS_WOULD_MEET: &str = "the arms would meet";
 
-/// A guard that holds every path short, in the words of [`ARMS_WOULD_MEET`].
+/// A guard that holds every path short, in the words of [`ARMS_WOULD_MEET`],
+/// and every move of the lift short with the arms' grasp links touching.
 pub struct Refusing;
 
 impl PathGuard for Refusing {
@@ -481,6 +511,24 @@ impl PathGuard for Refusing {
         _stop: &AtomicBool,
     ) -> Result<(), String> {
         Err(ARMS_WOULD_MEET.to_string())
+    }
+
+    fn check_lift(
+        &mut self,
+        _guard: &GuardAt,
+        _from: f64,
+        _to: f64,
+        _spacing: PositiveFinite,
+        _stop: &AtomicBool,
+    ) -> Result<(), PathBlocked> {
+        Err(PathBlocked::UnderStop {
+            pair: NearestPair {
+                distance: 0.0,
+                link_a: "left_link7".to_string(),
+                link_b: "right_link7".to_string(),
+            },
+            d_stop: 0.005,
+        })
     }
 }
 
@@ -500,3 +548,7 @@ pub static NO_STOP: AtomicBool = AtomicBool::new(false);
 /// The paths of a governed step that no arm takes along a joint path: the
 /// governor shapes and holds each of its DOF on its own.
 pub const NO_PATHS: &[PathArms] = &[];
+
+/// The positions of the mount of an OpenArm's arms, which fixed joints alone
+/// carry: none.
+pub const FIXED_MOUNT: &[f64] = &[];
