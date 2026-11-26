@@ -43,7 +43,7 @@ both written by `tools/botshare_openarm_v2.py`, whose `--check` works as
 botshare_base.py's. Each file says what it adds to its upstream or changes in
 it, such as the optical frame of each camera. The OpenArm torso collides as eight pieces, each a collision element of the torso
 link: the slices of the stand's mesh that collision_geometry's example
-`openarm_torso_pieces` writes into both OpenArm models.
+`openarm_torso_pieces` writes, each into the one models folder that holds its file.
 
 The SRDF of every model gives:
 
