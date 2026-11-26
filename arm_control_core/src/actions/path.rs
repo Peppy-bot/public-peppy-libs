@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arm_order::ArmOrder;
-use crate::robot::{ARMS, LIMBS};
+use crate::robot::{ARMS, arm_name};
 use control_core::move_seconds::MoveSeconds;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use robot_description::{ArmId, PerArm};
@@ -102,7 +102,7 @@ pub fn execute_joint_path_goal(
         .iter()
         .map(|(arm, item)| {
             joint_tolerances_from_wire(item.settle_tolerances_rad)
-                .map_err(|reason| format!("{}: {reason}", LIMBS.arm_name(*arm)))
+                .map_err(|reason| format!("{}: {reason}", arm_name(*arm)))
         })
         .collect::<std::result::Result<Vec<JointVec>, String>>()?
         .concat();
@@ -130,7 +130,7 @@ fn waypoint_within_limits(
     q: &JointVec,
     limits: &[Limit; ARM_DOF],
 ) -> std::result::Result<JointVec, String> {
-    let waypoint = format!("waypoint {} of {}", k + 1, LIMBS.arm_name(arm));
+    let waypoint = format!("waypoint {} of {}", k + 1, arm_name(arm));
     if !q.iter().all(|v| v.is_finite()) {
         return Err(format!("{waypoint} holds a non-finite value"));
     }
@@ -144,7 +144,7 @@ fn expected_start(arm: ArmId, joints: &[f64]) -> std::result::Result<Option<Join
     if joints.is_empty() {
         return Ok(None);
     }
-    let field = format!("expected_start_joint_positions of {}", LIMBS.arm_name(arm));
+    let field = format!("expected_start_joint_positions of {}", arm_name(arm));
     let start: JointVec = joints.try_into().map_err(|_| {
         format!(
             "{field} holds {} values, where the arm has {ARM_DOF} joints: give none, or one per \
@@ -243,7 +243,7 @@ pub fn path_result(reports: &[ShareReport]) -> (Vec<PathArmResult>, f64) {
     let arms = reports
         .iter()
         .map(|report| PathArmResult {
-            arm_name: LIMBS.arm_name(report.arm).to_string(),
+            arm_name: arm_name(report.arm).to_string(),
             final_joint_positions: report.joints,
             ended_on_contact: report.outcome.ended_on_contact(),
         })
@@ -567,7 +567,7 @@ mod tests {
         let stale = Failure::new(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state);
         assert_eq!(
             admit_arms(&both, &right_stale, &idle, &move_slots).err(),
-            Some(stale.clone().labelled(LIMBS.arm_name(RIGHT)))
+            Some(stale.clone().labelled(arm_name(RIGHT)))
         );
         assert_eq!(
             admit_arms(&right, &right_stale, &idle, &move_slots).err(),
@@ -580,7 +580,7 @@ mod tests {
             admit_arms(&both, &fresh, &left_streamed, &move_slots).err(),
             Some(
                 Failure::new(FailureKind::LeaderStreaming, ARM_WORDS.leader_streaming)
-                    .labelled(LIMBS.arm_name(LEFT))
+                    .labelled(arm_name(LEFT))
             )
         );
         assert!(
@@ -654,9 +654,9 @@ mod tests {
     #[test]
     fn a_goal_fails_with_the_failure_that_ended_its_path() {
         let arms = ArmOrder::parse(&["left_arm", "right_arm"]).expect("both arms");
-        let stale = stale_failure().labelled(LIMBS.arm_name(RIGHT));
-        let caused = Failure::new(FailureKind::AttemptFailed, OTHER_SHARE_FAILED)
-            .labelled(LIMBS.arm_name(LEFT));
+        let stale = stale_failure().labelled(arm_name(RIGHT));
+        let caused =
+            Failure::new(FailureKind::AttemptFailed, OTHER_SHARE_FAILED).labelled(arm_name(LEFT));
         let arrived = vec![
             report(RIGHT, Outcome::Failed(stale.clone()), [0.2; ARM_DOF], false),
             report(LEFT, Outcome::Failed(caused), [0.1; ARM_DOF], true),

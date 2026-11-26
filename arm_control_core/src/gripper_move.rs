@@ -20,7 +20,7 @@ use tracing::{error, warn};
 use crate::failure::{Failure, FailureKind, stale_failure};
 use crate::liveness::Admission;
 use crate::planner::{GoalEnd, Outcome, POSTURE_SETTLE, PostureShare};
-use crate::robot::LIMBS;
+use crate::robot::gripper_name;
 
 /// The opening of a closed gripper.
 const CLOSED_OPENING: f64 = 0.0;
@@ -116,7 +116,7 @@ impl GripperGoal {
         match self.reply {
             GripperReply::MoveGripper(ctx) => fail_gripper_goal(&*ctx, stale_failure()).await,
             GripperReply::Close { arm, share } => {
-                let gripper = LIMBS.gripper_name(arm);
+                let gripper = gripper_name(arm);
                 warn!("move_to_home: {gripper} reports no state and gets no close");
                 share.report(gripper, Outcome::Complete).await;
             }
@@ -198,7 +198,7 @@ impl GripperReply {
             Self::MoveGripper(ctx) => ctx,
             Self::Close { arm, share } => {
                 return share
-                    .report(LIMBS.gripper_name(arm), Outcome::from(terminal))
+                    .report(gripper_name(arm), Outcome::from(terminal))
                     .await;
             }
         };
@@ -228,7 +228,7 @@ impl GripperReply {
             Self::MoveGripper(ctx) => fail_gripper_goal(&*ctx, failure).await,
             Self::Close { arm, share } => {
                 share
-                    .report(LIMBS.gripper_name(arm), Outcome::Failed(failure))
+                    .report(gripper_name(arm), Outcome::Failed(failure))
                     .await;
             }
         }

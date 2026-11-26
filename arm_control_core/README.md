@@ -13,6 +13,7 @@ glue its contracts generate.
 | | |
 |---|---|
 | the parameters | `config::ArmParams`, field for field from its generated parameters, which `config::ArmLaunch::parse` parses at setup |
+| the robot's model | the `robot_description::Driven` its own `NodeArms` of `robot::LIMB_NAMES` gives, on the bodies it runs, which `bringup::bringup` takes |
 | the streams | `bringup::bringup`'s `NodeEnds`: the leader's commands, the measured arm and gripper, the queues of admitted goals and the move slots, which the node's listeners fill with what `streams`' parsers give and `streams::follow_pair` follows, and its handlers claim and send |
 | the output port | `outputs::Outputs` over its publishers: each governed setpoint, each relayed measurement, the proximity readout, the limb state snapshot and its transforms, each built under the timestamp the loop gives it and published, or the `control_core::port::PortError` of why not; the node hands it to `outputs::Publishers::new` with the runtime clock, the transforms `bringup` gives, the robot's tree and its own publisher of the tree |
 | the goal contexts | `planner::MoveArmJointsContext`, `planner::MoveArmContext`, `gripper_move::MoveGripperContext` and `actions::postures::PostureContext` over its generated contexts: the cancel a goal received, and its end |
@@ -28,7 +29,7 @@ toward.
 
 | Module | Owns | Why it lives here |
 |---|---|---|
-| `robot.rs` | the robot a backbone on this crate is built for (`ARMS` arms of `ARM_DOF` joints, each arm's and gripper's name, `LIMBS`), a request's arm or gripper by name, the postures of a named state | a model of another shape ends the node, naming the models of this shape |
+| `robot.rs` | the robot a backbone on this crate is built for (`ARMS` arms of `ARM_DOF` joints, each arm's and gripper's name, `LIMB_NAMES`, with their lookups), a request's arm or gripper by name, the postures of a named state | a node declares the bodies it runs these arms on (robot_description's `NodeArms` of `LIMB_NAMES`), and a model of another shape or body ends it, naming the models it runs |
 | `config.rs` | the arms' parameters as the launcher gives them (`ArmParams`) and parsed (`ArmLaunch`), each refusal naming its parameter | the arms' half of every backbone's launch, read once |
 | `bringup.rs` | the arms' control built from the robot's description: the arm models and their bases (`Arm::base_frame_at(&[])`, an arm whose base fixed joints alone carry, as an OpenArm's do), the collision meshes on disk, the governor, the path checker, the joint limits check, the planners, the transforms and the channels between the loop and the node (`NodeEnds`) | one bringup for every backbone of these arms |
 | `types.rs` | the limb tables, every arm's joints in one vector | shared primitives; `ArmId` and `PerArm` come from `robot_description`, `ARM_DOF` and `JointVec` from `srs_model` |

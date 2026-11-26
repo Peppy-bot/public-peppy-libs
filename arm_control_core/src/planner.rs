@@ -48,7 +48,7 @@ use tracing::{error, info};
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
 use crate::governor::{HandBasis, PathArms};
-use crate::robot::LIMBS;
+use crate::robot::arm_name;
 use crate::settle::{
     ContactGap, PoseTolerance, Settle, Verdict, joint_shortfall, pose_shortfall, verdict,
 };
@@ -335,7 +335,7 @@ impl JointReply {
         let arm = planner.arm;
         let ctx = match self {
             Self::MoveArmJoints { ctx, .. } => ctx,
-            Self::Posture(share) => return share.report(LIMBS.arm_name(arm), outcome).await,
+            Self::Posture(share) => return share.report(arm_name(arm), outcome).await,
         };
         let joints = planner.reported_joints(&measured);
         let ended = match outcome {
@@ -351,7 +351,7 @@ impl JointReply {
             Outcome::Failed(failure) => ctx.fail(failure).await,
         };
         if let Err(e) = ended {
-            error!("{}: move_arm_joints end: {e}", LIMBS.arm_name(arm));
+            error!("{}: move_arm_joints end: {e}", arm_name(arm));
         }
     }
 
@@ -362,14 +362,10 @@ impl JointReply {
         match self {
             Self::MoveArmJoints { ctx, .. } => {
                 if let Err(e) = ctx.fail(failure).await {
-                    error!("{}: move_arm_joints end: {e}", LIMBS.arm_name(arm));
+                    error!("{}: move_arm_joints end: {e}", arm_name(arm));
                 }
             }
-            Self::Posture(share) => {
-                share
-                    .report(LIMBS.arm_name(arm), Outcome::Failed(failure))
-                    .await
-            }
+            Self::Posture(share) => share.report(arm_name(arm), Outcome::Failed(failure)).await,
         }
     }
 }
@@ -1152,7 +1148,7 @@ impl Planner {
                     reply.fail(move_slot, self.arm, failure).await;
                     return Mode::Follow;
                 }
-                info!("{}: joint move start", LIMBS.arm_name(self.arm));
+                info!("{}: joint move start", arm_name(self.arm));
                 Mode::JointMove(JointMove {
                     traj,
                     reply,
@@ -1200,7 +1196,7 @@ impl Planner {
         }
         info!(
             "{}: move_arm start, duration={:.3}s",
-            LIMBS.arm_name(self.arm),
+            arm_name(self.arm),
             traj.clock().duration().as_secs_f64(),
         );
         Mode::CartesianMove(CartesianMove {
@@ -1267,7 +1263,7 @@ impl Planner {
             }
         };
         if let Err(e) = ended {
-            error!("{}: move_arm end: {e}", LIMBS.arm_name(self.arm));
+            error!("{}: move_arm end: {e}", arm_name(self.arm));
         }
     }
 
@@ -1286,7 +1282,7 @@ impl Planner {
     /// Send the failure of a Cartesian goal whose claim is freed.
     async fn send_cartesian_failure(&self, ctx: &dyn MoveArmContext, failure: PathFailure) {
         if let Err(e) = ctx.fail(failure).await {
-            error!("{}: move_arm end: {e}", LIMBS.arm_name(self.arm));
+            error!("{}: move_arm end: {e}", arm_name(self.arm));
         }
     }
 }
@@ -1628,7 +1624,7 @@ mod tests {
         let outcome = done_rx.recv().await.expect("the failed move must report");
         assert_eq!(
             outcome,
-            Outcome::Failed(stale.clone().labelled(LIMBS.arm_name(LEFT)))
+            Outcome::Failed(stale.clone().labelled(arm_name(LEFT)))
         );
         assert!(!move_slot.is_claimed(), "the failure releases the slot");
         // With nothing active the failure is a no-op.
@@ -2363,7 +2359,7 @@ mod tests {
                 let planner = Planner::new(arm, model, &base, plan_config());
                 let r = planner.root_ee_pose(&ready[arm]);
                 let h = planner.root_ee_pose(&home[arm]);
-                let label = format!("{model_id} {}", LIMBS.arm_name(arm));
+                let label = format!("{model_id} {}", arm_name(arm));
                 assert!(
                     h.translation.z < r.translation.z,
                     "{label}: home z {} is not below ready z {}",
@@ -2416,13 +2412,13 @@ mod tests {
             assert!(
                 at(&r, ready_grasp),
                 "v2 {} ready grasp point at {:?}",
-                LIMBS.arm_name(arm),
+                arm_name(arm),
                 pose_arrays(&r)
             );
             assert!(
                 at(&h, home_grasp),
                 "v2 {} home grasp point at {:?}",
-                LIMBS.arm_name(arm),
+                arm_name(arm),
                 pose_arrays(&h)
             );
         }
@@ -2478,7 +2474,7 @@ mod tests {
         let failure = Failure::new(FailureKind::PreconditionFailed, ANOTHER_MOVE_IN_FLIGHT);
         assert_eq!(
             second_rx.try_recv().expect("the second goal ends at once"),
-            Outcome::Failed(failure.labelled(LIMBS.arm_name(LEFT)))
+            Outcome::Failed(failure.labelled(arm_name(LEFT)))
         );
         assert!(running_rx.try_recv().is_err(), "the first move runs on");
         assert!(move_slot.is_claimed(), "the first move holds the slot");

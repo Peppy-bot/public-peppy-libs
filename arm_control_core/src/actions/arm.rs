@@ -219,7 +219,7 @@ mod tests {
     use robot_description::states;
     use srs_model::TARGET_SLACK;
 
-    use crate::robot::LIMBS;
+    use crate::robot::arm_name;
     use crate::test_support::{LEFT, V2, postures};
 
     use hegel::TestCase;
@@ -259,7 +259,7 @@ mod tests {
         let limits = PerArm::from_fn(|arm| crate::test_support::bundled_arm(V2, arm).limits());
         let elbow = limits[LEFT][3];
         let mut goal = JointMoveFields {
-            arm_name: LIMBS.arm_name(LEFT),
+            arm_name: arm_name(LEFT),
             joint_positions: postures(V2, states::HOME)[LEFT],
             duration_s: 1.0,
             settle_tolerances_rad: [0.01; ARM_DOF],
