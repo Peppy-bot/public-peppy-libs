@@ -13,9 +13,9 @@
 //! each wheel setpoint is control_core's [`WheelSetpoint::next`] within
 //! [`BaseConfig::anchor_bound_rad`], an odometry epoch ends on
 //! [`BaseConfig::wheel_reach_rad`], the wheels fall silent after
-//! [`SILENT_AFTER_NS`], and the last report goes out again, while it is at
-//! most [`SILENT_AFTER_NS`] old, before [`REPORT_PERIOD_NS`] pass without
-//! one.
+//! [`SILENT_AFTER_NS`](control_core::stream_window::SILENT_AFTER_NS), and the
+//! last report goes out again, while it is at most that old, before
+//! [`REPORT_PERIOD_NS`] pass without one.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -28,6 +28,7 @@ use control_core::odometry::{Odometry, WheelSetpoint};
 use control_core::planar_pose::PlanarPose;
 use control_core::robot_tree::RobotTree;
 use control_core::stop_reason::stop_reason;
+use control_core::stream_window::fresh_at;
 use control_core::throttle::{LOG_WINDOW, Throttle};
 use control_core::time::{nanoseconds, seconds};
 use control_core::twist::PlanarTwist;
@@ -50,16 +51,6 @@ use crate::reports::{PendingReports, StateReport};
 use crate::rest::RestWindow;
 use crate::status::{Admitted, BaseStatus};
 use crate::transforms::{self, TransformsError};
-
-/// How old the wheels' newest measurement may be before they are silent
-/// (ns): base_state's 0.5 s.
-pub(crate) const SILENT_AFTER_NS: i64 = 500_000_000;
-
-/// Whether a measurement stamped `stamp_ns` is at most [`SILENT_AFTER_NS`]
-/// old at `at_ns`.
-pub(crate) fn fresh_at(stamp_ns: i64, at_ns: i64) -> bool {
-    at_ns - stamp_ns <= SILENT_AFTER_NS
-}
 
 /// The longest the base goes without a base_states while the wheels report
 /// (ns): base_state's 0.1 s.
@@ -742,9 +733,8 @@ impl<P: BasePort> Base<P> {
         start
     }
 
-    /// Whether the wheels' newest measurement, by its stamp, is at most
-    /// [`SILENT_AFTER_NS`] old at `now_ns`; one stamped after `now_ns`
-    /// reports.
+    /// Whether the wheels' newest measurement, by its stamp, is fresh at
+    /// `now_ns` ([`fresh_at`]); one stamped after `now_ns` reports.
     fn wheels_report_at(&self, now_ns: i64) -> bool {
         self.epoch
             .as_ref()
@@ -793,8 +783,8 @@ impl<P: BasePort> Base<P> {
     /// epoch. A measurement the odometry refuses, stamped within a
     /// microsecond after the last one, is dropped. The wheel joints'
     /// transforms at the measurement go out, the wheels then report when the
-    /// measurement is at most [`SILENT_AFTER_NS`] old at the last step's
-    /// time, and its report waits for a publish to take it.
+    /// measurement is fresh at the last step's time ([`fresh_at`]), and its
+    /// report waits for a publish to take it.
     async fn take_wheels(&mut self, state: WheelState) {
         let continues = self.epoch.as_ref().is_some_and(|epoch| {
             epoch.continues_with(&state, |dt_s| self.config.wheel_reach_rad(dt_s))
@@ -1131,9 +1121,8 @@ impl<P: BasePort> Base<P> {
 
     /// At `now_ns`, while the wheels report: publish the report of the newest
     /// measurement the clock has reached since the last one; with none,
-    /// publish the last one again, while it is at most [`SILENT_AFTER_NS`]
-    /// old, when waiting a step more would leave [`REPORT_PERIOD_NS`]
-    /// without one.
+    /// publish the last one again, while it is fresh ([`fresh_at`]), when
+    /// waiting a step more would leave [`REPORT_PERIOD_NS`] without one.
     async fn publish_reports(&mut self, now_ns: i64) {
         if !self.wheels_report_at(now_ns) {
             return;
