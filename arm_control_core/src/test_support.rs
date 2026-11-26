@@ -5,7 +5,7 @@
 //! at, an arm's joint state measured standing still at a time of its own,
 //! each arm measured where its planner holds it, how far a point
 //! stands from a segment, move slots claimed as at a goal's admission, the
-//! goals of joint paths and where their shares report, a path guard that
+//! words a goal of lift_motion holds them by, the goals of joint paths and where their shares report, a path guard that
 //! lets every path through and one that holds every path short, the guard
 //! the tests judge paths against, the stop of a judgment that runs to its
 //! end, and the paths of a step no joint path moves.
@@ -171,6 +171,10 @@ pub fn distance_to_segment(q: &[f64], a: &[f64], b: &[f64]) -> f64 {
         .sum::<f64>()
         .sqrt()
 }
+
+/// The words a goal of lift_motion holds the slot of a limb by.
+pub const LIFT_HOLDS: &str =
+    "a goal of lift_motion runs on the lift: wait for it to end, then retry";
 
 /// A move slot claimed as an action handler claims it when it admits a goal,
 /// and the release of the claim, which the goal carries.
