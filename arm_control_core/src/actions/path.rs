@@ -337,7 +337,8 @@ pub async fn run_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LEFT, LIFT_HOLDS, RIGHT};
+    use crate::lift::LIFT_GOAL_RUNS;
+    use crate::test_support::{LEFT, RIGHT};
 
     use control_core::positive_finite::PositiveFinite;
 
@@ -612,12 +613,12 @@ mod tests {
         );
 
         let left_held = PerArm::from_fn(|_| MoveSlot::default());
-        let _held = left_held[LEFT].hold(LIFT_HOLDS).expect("a free arm");
+        let _held = left_held[LEFT].hold(LIFT_GOAL_RUNS).expect("a free arm");
         assert_eq!(
             admit_arms(&both, &fresh, &idle, &left_held).err(),
             Some(Failure::new(
                 FailureKind::PreconditionFailed,
-                format!("left_arm: {LIFT_HOLDS}")
+                format!("left_arm: {LIFT_GOAL_RUNS}")
             )),
             "a held arm refuses in its holder's words"
         );
