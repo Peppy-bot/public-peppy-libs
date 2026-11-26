@@ -3,6 +3,7 @@ use super::*;
 use std::cell::Cell;
 use std::sync::Mutex;
 
+use control_core::drive_link::FollowState;
 use control_core::node_clock::NodeClock;
 use control_core::odometry::WheelSetpoint;
 use control_core::port::PortError;
@@ -11,7 +12,7 @@ use control_core::sync::lock_ignoring_poison;
 
 use crate::config::BaseParameters;
 use crate::port::MoveFeedback;
-use crate::test_rig::{AXES, params};
+use crate::test_rig::{AXES, HOLDER, params};
 
 thread_local! {
     /// The rig's node clock (ns), which each test sets on its own thread.
@@ -46,10 +47,12 @@ impl MoveFeedback for NoGoal {
     }
 }
 
-/// The rig's port: it keeps each base_states it sends.
+/// The rig's port: it keeps each base_states and the follow_state of each
+/// drive_states it sends.
 #[derive(Clone, Default)]
 struct Sent {
     base_states: Arc<Mutex<Vec<BaseState>>>,
+    follow_states: Arc<Mutex<Vec<FollowState>>>,
 }
 
 impl Sent {
@@ -57,6 +60,12 @@ impl Sent {
         *lock_ignoring_poison(&self.base_states)
             .last()
             .expect("a base_states went out")
+    }
+
+    fn last_follow_state(&self) -> FollowState {
+        *lock_ignoring_poison(&self.follow_states)
+            .last()
+            .expect("a drive_states went out")
     }
 }
 
@@ -77,7 +86,8 @@ impl BasePort for Sent {
         Ok(())
     }
 
-    async fn send_drive_state(&self, _state: DriveState) -> Result<(), PortError> {
+    async fn send_drive_state(&self, state: DriveState) -> Result<(), PortError> {
+        lock_ignoring_poison(&self.follow_states).push(state.follow_state);
         Ok(())
     }
 
@@ -87,11 +97,12 @@ impl BasePort for Sent {
 }
 
 /// The control loop of the rig's base on botshare_base, whose wheels are
-/// 0.1 m in radius, with its port and the status it writes.
+/// 0.1 m in radius, with its port, the status it writes and its move slot.
 struct Rig {
     base: Base<Sent>,
     sent: Sent,
     status: BaseStatus,
+    slot: MoveSlot,
 }
 
 impl Rig {
@@ -106,15 +117,30 @@ impl Rig {
             core_node: "core".to_string(),
             instance_id: "base".to_string(),
         };
-        let (sent, status) = (Sent::default(), BaseStatus::default());
+        let (sent, status, slot) = (Sent::default(), BaseStatus::default(), MoveSlot::default());
         let base = Base::new(
             Arc::new(config),
             status.clone(),
-            MoveSlot::default(),
+            slot.clone(),
             Publishers::new(sent.clone(), Arc::new(tree), measured_by),
             rig_clock,
         );
-        Self { base, sent, status }
+        Self {
+            base,
+            sent,
+            status,
+            slot,
+        }
+    }
+
+    /// The rig's base standing at 0 on the clock: its wheels' first
+    /// measurement taken and reported.
+    async fn standing() -> Self {
+        let mut rig = Self::new();
+        rig.wheels(0, 0.0).await;
+        rig.advance_to(0).await;
+        assert!(rig.status.at_rest(), "the first report stands");
+        rig
     }
 
     /// One step of the base's limiter (ns).
@@ -137,6 +163,18 @@ impl Rig {
     /// The loop takes a measurement of its wheels' follower ([`Rig::wheels_of`]).
     async fn wheels(&mut self, at_ns: i64, angle: f64) {
         self.wheels_of("wheels", at_ns, angle).await;
+    }
+
+    /// The loop takes a setpoint of the leader of `velocity`, received at
+    /// `at_ns`, the clock reading that time.
+    async fn setpoint(&mut self, velocity: PlanarTwist, at_ns: i64) {
+        NOW_NS.set(at_ns);
+        self.base
+            .handle(Event::Setpoint {
+                velocity,
+                received_ns: at_ns,
+            })
+            .await;
     }
 
     /// The clock reads `now_ns`, and the loop runs every step due.
@@ -331,4 +369,48 @@ async fn the_status_reads_the_base_at_rest_as_the_newest_base_states_reports_it(
         !rig.status.reports() && !rig.status.at_rest(),
         "a clock that went back past the newest measurement closes its epoch"
     );
+}
+
+// A hold of the base and a setpoint of the leader meet under the status's
+// lock: a setpoint the loop takes before the hold streams, so the hold is
+// refused and the base follows the setpoint; one it takes after the hold finds
+// the slot held, so the follower drops it and drive_states tells the leader
+// follower_goal.
+#[tokio::test]
+async fn a_setpoint_before_a_hold_refuses_it_and_one_after_it_is_dropped() {
+    let forward = PlanarTwist::new(0.2, 0.0, 0.0).expect("a finite velocity");
+    let mut before = Rig::standing().await;
+    let step_ns = before.step_ns();
+    before.setpoint(forward, 0).await;
+    assert_eq!(
+        before
+            .status
+            .hold(0, &before.slot, HOLDER)
+            .err()
+            .map(|failure| failure.kind),
+        Some(FailureKind::LeaderStreaming)
+    );
+    before.wheels(step_ns, 0.0).await;
+    before.advance_to(step_ns).await;
+    assert_ne!(
+        before.base.limits.last_velocity(),
+        PlanarTwist::ZERO,
+        "the base follows the setpoint"
+    );
+    assert_eq!(before.sent.last_follow_state(), FollowState::Following);
+
+    let mut after = Rig::standing().await;
+    let _held = after
+        .status
+        .hold(0, &after.slot, HOLDER)
+        .expect("the base rests");
+    after.setpoint(forward, 0).await;
+    after.wheels(step_ns, 0.0).await;
+    after.advance_to(step_ns).await;
+    assert_eq!(
+        after.base.limits.last_velocity(),
+        PlanarTwist::ZERO,
+        "the follower drops the setpoint"
+    );
+    assert_eq!(after.sent.last_follow_state(), FollowState::FollowerGoal);
 }

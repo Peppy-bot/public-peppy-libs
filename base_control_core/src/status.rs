@@ -4,13 +4,15 @@
 //! an earlier goal and the odometry the robot's tree places by, all written by
 //! the control loop, and the base's move slot. A goal handler claims the slot
 //! when it admits a goal, at the time the admission read; the goal releases it
-//! when it ends.
+//! when it ends. A goal of another part of the robot that needs the base to
+//! stand, such as a move of its lift, holds the slot while the base rests
+//! ([`BaseStatus::hold`]).
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use control_core::drive_link;
-use control_core::move_slot::{MoveSlot, SlotRelease};
+use control_core::move_slot::{Busy, MoveSlot, SlotRelease};
 use control_core::sync::lock_ignoring_poison;
 
 use crate::failure::{Failure, FailureKind};
@@ -20,6 +22,9 @@ const NO_ODOMETRY: &str = "the base's odometry has no report yet: retry once bas
 const LEADER_STREAMS: &str = "the leader of drive_link streams to the base: stop the leader, or wait until 0.5 s pass after its last setpoint, then retry";
 const GOAL_RUNS: &str =
     "the base runs another goal, or still comes to rest from one: wait for it to end, then retry";
+const BASE_MOVES: &str = "the base moves: wait until base_states reports it standing";
+const BASE_GOAL_RUNS: &str =
+    "a goal of base_motion runs on the base: wait for it to end, then retry";
 
 #[derive(Debug, Default)]
 struct BaseStatusState {
@@ -40,6 +45,24 @@ struct BaseStatusState {
     /// cancelled or failed, until the command reaches 0 or the odometry
     /// starts over, whose hold stops the base.
     resting: bool,
+}
+
+impl BaseStatusState {
+    /// The refusal while the leader streams at `now_ns`, as drive_link
+    /// defines it.
+    fn refuse_while_streaming(&self, now_ns: i64) -> Result<(), Failure> {
+        match drive_link::LEADER_STREAM.streams(self.setpoint_ns, now_ns) {
+            true => Err(Failure::new(FailureKind::LeaderStreaming, LEADER_STREAMS)),
+            false => Ok(()),
+        }
+    }
+}
+
+/// The refusal by a slot that `busy` holds: in `goal`, the refused caller's
+/// words, while a goal of base_motion holds it, and in the holder's words
+/// otherwise.
+fn refused_by(busy: Busy, goal: &'static str) -> Failure {
+    Failure::new(FailureKind::PreconditionFailed, busy.words(goal))
 }
 
 /// The base's state as the goal handlers read it.
@@ -93,20 +116,45 @@ impl BaseStatus {
         let Some(odometry_start) = placed_by else {
             return Err(Failure::new(FailureKind::ResourceUnavailable, NO_ODOMETRY));
         };
-        if drive_link::LEADER_STREAM.streams(state.setpoint_ns, now_ns) {
-            return Err(Failure::new(FailureKind::LeaderStreaming, LEADER_STREAMS));
-        }
+        state.refuse_while_streaming(now_ns)?;
         if state.resting {
             return Err(Failure::new(FailureKind::PreconditionFailed, GOAL_RUNS));
         }
-        let release = slot
-            .claim()
-            .map_err(|busy| Failure::new(FailureKind::PreconditionFailed, busy.words(GOAL_RUNS)))?;
+        let release = slot.claim().map_err(|busy| refused_by(busy, GOAL_RUNS))?;
         Ok(Admitted {
             _release: release,
             admitted_ns: now_ns,
             odometry_start,
         })
+    }
+
+    /// Hold `slot` at `now_ns` by `holder`, the words of a goal of another
+    /// part of the robot that needs the base to stand, giving the release
+    /// that frees the base, or the refusal, in lift_motion's order: the
+    /// leader streams, as drive_link defines it (`leader_streaming`), the
+    /// base moves, as the newest base_states reports its rest
+    /// ([`BaseStatus::at_rest`]), and a goal of base_motion or another holder
+    /// holds the slot, in the holder's words (`precondition_failed`). A base
+    /// whose limiter still brings it to rest from an earlier goal is held
+    /// once base_states reports it standing.
+    ///
+    /// The check and the hold run under the status's one lock, as an
+    /// admission's do: a setpoint of the leader that the control loop notes
+    /// before the hold streams, and one it notes after the hold finds the
+    /// slot held, so the follower drops it.
+    pub fn hold(
+        &self,
+        now_ns: i64,
+        slot: &MoveSlot,
+        holder: &'static str,
+    ) -> Result<SlotRelease, Failure> {
+        let state = lock_ignoring_poison(&self.0);
+        state.refuse_while_streaming(now_ns)?;
+        if !state.at_rest {
+            return Err(Failure::new(FailureKind::PreconditionFailed, BASE_MOVES));
+        }
+        slot.hold(holder)
+            .map_err(|busy| refused_by(busy, BASE_GOAL_RUNS))
     }
 
     /// The robot's tree took the transform odom to base_footprint of the
@@ -173,11 +221,22 @@ impl Admitted {
 mod tests {
     use super::*;
 
+    use crate::test_rig::HOLDER;
+
     /// The odometry_start_timestamp of an odometry the base reported.
     const REPORTED: Option<SystemTime> = Some(SystemTime::UNIX_EPOCH);
 
-    fn kind(admitted: Result<Admitted, Failure>) -> Option<FailureKind> {
-        admitted.err().map(|failure| failure.kind)
+    fn kind<T>(taken: Result<T, Failure>) -> Option<FailureKind> {
+        taken.err().map(|failure| failure.kind)
+    }
+
+    /// The status of a base whose wheels report and whose newest base_states
+    /// reported it standing.
+    fn standing() -> BaseStatus {
+        let status = BaseStatus::default();
+        status.set_wheels_report(true);
+        status.set_at_rest(true);
+        status
     }
 
     #[test]
@@ -217,7 +276,6 @@ mod tests {
 
     #[test]
     fn a_base_a_holder_holds_refuses_a_goal_in_the_holders_words() {
-        const HOLDER: &str = "a goal of another part holds the base: wait for it to end";
         let (status, slot) = (BaseStatus::default(), MoveSlot::default());
         status.set_wheels_report(true);
         let held = slot.hold(HOLDER).expect("a free slot is held");
@@ -302,5 +360,77 @@ mod tests {
             status.admit(Some(1_000), REPORTED, &slot).is_ok(),
             "the base rests"
         );
+    }
+
+    // A hold is refused while the leader streams, then while the base moves,
+    // then while a goal of base_motion holds the slot, and while a holder
+    // holds it, in the holder's words; a refused hold leaves the slot as it
+    // was. On a resting base the hold holds the slot, which refuses a goal of
+    // base_motion in the holder's words until the release drops.
+    #[test]
+    fn a_hold_is_refused_by_the_leader_first_then_the_base_moving_then_the_slots_holder() {
+        const OTHER: &str = "a goal of a third part holds the base: wait for it to end";
+        let (status, slot) = (BaseStatus::default(), MoveSlot::default());
+        status.set_wheels_report(true);
+        status.note_setpoint(1_000);
+        let goal = slot.claim().expect("a free slot is claimed");
+        let (streaming_ns, free_ns) = (
+            1_000 + drive_link::WINDOW_NS,
+            1_000 + drive_link::WINDOW_NS + 1,
+        );
+        assert_eq!(
+            kind(status.hold(streaming_ns, &slot, HOLDER)),
+            Some(FailureKind::LeaderStreaming)
+        );
+        assert_eq!(
+            status.hold(free_ns, &slot, HOLDER).err(),
+            Some(Failure::new(FailureKind::PreconditionFailed, BASE_MOVES))
+        );
+        status.set_at_rest(true);
+        assert_eq!(
+            status.hold(free_ns, &slot, HOLDER).err(),
+            Some(Failure::new(
+                FailureKind::PreconditionFailed,
+                BASE_GOAL_RUNS
+            ))
+        );
+        assert!(
+            slot.goal_holds(),
+            "the refused hold leaves the goal's claim"
+        );
+        drop(goal);
+        let other = slot.hold(OTHER).expect("a free slot is held");
+        assert_eq!(
+            status.hold(free_ns, &slot, HOLDER).err(),
+            Some(Failure::new(FailureKind::PreconditionFailed, OTHER))
+        );
+        drop(other);
+        let held = status
+            .hold(free_ns, &slot, HOLDER)
+            .expect("the base rests and its slot is free");
+        assert_eq!(slot.held_by(), Some(HOLDER));
+        assert_eq!(
+            status.admit(Some(free_ns), REPORTED, &slot).err(),
+            Some(Failure::new(FailureKind::PreconditionFailed, HOLDER))
+        );
+        drop(held);
+        assert!(!slot.is_claimed(), "the dropped release frees the slot");
+    }
+
+    // The base comes to rest from an earlier goal while base_states already
+    // reports it standing: a goal of base_motion is refused, and a hold holds
+    // the base.
+    #[test]
+    fn a_base_coming_to_rest_from_a_goal_and_standing_is_held_and_refuses_a_goal() {
+        let (status, slot) = (standing(), MoveSlot::default());
+        status.set_resting(true);
+        assert_eq!(
+            status.admit(Some(1_000), REPORTED, &slot).err(),
+            Some(Failure::new(FailureKind::PreconditionFailed, GOAL_RUNS))
+        );
+        let _held = status
+            .hold(1_000, &slot, HOLDER)
+            .expect("the base stands by base_states");
+        assert_eq!(slot.held_by(), Some(HOLDER));
     }
 }
