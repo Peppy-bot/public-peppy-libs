@@ -22,8 +22,8 @@
 //! - [`control`]: the control loop, its events and its run.
 //! - [`port`]: what the control loop sends through its node: the messages of the base's
 //!   streams and the replies of its goals.
-//! - [`goal`]: the base_motion goals, parsed off the wire, then held to the floor plane and to
-//!   the base's limits once placed.
+//! - [`goal`]: the base_motion goals, parsed off the wire, placed by the robot's tree, held to
+//!   the floor plane and to the base's limits, and admitted on the base's state.
 //! - [`status`]: what the goal handlers admit a goal on, the admitted goal's claim on the
 //!   base, and the hold of the resting base by a goal of another part of the robot.
 //! - [`failure`]: why the base refuses or fails a goal.

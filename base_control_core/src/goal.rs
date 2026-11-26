@@ -1,9 +1,11 @@
 //! The base_motion goals, checked in the order base_motion states: each goal's fields
 //! parsed off the wire ([`DriveGoal`], [`MoveGoal`], each request as base_motion carries
 //! it), every value the base takes or the refusal (`rejected`) naming the value it does
-//! not; then, once the node's action handler has placed the goal by the robot's tree, its
-//! placed value held to the floor plane and to the base's limits, each refused with
-//! `rejected` naming the value as placed and what to send.
+//! not; then the goal placed by the robot's tree, refused with the lookup's failure kind
+//! where the tree cannot place it, and its placed value held to the floor plane and to the
+//! base's limits, each refused with `rejected` naming the value as placed and what to send
+//! ([`drive`], [`movement`]); then the goal admitted on the base's state, which claims the
+//! base's move slot for it ([`admit`]).
 
 use std::time::SystemTime;
 
@@ -11,16 +13,20 @@ use control_core::geometry::{
     GeometryError, PLANAR_TOLERANCE, Pose, Stamped, Twist, target_off_the_floor,
 };
 use control_core::move_seconds::{MAX_MOVE_DURATION_S, MoveSeconds};
+use control_core::move_slot::MoveSlot;
+use control_core::node_clock::RuntimeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
-use control_core::robot_tree::Placer;
+use control_core::robot_tree::{Placer, Unplaced};
 use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::normalize_angle;
 
-use crate::config::{AxisSpec, BaseAxes};
+use crate::config::{AxisSpec, BaseAxes, BaseConfig};
+use crate::failure::{Failure, FailureKind, TargetFailure};
 use crate::move_control::{MoveAxes, MovePlan, Tolerances, finer_than, plan_move, shown_finest};
-use crate::transforms::ODOMETRY_FRAME;
+use crate::status::{Admitted, BaseStatus};
+use crate::transforms::{ODOMETRY_FRAME, odometry_frame};
 
 /// What to send in place of a velocity off the floor plane, or along y on a
 /// differential base, as base_motion says.
@@ -75,8 +81,8 @@ pub struct GoalTarget {
 /// (ns) to hold it once the command reaches it, and how long (ns) the base may
 /// take to rest once the command reaches 0.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DriveFields {
-    pub velocity: Stamped<Twist>,
+struct DriveFields {
+    velocity: Stamped<Twist>,
     hold_duration_ns: i64,
     settle_timeout_ns: i64,
 }
@@ -95,8 +101,8 @@ pub struct DriveRequest {
 /// duration asked for (s), the tolerances, and how long (ns) the base may
 /// stand outside them after the planned end.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MoveFields {
-    pub target: Stamped<Pose>,
+struct MoveFields {
+    target: Stamped<Pose>,
     duration_s: f64,
     tolerances: Tolerances,
     settle_timeout_ns: i64,
@@ -154,7 +160,7 @@ fn floor_pose(pose: PlanarPose) -> PlanarPose {
 
 /// A drive_base goal's fields off the wire, its velocity in the frame
 /// `placer` reads the goal's frame as.
-pub fn drive_fields(data: &DriveGoal, placer: &Placer) -> Result<DriveFields, String> {
+fn drive_fields(data: &DriveGoal, placer: &Placer) -> Result<DriveFields, String> {
     let hold_duration_s =
         MoveSeconds::positive_from_wire("hold_duration_s", data.hold_duration_s)?.get();
     let settle_timeout_s = MoveSeconds::from_wire("settle_timeout_s", data.settle_timeout_s)?.get();
@@ -179,7 +185,7 @@ pub fn drive_fields(data: &DriveGoal, placer: &Placer) -> Result<DriveFields, St
 /// on the floor plane, with no y past base_motion's 1e-9 of 0, the band of z
 /// and of the tilt ([`PLANAR_TOLERANCE`]), and each axis within
 /// describe_base's limits along `axes`. A y within the band is taken as 0.
-pub fn drive_request(
+fn drive_request(
     fields: DriveFields,
     placed: Twist,
     axes: &BaseAxes,
@@ -229,11 +235,7 @@ fn settle_tolerance(field: &str, value: f64, finest: f64, limits: &str) -> Resul
 
 /// A move_base goal's fields off the wire, its target in the frame `placer`
 /// reads the goal's frame as, its tolerances no finer than `finest`.
-pub fn move_fields(
-    data: &MoveGoal,
-    placer: &Placer,
-    finest: Tolerances,
-) -> Result<MoveFields, String> {
+fn move_fields(data: &MoveGoal, placer: &Placer, finest: Tolerances) -> Result<MoveFields, String> {
     let duration_s = MoveSeconds::from_wire("duration_s", data.duration_s)?.get();
     let tolerances = Tolerances {
         position: settle_tolerance(
@@ -273,7 +275,7 @@ pub fn move_fields(
 /// planned along `axes` from the robot frame, and refused when its plan takes
 /// longer than 60 s, which the fastest move to a far target does on a slow
 /// base.
-pub fn move_request(
+fn move_request(
     fields: MoveFields,
     in_odometry: Pose,
     from_robot: Pose,
@@ -307,6 +309,65 @@ pub fn move_request(
         settle_timeout_ns: fields.settle_timeout_ns,
         rotate_to_heading_min_angle,
     })
+}
+
+fn rejected(reason: String) -> TargetFailure {
+    Failure::new(FailureKind::Rejected, reason).into()
+}
+
+/// A drive_base goal off the wire: its fields, its velocity placed in the
+/// robot frame by `placer`, then held to the base's limits.
+pub fn drive(
+    data: &DriveGoal,
+    config: &BaseConfig,
+    placer: &Placer,
+) -> Result<DriveRequest, TargetFailure> {
+    let fields = drive_fields(data, placer).map_err(rejected)?;
+    let placed = placer
+        .place_velocity_now(&fields.velocity)
+        .map_err(|e| Unplaced::of("the velocity", &e))?;
+    drive_request(fields, placed, &config.axes).map_err(rejected)
+}
+
+/// A move_base goal off the wire: its fields, its target placed by `placer` in
+/// odom and in the robot frame, then held to the floor plane and planned.
+pub fn movement(
+    data: &MoveGoal,
+    config: &BaseConfig,
+    placer: &Placer,
+) -> Result<MoveRequest, TargetFailure> {
+    let fields = move_fields(data, placer, config.move_axes.finest).map_err(rejected)?;
+    let unplaced = |e| Unplaced::of("the target", &e);
+    let in_odometry = placer
+        .place_in_now(&fields.target, &odometry_frame())
+        .map_err(unplaced)?
+        .value;
+    let from_robot = placer.place_now(&fields.target).map_err(unplaced)?.value;
+    move_request(
+        fields,
+        in_odometry,
+        from_robot,
+        &config.move_axes,
+        config.rotate_to_heading_min_angle_rad,
+    )
+    .map_err(rejected)
+}
+
+/// The goal's request parsed and placed by `place`, then the base's move slot
+/// claimed for it at the time the node's `clock` reads, or the refusal. The
+/// odometry the robot's tree places by is read before the placement, and the
+/// goal is admitted on it: the control loop fails a goal whose odometry
+/// started over since ([`BaseStatus::odometry_start`]).
+pub fn admit<R>(
+    place: impl FnOnce() -> Result<R, TargetFailure>,
+    status: &BaseStatus,
+    slot: &MoveSlot,
+    clock: RuntimeClock,
+) -> Result<(R, Admitted), TargetFailure> {
+    let placed_by = status.odometry_start();
+    let request = place()?;
+    let admitted = status.admit(clock().ok(), placed_by, slot)?;
+    Ok((request, admitted))
 }
 
 #[cfg(test)]
