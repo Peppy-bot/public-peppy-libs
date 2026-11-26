@@ -14,6 +14,8 @@
 //! queries are sequential by construction; what this boundary adds is that
 //! their *order* no longer matters.
 
+use control_core::footprint::Footprint;
+use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::throttle::{LOG_WINDOW, Throttle};
 use self_collision_model::{CollisionError, DistanceGradient, SelfCollisionModel};
 use srs_model::ARM_DOF;
@@ -101,6 +103,35 @@ impl ConfiguredModel {
         let s = split(q);
         self.place(&s, mount)?;
         self.inner.distance_gradient(&s.arms.into_array())
+    }
+
+    /// Whether every body that rides an arm, its gripper's fingers among
+    /// them, stands within `footprint` on the floor at a governed
+    /// configuration, the mount at `mount`: each hull piece by the floor
+    /// projection of its placed vertices, rounded by its radius
+    /// ([`Footprint::holds`]). `None` when the placement or a piece fails.
+    pub fn limbs_within(
+        &mut self,
+        q: &[f64; GOV_DOF],
+        mount: &[f64],
+        footprint: &Footprint,
+    ) -> Option<bool> {
+        let s = split(q);
+        self.place(&s, mount).ok()?;
+        let joints = s.arms.into_array();
+        (0..ARMS).try_fold(true, |all, chain| {
+            let pieces = self.inner.pieces_of_chain_in_root(chain, &joints).ok()?;
+            let within =
+                pieces
+                    .iter()
+                    .flat_map(|(_, placed)| placed)
+                    .try_fold(true, |all, piece| {
+                        let radius = NonNegativeFinite::parse(piece.hull().inflation()).ok()?;
+                        let floor: Vec<[f64; 2]> = piece.vertices().map(|v| [v.x, v.y]).collect();
+                        Some(all && footprint.holds(&floor, radius))
+                    })?;
+            Some(all && within)
+        })
     }
 
     /// The joints that carry the arms' bases, in the order a query takes
