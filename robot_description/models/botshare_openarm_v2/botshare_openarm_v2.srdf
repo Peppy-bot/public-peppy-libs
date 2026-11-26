@@ -5,10 +5,13 @@
   The arms, the grippers, their end effectors and their states are those of
   openarm_v2.srdf. The disabled pairs: those of openarm_v2.srdf between links of
   the arms and the grippers, with their reasons; Adjacent for two links that one joint
-  joins, or that links with no collision geometry alone join between them; and between
-  two links that no arm or gripper joint moves, Never for two whose bounds in the robot
-  frame stand apart wherever the lift stands, and Always for two whose bounds meet
-  wherever it stands. Each other pair is checked.
+  joins, or that links with no collision geometry alone join between them; between two
+  links that no arm or gripper joint moves, Never for two whose bounds in the robot frame
+  stand apart wherever the lift stands, and Always for two whose bounds meet wherever it
+  stands; and Never for two links that one revolute joint alone turns against each other,
+  such as an arm's link1 and the tablet, whose collision elements, each as its convex
+  hull, stand apart over a sweep of the joint's range at a step that moves no point of the
+  turning link as far as the least distance the sweep finds. Each other pair is checked.
 -->
 <!--
 Copyright 2026 Enactic, Inc.
@@ -166,7 +169,9 @@ limitations under the License.
     <disable_collisions link1="adapter_plate_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
     <disable_collisions link1="adapter_plate_link" link2="lift_stop_sensor_l1350_link" reason="Never"/>
     <disable_collisions link1="adapter_plate_link" link2="openarm_left_base_link" reason="Never"/>
+    <disable_collisions link1="adapter_plate_link" link2="openarm_left_link1" reason="Never"/>
     <disable_collisions link1="adapter_plate_link" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="adapter_plate_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="adapter_plate_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="adapter_plate_link" link2="second_estop_link" reason="Adjacent"/>
     <disable_collisions link1="arm_profile_link" link2="base_link" reason="Never"/>
@@ -192,7 +197,9 @@ limitations under the License.
     <disable_collisions link1="arm_profile_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
     <disable_collisions link1="arm_profile_link" link2="lift_stop_sensor_l1350_link" reason="Never"/>
     <disable_collisions link1="arm_profile_link" link2="openarm_left_base_link" reason="Never"/>
+    <disable_collisions link1="arm_profile_link" link2="openarm_left_link1" reason="Never"/>
     <disable_collisions link1="arm_profile_link" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="arm_profile_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="arm_profile_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="arm_profile_link" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="base_link" link2="bl_caster_link" reason="Adjacent"/>
@@ -397,7 +404,9 @@ limitations under the License.
     <disable_collisions link1="getac_tablet_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
     <disable_collisions link1="getac_tablet_link" link2="lift_stop_sensor_l1350_link" reason="Never"/>
     <disable_collisions link1="getac_tablet_link" link2="openarm_left_base_link" reason="Never"/>
+    <disable_collisions link1="getac_tablet_link" link2="openarm_left_link1" reason="Never"/>
     <disable_collisions link1="getac_tablet_link" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="getac_tablet_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="getac_tablet_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="getac_tablet_link" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="head_camera_bracket_link" link2="head_camera_link" reason="Adjacent"/>
@@ -412,7 +421,9 @@ limitations under the License.
     <disable_collisions link1="head_camera_bracket_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
     <disable_collisions link1="head_camera_bracket_link" link2="lift_stop_sensor_l1350_link" reason="Never"/>
     <disable_collisions link1="head_camera_bracket_link" link2="openarm_left_base_link" reason="Never"/>
+    <disable_collisions link1="head_camera_bracket_link" link2="openarm_left_link1" reason="Never"/>
     <disable_collisions link1="head_camera_bracket_link" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="head_camera_bracket_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="head_camera_bracket_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="head_camera_bracket_link" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="head_camera_link" link2="head_light_link" reason="Never"/>
@@ -426,7 +437,9 @@ limitations under the License.
     <disable_collisions link1="head_camera_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
     <disable_collisions link1="head_camera_link" link2="lift_stop_sensor_l1350_link" reason="Never"/>
     <disable_collisions link1="head_camera_link" link2="openarm_left_base_link" reason="Never"/>
+    <disable_collisions link1="head_camera_link" link2="openarm_left_link1" reason="Never"/>
     <disable_collisions link1="head_camera_link" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="head_camera_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="head_camera_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="head_camera_link" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="head_light_link" link2="left_wheel_link" reason="Never"/>
@@ -439,7 +452,9 @@ limitations under the License.
     <disable_collisions link1="head_light_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
     <disable_collisions link1="head_light_link" link2="lift_stop_sensor_l1350_link" reason="Never"/>
     <disable_collisions link1="head_light_link" link2="openarm_left_base_link" reason="Never"/>
+    <disable_collisions link1="head_light_link" link2="openarm_left_link1" reason="Never"/>
     <disable_collisions link1="head_light_link" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="head_light_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="head_light_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="head_light_link" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="left_wheel_link" link2="lidar_link" reason="Never"/>
@@ -472,7 +487,9 @@ limitations under the License.
     <disable_collisions link1="lift_carriage_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
     <disable_collisions link1="lift_carriage_link" link2="lift_stop_sensor_l1350_link" reason="Never"/>
     <disable_collisions link1="lift_carriage_link" link2="openarm_left_base_link" reason="Adjacent"/>
+    <disable_collisions link1="lift_carriage_link" link2="openarm_left_link1" reason="Never"/>
     <disable_collisions link1="lift_carriage_link" link2="openarm_right_base_link" reason="Adjacent"/>
+    <disable_collisions link1="lift_carriage_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="lift_carriage_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="lift_carriage_link" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="lift_column_base_link" link2="lift_flag_link" reason="Never"/>
@@ -489,14 +506,18 @@ limitations under the License.
     <disable_collisions link1="lift_flag_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
     <disable_collisions link1="lift_flag_link" link2="lift_stop_sensor_l1350_link" reason="Never"/>
     <disable_collisions link1="lift_flag_link" link2="openarm_left_base_link" reason="Never"/>
+    <disable_collisions link1="lift_flag_link" link2="openarm_left_link1" reason="Never"/>
     <disable_collisions link1="lift_flag_link" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="lift_flag_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="lift_flag_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="lift_flag_link" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="lift_flag_rod_link" link2="lift_stop_sensor_l1000_link" reason="Never"/>
     <disable_collisions link1="lift_flag_rod_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
     <disable_collisions link1="lift_flag_rod_link" link2="lift_stop_sensor_l1350_link" reason="Never"/>
     <disable_collisions link1="lift_flag_rod_link" link2="openarm_left_base_link" reason="Never"/>
+    <disable_collisions link1="lift_flag_rod_link" link2="openarm_left_link1" reason="Never"/>
     <disable_collisions link1="lift_flag_rod_link" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="lift_flag_rod_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="lift_flag_rod_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="lift_flag_rod_link" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="lift_stop_sensor_l1000_link" link2="lift_stop_sensor_l1175_link" reason="Never"/>
@@ -518,6 +539,7 @@ limitations under the License.
     <disable_collisions link1="openarm_left_base_link" link2="openarm_left_link2" reason="Never"/>
     <disable_collisions link1="openarm_left_base_link" link2="openarm_left_link3" reason="Never"/>
     <disable_collisions link1="openarm_left_base_link" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="openarm_left_base_link" link2="openarm_right_link1" reason="Never"/>
     <disable_collisions link1="openarm_left_base_link" link2="right_wheel_link" reason="Never"/>
     <disable_collisions link1="openarm_left_base_link" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="openarm_left_ee_base_link" link2="openarm_left_ee_link1" reason="Adjacent"/>
@@ -531,6 +553,8 @@ limitations under the License.
     <disable_collisions link1="openarm_left_ee_link2" link2="openarm_left_link6" reason="Never"/>
     <disable_collisions link1="openarm_left_link1" link2="openarm_left_link2" reason="Adjacent"/>
     <disable_collisions link1="openarm_left_link1" link2="openarm_left_link3" reason="Never"/>
+    <disable_collisions link1="openarm_left_link1" link2="openarm_right_base_link" reason="Never"/>
+    <disable_collisions link1="openarm_left_link1" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="openarm_left_link2" link2="openarm_left_link3" reason="Adjacent"/>
     <disable_collisions link1="openarm_left_link2" link2="openarm_left_link4" reason="Never"/>
     <disable_collisions link1="openarm_left_link3" link2="openarm_left_link4" reason="Adjacent"/>
@@ -554,6 +578,7 @@ limitations under the License.
     <disable_collisions link1="openarm_right_ee_link2" link2="openarm_right_link6" reason="Never"/>
     <disable_collisions link1="openarm_right_link1" link2="openarm_right_link2" reason="Adjacent"/>
     <disable_collisions link1="openarm_right_link1" link2="openarm_right_link3" reason="Never"/>
+    <disable_collisions link1="openarm_right_link1" link2="second_estop_link" reason="Never"/>
     <disable_collisions link1="openarm_right_link2" link2="openarm_right_link3" reason="Adjacent"/>
     <disable_collisions link1="openarm_right_link2" link2="openarm_right_link4" reason="Never"/>
     <disable_collisions link1="openarm_right_link3" link2="openarm_right_link4" reason="Adjacent"/>

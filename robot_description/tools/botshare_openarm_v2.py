@@ -1,7 +1,10 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
+#     "numpy>=2",
+#     "python-fcl>=0.7",
 #     "pyyaml>=6",
+#     "scipy>=1.13",
 #     "xacro @ git+https://github.com/ros/xacro.git@390772abfe1e068f54aed674ce43873229a7db4e",
 # ]
 # ///
@@ -29,6 +32,7 @@ Run it from any directory:
 
 import argparse
 import copy
+import functools
 import itertools
 import math
 import struct
@@ -37,7 +41,10 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import fcl
+import numpy as np
 import xacro.substitution_args
+from scipy.spatial import ConvexHull
 
 import botshare_base
 
@@ -156,14 +163,21 @@ SRDF_HEADER = f"""<!--
   The arms, the grippers, their end effectors and their states are those of
   {OPENARM_MODEL}.srdf. The disabled pairs: those of {OPENARM_MODEL}.srdf between links of
   the arms and the grippers, with their reasons; Adjacent for two links that one joint
-  joins, or that links with no collision geometry alone join between them; and between
-  two links that no arm or gripper joint moves, Never for two whose bounds in the robot
-  frame stand apart wherever the lift stands, and Always for two whose bounds meet
-  wherever it stands. Each other pair is checked.
+  joins, or that links with no collision geometry alone join between them; between two
+  links that no arm or gripper joint moves, Never for two whose bounds in the robot frame
+  stand apart wherever the lift stands, and Always for two whose bounds meet wherever it
+  stands; and Never for two links that one revolute joint alone turns against each other,
+  such as an arm's link1 and the tablet, whose collision elements, each as its convex
+  hull, stand apart over a sweep of the joint's range at a step that moves no point of the
+  turning link as far as the least distance the sweep finds. Each other pair is checked.
 -->"""
 
 # Two bounds closer than this meet: two faces that touch.
 BOUNDS_CONTACT_M = 1e-9
+# The parts of a revolute joint's range that its first sweep steps through; each next
+# sweep halves the step, until the step moves no point of the turning link as far as the
+# least distance the sweep finds.
+FIRST_SWEEP_PARTS = 16
 
 
 def packages(scratch: Path) -> dict[str, Path]:
@@ -251,6 +265,39 @@ def origin_of(element: ET.Element) -> tuple[list[list[float]], list[float]]:
     return rotation([float(v) for v in rpy.split()]), [float(v) for v in xyz.split()]
 
 
+def joint_axis(joint: ET.Element) -> list[float]:
+    """The unit vector of a joint's axis in the joint's frame."""
+    axis = [float(v) for v in joint.find("axis").get("xyz").split()]
+    length = math.sqrt(sum(a * a for a in axis))
+    return [a / length for a in axis]
+
+
+def turned(axis: list[float], angle: float) -> list[list[float]]:
+    """The rotation by `angle` about the unit vector `axis`, Rodrigues' formula."""
+    x, y, z = axis
+    c, s, t = math.cos(angle), math.sin(angle), 1 - math.cos(angle)
+    return [
+        [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+        [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+        [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+    ]
+
+
+IDENTITY = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0, 0.0, 0.0])
+
+
+def joint_motion(joint: ET.Element, position: float) -> tuple:
+    """The pose a prismatic or a revolute joint at `position` adds to its origin."""
+    axis = joint_axis(joint)
+    match joint.get("type"):
+        case "prismatic":
+            return IDENTITY[0], [position * a for a in axis]
+        case "revolute":
+            return turned(axis, position), [0.0, 0.0, 0.0]
+        case other:
+            sys.exit(f"the joint {joint.get('name')} of the type {other}, which the tool does not move")
+
+
 def placed(pose: tuple, point: list[float]) -> list[float]:
     rotation_, translation = pose
     return [sum(rotation_[i][k] * point[k] for k in range(3)) + translation[i] for i in range(3)]
@@ -262,40 +309,40 @@ def compose(a: tuple, b: tuple) -> tuple:
     return [[sum(ra[i][k] * rb[k][j] for k in range(3)) for j in range(3)] for i in range(3)], placed(a, tb)
 
 
-def link_poses(root: ET.Element, lift: float) -> dict[str, tuple]:
-    """Each link's pose in the robot frame with the lift at `lift` and every other joint at zero."""
+def link_poses(root: ET.Element, positions: dict[str, float]) -> dict[str, tuple]:
+    """Each link's pose in the robot frame with each joint `positions` names at its position
+    and every other joint at zero."""
     children: dict[str, list[ET.Element]] = {}
     for joint in root.findall("joint"):
         children.setdefault(joint.find("parent").get("link"), []).append(joint)
     carried = {joint.find("child").get("link") for joint in root.findall("joint")}
     (top,) = [link.get("name") for link in root.findall("link") if link.get("name") not in carried]
-    identity = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0, 0.0, 0.0])
-    poses, through = {top: identity}, [top]
+    poses, through = {top: IDENTITY}, [top]
     while through:
         parent = through.pop()
         for joint in children.get(parent, []):
             pose = compose(poses[parent], origin_of(joint))
-            if joint.get("name") == LIFT_JOINT:
-                axis = [float(v) for v in joint.find("axis").get("xyz").split()]
-                pose = compose(pose, (identity[0], [lift * a for a in axis]))
+            if joint.get("name") in positions:
+                pose = compose(pose, joint_motion(joint, positions[joint.get("name")]))
             poses[joint.find("child").get("link")] = pose
             through.append(joint.find("child").get("link"))
     return poses
 
 
-def mesh_box(filename: str, scale: list[float]) -> tuple[list[float], list[float]]:
-    """The box along a mesh's own axes that holds its scaled vertices, read from the copy of
-    the binary STL that openarm_v2 bundles under the file's name."""
+def mesh_vertices(shape: ET.Element) -> list[list[float]]:
+    """The scaled vertices of a collision mesh, read from the copy of the binary STL that
+    openarm_v2 bundles under the file's name."""
+    filename = shape.get("filename")
+    scale = [float(v) for v in shape.get("scale", "1 1 1").split()]
     data = (MODELS / OPENARM_MODEL / "meshes" / filename.rsplit("/", 1)[-1]).read_bytes()
     (count,) = struct.unpack_from("<I", data, 80)
     if len(data) != 84 + 50 * count:
         sys.exit(f"{filename} is no binary STL of {count} triangles")
-    vertices = [
+    return [
         [c * s for c, s in zip(struct.unpack_from("<3f", data, 96 + 50 * triangle + 12 * corner), scale)]
         for triangle in range(count)
         for corner in range(3)
     ]
-    return [min(v[i] for v in vertices) for i in range(3)], [max(v[i] for v in vertices) for i in range(3)]
 
 
 def local_box(collision: ET.Element) -> tuple[list[float], list[float]]:
@@ -310,20 +357,127 @@ def local_box(collision: ET.Element) -> tuple[list[float], list[float]]:
         case "sphere":
             half = [float(shape.get("radius"))] * 3
         case "mesh":
-            return mesh_box(shape.get("filename"), [float(v) for v in shape.get("scale", "1 1 1").split()])
+            vertices = mesh_vertices(shape)
+            return [min(v[i] for v in vertices) for i in range(3)], [max(v[i] for v in vertices) for i in range(3)]
         case other:
             sys.exit(f"a collision element of the shape {other}, which the tool does not bound")
     return [-h for h in half], half
 
 
-def bounds(link: ET.Element, pose: tuple) -> tuple[list[float], list[float]]:
-    """The box along the robot frame's axes that holds `link`'s collision geometry at `pose`."""
-    corners = [
+def box_corners(link: ET.Element, pose: tuple) -> list[list[float]]:
+    """The corners in the robot frame of the box of each of `link`'s collision elements at
+    `pose`, which together hold its collision geometry."""
+    return [
         placed(compose(pose, origin_of(collision)), list(corner))
         for collision in link.findall("collision")
         for corner in itertools.product(*zip(*local_box(collision)))
     ]
+
+
+def bounds(link: ET.Element, pose: tuple) -> tuple[list[float], list[float]]:
+    """The box along the robot frame's axes that holds `link`'s collision geometry at `pose`."""
+    corners = box_corners(link, pose)
     return [min(c[i] for c in corners) for i in range(3)], [max(c[i] for c in corners) for i in range(3)]
+
+
+@functools.cache
+def convex_body(collision: ET.Element) -> fcl.CollisionGeometry:
+    """A collision element's geometry as collision_geometry fits one convex body to it: a
+    box, a cylinder and a sphere as itself, a mesh as the convex hull of its vertices."""
+    shape = collision.find("geometry")[0]
+    match shape.tag:
+        case "box":
+            return fcl.Box(*(float(v) for v in shape.get("size").split()))
+        case "cylinder":
+            return fcl.Cylinder(float(shape.get("radius")), float(shape.get("length")))
+        case "sphere":
+            return fcl.Sphere(float(shape.get("radius")))
+        case "mesh":
+            vertices = np.array(mesh_vertices(shape))
+            hull = ConvexHull(vertices)
+            index = {vertex: at for at, vertex in enumerate(hull.vertices)}
+            faces = np.array([[3, *(index[vertex] for vertex in face)] for face in hull.simplices]).ravel()
+            return fcl.Convex(vertices[hull.vertices], len(hull.simplices), faces)
+        case other:
+            sys.exit(f"a collision element of the shape {other}, which the tool does not measure")
+
+
+def placed_bodies(link: ET.Element, pose: tuple) -> list[fcl.CollisionObject]:
+    """The convex body of each of `link`'s collision elements, placed with the link at `pose`."""
+    return [
+        fcl.CollisionObject(
+            convex_body(collision),
+            fcl.Transform(*(np.array(part) for part in compose(pose, origin_of(collision)))),
+        )
+        for collision in link.findall("collision")
+    ]
+
+
+def link_distance(first: ET.Element, first_pose: tuple, second: ET.Element, second_pose: tuple) -> float:
+    """The least distance between the convex bodies of two links' collision elements at
+    their poses, at most 0 where two of them meet."""
+    return min(
+        fcl.distance(a, b, fcl.DistanceRequest(), fcl.DistanceResult())
+        for a in placed_bodies(first, first_pose)
+        for b in placed_bodies(second, second_pose)
+    )
+
+
+def joints_above(root: ET.Element, link: str) -> list[ET.Element]:
+    """The joints from `link` up to the root link."""
+    by_child = {joint.find("child").get("link"): joint for joint in root.findall("joint")}
+    above = []
+    while link in by_child:
+        above.append(by_child[link])
+        link = by_child[link].find("parent").get("link")
+    return above
+
+
+def turning_joint(root: ET.Element, first: str, second: str) -> ET.Element | None:
+    """The joint that turns `first` and `second` against each other: the one joint that moves
+    on the tree's path between them, when that joint is revolute; none otherwise."""
+    above_first, above_second = joints_above(root, first), joints_above(root, second)
+    names_first = {joint.get("name") for joint in above_first}
+    names_second = {joint.get("name") for joint in above_second}
+    between = [
+        joint
+        for joint in above_first + above_second
+        if (joint.get("name") in names_first) != (joint.get("name") in names_second) and joint.get("type") != "fixed"
+    ]
+    return between[0] if len(between) == 1 and between[0].get("type") == "revolute" else None
+
+
+def distance_to_line(point: list[float], through: list[float], direction: list[float]) -> float:
+    offset = [p - t for p, t in zip(point, through)]
+    along = sum(o * d for o, d in zip(offset, direction))
+    return math.sqrt(max(sum(o * o for o in offset) - along * along, 0.0))
+
+
+def apart_over_its_range(
+    root: ET.Element, links: dict[str, ET.Element], joint: ET.Element, pair: tuple[str, str]
+) -> bool:
+    """Whether the two links of `pair`, which `joint` alone turns against each other, stand
+    apart wherever the joint stands within its limit: their least distance over a sweep of
+    the joint's range stays above 0 at a step that moves no point of the turning link as
+    far as that least distance, so no position between two samples brings them together."""
+    (turning,) = [name for name in pair if joint in joints_above(root, name)]
+    other = pair[1] if turning == pair[0] else pair[0]
+    at_zero = link_poses(root, {})
+    rotation_, through = compose(at_zero[joint.find("parent").get("link")], origin_of(joint))
+    axis = joint_axis(joint)
+    direction = [sum(rotation_[i][k] * axis[k] for k in range(3)) for i in range(3)]
+    corners = box_corners(links[turning], at_zero[turning])
+    reach = max(distance_to_line(corner, through, direction) for corner in corners)
+    lower, upper = float(joint.find("limit").get("lower")), float(joint.find("limit").get("upper"))
+    parts = FIRST_SWEEP_PARTS
+    while True:
+        sweep = [link_poses(root, {joint.get("name"): lower + (upper - lower) * k / parts}) for k in range(parts + 1)]
+        least = min(link_distance(links[turning], poses[turning], links[other], poses[other]) for poses in sweep)
+        if least <= 0:
+            return False
+        if reach * (upper - lower) / parts < least:
+            return True
+        parts *= 2
 
 
 def bounds_meet(a: tuple, b: tuple) -> bool:
@@ -363,16 +517,21 @@ def disabled_pairs(root: ET.Element, openarm_srdf: ET.Element) -> list[tuple[str
         frozenset((pair.get("link1"), pair.get("link2"))): pair.get("reason")
         for pair in openarm_srdf.findall("disable_collisions")
     }
-    stroke = [link_poses(root, float(lift.find("limit").get(end))) for end in ("lower", "upper")]
-    ends = {name: [bounds(link, poses[name]) for poses in stroke] for name, link in links.items() if name not in moved}
+    stroke = [link_poses(root, {LIFT_JOINT: float(lift.find("limit").get(end))}) for end in ("lower", "upper")]
+    ends = {
+        name: [bounds(link, poses[name]) for poses in stroke] for name, link in links.items() if name not in moved
+    }
     pairs = []
     for first, second in itertools.combinations(sorted(links), 2):
         pair = frozenset((first, second))
         if pair in adjacent:
             pairs.append((first, second, "Adjacent"))
         elif pair & moved:
+            joint = turning_joint(root, first, second)
             if pair in theirs:
                 pairs.append((first, second, theirs[pair]))
+            elif joint is not None and apart_over_its_range(root, links, joint, (first, second)):
+                pairs.append((first, second, "Never"))
         else:
             meets = [bounds_meet(a, b) for a, b in zip(ends[first], ends[second])]
             sliding = (first in carried) != (second in carried)
@@ -389,7 +548,11 @@ def srdf_body(upperbody_srdf: ET.Element, openarm_srdf: ET.Element, pairs: list)
     states and end effectors, and the disabled pairs."""
     lift = [botshare_base.one(upperbody_srdf, "group", LIFT_GROUP)]
     lift += [state for state in upperbody_srdf.findall("group_state") if state.get("group") == LIFT_GROUP]
-    arms = [*openarm_srdf.findall("group"), *openarm_srdf.findall("group_state"), *openarm_srdf.findall("end_effector")]
+    arms = [
+        *openarm_srdf.findall("group"),
+        *openarm_srdf.findall("group_state"),
+        *openarm_srdf.findall("end_effector"),
+    ]
     elements = []
     for element in [*lift, *arms]:
         ET.indent(element, space="    ", level=1)

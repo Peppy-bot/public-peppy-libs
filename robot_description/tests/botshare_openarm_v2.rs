@@ -3,9 +3,12 @@
 //! carriage.
 
 use robot_description::chain_kinematics::Tree;
-use robot_description::{Arm, Lift, RobotDescription, model};
+use robot_description::{Arm, DisabledReason, Lift, RobotDescription, model};
 
 const PLATFORM: &str = "botshare_openarm_v2";
+
+/// The tablet on the lift's carriage, between the arms' shoulders.
+const TABLET: &str = "getac_tablet_link";
 
 /// How far a height may lie from the one botshare gives (m): what writing a decimal
 /// leaves of one value.
@@ -142,5 +145,25 @@ fn each_shoulder_stands_1_000_m_up_at_the_lifts_lowest_and_1_350_m_at_its_highes
                 arm.name
             );
         }
+    }
+}
+
+// The platform's SRDF disables each arm's link1 against the tablet as never touching: a
+// pair that joint1 alone turns, whose distance its tool's sweep of joint1 holds above 0.
+#[test]
+fn the_platform_disables_each_link1_against_the_tablet_as_never_touching() {
+    let platform = description(PLATFORM);
+    for side in ["left", "right"] {
+        let link1 = format!("openarm_{side}_link1");
+        let reasons: Vec<DisabledReason> = platform
+            .disabled_pairs()
+            .iter()
+            .filter(|pair| {
+                let links = [pair.link1.as_str(), pair.link2.as_str()];
+                links == [link1.as_str(), TABLET] || links == [TABLET, link1.as_str()]
+            })
+            .map(|pair| pair.reason)
+            .collect();
+        assert_eq!(reasons, [DisabledReason::Never], "{link1}");
     }
 }
