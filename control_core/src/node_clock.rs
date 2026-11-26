@@ -6,10 +6,10 @@
 //! in: [`NodeClock::simulation`] gives the clock and the [`TickFeed`] that sets it, and
 //! [`follow_ticks`] feeds it each tick a node's receive gives. Before its first tick a
 //! simulation clock reads 0. [`BackSteps`] tells whether a clock went back between two
-//! looks, and [`wire_from_ns`] gives a time of a clock, in the signed nanoseconds a node
-//! compares times in, as a time on the wire. [`RuntimeClock`] is the clock peppy's runtime
-//! binds a node to, as a library takes it from the node, and [`runtime_now`] reads the
-//! runtime's reading into it.
+//! looks, [`wire_from_ns`] gives a time of a clock, in the signed nanoseconds a node
+//! compares times in, as a time on the wire, and [`ns_from_wire`] a time on the wire as
+//! those nanoseconds. [`RuntimeClock`] is the clock peppy's runtime binds a node to, as a
+//! library takes it from the node, and [`runtime_now`] reads the runtime's reading into it.
 
 use std::fmt::Display;
 use std::sync::Arc;
@@ -198,6 +198,14 @@ pub fn wire_from_ns(time_ns: i64) -> SystemTime {
     Stamp::from_nanos(time_ns.max(0).unsigned_abs()).time()
 }
 
+/// A wire time as nanoseconds on a node's clock, as its [`Stamp`] counts them, or `None`
+/// for a time no stamp holds: one before the clock's origin.
+pub fn ns_from_wire(time: SystemTime) -> Option<i64> {
+    Stamp::from_time(time)
+        .ok()
+        .and_then(|stamp| i64::try_from(stamp.as_nanos()).ok())
+}
+
 /// Feeds `feed` the time of each tick `next_tick` receives, in nanoseconds since the
 /// Unix epoch, until it gives `Ok(None)`, the end of the clock's ticks, and then calls
 /// `closed`. A tick that does not decode is left out, with a warning, and the ticks after
@@ -233,6 +241,18 @@ mod tests {
             UNIX_EPOCH + Duration::from_millis(1_500)
         );
         assert_eq!(wire_from_ns(-1), UNIX_EPOCH);
+    }
+
+    #[test]
+    fn a_wire_time_and_its_nanoseconds_round_trip() {
+        let time_ns = 1_234_567_891_011;
+        assert_eq!(ns_from_wire(wire_from_ns(time_ns)), Some(time_ns));
+    }
+
+    #[test]
+    fn a_time_before_the_clock_origin_reads_none() {
+        let before = UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(ns_from_wire(before), None);
     }
 
     #[test]
