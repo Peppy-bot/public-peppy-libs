@@ -53,6 +53,7 @@ pub mod coordinator;
 pub mod failure;
 pub mod governor;
 pub mod gripper_move;
+pub mod lift;
 pub mod liveness;
 pub mod outputs;
 pub mod path_checks;

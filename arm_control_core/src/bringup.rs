@@ -3,7 +3,8 @@
 //! where its base stands, the self-collision governor from the description and
 //! the collision meshes the model bundles, the checker of joint paths on a
 //! copy of the governor's collision model, each arm's planner within its joint
-//! limits, the transforms of the joints the loop measures, and the channels
+//! limits, what the loop's outputs stamp and work out each message from, and
+//! the channels
 //! between the coordination loop and the node's handlers and listeners
 //! ([`NodeEnds`]). A description the arms cannot be built from is refused,
 //! naming what failed ([`BringupError`]).
@@ -25,6 +26,7 @@ use crate::config::ArmLaunch;
 use crate::coordinator::{ArmChannels, CoordinatorRequest, RunConfig};
 use crate::governor::{Governor, GovernorError};
 use crate::gripper_move::GripperGoal;
+use crate::outputs::Stamping;
 use crate::path_checks::PathChecks;
 use crate::planner::{Goal, PathGuard, PlanConfig, Planner};
 use crate::robot::{ARMS, arm_name};
@@ -141,9 +143,10 @@ pub struct Bringup {
     pub path_checks: PathChecks,
     pub governor_config: watch::Receiver<GovernorConfig>,
     pub run_config: RunConfig,
-    /// The transforms of the joints the loop measures, every one started
-    /// when the arms were brought up.
-    pub transforms: JointTransforms,
+    /// What the loop's outputs stamp and work out each message from: the
+    /// runtime clock, and the transforms of the joints the loop measures,
+    /// every one started when the arms were brought up.
+    pub stamping: Stamping,
     /// Each arm's joint limits, which the goal handlers hold each target to.
     pub limits: PerArm<[Limit; ARM_DOF], ARMS>,
     /// Where each arm's base stands.
@@ -252,7 +255,7 @@ pub fn bringup(
             velocity_filter_cutoff_hz: launch.velocity_filter_cutoff_hz,
             upstream_mode: launch.upstream_mode,
         },
-        transforms: JointTransforms::new(description, started),
+        stamping: Stamping::new(clock, JointTransforms::new(description, started)),
         limits,
         bases,
         meshes,

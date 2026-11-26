@@ -119,6 +119,25 @@ pub trait Outputs: Send + Sync {
     ) -> impl Future<Output = Result<(), PortError>> + Send;
 }
 
+/// What the loop's outputs stamp and work out each message from, as the
+/// arms' bringup builds it: the runtime clock each message is stamped on, and
+/// the transforms of the joints the loop measures.
+pub struct Stamping {
+    clock: RuntimeClock,
+    joint_transforms: JointTransforms,
+}
+
+impl Stamping {
+    /// Each message stamped on `clock`, the runtime clock, the transforms of
+    /// each snapshot worked out by `joint_transforms`.
+    pub fn new(clock: RuntimeClock, joint_transforms: JointTransforms) -> Self {
+        Self {
+            clock,
+            joint_transforms,
+        }
+    }
+}
+
 /// Every output the loop sends on, through the node's port: each with the
 /// throttled log of its failures, the runtime clock each message is stamped
 /// on, and what the transforms of a snapshot are worked out from.
@@ -143,17 +162,19 @@ pub struct Publishers<O> {
 }
 
 impl<O: Outputs> Publishers<O> {
-    /// The outputs the node sends on through `port`, each message stamped on
-    /// `clock`, the runtime clock, the transforms of each snapshot worked out
-    /// by `joint_transforms` and taken into `tree` as published by
-    /// `measured_by`.
+    /// The outputs the node sends on through `port`, each message stamped and
+    /// worked out as `stamping` gives, the transforms of each snapshot taken
+    /// into `tree` as published by `measured_by`.
     pub fn new(
         port: O,
-        clock: RuntimeClock,
-        joint_transforms: JointTransforms,
+        stamping: Stamping,
         tree: Arc<RobotTree>,
         measured_by: TreePublisher,
     ) -> Self {
+        let Stamping {
+            clock,
+            joint_transforms,
+        } = stamping;
         let arm = |arm| arm_name(arm);
         let gripper = |arm| gripper_name(arm);
         Self {
@@ -422,8 +443,10 @@ mod tests {
         let tree = RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window");
         Publishers::new(
             Recording::default(),
-            clock,
-            JointTransforms::new(description(V2), SystemTime::UNIX_EPOCH),
+            Stamping::new(
+                clock,
+                JointTransforms::new(description(V2), SystemTime::UNIX_EPOCH),
+            ),
             Arc::new(tree),
             TreePublisher {
                 core_node: "core".to_string(),

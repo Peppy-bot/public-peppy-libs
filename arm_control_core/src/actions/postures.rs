@@ -415,8 +415,9 @@ mod tests {
     use srs_model::nalgebra::{Isometry3, Vector3};
 
     use crate::gripper_move::{EffortCap, GripperReply};
+    use crate::lift::LIFT_GOAL_RUNS;
     use crate::robot::gripper_name;
-    use crate::test_support::{LEFT, LIFT_HOLDS, RIGHT, V2, postures};
+    use crate::test_support::{LEFT, RIGHT, V2, postures};
 
     /// The limbs of one kind, each with no leader and a free move slot, and
     /// the queues that take their goals.
@@ -537,12 +538,14 @@ mod tests {
     #[test]
     fn a_held_arm_refuses_the_goal_by_name_in_its_holders_words() {
         let (arms, grippers) = (admitted_limbs(), admitted_limbs::<GripperGoal>());
-        let _held = arms.move_slots[RIGHT].hold(LIFT_HOLDS).expect("a free arm");
+        let _held = arms.move_slots[RIGHT]
+            .hold(LIFT_GOAL_RUNS)
+            .expect("a free arm");
         assert_eq!(
             admit(1.0, &arms, Some(&grippers)).err(),
             refused(
                 FailureKind::PreconditionFailed,
-                &format!("right_arm: {LIFT_HOLDS}")
+                &format!("right_arm: {LIFT_GOAL_RUNS}")
             )
         );
         assert_eq!(
