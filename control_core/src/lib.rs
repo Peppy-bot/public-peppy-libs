@@ -101,7 +101,8 @@
 //! - [`stop_reason`]: the reason a robot stop gives each move it ends, the
 //!   stop and the reason of the stop request.
 //! - [`stream_window`]: whether a leader's stream of commands is live, its
-//!   newest command within the window its link's contract states.
+//!   newest command within the window its link's contract states, and whether
+//!   a part's sensing reports, its newest measurement at most 0.5 s old.
 //! - [`drive_link`]: drive_link's window of the leader's stream and the
 //!   follow_state of each drive_states, shared by its leaders and its follower.
 //! - [`drive_controls`]: a person's drive controls as drive_link's leader of a

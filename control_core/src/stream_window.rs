@@ -1,6 +1,7 @@
 //! Whether a stream of commands is live: its newest command arrived within a
 //! window, the window the contract of its link states, on whatever clock the
-//! node counts arrivals by.
+//! node counts arrivals by; and whether a part's sensing reports: its newest
+//! measurement at most [`SILENT_AFTER_NS`] old on the clock of its stamps.
 
 use std::ops::Sub;
 
@@ -22,6 +23,16 @@ impl<D: Copy + PartialOrd> StreamWindow<D> {
     }
 }
 
+/// How old a part's newest measurement may be before its sensing is silent
+/// (ns): base_state's and lift_state's 0.5 s.
+pub const SILENT_AFTER_NS: i64 = 500_000_000;
+
+/// Whether a measurement stamped `stamp_ns` is at most [`SILENT_AFTER_NS`]
+/// old at `at_ns`.
+pub fn fresh_at(stamp_ns: i64, at_ns: i64) -> bool {
+    at_ns - stamp_ns <= SILENT_AFTER_NS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40,6 +51,15 @@ mod tests {
             window.streams(Some(2_000_i64), 1_000),
             "a command after now"
         );
+    }
+
+    // A measurement is fresh through 0.5 s from its stamp and stale past it; one
+    // stamped after the time it is judged at is fresh.
+    #[test]
+    fn a_measurement_is_fresh_through_half_a_second_from_its_stamp() {
+        assert!(fresh_at(1_000, 1_000 + SILENT_AFTER_NS));
+        assert!(!fresh_at(1_000, 1_000 + SILENT_AFTER_NS + 1));
+        assert!(fresh_at(2_000, 1_000), "a stamp after the time judged at");
     }
 
     // On a monotonic clock, a command after now counts as one at now.
