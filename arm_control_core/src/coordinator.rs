@@ -11,9 +11,10 @@
 //! A robot's lift, when it has one, runs beside the arms ([`crate::lift`]):
 //! the loop reads its measurement once each tick and stands each planner on
 //! the frame of that position, every governor query of the tick takes it as
-//! the mount's position, and the lift's command is judged with the arms where
-//! the tick governed them. While the lift's sensing is silent with the lift away from
-//! its command, the arms are held where they stand.
+//! the mount's position, the lift's command is judged with the arms where the
+//! tick governed them, and each report stands on the frame of the lift at the
+//! time of the joints it carries. While the lift's sensing is silent with the
+//! lift away from its command, the arms are held where they stand.
 //!
 //! An arm whose follower has stopped delivering state is frozen at its held
 //! setpoint and its wire goes silent, and the first delivery after the gap
@@ -41,7 +42,7 @@ use tracing::{error, info, warn};
 use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
 use control_core::move_slot::{Busy, MoveSlot};
-use control_core::node_clock::RuntimeClock;
+use control_core::node_clock::{RuntimeClock, ns_from_wire};
 use control_core::pacer::Pacer;
 use control_core::stop_reason::stop_reason;
 use robot_description::{ArmId, PerArm};
@@ -260,6 +261,10 @@ pub async fn run(
     // What each arm's readiness was on the last tick: an arm that turns
     // held for the lift's silence on this one fails its move and holds.
     let mut last_readiness: PerArm<Readiness, ARMS> = PerArm::from_fn(|_| Readiness::Fresh);
+    // On a robot with a lift, the limbs' measurements a readout gathered and
+    // each arm's measurement the pose relay took, held until the runtime clock
+    // reaches their time ([`Waiting`]).
+    let mut waiting = Waiting::default();
     // The proximity readout is for human eyes, so publish it at ~20 Hz rather than
     // the control rate: one extra distance query every `readout_every` ticks.
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
@@ -458,6 +463,8 @@ pub async fn run(
             &mut publishers,
             &channels,
             &mut planners,
+            lift.as_ref(),
+            &mut waiting.poses,
             arm_admission,
             gripper_admission,
             upstream_mode,
@@ -485,10 +492,26 @@ pub async fn run(
             // Published only while every limb has a live measurement, so a
             // reader never sees a snapshot the backbone has stopped vouching
             // for; a silent stretch reads as staleness on the consumer's side.
-            if let Some(snapshot) =
-                limb_state_snapshot(&channels, &mut planners, arm_admission, gripper_admission)
-            {
+            let gathered = gathered_limbs(&channels, arm_admission, gripper_admission);
+            // Read after the measurements it judges ([`Waiting`]).
+            let readout_ns = publishers.clock()().ok();
+            let due = due(
+                &mut waiting.snapshot,
+                gathered,
+                |gathered| gathered.measured_at,
+                lift.is_some(),
+                readout_ns,
+            );
+            for gathered in due {
+                let Some(snapshot) =
+                    limb_state_snapshot(gathered, &planners, lift.as_ref(), readout_ns)
+                else {
+                    continue;
+                };
                 publishers.limb_states(&snapshot).await;
+                if let (Some(lift), Some(measured)) = (lift.as_mut(), snapshot.lift) {
+                    lift.states(snapshot.measured_at, &measured).await;
+                }
             }
         }
         tick += 1;
@@ -1272,23 +1295,130 @@ fn measured_grasps(
     })
 }
 
-/// Gather one whole-robot snapshot for the limb_state readout: every limb's
-/// live measurement, the arms' grasp-point poses FK'd from those joints, at
-/// the newest of the arms' joint-state times ([`newest_of`]). Any stale or
-/// missing limb yields `None`: a partial robot is not a snapshot.
-fn limb_state_snapshot(
+/// The lift's measurement a report of the time `at` carries, on a robot
+/// with `lift`: the newest stamped at or before `at`, while the lift's
+/// sensing reports at `now_ns` and the runtime clock has reached `at`; `None`
+/// otherwise, and the report waits. `Some(None)` on a robot with no lift,
+/// whose reports carry none.
+fn lift_for(
+    lift: Option<&Lift<impl LiftOutputs>>,
+    now_ns: Option<i64>,
+    at: SystemTime,
+) -> Option<Option<LiftState>> {
+    let Some(lift) = lift else {
+        return Some(None);
+    };
+    lift.reporting(now_ns)?;
+    reached(now_ns, at)
+        .then(|| lift.at_or_before(at))
+        .flatten()
+        .map(Some)
+}
+
+/// Whether the runtime clock's reading `now_ns` has reached the time `at`.
+fn reached(now_ns: Option<i64>, at: SystemTime) -> bool {
+    now_ns.is_some_and(|now| ns_from_wire(at).is_some_and(|at_ns| at_ns <= now))
+}
+
+/// The limbs' live measurements a readout gathered, at the newest of the arms'
+/// joint-state times ([`newest_of`]).
+#[derive(Clone, Copy)]
+struct Gathered {
+    arms: PerArm<ArmState, ARMS>,
+    grippers: PerArm<GripperState, ARMS>,
+    measured_at: SystemTime,
+}
+
+/// What the loop holds until the runtime clock reaches its time, on a robot
+/// with a lift ([`due`]): a snapshot with a lift goes out once the runtime
+/// clock reads its time (lift_state), and its follower's newest measurement can
+/// stand ahead of the loop's reading of a clock that another node publishes.
+struct Waiting {
+    /// The readout's newest gathered limbs.
+    snapshot: Option<Gathered>,
+    /// Each arm's newest measurement the pose relay took.
+    poses: PerArm<Option<ArmState>, ARMS>,
+}
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            poses: PerArm::from_fn(|_| None),
+        }
+    }
+}
+
+/// What goes out now of the item `waiting` holds and the `newest`, in time
+/// order, each at its `time`: on a robot with a lift (`with_lift`), each that
+/// the runtime clock's reading `now_ns` has reached, the newest that it has not
+/// reached waiting in `waiting` for a later tick, taking the place of an older
+/// one; on a robot with none, the newest at once. The newest goes out or waits
+/// only when it is newer than the one waiting.
+fn due<T: Copy>(
+    waiting: &mut Option<T>,
+    newest: Option<T>,
+    time: impl Fn(&T) -> SystemTime,
+    with_lift: bool,
+    now_ns: Option<i64>,
+) -> Vec<T> {
+    let held = waiting.take();
+    let newer = newest.filter(|new| held.is_none_or(|held| time(new) > time(&held)));
+    held.into_iter()
+        .chain(newer)
+        .filter(|item| {
+            let goes = !with_lift || reached(now_ns, time(item));
+            if !goes {
+                *waiting = Some(*item);
+            }
+            goes
+        })
+        .collect()
+}
+
+/// Every limb's live measurement as one gathering, or none while a limb is
+/// stale or unmeasured: a partial robot is not a snapshot.
+fn gathered_limbs(
     channels: &PerArm<ArmChannels, ARMS>,
-    planners: &mut PerArm<Planner, ARMS>,
     arm_admission: PerArm<Admission, ARMS>,
     gripper_admission: PerArm<Admission, ARMS>,
-) -> Option<LimbStateSnapshot> {
+) -> Option<Gathered> {
     let (arms, grippers) = live_limbs(channels, arm_admission, gripper_admission);
     let (arms, grippers) = (arms.transpose()?, grippers.transpose()?);
+    Some(Gathered {
+        measured_at: newest_of(arms.map(|_, arm| arm.timestamp)),
+        arms,
+        grippers,
+    })
+}
+
+/// The whole-robot snapshot for the limb_state readout of the limbs
+/// `gathered`: the lift's measurement at their time on a robot with `lift`
+/// ([`lift_for`]), and the arms' grasp-point poses FK'd from their joints on
+/// the frame of that lift. None while there is no lift's measurement to
+/// place it.
+fn limb_state_snapshot(
+    gathered: Gathered,
+    planners: &PerArm<Planner, ARMS>,
+    lift: Option<&Lift<impl LiftOutputs>>,
+    now_ns: Option<i64>,
+) -> Option<LimbStateSnapshot> {
+    let Gathered {
+        arms,
+        grippers,
+        measured_at,
+    } = gathered;
+    let lift = lift_for(lift, now_ns, measured_at)?;
+    let mount = lift.map(|lift| lift.position);
     Some(LimbStateSnapshot {
         joints: arms.map(|_, arm| arm.positions),
-        poses: arms.map(|arm, state| planners[arm].root_ee_pose(&state.positions)),
+        poses: arms.map(|arm, state| {
+            let base = planners[arm].base_frame_at(mount.as_slice());
+            planners[arm].root_ee_pose_on(&base, &state.positions)
+        }),
         openings: grippers.map(|_, gripper| gripper.fraction),
-        measured_at: newest_of(arms.map(|_, arm| arm.timestamp)),
+        lift,
+        measured_at,
     })
 }
 
@@ -1299,24 +1429,48 @@ fn limb_state_snapshot(
 /// the leading node a live-looking limb the backbone has stopped vouching
 /// for. Each watch is read out before its send, so no borrow guard is held
 /// across an await.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of the loop the relay reads, borrowed from the tick"
+)]
 async fn relay_upstream(
     publishers: &mut Publishers<impl Outputs>,
     channels: &PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
+    lift: Option<&Lift<impl LiftOutputs>>,
+    waiting_poses: &mut PerArm<Option<ArmState>, ARMS>,
     arm_admission: PerArm<Admission, ARMS>,
     gripper_admission: PerArm<Admission, ARMS>,
     upstream_mode: UpstreamMode,
 ) {
     let (arms, grippers) = live_limbs(channels, arm_admission, gripper_admission);
+    // Read after the measurements it judges ([`Waiting`]).
+    let now_ns = publishers.clock()().ok();
     // In pose mode the arm back-channel also carries the same measurement as
-    // the end-effector pose, FK'd here; joints mode has no pose_link peer, so
-    // that work is skipped.
+    // the end-effector pose, FK'd here on the frame of the lift at the arm's
+    // measurement ([`lift_for`]), and paused while there is none; joints mode
+    // has no pose_link peer, so that work is skipped.
     for arm in PerArm::<(), ARMS>::ids() {
-        if let Some(m) = arms[arm] {
-            publishers.arm_state(arm, &m.positions, &m.velocities).await;
-            if upstream_mode == UpstreamMode::Pose {
-                let pose = planners[arm].root_ee_pose(&m.positions);
-                publishers.arm_pose(arm, m.timestamp, &pose).await;
+        let Some(m) = arms[arm] else {
+            continue;
+        };
+        publishers.arm_state(arm, &m.positions, &m.velocities).await;
+        if upstream_mode != UpstreamMode::Pose {
+            continue;
+        }
+        let due = due(
+            &mut waiting_poses[arm],
+            Some(m),
+            |state| state.timestamp,
+            lift.is_some(),
+            now_ns,
+        );
+        for taken in due {
+            if let Some(at_lift) = lift_for(lift, now_ns, taken.timestamp) {
+                let mount = at_lift.map(|lift| lift.position);
+                let base = planners[arm].base_frame_at(mount.as_slice());
+                let pose = planners[arm].root_ee_pose_on(&base, &taken.positions);
+                publishers.arm_pose(arm, taken.timestamp, &pose).await;
             }
         }
     }
@@ -1657,7 +1811,7 @@ fn published_velocity<const N: usize>(
 mod tests {
     use super::*;
     use crate::lift::{LIFT_GOAL_RUNS, LiftControl, LiftGoal, LiftStep, NoLift};
-    use crate::planner::{GoalEnd, Outcome};
+    use crate::planner::{GoalEnd, Outcome, PlanConfig};
     use crate::settle::{ContactGap, Settle};
     use crate::test_support::{
         ARMS_WOULD_MEET, BOTH_HELD, OpenGuard, Refusing, distance_to_segment, measured_at,
@@ -1666,12 +1820,14 @@ mod tests {
     };
     use crate::test_support::{LEFT, RIGHT};
     use crate::test_support::{
-        Witness, WitnessedEnd, claimed_move_slot, lift_at, lift_goal, platform_lift, seen,
+        PLATFORM, Witness, WitnessedEnd, bundled_arm, claimed_move_slot, description, lift_at,
+        lift_goal, plan_config, platform_lift, postures, seen,
     };
     use control_core::port::PortError;
+    use robot_description::states;
     use srs_model::JointVec;
 
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use control_core::move_slot::SlotRelease;
@@ -3503,6 +3659,11 @@ mod tests {
         (lift, goals_tx, slot)
     }
 
+    /// `at` as nanoseconds on the runtime clock.
+    fn ns_of(at: SystemTime) -> i64 {
+        ns_from_wire(at).expect("a time after the epoch")
+    }
+
     /// A limb is stale for a stale follower, held for the lift's silence for
     /// an arm while the lift holds the arms, and fresh otherwise.
     #[test]
@@ -3735,6 +3896,140 @@ mod tests {
         );
     }
 
+    /// A report carries the lift's newest measurement at or before its time,
+    /// once the runtime clock has reached that time and while the lift
+    /// reports; none while the lift is silent; and a robot with no lift
+    /// reports none.
+    #[test]
+    fn a_report_carries_the_lifts_measurement_at_its_time() {
+        let at = measured_at();
+        let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed();
+        let later = at + Duration::from_millis(20);
+        measured_tx.send_replace(Some(lift_at(0.11, later)));
+        lift.read();
+        let now = Some(ns_of(later));
+        assert_eq!(lift_for(Some(&lift), now, at), Some(Some(lift_at(0.1, at))));
+        assert_eq!(
+            lift_for(Some(&lift), now, later),
+            Some(Some(lift_at(0.11, later)))
+        );
+        assert_eq!(
+            lift_for(Some(&lift), Some(ns_of(at)), later),
+            None,
+            "not reached"
+        );
+        let silent = Some(ns_of(later + Duration::from_millis(501)));
+        assert_eq!(
+            lift_for(Some(&lift), silent, later),
+            None,
+            "the lift is silent"
+        );
+        assert_eq!(lift_for(None::<&Lift<Unsent>>, None, at), Some(None));
+    }
+
+    /// On a robot with a lift, an item the clock has not reached waits and goes
+    /// out on the first reading that reaches it, a newer unreached one takes its
+    /// place, and one reached goes out before a newer that still waits; with no
+    /// lift the newest goes at once; one no newer than the item waiting adds
+    /// nothing.
+    #[test]
+    fn an_item_the_clock_has_not_reached_waits_for_it() {
+        let at = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(1_000 + ms);
+        let time = |item: &SystemTime| *item;
+        let now = |ms: u64| Some(ns_of(at(ms)));
+        let mut waiting = None;
+        assert_eq!(due(&mut waiting, Some(at(10)), time, true, now(5)), []);
+        assert_eq!(waiting, Some(at(10)), "unreached, it waits");
+        assert_eq!(
+            due(&mut waiting, Some(at(10)), time, true, now(10)),
+            [at(10)]
+        );
+        assert_eq!(waiting, None);
+        assert_eq!(due(&mut waiting, Some(at(20)), time, true, now(15)), []);
+        assert_eq!(due(&mut waiting, Some(at(30)), time, true, now(15)), []);
+        assert_eq!(waiting, Some(at(30)), "a newer unreached takes its place");
+        assert_eq!(
+            due(&mut waiting, Some(at(40)), time, true, now(35)),
+            [at(30)]
+        );
+        assert_eq!(waiting, Some(at(40)), "the newer still waits");
+        assert_eq!(due(&mut waiting, None, time, true, None), []);
+        assert_eq!(
+            waiting,
+            Some(at(40)),
+            "a clock with no time reaches nothing"
+        );
+        let mut none_waiting = None;
+        assert_eq!(
+            due(&mut none_waiting, Some(at(50)), time, false, None),
+            [at(50)]
+        );
+        assert_eq!(none_waiting, None, "with no lift the newest goes at once");
+    }
+
+    /// The snapshot of the platform's arms stands on the frame of its own
+    /// lift value: each grasp pose is the one at the lift's measurement at
+    /// the arms' time, whichever frame the planners stand on this tick.
+    #[test]
+    fn a_snapshot_stands_on_the_frame_of_its_own_lift_value() {
+        let home = postures(PLATFORM, states::HOME);
+        let at = measured_at();
+        let mut planners = PerArm::from_fn(|arm| {
+            let model = bundled_arm(PLATFORM, arm);
+            let base = model
+                .base_frame_at(&[0.0])
+                .expect("the lift's one position");
+            let cfg = PlanConfig {
+                limits: model.limits(),
+                ..plan_config()
+            };
+            let mut planner = Planner::new(arm, model, &base, cfg);
+            planner.commit(home[arm]);
+            planner
+        });
+        let tick_frame = planners[LEFT].base_frame_at(&[0.3]);
+        planners[LEFT].stand(&tick_frame);
+        let (left, left_measured, _) = arm_channels();
+        let (right, right_measured, _) = arm_channels();
+        let mut channels = PerArm::new([left, right]);
+        left_measured.send_replace(Some(standing_at(home[LEFT])));
+        right_measured.send_replace(Some(standing_at(home[RIGHT])));
+        let openings: PerArm<_, ARMS> = PerArm::from_fn(|_| {
+            watch::channel(Some(GripperState {
+                fraction: 0.5,
+                effort: 0.0,
+                max_effort: 0.0,
+            }))
+        });
+        let (gripper_txs, grippers) = openings.unzip();
+        for arm in PerArm::<(), ARMS>::ids() {
+            channels[arm].gripper = grippers[arm].clone();
+        }
+        let (_measured_tx, measured) = watch::channel(Some(lift_at(0.2, at)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed();
+        let live = PerArm::new([Admission::Live, Admission::Live]);
+        let gathered = gathered_limbs(&channels, live, live).expect("every limb live");
+        let snapshot = limb_state_snapshot(gathered, &planners, Some(&lift), Some(ns_of(at)))
+            .expect("the lift's measurement at the arms' time");
+        assert_eq!(snapshot.lift, Some(lift_at(0.2, at)));
+        assert_eq!(snapshot.measured_at, at);
+        for arm in PerArm::<(), ARMS>::ids() {
+            let model = bundled_arm(PLATFORM, arm);
+            let base = model
+                .base_frame_at(&[0.2])
+                .expect("the lift's one position");
+            assert_eq!(
+                snapshot.poses[arm],
+                model.root_ee_pose(&base, &home[arm]),
+                "{arm:?}"
+            );
+        }
+        drop(gripper_txs);
+    }
+
     /// The lift's setpoint of a hold step asks for no velocity, and that of
     /// any other step for its rate.
     #[test]
@@ -3775,5 +4070,164 @@ mod tests {
         open.judge_lift(guard, 0.1, 0.0, spacing);
         open.stop_lift();
         assert_eq!(open.lift_verdict(), None, "a stopped judgment gives none");
+    }
+
+    /// A port that records which arms' states and poses it relays.
+    #[derive(Default)]
+    struct Relaying {
+        relayed: std::sync::Mutex<Vec<(&'static str, ArmId)>>,
+    }
+
+    impl Relaying {
+        fn note(&self, what: &'static str, arm: ArmId) -> Result<(), PortError> {
+            self.relayed.lock().expect("no panic").push((what, arm));
+            Ok(())
+        }
+    }
+
+    impl Outputs for Relaying {
+        async fn send_arm_setpoint(
+            &self,
+            _: ArmId,
+            _: SystemTime,
+            _: &JointVec,
+            _: &JointVec,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_gripper_setpoint(
+            &self,
+            _: ArmId,
+            _: SystemTime,
+            _: f64,
+            _: Option<f64>,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn relay_arm_state(
+            &self,
+            arm: ArmId,
+            _: SystemTime,
+            _: &JointVec,
+            _: &JointVec,
+        ) -> Result<(), PortError> {
+            self.note("joint_states", arm)
+        }
+
+        async fn relay_arm_pose(
+            &self,
+            arm: ArmId,
+            _: &str,
+            _: SystemTime,
+            _: &Isometry3<f64>,
+        ) -> Result<(), PortError> {
+            self.note("pose_states", arm)
+        }
+
+        async fn relay_gripper_state(
+            &self,
+            _: ArmId,
+            _: SystemTime,
+            _: &GripperState,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_status(
+            &self,
+            _: SystemTime,
+            _: f64,
+            _: String,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_limb_states(&self, _: &str, _: &LimbStateSnapshot) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_transforms(&self, _: frame_tree::MovingMessage) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    /// While the lift reports, each arm's joint state and grasp pose go up
+    /// their leader slots; while it is silent the joint relay goes on, the
+    /// arms' measurements live, and the pose relay pauses, as it needs the
+    /// lift.
+    #[tokio::test]
+    async fn the_joint_relay_goes_on_and_the_pose_relay_pauses_while_the_lift_is_silent() {
+        let home = postures(PLATFORM, states::HOME);
+        let at = measured_at();
+        let mut planners = PerArm::from_fn(|arm| {
+            let model = bundled_arm(PLATFORM, arm);
+            let base = model
+                .base_frame_at(&[0.0])
+                .expect("the lift's one position");
+            Planner::new(arm, model, &base, plan_config())
+        });
+        let (left, left_measured, _) = arm_channels();
+        let (right, right_measured, _) = arm_channels();
+        let channels = PerArm::new([left, right]);
+        left_measured.send_replace(Some(standing_at(home[LEFT])));
+        right_measured.send_replace(Some(standing_at(home[RIGHT])));
+        let (_measured_tx, measured) = watch::channel(Some(lift_at(0.2, at)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed();
+        let tree = control_core::robot_tree::RobotTree::new(
+            Duration::from_secs(10),
+            control_core::node_clock::NodeClock::wall(),
+        )
+        .expect("a window");
+        // The runtime clock the relay reads, which each case sets.
+        static NOW_NS: AtomicI64 = AtomicI64::new(0);
+        fn now_ns() -> Result<i64, String> {
+            Ok(NOW_NS.load(Ordering::Relaxed))
+        }
+        let mut publishers = Publishers::new(
+            Relaying::default(),
+            crate::outputs::Stamping::new(
+                now_ns,
+                crate::transforms::JointTransforms::new(
+                    description(PLATFORM),
+                    Some(&platform_lift()),
+                    SystemTime::UNIX_EPOCH,
+                ),
+            ),
+            Arc::new(tree),
+            frame_tree::Publisher {
+                core_node: "core".to_string(),
+                instance_id: "backbone_inst".to_string(),
+            },
+        );
+        let live = PerArm::new([Admission::Live, Admission::Live]);
+        let mut waiting_poses = PerArm::from_fn(|_| None);
+        for (now, poses) in [(at, true), (at + Duration::from_millis(501), false)] {
+            NOW_NS.store(ns_of(now), Ordering::Relaxed);
+            publishers.port().relayed.lock().expect("no panic").clear();
+            relay_upstream(
+                &mut publishers,
+                &channels,
+                &mut planners,
+                Some(&lift),
+                &mut waiting_poses,
+                live,
+                live,
+                UpstreamMode::Pose,
+            )
+            .await;
+            let relayed = publishers.port().relayed.lock().expect("no panic").clone();
+            let mut expected = vec![("joint_states", LEFT), ("joint_states", RIGHT)];
+            if poses {
+                expected.insert(1, ("pose_states", LEFT));
+                expected.push(("pose_states", RIGHT));
+            }
+            assert_eq!(relayed, expected, "poses relayed: {poses}");
+        }
     }
 }

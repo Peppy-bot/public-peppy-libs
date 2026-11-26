@@ -45,8 +45,9 @@
 //! Each arm's poses in the robot frame come from its planner
 //! ([`planner::Planner::root_ee_pose`]), on the base frame the planner stands
 //! on, the lift's measured position of the tick on a robot with a lift, which
-//! every pose the loop reports, a result gives and a leader's pose stream
-//! steps toward passes through.
+//! every pose a result gives and a leader's pose stream steps toward passes
+//! through; a reported pose stands on the frame of the lift at the time of
+//! its joints.
 
 #![forbid(unsafe_code)]
 
