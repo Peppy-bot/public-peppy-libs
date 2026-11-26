@@ -1,5 +1,5 @@
-"""The six slots, and what each pair names: its robot, its limb, its base, its
-camera or its lidar."""
+"""The seven slots, and what each pair names: its robot, its limb, its base,
+its camera, its lidar or its lift."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from sim_robot_core.pairs import (
     BASES,
     GRIPPERS,
     LIDARS,
+    LIFTS,
     RGB_CAMERAS,
     RGBD_CAMERAS,
     SLOTS,
@@ -30,6 +31,16 @@ class TestWhatAPairNames:
         pairs = table(bases=[member("alpha_base_inst", BASE_NAME)])
         assert pairs.held_by("alpha") == Held(bases=frozenset({"base"}))
         assert pairs.pair_of(BASES, member("alpha_base_inst", "base").info) == ("alpha", "base")
+
+    def test_a_lift_is_the_link_its_backbone_pairs_it_from(self):
+        """The name of the lift group of the robot's description, as a limb
+        is the name of its group."""
+        lift = member("alpha_backbone_inst", "lift")
+        pairs = table(lifts=[lift])
+        assert pairs.held_by("alpha") == Held(lifts=frozenset({"lift"}))
+        assert pairs.pair_of(LIFTS, lift.info) == ("alpha", "lift")
+        assert pairs.peer_of(LIFTS, "alpha", "lift") == lift.info
+        assert pairs.peer_of(ARMS, "alpha", "lift") is None
 
     def test_a_camera_is_its_relays_name_in_the_copy(self):
         assert relay_of(member("alpha_wrist_left", "simulation")) == "wrist_left"
@@ -126,10 +137,17 @@ class TestPairTable:
             Held(arms=frozenset({"arm"})),
             Held(grippers=frozenset({"gripper"})),
             Held(bases=frozenset({"base"})),
+            Held(lifts=frozenset({"lift"})),
         ],
     )
-    def test_an_arm_a_gripper_and_a_base_each_drive(self, held):
+    def test_an_arm_a_gripper_a_base_and_a_lift_each_drive(self, held):
         assert held.holds_a_driven_part()
+
+    def test_a_refusal_lists_the_slots_from_the_arms_to_the_lifts(self):
+        assert Held(lifts=frozenset({"lift"})).describe() == (
+            "arms [], grippers [], bases [], rgb_cameras [], rgbd_cameras [], lidars [], "
+            "lifts ['lift']"
+        )
 
     def test_a_camera_and_a_lidar_drive_nothing(self):
         assert not Held(rgbd_cameras=frozenset({"base_camera"})).holds_a_driven_part()
