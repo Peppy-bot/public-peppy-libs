@@ -26,10 +26,10 @@ use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{RuntimeClock, wire_from_ns};
 use control_core::odometry::{Odometry, WheelSetpoint};
 use control_core::planar_pose::PlanarPose;
+use control_core::port::Slot;
 use control_core::robot_tree::RobotTree;
 use control_core::stop_reason::stop_reason;
 use control_core::stream_window::fresh_at;
-use control_core::throttle::{LOG_WINDOW, Throttle};
 use control_core::time::{nanoseconds, seconds};
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::normalize_angle;
@@ -45,7 +45,6 @@ use crate::goal::{DriveRequest, MoveRequest};
 use crate::move_control::MoveController;
 use crate::port::{
     BaseMode, BasePort, BaseState, DriveState, FinalPose, GoalContext, GoalEnd, MoveFeedback,
-    PortError,
 };
 use crate::reports::{PendingReports, StateReport};
 use crate::rest::RestWindow;
@@ -490,41 +489,6 @@ impl<P: BasePort> RunningGoal<P> {
         let (distance, yaw) = controller.remaining(pose);
         if let Err(e) = ctx.publish_feedback(distance, yaw).await {
             warn!("move_base feedback: {e}");
-        }
-    }
-}
-
-/// One topic the loop publishes on, named `what`, with the throttle of its
-/// failure log: a message that fails to build or to publish fails at every
-/// step, and the log says so once per [`LOG_WINDOW`] per topic.
-struct Slot {
-    what: &'static str,
-    error_log: Throttle,
-}
-
-impl Slot {
-    fn new(what: &'static str) -> Self {
-        Self {
-            what,
-            error_log: Throttle::new(LOG_WINDOW),
-        }
-    }
-
-    /// Emit one failure line for this topic, at most once per [`LOG_WINDOW`].
-    fn log_throttled(&mut self, emit: impl FnOnce()) {
-        if self.error_log.admit() {
-            emit();
-        }
-    }
-
-    /// The log naming the topic and why when a message `sent` through the
-    /// port was not built or not published.
-    fn log_unsent(&mut self, sent: Result<(), PortError>) {
-        let what = self.what;
-        match sent {
-            Ok(()) => {}
-            Err(PortError::Build(e)) => self.log_throttled(|| error!("{what} build: {e}")),
-            Err(PortError::Publish(e)) => self.log_throttled(|| warn!("{what} publish: {e}")),
         }
     }
 }

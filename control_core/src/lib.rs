@@ -2,7 +2,8 @@
 //! limiting, the timing of a motion, the health of a motor, a mobile base's
 //! footprint, its body velocity, its limiter and its wheel odometry, where a
 //! frame sits on the floor plane, the geometry types of the contracts, the
-//! setpoint stream, the single-flight move slot of a goal, the service,
+//! setpoint stream, the single-flight move slot of a goal, the failures of a
+//! node's port and their throttled log, the service,
 //! receive and ask loops, the fault that ends a node, the tasks a node runs
 //! for its life, whose first to end ends it, the model a component is
 //! configured for, latched failure logging, a node's wall or simulation clock,
@@ -96,6 +97,8 @@
 //!   interval until cancelled, with one warning per failure burst.
 //! - [`throttle`]: admitting a repeating event at most once per window, and
 //!   the window of a node's throttled failure log.
+//! - [`port`]: why a message a library's loop sends through its node's port
+//!   did not go out, and the throttled failure log of each of its outputs.
 //! - [`report_once`]: marking a run of repeated failures, so only its first is
 //!   reported.
 //! - [`latched_log`]: one log line per run of repeated failures, re-armed by
@@ -145,6 +148,7 @@ pub mod odometry;
 pub mod pacer;
 pub mod path_timing;
 pub mod planar_pose;
+pub mod port;
 pub mod positive_finite;
 pub mod receiving;
 pub mod report_once;
