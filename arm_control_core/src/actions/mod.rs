@@ -27,6 +27,8 @@ use robot_description::{ArmId, PerArm};
 use tokio::sync::mpsc;
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, GRIPPER_BUSY};
+use crate::lift::LIFT_SILENT;
+use crate::liveness::{Readiness, SharedReadiness};
 use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::settle::ContactGap;
 use crate::streams::LeaderActivity;
@@ -80,16 +82,28 @@ pub const GRIPPER_WORDS: LimbWords = LimbWords {
     busy: GRIPPER_BUSY,
 };
 
-/// Whether a limb can take a move now, by its follower's freshness and its
-/// leader's stream:
+/// Whether a limb can take a move now, by its readiness and its leader's
+/// stream:
 /// - its follower delivers no fresh state: `resource_unavailable`;
+/// - the loop holds the arm for the lift's silence: `resource_unavailable`,
+///   in [`LIFT_SILENT`]'s words;
 /// - a leader streams it: `leader_streaming`.
-pub fn check_limb_free(fresh: bool, streaming: bool, words: &LimbWords) -> Result<(), Failure> {
-    if !fresh {
-        return Err(Failure::new(
-            FailureKind::ResourceUnavailable,
-            words.no_fresh_state,
-        ));
+pub fn check_limb_free(
+    readiness: Readiness,
+    streaming: bool,
+    words: &LimbWords,
+) -> Result<(), Failure> {
+    match readiness {
+        Readiness::Fresh => {}
+        Readiness::Stale => {
+            return Err(Failure::new(
+                FailureKind::ResourceUnavailable,
+                words.no_fresh_state,
+            ));
+        }
+        Readiness::LiftHeld => {
+            return Err(Failure::new(FailureKind::ResourceUnavailable, LIFT_SILENT));
+        }
     }
     if streaming {
         return Err(Failure::new(
@@ -133,12 +147,12 @@ pub(crate) fn claim_slots(
 /// ([`busy_refusal`]). The goal carries the release of the claim, and the
 /// move that runs it then.
 pub fn admit_limb(
-    fresh: &AtomicBool,
+    readiness: &SharedReadiness,
     leader: &LeaderActivity,
     move_slot: &MoveSlot,
     words: &LimbWords,
 ) -> Result<SlotRelease, Failure> {
-    check_limb_free(fresh.load(Ordering::Acquire), leader.streaming(), words)?;
+    check_limb_free(readiness.get(), leader.streaming(), words)?;
     move_slot.claim().map_err(|busy| busy_refusal(busy, words))
 }
 
@@ -175,27 +189,37 @@ mod tests {
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::test_support::{LEFT, RIGHT};
 
-    /// A limb with no fresh state is unavailable whatever its leader does;
-    /// a fresh limb a leader streams is the leader's.
+    /// A limb with no fresh state, and an arm held for the lift's silence,
+    /// is unavailable whatever its leader does, each in its own words; a
+    /// fresh limb a leader streams is the leader's.
     #[test]
     fn a_limb_is_refused_by_its_state_first_then_by_its_leader() {
         let refused = |kind, message: &str| Err(Failure::new(kind, message));
         assert_eq!(
-            check_limb_free(false, true, &ARM_WORDS),
+            check_limb_free(Readiness::Stale, true, &ARM_WORDS),
             refused(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state)
         );
         assert_eq!(
-            check_limb_free(true, true, &GRIPPER_WORDS),
+            check_limb_free(Readiness::LiftHeld, true, &ARM_WORDS),
+            refused(
+                FailureKind::ResourceUnavailable,
+                "the lift's position sensing is silent and the lift may still move: retry once \
+                 lift_states reports"
+            )
+        );
+        assert_eq!(
+            check_limb_free(Readiness::Fresh, true, &GRIPPER_WORDS),
             refused(FailureKind::LeaderStreaming, GRIPPER_WORDS.leader_streaming)
         );
-        assert_eq!(check_limb_free(true, false, &ARM_WORDS), Ok(()));
+        assert_eq!(check_limb_free(Readiness::Fresh, false, &ARM_WORDS), Ok(()));
     }
 
     /// A free limb is claimed until the release its admission gives drops; a
     /// second move on it is refused busy, and a refused move claims nothing.
     #[test]
     fn admitting_a_move_claims_the_limb_once() {
-        let fresh = AtomicBool::new(true);
+        let fresh = SharedReadiness::default();
+        fresh.set(Readiness::Fresh);
         let idle = LeaderActivity::default();
         let move_slot = MoveSlot::default();
         let release = admit_limb(&fresh, &idle, &move_slot, &ARM_WORDS).expect("a free limb");
@@ -218,7 +242,7 @@ mod tests {
         );
         drop(held);
 
-        let stale = AtomicBool::new(false);
+        let stale = SharedReadiness::default();
         let free = MoveSlot::default();
         assert_eq!(
             admit_limb(&stale, &idle, &free, &ARM_WORDS)

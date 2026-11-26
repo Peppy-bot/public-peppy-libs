@@ -881,6 +881,15 @@ impl Planner {
         }
     }
 
+    /// Fail the active move with `failure`, as [`Planner::fail_active`] does,
+    /// and leave the arm where it stands at `stood`, the joints it measures
+    /// ([`Planner::hold_where_it_stands`]), whether a move was in flight or
+    /// a leader commanded it: for an arm the loop holds where it stands.
+    pub async fn hold_failing(&mut self, failure: Failure, stood: JointVec) {
+        self.fail_active(failure).await;
+        self.hold_where_it_stands(stood);
+    }
+
     /// End the active move for the robot stop: its goal ends cancelled
     /// for `reason`, which names the stop, reporting `measured`, the joints
     /// measured when the stop came. The arm holds where it stands, as after

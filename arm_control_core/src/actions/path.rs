@@ -15,7 +15,7 @@
 //! started.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use crate::arm_order::ArmOrder;
 use crate::robot::{ARMS, arm_name};
@@ -32,6 +32,7 @@ use crate::actions::{
 };
 use crate::coordinator::CoordinatorRequest;
 use crate::failure::{Failure, FailureKind, PathFailure};
+use crate::liveness::SharedReadiness;
 use crate::planner::{
     JointPath, Outcome, PathGoal, PathOrder, ShareReply, ShareReport, cancelled_reason,
 };
@@ -165,17 +166,13 @@ fn expected_start(arm: ArmId, joints: &[f64]) -> std::result::Result<Option<Join
 /// refusal names the arm ([`PathOrder::failure_of`]).
 pub fn admit_arms(
     arms: &ArmOrder,
-    fresh: &PerArm<Arc<AtomicBool>, ARMS>,
+    readiness: &PerArm<SharedReadiness, ARMS>,
     activity: &PerArm<LeaderActivity, ARMS>,
     move_slots: &PerArm<MoveSlot, ARMS>,
 ) -> std::result::Result<Vec<SlotRelease>, Failure> {
     for &arm in arms.ids() {
-        check_limb_free(
-            fresh[arm].load(Ordering::Acquire),
-            activity[arm].streaming(),
-            &ARM_WORDS,
-        )
-        .map_err(|refusal| arms.failure_of(arm, refusal))?;
+        check_limb_free(readiness[arm].get(), activity[arm].streaming(), &ARM_WORDS)
+            .map_err(|refusal| arms.failure_of(arm, refusal))?;
     }
     claim_slots(arms.ids(), move_slots, &ARM_WORDS)
         .map_err(|(arm, refusal)| arms.failure_of(arm, refusal))
@@ -338,7 +335,8 @@ pub async fn run_path(
 mod tests {
     use super::*;
     use crate::lift::LIFT_GOAL_RUNS;
-    use crate::test_support::{LEFT, RIGHT};
+    use crate::liveness::Readiness;
+    use crate::test_support::{LEFT, RIGHT, shared};
 
     use control_core::positive_finite::PositiveFinite;
 
@@ -558,13 +556,10 @@ mod tests {
         let both = ArmOrder::parse(&["left_arm", "right_arm"]).expect("both arms");
         let right = ArmOrder::parse(&["right_arm"]).expect("the right arm");
         let move_slots = PerArm::from_fn(|_| MoveSlot::default());
-        let fresh = PerArm::from_fn(|_| Arc::new(AtomicBool::new(true)));
+        let fresh = PerArm::from_fn(|_| shared(Readiness::Fresh));
         let idle = PerArm::from_fn(|_| LeaderActivity::default());
 
-        let right_stale = PerArm::new([
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicBool::new(false)),
-        ]);
+        let right_stale = PerArm::new([shared(Readiness::Fresh), shared(Readiness::Stale)]);
         let stale = Failure::new(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state);
         assert_eq!(
             admit_arms(&both, &right_stale, &idle, &move_slots).err(),
