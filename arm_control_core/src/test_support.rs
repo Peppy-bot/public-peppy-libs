@@ -6,14 +6,15 @@
 //! at, an arm's joint state measured standing still at a time of its own,
 //! each arm measured where its planner holds it, how far a point
 //! stands from a segment, a placer over a tree of one fixed frame and a pose
-//! setpoint it places, move slots claimed as at a goal's admission, the
+//! setpoint it places, move slots claimed as at a goal's admission, a goal
+//! context that sees whether its slot is free when each end is built, the
 //! words a goal of lift_motion holds them by, the goals of joint paths and where their shares report, a path guard that
 //! lets every path through and one that holds every path short, the guard
 //! the tests judge paths against, the stop of a judgment that runs to its
 //! end, and the paths of a step no joint path moves.
 
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use control_core::move_slot::{MoveSlot, SlotRelease};
@@ -27,9 +28,12 @@ use tokio::sync::mpsc;
 
 use crate::arm_order::ArmOrder;
 use crate::config::{ArmLaunch, ArmParams};
+use crate::failure::{Failure, PathFailure};
 use crate::governor::{GovState, GuardAt, PathArms};
+use crate::gripper_move::MoveGripperContext;
 use crate::planner::{
-    JointPath, Measurement, PathGoal, PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
+    FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext, PathGoal,
+    PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
 };
 use crate::robot::{self, ARMS};
 use crate::settle::{ContactGap, Settle};
@@ -272,6 +276,126 @@ pub fn claimed(arms: &ArmOrder) -> (PerArm<MoveSlot, ARMS>, Vec<SlotRelease>) {
         .map(|&arm| move_slots[arm].claim().expect("a new slot is free"))
         .collect();
     (move_slots, claims)
+}
+
+/// The end a goal got, as a [`Witness`] saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WitnessedEnd {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// Each end a [`Witness`] saw, in order, with whether the goal's slot was
+/// still claimed when the end was built.
+pub type Witnessed = Arc<Mutex<Vec<(WitnessedEnd, bool)>>>;
+
+/// A goal context of an arm move or a gripper move that ends nothing on a
+/// wire: it notes each end its goal gets, with whether `slot`, the slot the
+/// goal claimed, was still claimed when the end was built, and reads
+/// `cancel` as its caller's cancel.
+pub struct Witness {
+    slot: MoveSlot,
+    cancel: Option<String>,
+    seen: Witnessed,
+}
+
+impl Witness {
+    /// The context of a goal that claimed `slot`, its caller's cancel
+    /// `cancel`, and what it sees.
+    pub fn of(slot: &MoveSlot, cancel: Option<&str>) -> (Self, Witnessed) {
+        let seen = Witnessed::default();
+        let witness = Self {
+            slot: slot.clone(),
+            cancel: cancel.map(str::to_owned),
+            seen: seen.clone(),
+        };
+        (witness, seen)
+    }
+
+    /// Note `end`, built now, and end on it.
+    fn saw(&self, end: WitnessedEnd) -> GoalEnd<'_> {
+        self.seen
+            .lock()
+            .expect("no panic while noting")
+            .push((end, self.slot.is_claimed()));
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+impl MoveArmJointsContext for Witness {
+    fn cancel_reason(&self) -> Option<String> {
+        self.cancel.clone()
+    }
+
+    fn complete(&self, _: JointVec, _: bool, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Completed)
+    }
+
+    fn complete_cancelled(&self, _: String, _: JointVec, _: bool, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Cancelled)
+    }
+
+    fn fail(&self, _: Failure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed)
+    }
+}
+
+impl MoveArmContext for Witness {
+    fn cancel_reason(&self) -> Option<String> {
+        self.cancel.clone()
+    }
+
+    fn complete(&self, _: FinalPose, _: bool, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Completed)
+    }
+
+    fn complete_cancelled(&self, _: String, _: FinalPose, _: bool, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Cancelled)
+    }
+
+    fn fail(&self, _: PathFailure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed)
+    }
+}
+
+impl MoveGripperContext for Witness {
+    fn cancel_reason(&self) -> Option<String> {
+        self.cancel.clone()
+    }
+
+    fn complete(&self, _: bool, _: f64, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Completed)
+    }
+
+    fn complete_cancelled(&self, _: String, _: bool, _: f64, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Cancelled)
+    }
+
+    fn fail(&self, _: Failure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed)
+    }
+}
+
+/// What `seen` saw.
+pub fn seen(seen: &Witnessed) -> Vec<(WitnessedEnd, bool)> {
+    seen.lock().expect("no panic while noting").clone()
+}
+
+/// Whether `end`, a future that ends a goal by sending on a channel the test
+/// filled, stands at that send with `slot` free: polled once, it waits for
+/// room on the channel, and by then the goal has freed its claim.
+pub async fn frees_before_it_reports(
+    end: impl std::future::Future<Output = ()>,
+    slot: &MoveSlot,
+) -> bool {
+    let mut end = std::pin::pin!(end);
+    tokio::select! {
+        biased;
+        () = &mut end => panic!("the end sent on a full channel"),
+        () = std::future::ready(()) => {}
+    }
+    !slot.is_claimed()
 }
 
 /// Where the shares of a test path report, flagging the goal's cancel on
