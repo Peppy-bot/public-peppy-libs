@@ -1,6 +1,7 @@
 //! The base the unit tests run on, the one botshare_backbone's harness rig runs
 //! (its tests/helpers/parameters.rs): limits with their accelerations apart from
-//! their decelerations, and a rest velocity apart from every limit along x.
+//! their decelerations, and a rest velocity apart from every limit along x;
+//! and botshare_sim's axes.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +9,8 @@ use std::time::Duration;
 use control_core::node_clock::NodeClock;
 use control_core::robot_tree::{Placer, RobotTree};
 
-use crate::config::{AxisSpec, BaseAxes, BaseParams};
+use crate::config::{AxisSpec, BaseAxes, BaseParams, SlowestSpeeds};
+use crate::move_control::MoveAxes;
 use crate::transforms::robot_frame;
 
 pub const MAX_LINEAR_SPEED_M_S: f64 = 0.5;
@@ -31,6 +33,13 @@ pub const SMOOTHING_FREQUENCY_HZ: f64 = 20.0;
 /// Nav2's regulated pure pursuit's default `rotate_to_heading_min_angle`,
 /// as the launcher gives it.
 pub const ROTATE_TO_HEADING_MIN_ANGLE_RAD: f64 = 0.785;
+/// The slowest turn rate and drive speeds a move commands, each above its
+/// deadband and below one step of the acceleration: the shortest turn from
+/// rest is 1.5 mrad and the shortest drive 1 mm, the finest tolerances a
+/// move takes, no finer than the tests ask.
+pub const MIN_TURN_RATE_RAD_S: f64 = 0.03;
+pub const MIN_FORWARD_SPEED_M_S: f64 = 0.02;
+pub const MIN_BACKWARD_SPEED_M_S: f64 = 0.02;
 /// How long a stop waits for the control loop (s), as the launcher gives
 /// it.
 pub const STOP_ANSWER_TIMEOUT_S: f64 = 1.5;
@@ -56,6 +65,47 @@ pub const AXES: BaseAxes = BaseAxes {
     },
 };
 
+/// `axes` as move_base plans and steers along them, floored at the rig's
+/// slowest turn rate and drive speeds, under the rig's limiter.
+pub fn move_axes(axes: &BaseAxes) -> MoveAxes {
+    let slowest = SlowestSpeeds {
+        turn_rate: MIN_TURN_RATE_RAD_S,
+        forward: MIN_FORWARD_SPEED_M_S,
+        backward: MIN_BACKWARD_SPEED_M_S,
+    };
+    axes.move_axes(slowest, 1.0 / SMOOTHING_FREQUENCY_HZ)
+}
+
+/// botshare_sim's limits (launchers-hub botshare/fragments/botshare_sim.json5),
+/// whose floors lie above one step of the deceleration.
+pub const BOTSHARE_SIM_AXES: BaseAxes = BaseAxes {
+    linear: AxisSpec {
+        min_velocity: -0.2,
+        max_velocity: 0.2,
+        max_acceleration: 1.0,
+        max_deceleration: 2.5,
+        deadband: 0.0,
+    },
+    angular: AxisSpec {
+        min_velocity: -0.5,
+        max_velocity: 0.5,
+        max_acceleration: 3.0,
+        max_deceleration: 3.0,
+        deadband: 0.0,
+    },
+};
+
+/// [`BOTSHARE_SIM_AXES`] as move_base plans and steers along them, floored as
+/// botshare_sim floors them, under its limiter's rate, which is the rig's.
+pub fn botshare_sim_move_axes() -> MoveAxes {
+    let slowest = SlowestSpeeds {
+        turn_rate: 0.4,
+        forward: 0.1,
+        backward: 0.1,
+    };
+    BOTSHARE_SIM_AXES.move_axes(slowest, 1.0 / SMOOTHING_FREQUENCY_HZ)
+}
+
 /// The parameters of the base the tests run.
 pub fn params() -> BaseParams {
     BaseParams {
@@ -65,6 +115,9 @@ pub fn params() -> BaseParams {
         smoothing_frequency_hz: SMOOTHING_FREQUENCY_HZ,
         velocity_rolling_window_size: 1,
         rotate_to_heading_min_angle_rad: ROTATE_TO_HEADING_MIN_ANGLE_RAD,
+        min_turn_rate_rad_s: MIN_TURN_RATE_RAD_S,
+        min_forward_speed_m_s: MIN_FORWARD_SPEED_M_S,
+        min_backward_speed_m_s: MIN_BACKWARD_SPEED_M_S,
         stop_answer_timeout_s: STOP_ANSWER_TIMEOUT_S,
         cache_window_s: CACHE_WINDOW_S,
         lookup_timeout_s: LOOKUP_TIMEOUT_S,
