@@ -16,8 +16,9 @@ use control_core::robot_tree::{self, FailureName};
 pub enum FailureKind {
     /// A value the base does not take.
     Rejected,
-    /// A valid goal the base cannot take now: another goal runs, or the
-    /// base still comes to rest from one.
+    /// A valid goal the base cannot take now: another goal runs or holds
+    /// the base, or the base still comes to rest from one; or a hold of a
+    /// base that moves.
     PreconditionFailed,
     /// The wheels deliver no fresh state: before their first state and while
     /// they are silent; the base's odometry started over; or the base's
