@@ -2,13 +2,12 @@
 //! clock reads a measurement's stamp, the newest measurement whose stamp the
 //! clock has reached, and every older one the clock reached with it goes
 //! unreported. The queue holds the reports of one odometry epoch back to
-//! [`SILENT_AFTER_NS`](crate::control::SILENT_AFTER_NS) before the newest.
+//! [`SILENT_AFTER_NS`](control_core::stream_window::SILENT_AFTER_NS) before the newest.
 
 use std::time::SystemTime;
 
 use control_core::planar_pose::PlanarPose;
-
-use crate::control::fresh_at;
+use control_core::stream_window::fresh_at;
 
 /// One measurement of the base, as base_states and drive_states carry it:
 /// when the wheels measured it (ns), its epoch's odometry_start_timestamp,
@@ -60,7 +59,7 @@ impl PendingReports {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::SILENT_AFTER_NS;
+    use control_core::stream_window::SILENT_AFTER_NS;
 
     /// A report of the base standing at the origin, stamped `timestamp_ns`.
     fn report(timestamp_ns: i64) -> StateReport {
