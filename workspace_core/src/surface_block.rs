@@ -163,7 +163,7 @@ mod tests {
     fn bodies(id: &str) -> (ArmBodies, Vec<Vec<f64>>) {
         let bundled = robot_description::model(id).expect("bundled");
         let description = bundled.description();
-        let meshes = bundled.directory().join("meshes");
+        let meshes = bundled.meshes_folder().expect("the bundled meshes write");
         let ready = description
             .arms()
             .iter()

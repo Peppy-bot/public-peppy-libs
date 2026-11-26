@@ -51,13 +51,13 @@ fn run_the_fits() {
     // The first arm of OpenArm v2, whose links the child fits.
     let model =
         robot_description::model("openarm_v2").expect("robot_description bundles OpenArm v2");
-    let meshes = model.directory().join("meshes");
+    let meshes = model.meshes_folder().expect("OpenArm v2's meshes write");
     let description = model.description();
     let first = &description.arms()[0];
     let joints: Vec<&str> = first.joints.iter().map(String::as_str).collect();
     let arm = ChainGeometry::<7>::from_urdf(
         description.urdf(),
-        meshes.to_str().expect("the model's directory is UTF-8"),
+        meshes.to_str().expect("the temporary directory is UTF-8"),
         &ChainSpec {
             base_link: None,
             tip_link: &first.grasp_link,
