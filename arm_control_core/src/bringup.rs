@@ -3,8 +3,9 @@
 //! where its base stands, the self-collision governor from the description and
 //! the collision meshes the model bundles, the checker of joint paths on a
 //! copy of the governor's collision model, each arm's planner within its joint
-//! limits, what the loop's outputs stamp and work out each message from, and
-//! the channels
+//! limits, the lift that carries the arms on a robot with one, each arm's
+//! mount and the collision model's held to the lift's joint, what the loop's
+//! outputs stamp and work out each message from, and the channels
 //! between the coordination loop and the node's handlers and listeners
 //! ([`NodeEnds`]). A description the arms cannot be built from is refused,
 //! naming what failed ([`BringupError`]).
@@ -16,7 +17,7 @@ use std::time::SystemTime;
 
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::RuntimeClock;
-use robot_description::{Driven, PerArm, RobotDescription};
+use robot_description::{Driven, Lift, LiftError, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, BaseFrame, Limit, MountError, SrsError};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
@@ -64,6 +65,19 @@ pub enum BringupError {
 
     #[error("build the self-collision governor")]
     Governor(#[source] GovernorError),
+
+    #[error("read the robot's lift")]
+    Lift(#[source] LiftError),
+
+    #[error(
+        "the {carried} stands on the movable joints {found:?}, and the backbone moves the arms' \
+         mount on {lift:?} alone: the lift's joint, or none for a robot with no lift"
+    )]
+    Mount {
+        carried: &'static str,
+        found: Vec<String>,
+        lift: Vec<String>,
+    },
 
     #[error("joint position limits must be finite and well-ordered (lo <= hi)")]
     JointLimits,
@@ -149,8 +163,11 @@ pub struct Bringup {
     pub stamping: Stamping,
     /// Each arm's joint limits, which the goal handlers hold each target to.
     pub limits: PerArm<[Limit; ARM_DOF], ARMS>,
-    /// Where each arm's base stands.
+    /// Where each arm's base stands, at the lift's lower limit on a robot
+    /// with a lift.
     pub bases: PerArm<BaseFrame, ARMS>,
+    /// The lift that carries the arms, on a robot with one.
+    pub lift: Option<Lift>,
     pub meshes: Meshes,
     pub ends: NodeEnds,
 }
@@ -184,12 +201,26 @@ pub fn bringup(
     let description = driven.description();
     let models = arm_models(description)?;
     info!("arm models loaded");
-    // Where each arm's base stands: an OpenArm's arms stand on fixed joints,
-    // so each frame takes no mount positions, and a mount with a joint that
-    // moves is refused here. The planners read their poses in these frames.
+    // The arms' mount moves on the lift's joint alone, or on none for a robot
+    // with no lift: every frame and every collision query of the loop takes
+    // the lift's position as the mount's one position.
+    let lift = description.lift().map_err(BringupError::Lift)?;
+    let lift_joints: Vec<String> = lift.iter().map(|lift| lift.joint.clone()).collect();
+    for arm in PerArm::<(), ARMS>::ids() {
+        let found: Vec<String> = models[arm]
+            .mount()
+            .joints()
+            .map(|joint| joint.name.clone())
+            .collect();
+        refuse_other_mount(arm_name(arm), found, &lift_joints)?;
+    }
+    // Where each arm's base stands, at the lift's lower limit on a robot with
+    // a lift: the planners stand on the frame of the lift's measured position
+    // at the head of each tick.
+    let lower: Vec<f64> = lift.iter().map(|lift| lift.lower).collect();
     let bases = PerArm::from_fn(|arm| {
         models[arm]
-            .base_frame_at(&[])
+            .base_frame_at(&lower)
             .map_err(|source| BringupError::ArmBase {
                 arm: arm_name(arm),
                 source,
@@ -203,6 +234,11 @@ pub fn bringup(
     let launch_config = launch.governor.launch_config();
     let governor = Governor::build(description, meshes.path(), launch.governor)
         .map_err(BringupError::Governor)?;
+    refuse_other_mount(
+        "self-collision model",
+        governor.mount_joints().to_vec(),
+        &lift_joints,
+    )?;
     // The joint paths are checked beside the coordination loop, on a copy of
     // the governor's collision model.
     let path_checker: Arc<Mutex<dyn PathGuard>> = Arc::new(Mutex::new(governor.path_checker()));
@@ -258,8 +294,26 @@ pub fn bringup(
         stamping: Stamping::new(clock, JointTransforms::new(description, started)),
         limits,
         bases,
+        lift,
         meshes,
         ends,
+    })
+}
+
+/// Refuse `found`, the movable joints the mount of the `carried` stands on,
+/// unless they are `lift`, the lift's joint, or none for a robot with no lift.
+fn refuse_other_mount(
+    carried: &'static str,
+    found: Vec<String>,
+    lift: &[String],
+) -> Result<(), BringupError> {
+    if found == lift {
+        return Ok(());
+    }
+    Err(BringupError::Mount {
+        carried,
+        found,
+        lift: lift.to_vec(),
     })
 }
 

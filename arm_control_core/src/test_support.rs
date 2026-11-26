@@ -7,8 +7,9 @@
 //! each arm measured where its planner holds it, how far a point
 //! stands from a segment, a placer over a tree of one fixed frame and a pose
 //! setpoint it places, move slots claimed as at a goal's admission, a goal
-//! context that sees whether its slot is free when each end is built, the
-//! goals of joint paths and where their shares report, a path guard that
+//! context that sees whether its slot is free when each end is built, a goal
+//! of the lift and a measurement of it, the goals of joint paths and where
+//! their shares report, a path guard that
 //! lets every path through and one that holds every path short, the guard
 //! the tests judge paths against, the stop of a judgment that runs to its
 //! end, and the paths of a step no joint path moves.
@@ -32,6 +33,7 @@ use crate::config::{ArmLaunch, ArmParams};
 use crate::failure::{Failure, PathFailure};
 use crate::governor::{GovState, GuardAt, NearestPair, PathArms, PathBlocked};
 use crate::gripper_move::MoveGripperContext;
+use crate::lift::{LiftContext, LiftGoal, LiftRequest, LiftState};
 use crate::planner::{
     FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext, PathGoal,
     PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
@@ -307,8 +309,8 @@ pub enum WitnessedEnd {
 /// still claimed when the end was built.
 pub type Witnessed = Arc<Mutex<Vec<(WitnessedEnd, bool)>>>;
 
-/// A goal context of an arm move or a gripper move that ends nothing on a
-/// wire: it notes each end its goal gets, with whether `slot`, the slot the
+/// A goal context of an arm move, a gripper move or a lift move that ends
+/// nothing on a wire: it notes each end its goal gets, with whether `slot`, the slot the
 /// goal claimed, was still claimed when the end was built, and reads
 /// `cancel` as its caller's cancel.
 pub struct Witness {
@@ -391,6 +393,49 @@ impl MoveGripperContext for Witness {
 
     fn fail(&self, _: Failure) -> GoalEnd<'_> {
         self.saw(WitnessedEnd::Failed)
+    }
+}
+
+impl LiftContext for Witness {
+    fn cancel_reason(&self) -> Option<String> {
+        self.cancel.clone()
+    }
+
+    fn complete(&self, _: f64, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Completed)
+    }
+
+    fn complete_cancelled(&self, _: String, _: f64, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Cancelled)
+    }
+
+    fn fail(&self, _: PathFailure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed)
+    }
+}
+
+/// A move_lift goal to `target` that `witness` sees end, holding `claims`.
+pub fn lift_goal(target: f64, witness: Witness, claims: Vec<SlotRelease>) -> LiftGoal {
+    LiftGoal {
+        request: LiftRequest {
+            target,
+            duration: Duration::ZERO,
+            settle: Settle {
+                tolerance: 0.001,
+                timeout: Duration::from_secs(1),
+            },
+        },
+        ctx: Box::new(witness),
+        claims,
+    }
+}
+
+/// The lift standing still at `position`, measured at `timestamp`.
+pub fn lift_at(position: f64, timestamp: SystemTime) -> LiftState {
+    LiftState {
+        position,
+        velocity: 0.0,
+        timestamp,
     }
 }
 

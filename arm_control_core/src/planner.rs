@@ -763,6 +763,22 @@ impl Planner {
         self.model.root_ee_pose(&self.base, q)
     }
 
+    /// Where the arm's base stands with its mount's movable joints at `mount`,
+    /// one position for each: none for an arm whose base fixed joints alone
+    /// carry, and the lift's for an arm the lift carries. The bringup proved
+    /// that the arm's mount moves on these joints alone.
+    pub fn base_frame_at(&self, mount: &[f64]) -> BaseFrame {
+        self.model
+            .base_frame_at(mount)
+            .expect("the bringup proved the mount's joints")
+    }
+
+    /// Stand the arm's base on `base`, the frame every root-frame read of the
+    /// planner takes from here on: the tick's, at the head of each tick.
+    pub fn stand(&mut self, base: &BaseFrame) {
+        self.base = *base;
+    }
+
     /// Retune the stream's end-effector speed cap at runtime (the commander's
     /// control). This copy steps streamed poses; a streamed joint command is
     /// capped only by the governor's EE-speed limiter, retuned from the same
@@ -1366,7 +1382,7 @@ mod tests {
 
     use crate::robot::ARMS;
     use crate::test_support::{
-        LEFT, POSE_TEST_Q, RIGHT, V1, V2, Witness, Witnessed, WitnessedEnd, bundled_arm,
+        LEFT, PLATFORM, POSE_TEST_Q, RIGHT, V1, V2, Witness, Witnessed, WitnessedEnd, bundled_arm,
         claimed_move_slot, fixed_base, frees_before_it_reports, plan_config, planner_holding,
         postures, seen, standing_at,
     };
@@ -3199,6 +3215,29 @@ mod tests {
         assert_within_launcher_limits(
             &ticks_of(&planner.line_trajectory(&walk, Duration::ZERO, t0)),
             period_s,
+        );
+    }
+
+    /// A planner of botshare's platform stands on the frame the tick gives
+    /// it: every root-frame read of it from then on, the grasp pose among
+    /// them, is the one at that lift's position.
+    #[test]
+    fn a_planner_stands_on_the_frame_of_the_tick() {
+        let home = postures(PLATFORM, robot_description::states::HOME);
+        let model = bundled_arm(PLATFORM, LEFT);
+        let lowest = model
+            .base_frame_at(&[0.0])
+            .expect("the lift's one position");
+        let mut planner = Planner::new(LEFT, model, &lowest, plan_config());
+        let raised = planner.base_frame_at(&[0.2]);
+        planner.stand(&raised);
+        let reference = bundled_arm(PLATFORM, LEFT);
+        let at_raised = reference
+            .base_frame_at(&[0.2])
+            .expect("the lift's one position");
+        assert_eq!(
+            planner.root_ee_pose(&home[LEFT]),
+            reference.root_ee_pose(&at_raised, &home[LEFT])
         );
     }
 }
