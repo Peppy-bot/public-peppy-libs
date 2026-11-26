@@ -763,6 +763,13 @@ impl Planner {
         self.model.root_ee_pose(&self.base, q)
     }
 
+    /// The end effector's pose at `q` in the robot frame, the arm's base at
+    /// `base`: a pose of the arm measured where its mount stood at another
+    /// time than this tick's.
+    pub fn root_ee_pose_on(&self, base: &BaseFrame, q: &JointVec) -> Isometry3<f64> {
+        self.model.root_ee_pose(base, q)
+    }
+
     /// Where the arm's base stands with its mount's movable joints at `mount`,
     /// one position for each: none for an arm whose base fixed joints alone
     /// carry, and the lift's for an arm the lift carries. The bringup proved
@@ -3247,6 +3254,10 @@ mod tests {
         assert_eq!(
             planner.root_ee_pose(&home[LEFT]),
             reference.root_ee_pose(&at_raised, &home[LEFT])
+        );
+        assert_eq!(
+            planner.root_ee_pose_on(&lowest, &home[LEFT]),
+            reference.root_ee_pose(&lowest, &home[LEFT])
         );
     }
 }

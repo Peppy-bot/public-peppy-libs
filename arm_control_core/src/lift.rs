@@ -252,6 +252,7 @@ pub struct Lift<L> {
     control: Box<dyn LiftControl>,
     outputs: L,
     setpoints: Slot,
+    states: Slot,
     /// The lift's measurements stamped within lift_state's silence of the
     /// newest, in timestamp order, the newest last: the one the loop read
     /// last on each tick.
@@ -285,6 +286,7 @@ impl<L: LiftOutputs> Lift<L> {
             control,
             outputs,
             setpoints: Slot::new(format!("{} joint_setpoints", lift.name)),
+            states: Slot::new("lift_states"),
             window: VecDeque::new(),
             commanded: 0.0,
         }
@@ -390,6 +392,15 @@ impl<L: LiftOutputs> Lift<L> {
         fresh_at(stamp_ns, now_ns?).then_some(newest)
     }
 
+    /// The newest measurement kept that is stamped at or before `at`.
+    pub(crate) fn at_or_before(&self, at: SystemTime) -> Option<LiftState> {
+        self.window
+            .iter()
+            .rev()
+            .find(|kept| kept.timestamp <= at)
+            .copied()
+    }
+
     /// Send the lift's command at `timestamp`: its position, and the velocity
     /// of the step to it.
     pub(crate) async fn setpoint(&mut self, timestamp: SystemTime, position: f64, velocity: f64) {
@@ -398,6 +409,15 @@ impl<L: LiftOutputs> Lift<L> {
             .send_lift_setpoint(timestamp, position, velocity)
             .await;
         self.setpoints.log_unsent(sent);
+    }
+
+    /// Send one lift_states at `timestamp` of `measured`.
+    pub(crate) async fn states(&mut self, timestamp: SystemTime, measured: &LiftState) {
+        let sent = self
+            .outputs
+            .send_lift_states(timestamp, measured.position, measured.velocity)
+            .await;
+        self.states.log_unsent(sent);
     }
 
     /// Log that the lift's command did not go out: the runtime clock gives no
