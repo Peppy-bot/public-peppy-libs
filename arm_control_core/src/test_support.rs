@@ -34,6 +34,7 @@ use crate::failure::{Failure, PathFailure};
 use crate::governor::{GovState, GuardAt, NearestPair, PathArms, PathBlocked};
 use crate::gripper_move::MoveGripperContext;
 use crate::lift::{LiftContext, LiftGoal, LiftRequest, LiftState};
+use crate::liveness::{Readiness, SharedReadiness};
 use crate::planner::{
     FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext, PathGoal,
     PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
@@ -593,6 +594,13 @@ pub static NO_STOP: AtomicBool = AtomicBool::new(false);
 /// The paths of a governed step that no arm takes along a joint path: the
 /// governor shapes and holds each of its DOF on its own.
 pub const NO_PATHS: &[PathArms] = &[];
+
+/// A limb's readiness as the loop shares it, written `readiness`.
+pub fn shared(readiness: Readiness) -> SharedReadiness {
+    let shared = SharedReadiness::default();
+    shared.set(readiness);
+    shared
+}
 
 /// The positions of the mount of an OpenArm's arms, which fixed joints alone
 /// carry: none.

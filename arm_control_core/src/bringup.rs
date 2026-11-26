@@ -11,7 +11,6 @@
 //! naming what failed ([`BringupError`]).
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -27,6 +26,7 @@ use crate::config::ArmLaunch;
 use crate::coordinator::{ArmChannels, CoordinatorRequest, RunConfig};
 use crate::governor::{Governor, GovernorError};
 use crate::gripper_move::GripperGoal;
+use crate::liveness::SharedReadiness;
 use crate::outputs::Stamping;
 use crate::path_checks::PathChecks;
 use crate::planner::{Goal, PathGuard, PlanConfig, Planner};
@@ -136,10 +136,9 @@ pub struct NodeEnds {
     pub gripper_goals: PerArm<mpsc::Sender<GripperGoal>, ARMS>,
     pub move_slots: PerArm<MoveSlot, ARMS>,
     pub gripper_move_slots: PerArm<MoveSlot, ARMS>,
-    /// Whether each limb's follower delivers fresh state, which the loop
-    /// writes every tick.
-    pub fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    pub gripper_fresh: PerArm<Arc<AtomicBool>, ARMS>,
+    /// Whether each limb can take a move, which the loop writes every tick.
+    pub readiness: PerArm<SharedReadiness, ARMS>,
+    pub gripper_readiness: PerArm<SharedReadiness, ARMS>,
     /// The requests of the limb_motion services, the posture moves and
     /// execute_joint_path, which the loop answers on the tick after each is
     /// queued.
@@ -339,8 +338,8 @@ fn wire(
     let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE);
     let move_slots = PerArm::from_fn(|_| MoveSlot::default());
     let gripper_move_slots = PerArm::from_fn(|_| MoveSlot::default());
-    let fresh = PerArm::from_fn(|_| Arc::new(AtomicBool::new(false)));
-    let gripper_fresh = PerArm::from_fn(|_| Arc::new(AtomicBool::new(false)));
+    let readiness = PerArm::from_fn(|_| SharedReadiness::default());
+    let gripper_readiness = PerArm::from_fn(|_| SharedReadiness::default());
     let (config_tx, config_rx) = watch::channel(launch_config);
     let arm_activity = PerArm::from_fn(|_| LeaderActivity::default());
     let gripper_activity = PerArm::from_fn(|_| LeaderActivity::default());
@@ -360,8 +359,8 @@ fn wire(
             move_slot: move_slots[arm].clone(),
             gripper_goals,
             gripper_move_slot: gripper_move_slots[arm].clone(),
-            fresh: fresh[arm].clone(),
-            gripper_fresh: gripper_fresh[arm].clone(),
+            readiness: readiness[arm].clone(),
+            gripper_readiness: gripper_readiness[arm].clone(),
         };
         ((goal_tx, gripper_goal_tx), channels)
     })
@@ -379,8 +378,8 @@ fn wire(
         gripper_goals,
         move_slots,
         gripper_move_slots,
-        fresh,
-        gripper_fresh,
+        readiness,
+        gripper_readiness,
         requests: requests_tx,
     };
     (ends, channels, requests, config_rx)
