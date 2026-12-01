@@ -37,9 +37,10 @@ pub const SMOOTHING_FREQUENCY_HZ: f64 = 20.0;
 /// as the launcher gives it.
 pub const ROTATE_TO_HEADING_MIN_ANGLE_RAD: f64 = 0.785;
 /// The slowest turn rate and drive speeds a move commands, each above its
-/// deadband and below one step of the acceleration: the shortest turn from
-/// rest is 1.5 mrad and the shortest drive 1 mm, the finest tolerances a
-/// move takes, no finer than the tests ask.
+/// deadband and below one step of the deceleration, so the limiter stops each
+/// within a step: a leg at its floor comes at most a step at it past its end,
+/// 1.5 mrad of turn and 1 mm of drive, the finest tolerances a move takes, no
+/// finer than the tests ask.
 pub const MIN_TURN_RATE_RAD_S: f64 = 0.03;
 pub const MIN_FORWARD_SPEED_M_S: f64 = 0.02;
 pub const MIN_BACKWARD_SPEED_M_S: f64 = 0.02;
@@ -98,15 +99,30 @@ pub const BOTSHARE_SIM_AXES: BaseAxes = BaseAxes {
     },
 };
 
+/// botshare_sim's floors: Spin's min_rotational_vel and DriveOnHeading's
+/// minimum_speed each way.
+pub const BOTSHARE_SIM_SLOWEST: SlowestSpeeds = SlowestSpeeds {
+    turn_rate: 0.4,
+    forward: 0.1,
+    backward: 0.1,
+};
+
 /// [`BOTSHARE_SIM_AXES`] as move_base plans and steers along them, floored as
 /// botshare_sim floors them, under its limiter's rate, which is the rig's.
 pub fn botshare_sim_move_axes() -> MoveAxes {
-    let slowest = SlowestSpeeds {
-        turn_rate: 0.4,
-        forward: 0.1,
-        backward: 0.1,
-    };
-    BOTSHARE_SIM_AXES.move_axes(slowest, 1.0 / SMOOTHING_FREQUENCY_HZ)
+    BOTSHARE_SIM_AXES.move_axes(BOTSHARE_SIM_SLOWEST, 1.0 / SMOOTHING_FREQUENCY_HZ)
+}
+
+/// The rig's parameters with the limits of `axes` and the floors `slowest`.
+pub fn params_with(axes: &BaseAxes, slowest: SlowestSpeeds) -> BaseParams {
+    BaseParams {
+        linear: axes.linear,
+        angular: axes.angular,
+        min_turn_rate_rad_s: slowest.turn_rate,
+        min_forward_speed_m_s: slowest.forward,
+        min_backward_speed_m_s: slowest.backward,
+        ..params()
+    }
 }
 
 /// The parameters of the base the tests run.

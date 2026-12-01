@@ -24,7 +24,7 @@ use frame_tree::arithmetic::normalize_angle;
 
 use crate::config::{AxisSpec, BaseAxes, BaseConfig};
 use crate::failure::{Failure, FailureKind, TargetFailure};
-use crate::move_control::{MoveAxes, MovePlan, Tolerances, finer_than, plan_move, shown_finest};
+use crate::move_control::{DriveSteering, MoveAxes, MovePlan, Tolerances, plan_move};
 use crate::status::{Admitted, BaseStatus};
 use crate::transforms::{ODOMETRY_FRAME, odometry_frame};
 
@@ -118,8 +118,8 @@ pub struct MoveRequest {
     pub plan: MovePlan,
     pub tolerances: Tolerances,
     pub settle_timeout_ns: i64,
-    /// The node's `rotate_to_heading_min_angle_rad` (rad).
-    pub rotate_to_heading_min_angle: f64,
+    /// How the drive holds its target ([`MoveAxes::steering`]).
+    pub steering: DriveSteering,
 }
 
 /// The velocity `value` of `field`, placed in the robot frame, within `range`
@@ -219,35 +219,45 @@ fn drive_request(
     })
 }
 
-/// A move_base goal's tolerance `field` off the wire: above 0, and no finer
-/// than `finest`, the finest the base takes at its `limits` ([`MoveAxes`],
-/// [`finer_than`]).
-fn settle_tolerance(field: &str, value: f64, finest: f64, limits: &str) -> Result<f64, String> {
+/// A move_base goal's tolerance `field` off the wire: above 0, and none that
+/// `finer` finds finer than the finest the base takes at its `limits`, which
+/// a refusal shows as `shown` ([`MoveAxes::finer_position`],
+/// [`MoveAxes::finer_yaw`]).
+fn settle_tolerance(
+    field: &str,
+    value: f64,
+    finer: impl Fn(f64) -> bool,
+    shown: f64,
+    limits: &str,
+) -> Result<f64, String> {
     let value = PositiveFinite::parse_field(field, value)?.get();
-    if finer_than(value, finest) {
+    if finer(value) {
         return Err(format!(
-            "{field} must be at least {}, the finest the base takes at its {limits}, got {value}",
-            shown_finest(finest)
+            "{field} must be at least {shown}, the finest the base takes at its {limits}, got \
+             {value}"
         ));
     }
     Ok(value)
 }
 
 /// A move_base goal's fields off the wire, its target in the frame `placer`
-/// reads the goal's frame as, its tolerances no finer than `finest`.
-fn move_fields(data: &MoveGoal, placer: &Placer, finest: Tolerances) -> Result<MoveFields, String> {
+/// reads the goal's frame as, its tolerances no finer than the finest along
+/// `axes`.
+fn move_fields(data: &MoveGoal, placer: &Placer, axes: &MoveAxes) -> Result<MoveFields, String> {
     let duration_s = MoveSeconds::from_wire("duration_s", data.duration_s)?.get();
     let tolerances = Tolerances {
         position: settle_tolerance(
             "settle_position_tolerance_m",
             data.settle_position_tolerance_m,
-            finest.position,
+            |position| axes.finer_position(position),
+            axes.shown_finest_position(),
             "linear_limits, min_forward_speed_m_s and min_backward_speed_m_s",
         )?,
         yaw: settle_tolerance(
             "settle_orientation_tolerance_rad",
             data.settle_orientation_tolerance_rad,
-            finest.yaw,
+            |yaw| axes.finer_yaw(yaw),
+            axes.shown_finest_yaw(),
             "angular_limits and min_turn_rate_rad_s",
         )?,
     };
@@ -272,9 +282,10 @@ fn move_fields(data: &MoveGoal, placer: &Placer, finest: Tolerances) -> Result<M
 
 /// The move_base goal of `fields`, its target placed `in_odometry` and, where
 /// the robot frame stands now, `from_robot`: on the floor plane, its motion
-/// planned along `axes` from the robot frame, and refused when its plan takes
-/// longer than 60 s, which the fastest move to a far target does on a slow
-/// base.
+/// planned along `axes` from the robot frame, its drive steered by its yaw
+/// tolerance and `rotate_to_heading_min_angle` (rad) ([`MoveAxes::steering`]),
+/// and refused when its plan takes longer than 60 s, which the fastest move
+/// to a far target does on a slow base.
 fn move_request(
     fields: MoveFields,
     in_odometry: Pose,
@@ -307,7 +318,7 @@ fn move_request(
         plan,
         tolerances: fields.tolerances,
         settle_timeout_ns: fields.settle_timeout_ns,
-        rotate_to_heading_min_angle,
+        steering: axes.steering(fields.tolerances.yaw, rotate_to_heading_min_angle),
     })
 }
 
@@ -336,7 +347,7 @@ pub fn movement(
     config: &BaseConfig,
     placer: &Placer,
 ) -> Result<MoveRequest, TargetFailure> {
-    let fields = move_fields(data, placer, config.move_axes.finest).map_err(rejected)?;
+    let fields = move_fields(data, placer, &config.move_axes).map_err(rejected)?;
     let unplaced = |e| Unplaced::of("the target", &e);
     let in_odometry = placer
         .place_in_now(&fields.target, &odometry_frame())
@@ -378,8 +389,10 @@ mod tests {
 
     use frame_tree::arithmetic::{quaternion_of_yaw, rotate};
 
+    use crate::config::SlowestSpeeds;
     use crate::test_rig::{
-        AXES, ROTATE_TO_HEADING_MIN_ANGLE_RAD, botshare_sim_move_axes, move_axes, placer,
+        AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, ROTATE_TO_HEADING_MIN_ANGLE_RAD,
+        SMOOTHING_FREQUENCY_HZ, botshare_sim_move_axes, move_axes, placer,
     };
 
     const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -447,7 +460,7 @@ mod tests {
     /// odom's origin, where the target places in odom and in the robot frame
     /// as it is given.
     fn move_along(axes: &MoveAxes, data: &MoveGoal) -> Result<MoveRequest, String> {
-        let fields = move_fields(data, &placer(), axes.finest)?;
+        let fields = move_fields(data, &placer(), axes)?;
         let placed = *fields.target.value();
         move_request(
             fields,
@@ -682,7 +695,8 @@ mod tests {
 
     // A tolerance finer than the base takes at its limits and floors is
     // refused, naming the finest it takes; the finest is taken. On the rig's
-    // base the shortest drive is 1 mm and the shortest turn 1.5 mrad.
+    // base a step at each floor, 1 mm and 1.5 mrad, each stopping within the
+    // step.
     #[test]
     fn a_move_refuses_a_tolerance_finer_than_the_base_takes() {
         let axes = move_axes(&AXES);
@@ -697,21 +711,50 @@ mod tests {
         assert!(move_within(&axes, axes.finest.position, axes.finest.yaw).is_ok());
     }
 
-    // At botshare_sim's limits and floors the sums of the shortest drive and
-    // turn land a few units in the last place above 2.5 mm and 7.5 mrad: the
-    // decimals are taken, and a tolerance past the slack below each is
-    // refused, naming the decimal.
+    // A turn ends once less than Spin's 1e-6 rad of it remains, so a yaw
+    // tolerance below that is refused at all, whatever the slack of the
+    // finest. On a turn floor of 1 urad/s without a deadband the overshoot
+    // bound, 50 nrad, lies below Spin's end, and the finest yaw is that end:
+    // 1e-6 rad is taken, and 0.9999999995e-6 rad, within the slack below it,
+    // is refused, naming 1e-6 rad.
+    #[test]
+    fn a_move_refuses_a_yaw_tolerance_below_spins_end() {
+        let axes = BaseAxes {
+            angular: AxisSpec {
+                deadband: 0.0,
+                ..AXES.angular
+            },
+            ..AXES
+        };
+        let slowest = SlowestSpeeds {
+            turn_rate: 1e-6,
+            forward: MIN_FORWARD_SPEED_M_S,
+            backward: MIN_BACKWARD_SPEED_M_S,
+        };
+        let axes = axes.move_axes(slowest, 1.0 / SMOOTHING_FREQUENCY_HZ);
+        let position = axes.finest.position;
+        assert!(move_within(&axes, position, 1e-6).is_ok());
+        assert_eq!(
+            move_within(&axes, position, 0.999_999_999_5e-6).unwrap_err(),
+            finer_orientation("0.000001", "0.0000009999999995")
+        );
+    }
+
+    // At botshare_sim's limits and floors the sums of a step at each floor
+    // and the stop from it land a few units in the last place above 5 mm and
+    // 0.0375 rad: the decimals are taken, and a tolerance past the slack below
+    // each is refused, naming the decimal.
     #[test]
     fn a_move_at_botshare_sims_limits_takes_its_finest_decimals() {
         let axes = botshare_sim_move_axes();
-        assert!(move_within(&axes, 0.0025, 0.0075).is_ok());
+        assert!(move_within(&axes, 0.005, 0.0375).is_ok());
         assert_eq!(
-            move_within(&axes, 0.002_499_999_995, 0.0075).unwrap_err(),
-            finer_position("0.0025", "0.002499999995")
+            move_within(&axes, 0.004_999_999_99, 0.0375).unwrap_err(),
+            finer_position("0.005", "0.00499999999")
         );
         assert_eq!(
-            move_within(&axes, 0.0025, 0.007_499_999_985).unwrap_err(),
-            finer_orientation("0.0075", "0.007499999985")
+            move_within(&axes, 0.005, 0.037_499_999_9).unwrap_err(),
+            finer_orientation("0.0375", "0.0374999999")
         );
     }
 
@@ -722,7 +765,7 @@ mod tests {
     fn a_move_steers_to_its_target_in_odom_and_plans_from_the_robot_frame() {
         let data = move_goal([2.0, 0.0, 0.0], IDENTITY, 0.0, 0.0);
         let axes = move_axes(&AXES);
-        let fields = move_fields(&data, &placer(), axes.finest).expect("the fields");
+        let fields = move_fields(&data, &placer(), &axes).expect("the fields");
         let in_odometry = Pose::parse([2.0, 0.0, 0.0], IDENTITY).unwrap();
         let from_robot = Pose::parse([1.0, 0.0, 0.0], IDENTITY).unwrap();
         let request = move_request(

@@ -28,33 +28,29 @@
 //! floor is at least just above the axis's deadband, below which base_state's
 //! limiter executes the axis as 0 ([`leg_floor`]).
 //!
-//! A leg ends at the stop nearest its end ([`AxisProfile::ends`]): at the
-//! step at which the limiter, brought to 0 at the deceleration from its
-//! velocity, stops the base on or past the end, or nearer it than the stop
-//! from the next step that executes at the leg's command. A step executes at
-//! or above the axis's deadband, and one below it moves nothing. A leg on its
-//! stopping speed so ends with the stop landing on its end. Spin ends once
-//! less than 1e-6 rad of its angle remains (spin.cpp:118-122), DriveOnHeading
-//! once it has driven its distance (drive_on_heading.hpp:131-134), each
-//! leaving the stop to the velocity smoother, which applies its deadband to
-//! what it sends after it keeps the velocity it steps from, `last_cmd_`
-//! (nav2_velocity_smoother/src/velocity_smoother.cpp:468, :471-481); the end
-//! here counts only the steps that execute. A leg that holds its floor f
-//! moves f x dt a step, and ends with its stop landing within f x dt / 2 of
-//! its end. From rest, the shortest move a leg makes is the limiter's ramp
-//! toward its floor up to its first step that executes, and the stop from
-//! there ([`AxisProfile::shortest_move`]), so a leg at rest within half of
-//! that of its end ends where it stands. A leg that ends with the base
-//! outside the tolerances starts again from where the base stands. move_base
-//! refuses a position tolerance below the shortest drive and a yaw tolerance
-//! below the shortest turn ([`MoveAxes`]).
+//! A leg ends on its measured progress, as Spin and DriveOnHeading end. A
+//! turn ends once less than [`TURN_END_RAD`] of it remains on the odometry,
+//! a turn past its angle included (spin.cpp:118-122), and a drive once the
+//! odometry has covered its distance along the heading, its target 0 or less
+//! ahead along the way it drives (drive_on_heading.hpp:131-134). The leg then
+//! commands 0 on its axis, as Spin and DriveOnHeading stop the robot
+//! (spin.cpp:120, drive_on_heading.hpp:132), and base_state's limiter brings
+//! the base to rest at the deceleration. A leg on its stopping speed stops on
+//! its end, and a leg at its floor passes its end by at most the step it
+//! measured past it and the limiter's stop from the floor
+//! ([`AxisProfile::overshoot_bound`]). A leg that ends with the base outside
+//! the tolerances starts again from where the base stands. move_base refuses
+//! a tolerance finer than the overshoot bound of its axis, and a yaw
+//! tolerance finer than [`TURN_END_RAD`] ([`MoveAxes`]).
 //!
-//! Each leg runs to its end, and the next starts once the last has come to
-//! 0. The drive starts when it runs from where the base stands, and the
+//! Each leg runs to its end, and a leg on the other axis starts once the
+//! last has come to 0. The drive starts when its target lies ahead, and the
 //! base turns toward the target otherwise. The drive holds its aim: once the
-//! target's bearing leaves the yaw tolerance, or the node's
-//! `rotate_to_heading_min_angle_rad` when the tolerance is wider, the base
-//! turns toward the target again and drives on.
+//! target's bearing leaves the yaw tolerance, held to at least twice the
+//! finest yaw and at most the node's `rotate_to_heading_min_angle_rad`
+//! ([`MoveAxes::aim`]), the base turns toward the target again and drives
+//! on. A base that drives backward backs up to a target that lies behind it
+//! past the drive's overshoot bound.
 
 use std::f64::consts::PI;
 
@@ -92,16 +88,14 @@ pub struct Way {
 
 /// The limits of one axis of the base that move_base plans and steers
 /// under: the way toward the axis's positive direction (ahead, or
-/// counterclockwise) and the way toward its negative one, its acceleration
-/// and deceleration, each above 0, and its deadband, below which base_state's
-/// limiter executes the axis as 0.
+/// counterclockwise) and the way toward its negative one, and its
+/// acceleration and deceleration, each above 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AxisProfile {
     pub positive: Way,
     pub negative: Way,
     pub acceleration: f64,
     pub deceleration: f64,
-    pub deadband: f64,
 }
 
 impl AxisProfile {
@@ -155,82 +149,39 @@ impl AxisProfile {
     /// The distance the axis covers, signed as `speed`, while base_state's
     /// limiter brings `speed` to rest, slowing it by one step of the
     /// deceleration, `a` = deceleration x `dt`, at each step of `dt` (s): a
-    /// step at each of the magnitudes |speed| - a, |speed| - 2a, ... above 0
-    /// that executes, at or above the deadband.
+    /// step at each of the magnitudes |speed| - a, |speed| - 2a, ... above 0.
+    /// The limiter executes a step below the axis's deadband as 0, so the
+    /// base covers at most this.
     fn stopping_distance(&self, speed: f64, dt: f64) -> f64 {
         let step = self.deceleration * dt;
         let magnitude = speed.abs();
-        let above_zero = (magnitude / step).ceil() - 1.0;
-        let executed = ((magnitude - self.deadband) / step).floor();
-        let steps = above_zero.min(executed).max(0.0);
+        let steps = ((magnitude / step).ceil() - 1.0).max(0.0);
         speed.signum() * dt * steps * (magnitude - step * (steps + 1.0) / 2.0)
     }
 
-    /// The speed base_state's limiter steps `speed` to over one step of `dt`
-    /// (s) toward `command`, both signed the same way: by at most
-    /// acceleration x `dt` while `command` is at least as fast and not the
-    /// other way, and by at most deceleration x `dt` otherwise.
-    fn next_speed(&self, speed: f64, command: f64, dt: f64) -> f64 {
-        let rate = if command.abs() >= speed.abs() && command * speed >= 0.0 {
-            self.acceleration
-        } else {
-            self.deceleration
-        };
-        rate_limited(speed, command, rate, dt)
-    }
-
-    /// The first speed base_state's limiter steps `speed` to toward
-    /// `command`, over steps of `dt` (s), that executes, at or above the
-    /// deadband, each step before it executing 0: none when the ramp comes
-    /// to `command` without one. It looks as many steps ahead as the slower
-    /// step of the acceleration and deceleration takes over |`speed`| and the
-    /// deadband, by which the ramp has crossed the deadband or come to
-    /// `command`.
-    fn first_executing(&self, speed: f64, command: f64, dt: f64) -> Option<f64> {
-        let slowest_step = self.acceleration.min(self.deceleration) * dt;
-        let ramp = ((speed.abs() + self.deadband) / slowest_step).ceil() as usize + 1;
-        std::iter::successors(Some(speed), |&last| {
-            Some(self.next_speed(last, command, dt))
-        })
-        .skip(1)
-        .take(ramp)
-        .find(|next| next.abs() >= self.deadband)
-    }
-
-    /// Whether a leg along the axis ends at this step of `dt` (s), with
-    /// `remaining` of it left, past its end when negative, base_state's
-    /// limiter at `speed` and the leg commanding `command` were it to go on,
-    /// each signed along the way the leg goes: the limiter's stop from
-    /// `speed` lands on or past the end, or nearer it than the stop from the
-    /// next step that executes at `command` lands past it, or no step at
-    /// `command` executes ([`AxisProfile::first_executing`]). The leg so ends
-    /// at the stop nearest its end of those it reaches a step at a time.
-    fn ends(&self, remaining: f64, speed: f64, command: f64, dt: f64) -> bool {
-        let short_now = remaining - self.stopping_distance(speed, dt);
-        let Some(next) = self.first_executing(speed, command, dt) else {
-            return true;
-        };
-        let short_next = remaining - next * dt - self.stopping_distance(next, dt);
-        short_now <= (-short_next).max(0.0)
-    }
-
-    /// The shortest move a leg along the axis makes from rest over steps of
-    /// `dt` (s), the longer of each way the axis moves: base_state's
-    /// limiter's ramp toward the way's floor up to its first step that
-    /// executes ([`AxisProfile::first_executing`]), and its stop from there.
-    /// A leg that rests within half of its own way's shortest move of its end
-    /// ends where it stands, and one that rests farther runs and moves the
-    /// base ([`AxisProfile::ends`]), so half of this bounds both ways: a leg
-    /// commands at least its floor, and a command above it is at most the
-    /// stopping speed of what remains, whose move covers what remains. A way
-    /// whose floor lies below the deadband never executes.
-    fn shortest_move(&self, dt: f64) -> f64 {
+    /// How far past its end a leg along the axis comes to rest at most, over
+    /// steps of `dt` (s): one step at its way's floor and base_state's
+    /// limiter's stop from the floor, the longer of each way the axis moves.
+    /// A leg commands its stopping speed, or its floor where that is faster,
+    /// and the limiter follows that command down a step of the deceleration
+    /// at a time: on its stopping speed a leg stops on its end, and at its
+    /// floor it passes its end by at most the step it measured past it and
+    /// the stop ([`AxisProfile::stopping_distance`]).
+    fn overshoot_bound(&self, dt: f64) -> f64 {
         [self.positive, self.negative]
             .into_iter()
             .filter(|way| way.speed > 0.0)
-            .filter_map(|way| self.first_executing(0.0, way.floor, dt))
-            .map(|first| first * dt + self.stopping_distance(first, dt))
+            .map(|way| way.floor * dt + self.stopping_distance(way.floor, dt))
             .fold(0.0, f64::max)
+    }
+
+    /// The fastest floor (a magnitude) whose overshoot bound over steps of
+    /// `dt` (s) is at most `bound` ([`AxisProfile::overshoot_bound`]): a step
+    /// at a floor f and the limiter's stop from it cover the speeds f, f - a,
+    /// ... above 0 a step each, the distance from which the stopping speed
+    /// stops the axis ([`AxisProfile::stopping_speed`]).
+    pub fn fastest_floor_within(&self, bound: f64, dt: f64) -> f64 {
+        self.stopping_speed(bound, dt)
     }
 
     /// The speed (a magnitude) from which base_state's limiter, slowing the
@@ -259,11 +210,10 @@ impl AxisProfile {
     }
 
     /// Spin's rate (rad/s), signed, of a turn going `turning` with
-    /// `remaining` (rad) of it left, past its angle when negative, over a
-    /// step of `dt` (s).
+    /// `remaining` (rad) of it left, over a step of `dt` (s).
     fn turn_rate(&self, turning: Turning, remaining: f64, dt: f64) -> f64 {
         let way = self.way(turning == Turning::Counterclockwise);
-        let rate = self.stopping_speed(remaining.max(0.0), dt).min(way.speed);
+        let rate = self.stopping_speed(remaining, dt).min(way.speed);
         turning.sign() * rate.max(way.floor)
     }
 
@@ -306,17 +256,25 @@ fn drive_direction(ahead: f64) -> f64 {
     if ahead >= 0.0 { 1.0 } else { -1.0 }
 }
 
+/// What remains of a turn (rad) below which it ends: Spin's
+/// (spin.cpp:118-122). A move's yaw tolerance is at least this, exactly
+/// ([`MoveAxes::finer_yaw`]), so a heading outside it leaves its turn more
+/// than this.
+const TURN_END_RAD: f64 = 1e-6;
+
 /// How far below the finest a value lies, as a share of the finest, and is
 /// still taken: past the rounding of the sums that give the finest, which
-/// lands botshare_sim's 2.5 mm at 0.0025000000000000005.
+/// lands botshare_sim's 5 mm at 0.005000000000000001.
 const FINEST_SLACK: f64 = 1e-9;
 /// The significant digits a refusal shows the finest with.
 const SHOWN_DIGITS: i32 = 9;
-/// The longest shortest turn from rest (rad) the node takes ([`MoveAxes`]):
-/// at it, (S_d / 2) / cos(1) is 0.93 S_d, 7% inside S_d, past the rounding
-/// of the sums and so within the finest position tolerance the node takes,
-/// S_d less [`FINEST_SLACK`] of it.
-pub const LONGEST_SHORTEST_TURN: f64 = 2.0;
+/// Nav2 1.5.2's default goal yaw tolerance (rad), the most the finest yaw
+/// of a base the node takes reaches ([`MoveAxes`]): SimpleGoalChecker's
+/// yaw_goal_tolerance (nav2_controller/plugins/simple_goal_checker.cpp:55,
+/// :91; nav2_bringup/params/nav2_params.yaml:122). A turn at its floor that
+/// passes its end by more than this can leave the heading outside Nav2's
+/// default goal.
+pub const NAV2_GOAL_YAW_TOLERANCE_RAD: f64 = 0.25;
 
 /// Whether `value` is finer than `finest`: below it by more than
 /// [`FINEST_SLACK`] of it.
@@ -324,48 +282,81 @@ pub fn finer_than(value: f64, finest: f64) -> bool {
     value < finest - finest * FINEST_SLACK
 }
 
+/// Whether `value` lies past `bound`: above it by more than [`FINEST_SLACK`]
+/// of it, past the rounding of the sums that give the bound and of those
+/// that land within it.
+fn lies_past(value: f64, bound: f64) -> bool {
+    value > bound + bound * FINEST_SLACK
+}
+
 /// `finest` as a refusal shows it: rounded up to [`SHOWN_DIGITS`]
 /// significant digits from half [`FINEST_SLACK`] below it, a value no finer
 /// than `finest` ([`finer_than`]), the other half of the slack covering the
-/// rounding of the scaling. A finest of 0, or one whose scale or rounding is
-/// not finite, shows as itself.
+/// rounding of the scaling ([`shown_rounded`]).
 pub fn shown_finest(finest: f64) -> f64 {
-    if finest == 0.0 {
-        return finest;
+    shown_rounded(finest, f64::ceil)
+}
+
+/// `largest` as a refusal shows it: rounded down to [`SHOWN_DIGITS`]
+/// significant digits from half [`FINEST_SLACK`] below it, a value below
+/// `largest` by more than the rounding of the sums that give it
+/// ([`shown_rounded`]).
+pub fn shown_largest(largest: f64) -> f64 {
+    shown_rounded(largest, f64::floor)
+}
+
+/// `value` at [`SHOWN_DIGITS`] significant digits, `round` taking half
+/// [`FINEST_SLACK`] below it to a whole number of the last digit's units. A
+/// value of 0, or one whose scale or rounding is not finite, shows as
+/// itself.
+fn shown_rounded(value: f64, round: fn(f64) -> f64) -> f64 {
+    if value == 0.0 {
+        return value;
     }
-    let from = finest - finest * FINEST_SLACK / 2.0;
+    let from = value - value * FINEST_SLACK / 2.0;
     let scale = 10f64.powi(SHOWN_DIGITS - 1 - from.log10().floor() as i32);
-    let shown = (from * scale).ceil() / scale;
+    let shown = round(from * scale) / scale;
     if scale.is_finite() && shown.is_finite() {
         shown
     } else {
-        finest
+        value
     }
 }
 
 /// The axes move_base plans and steers along, and the finest tolerances a
-/// move along them takes, S_d and S_t: the shortest drive and the shortest
-/// turn from rest ([`AxisProfile::shortest_move`]).
+/// move along them takes: the overshoot bound of each axis
+/// ([`AxisProfile::overshoot_bound`]), the yaw's at least [`TURN_END_RAD`],
+/// within which no turn runs.
 ///
-/// S_d and S_t count only the steps that execute, at or above the axis's
-/// deadband, so from rest a drive runs and moves the base once its target
-/// lies more than S_d / 2 ahead or behind, and a turn once more than S_t / 2
-/// of it remains ([`AxisProfile::shortest_move`]). A move takes a
-/// position tolerance of at least S_d and a yaw tolerance of at least S_t,
-/// and its drive aims within the smaller of the yaw tolerance and the
-/// rotate-to-heading angle, which the node holds to at least S_t. So a base
-/// at rest outside its tolerances has a leg that runs. Within the position
-/// tolerance, a heading outside the yaw tolerance lies more than S_t from the
-/// target's, and the turn to the yaw runs. Outside it, a
-/// target behind the base or past the aim lies at a bearing past S_t / 2,
-/// and the turn toward it runs. A target ahead within the aim is driven to,
-/// or turned toward, unless it lies at most S_d / 2 ahead at a bearing of at
-/// most S_t / 2, at most (S_d / 2) / cos(S_t / 2) away: within the position
-/// tolerance while S_t is at most 2 rad, the most the node takes
-/// ([`LONGEST_SHORTEST_TURN`]).
+/// Proved: each leg runs and moves the base until its measured end, since it
+/// commands at least its floor, above its deadband. A leg that starts at
+/// rest, or from the end of another leg, passes its end by at most its axis's
+/// bound, a turn also ending less than [`TURN_END_RAD`] short of it. A leg
+/// the limiter starts faster, as on a move admitted the moment a leader's
+/// stream ends while the base still rolls, passes it farther: the README's
+/// move_base section names that start. A base at rest outside its
+/// tolerances always has a leg that runs. Within the position tolerance, a
+/// heading outside the yaw tolerance leaves more than [`TURN_END_RAD`] of its
+/// turn. Outside it, the drive runs toward
+/// a target ahead within its aim, at least twice the finest yaw
+/// ([`MoveAxes::aim`]); a target ahead past the aim lies at a bearing past
+/// the finest yaw, and a target with no part ahead at a bearing of at least
+/// π/2, and the turn toward it runs, or, on a base that drives backward, the
+/// drive backs up to a target behind the base past the drive's overshoot
+/// bound ([`DriveSteering`]). A turn toward the target ends with the target
+/// within the finest yaw of the heading, so within half the aim and ahead of
+/// the base: the drive starts, and it holds its bearing until it grows by at
+/// least the finest yaw. A drive comes to rest within its overshoot bound
+/// past its end, so no drive reverses after its own end, and the base turns
+/// toward a target it passed abeam.
 ///
-/// A drive that lands past its target backs up to it on a base that drives
-/// backward, and turns toward it again on one that does not.
+/// Measured: a turn toward the target and the drive close to about P /
+/// cos(Y) of the target, P the finest position tolerance and Y the finest
+/// yaw, since the drive goes straight at a bearing of up to Y. While Y is at
+/// most 0.25 rad, the most the node takes ([`NAV2_GOAL_YAW_TOLERANCE_RAD`]),
+/// P / cos(Y) is at most 1.032 P. The properties of the unit tests draw
+/// limits, deadbands, floors and moves over the domain the node takes, up to
+/// that yaw, and each move settles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MoveAxes {
     pub linear: AxisProfile,
@@ -374,6 +365,60 @@ pub struct MoveAxes {
 }
 
 impl MoveAxes {
+    /// The least aim of the drive (rad): twice the finest yaw. A turn toward
+    /// the target comes to rest within the finest yaw of it, so the drive
+    /// starts with at least the finest yaw of bearing to spare.
+    pub fn least_aim(&self) -> f64 {
+        2.0 * self.finest.yaw
+    }
+
+    /// The drive's aim (rad), the largest bearing at which it goes on toward
+    /// its target: the yaw tolerance `yaw_tolerance`, at least
+    /// [`MoveAxes::least_aim`] and at most `rotate_to_heading_min_angle`, as
+    /// Nav2's regulated pure pursuit turns in place toward its path past its
+    /// rotate_to_heading_min_angle.
+    pub fn aim(&self, yaw_tolerance: f64, rotate_to_heading_min_angle: f64) -> f64 {
+        yaw_tolerance
+            .max(self.least_aim())
+            .min(rotate_to_heading_min_angle)
+    }
+
+    /// How a move's drive holds its target with a yaw tolerance of
+    /// `yaw_tolerance` (rad) and the node's `rotate_to_heading_min_angle`
+    /// (rad): its aim ([`MoveAxes::aim`]), and its overshoot bound, the
+    /// finest position tolerance.
+    pub fn steering(&self, yaw_tolerance: f64, rotate_to_heading_min_angle: f64) -> DriveSteering {
+        DriveSteering {
+            aim: self.aim(yaw_tolerance, rotate_to_heading_min_angle),
+            overshoot: self.finest.position,
+        }
+    }
+
+    /// Whether a position tolerance of `position` (m) is finer than the
+    /// finest ([`finer_than`]).
+    pub fn finer_position(&self, position: f64) -> bool {
+        finer_than(position, self.finest.position)
+    }
+
+    /// The finest position tolerance as a refusal shows it
+    /// ([`shown_finest`]).
+    pub fn shown_finest_position(&self) -> f64 {
+        shown_finest(self.finest.position)
+    }
+
+    /// Whether a yaw tolerance of `yaw` (rad) is finer than the finest:
+    /// below it by more than [`FINEST_SLACK`] of it, past the rounding of the
+    /// overshoot bound ([`finer_than`]), or below [`TURN_END_RAD`] at all,
+    /// within which no turn runs.
+    pub fn finer_yaw(&self, yaw: f64) -> bool {
+        finer_than(yaw, self.finest.yaw) || yaw < TURN_END_RAD
+    }
+
+    /// The finest yaw tolerance as a refusal shows it ([`shown_finest`]).
+    pub fn shown_finest_yaw(&self) -> f64 {
+        shown_finest(self.finest.yaw)
+    }
+
     /// The axes `linear` and `angular` under base_state's limiter stepping
     /// every `dt` (s).
     pub fn new(linear: AxisProfile, angular: AxisProfile, dt: f64) -> Self {
@@ -381,11 +426,21 @@ impl MoveAxes {
             linear,
             angular,
             finest: Tolerances {
-                position: linear.shortest_move(dt),
-                yaw: angular.shortest_move(dt),
+                position: linear.overshoot_bound(dt),
+                yaw: angular.overshoot_bound(dt).max(TURN_END_RAD),
             },
         }
     }
+}
+
+/// How a move's drive holds its target ([`MoveAxes::steering`]): its aim
+/// (rad), the largest bearing at which it goes on toward the target, and its
+/// overshoot bound (m), the most it comes to rest past its end, past which a
+/// target behind the base is backed up to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DriveSteering {
+    pub aim: f64,
+    pub overshoot: f64,
 }
 
 /// How close a move has to come: the robot frame's origin within
@@ -521,10 +576,8 @@ pub struct MoveController {
     target: PlanarPose,
     plan: MovePlan,
     tolerances: Tolerances,
-    /// The largest bearing (rad) at which the drive goes on toward its
-    /// target, whatever the yaw tolerance, as Nav2's regulated pure pursuit
-    /// turns in place toward its path past `rotate_to_heading_min_angle`.
-    rotate_to_heading_min_angle: f64,
+    /// How the drive holds its target ([`MoveAxes::steering`]).
+    steering: DriveSteering,
     /// The leg of the last command, none before the first.
     leg: Option<Leg>,
 }
@@ -534,13 +587,13 @@ impl MoveController {
         target: PlanarPose,
         plan: MovePlan,
         tolerances: Tolerances,
-        rotate_to_heading_min_angle: f64,
+        steering: DriveSteering,
     ) -> Self {
         Self {
             target,
             plan,
             tolerances,
-            rotate_to_heading_min_angle,
+            steering,
             leg: None,
         }
     }
@@ -561,25 +614,28 @@ impl MoveController {
     }
 
     /// Spin's rate (rad/s) of a turn going `turning` toward `angle` (rad)
-    /// from the heading, base_state's limiter turning at `rate` (rad/s), over
-    /// a step of `dt` (s): none once the turn ends ([`AxisProfile::ends`]).
-    fn turn(&self, turning: Turning, angle: f64, rate: f64, dt: f64) -> Option<f64> {
-        let angular = self.plan.angular;
+    /// from the heading, over a step of `dt` (s): none once less than
+    /// [`TURN_END_RAD`] of it remains, past its angle included, as Spin ends
+    /// (spin.cpp:118-122).
+    fn turn(&self, turning: Turning, angle: f64, dt: f64) -> Option<f64> {
         let remaining = turning.remaining(angle);
-        let command = angular.turn_rate(turning, remaining, dt);
-        let along = |value: f64| turning.sign() * value;
-        (!angular.ends(remaining, along(rate), along(command), dt)).then_some(command)
+        (remaining >= TURN_END_RAD).then(|| self.plan.angular.turn_rate(turning, remaining, dt))
     }
 
     /// DriveOnHeading's velocity (m/s) toward a target `ahead` (m) along the
     /// heading, behind the base when negative, base_state's limiter at
-    /// `speed` (m/s), over a step of `dt` (s): none once the drive ends
-    /// ([`AxisProfile::ends`]).
+    /// `speed` (m/s), over a step of `dt` (s): none once the drive has
+    /// covered its distance, its target 0 or less ahead along the way it
+    /// drives, as DriveOnHeading ends (drive_on_heading.hpp:131-134). The
+    /// drive goes the way the limiter moves the base, and toward the target
+    /// from rest.
     fn drive(&self, ahead: f64, speed: f64, dt: f64) -> Option<f64> {
-        let linear = self.plan.linear;
-        let command = linear.drive_velocity(ahead, speed, dt);
-        let along = |value: f64| drive_direction(ahead) * value;
-        (!linear.ends(ahead.abs(), along(speed), along(command), dt)).then_some(command)
+        let direction = if speed == 0.0 {
+            drive_direction(ahead)
+        } else {
+            speed.signum()
+        };
+        (direction * ahead > 0.0).then(|| self.plan.linear.drive_velocity(ahead, speed, dt))
     }
 
     /// The leg the base is on with the target at `offset`, base_state's
@@ -587,19 +643,29 @@ impl MoveController {
     /// along its axis: m/s along x on the drive and rad/s about z on a turn,
     /// 0 on a leg that ended and on arrival. A drive runs to its end
     /// ([`MoveController::drive`]), the target ahead, while its bearing lies
-    /// within the yaw tolerance and the rotate-to-heading angle. Within the
-    /// position tolerance: the turn to the yaw, which starts while the
-    /// heading lies outside the yaw tolerance and runs to its end. Outside
-    /// it: the turn toward the target, which runs to its end, and the drive,
-    /// which starts when it runs with the target ahead and goes on while its
-    /// bearing lies within the same bound, its rear toward a target it passed
-    /// on a base that drives backward, while it runs and while the limiter
-    /// brings its speed to 0 after its end.
+    /// within the aim. A turn toward the target passes its end by at most the
+    /// finest yaw, and the aim is at least twice that, so the drive starts
+    /// on a bearing it holds ([`MoveAxes::aim`]). Within the position
+    /// tolerance: the turn to the yaw, which starts while the heading lies
+    /// outside the yaw tolerance and runs to its end. Outside it: the turn
+    /// toward the target, which runs to its end, and the drive, which starts
+    /// when it runs with the target ahead and goes on while its bearing lies
+    /// within the same bound, while it runs and while the limiter brings its
+    /// speed to 0 after its end. On a base that drives backward, the drive
+    /// goes on with its rear toward a target that lies behind the base past
+    /// the drive's overshoot bound ([`DriveSteering`]), beyond the rounding of
+    /// the sums that land a drive within it ([`lies_past`]). Each drive comes
+    /// to rest within that bound past its end, so no drive reverses after its
+    /// own end, and a base that passed its target farther, as one that
+    /// started rolling or whose odometry lags, backs up to it. A base the
+    /// limiter still moves along x after an arrival, or before the move's
+    /// first leg, as on a move admitted while it rolls, is on its drive: the
+    /// limiter brings that motion to 0 and the base backs up to a target it
+    /// rolled past.
     fn next_leg(&self, offset: Offset, velocity: PlanarTwist, dt: f64) -> (Leg, f64) {
-        let tolerances = self.tolerances;
-        let aim = tolerances.yaw.min(self.rotate_to_heading_min_angle);
+        let (tolerances, aim) = (self.tolerances, self.steering.aim);
         let turn = |leg: fn(Turning) -> Leg, turning: Turning, angle: f64| {
-            self.turn(turning, angle, velocity.angular_z(), dt)
+            self.turn(turning, angle, dt)
                 .map(|command| (leg(turning), command))
         };
         let started_turn = |leg: fn(Turning) -> Leg, angle: f64| {
@@ -609,7 +675,11 @@ impl MoveController {
         let drive = self
             .drive(offset.ahead, velocity.linear_x(), dt)
             .map(|command| (Leg::Drive, command));
-        let on_drive = self.leg == Some(Leg::Drive);
+        let on_drive = match self.leg {
+            Some(Leg::Drive) => true,
+            Some(Leg::Arrived) | None => velocity.linear_x() != 0.0,
+            Some(Leg::TurnToward(_) | Leg::TurnToYaw(_)) => false,
+        };
         let aimed_ahead = offset.ahead > 0.0 && offset.bearing.abs() <= aim;
         if on_drive
             && aimed_ahead
@@ -638,7 +708,9 @@ impl MoveController {
         } else {
             normalize_angle(offset.bearing + PI)
         };
-        let drives_that_way = offset.ahead >= 0.0 || self.plan.linear.negative.speed > 0.0;
+        let backs_up = self.plan.linear.negative.speed > 0.0
+            && lies_past(-offset.ahead, self.steering.overshoot);
+        let drives_that_way = offset.ahead >= 0.0 || backs_up;
         if on_drive && steering.abs() <= aim && drives_that_way {
             if let Some(driving) = drive {
                 return driving;
