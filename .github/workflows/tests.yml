@@ -281,6 +281,10 @@ jobs:
       - name: Verify the lockfile
         run: gh actions-lock --verify
 
+      # The workflow OpenCodeReview gives what the actions of peppy that it
+      # runs need, at the commit of peppy that the lockfile pins.
+      - uses: Peppy-bot/peppy/.github/actions/open-code-review/check@dev
+
   test:
     needs: [changes, rust, python, lockfile]
     # Runs whatever happened above, so a failed or cancelled job turns this
