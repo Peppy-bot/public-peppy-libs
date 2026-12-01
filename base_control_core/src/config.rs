@@ -26,7 +26,8 @@ use control_core::time::{SecondsParameterError, duration_parameter, seconds, wai
 
 use crate::model::{BaseModel, BundledBase, ModelError};
 use crate::move_control::{
-    AxisProfile, LONGEST_SHORTEST_TURN, MoveAxes, Way, finer_than, leg_floor, shown_finest,
+    AxisProfile, MoveAxes, NAV2_GOAL_YAW_TOLERANCE_RAD, Way, finer_than, leg_floor, shown_finest,
+    shown_largest,
 };
 use crate::transforms::JointTransforms;
 
@@ -42,7 +43,7 @@ pub enum ConfigError {
     /// A floor of move_base's turn or drive, `example` the Nav2 default of
     /// the same floor.
     #[error(
-        "parameter {name}: move_base ends a turn or a drive at the stop nearest its end, which a floor above 0 reaches, so give {name} above 0, such as {example}"
+        "parameter {name}: move_base's turns and drives command at least their floor until they reach their end, so give {name} above 0, such as {example}"
     )]
     FloorNotPositive {
         name: &'static str,
@@ -71,22 +72,100 @@ pub enum ConfigError {
         "parameter angular_limits: move_base turns the base the shorter way, so give angular_limits a min_rate below 0 and a max_rate above 0"
     )]
     OneWayTurn,
+    /// A way move_base moves the base whose fastest speed, `speed` (a
+    /// magnitude), lies above 0 and within its axis's `deadband`.
+    #[error(
+        "parameter {}: move_base's legs that way command at most {speed} in magnitude, which base_state's limiter executes as 0 within the deadband of {deadband}, so give {}",
+        .way.parameter(),
+        .way.taken(*.deadband)
+    )]
+    DeadWay {
+        way: WayLimit,
+        speed: f64,
+        deadband: f64,
+    },
     #[error("parameter smoothing_frequency_hz")]
     Smoothing(#[source] LimiterError),
-    /// `turn` as a refusal shows it ([`shown_finest`]).
+    /// The overshoot bound of a turn at its floor, `overshoot` as a refusal
+    /// shows it ([`shown_finest`]), past Nav2's default goal yaw tolerance
+    /// ([`NAV2_GOAL_YAW_TOLERANCE_RAD`]), and `largest`, the fastest floor
+    /// whose bound lies within it ([`AxisProfile::fastest_floor_within`]), as
+    /// a refusal shows it ([`shown_largest`]): a min_turn_rate_rad_s of at
+    /// most that, above the deadband, is taken. Each other way it names to
+    /// shorten the bound, a step at the floor and the limiter's stop from it,
+    /// shortens it under its condition.
     #[error(
-        "parameter min_turn_rate_rad_s: the shortest turn from rest at smoothing_frequency_hz, angular_limits and min_turn_rate_rad_s is {turn} rad, past 2 rad, the longest at which move_base reaches every position tolerance it takes, so give a larger smoothing_frequency_hz or angular_limits max_deceleration, a smaller angular_limits max_acceleration or deadband, or a smaller min_turn_rate_rad_s while it lies above that deadband"
+        "parameter min_turn_rate_rad_s: a move_base turn at its floor comes to rest up to {overshoot} rad past its end at smoothing_frequency_hz, angular_limits and min_turn_rate_rad_s, past {most} rad, Nav2's default goal yaw tolerance, within which the base must come to rest, so give a min_turn_rate_rad_s of at most {largest}, or a smaller angular_limits deadband while min_turn_rate_rad_s lies below it, a higher smoothing_frequency_hz, or a larger angular_limits max_deceleration while the floor lies above one step of it",
+        most = NAV2_GOAL_YAW_TOLERANCE_RAD
     )]
-    ShortestTurnPastLongest { turn: f64 },
-    /// `finest` as a refusal shows it ([`shown_finest`]).
+    TurnOvershootPastNav2GoalYaw { overshoot: f64, largest: f64 },
+    /// `finest` and `least`, twice it, as a refusal shows them
+    /// ([`shown_finest`], [`MoveAxes::least_aim`]).
     #[error(
-        "parameter rotate_to_heading_min_angle_rad: move_base's drive turns toward its target again past this bearing, and the shortest turn from rest at angular_limits and min_turn_rate_rad_s is {finest} rad, so give rotate_to_heading_min_angle_rad of at least {finest}, got {angle}"
+        "parameter rotate_to_heading_min_angle_rad: move_base's drive turns toward its target again past this bearing, and its turn toward the target comes to rest within {finest} rad of it at smoothing_frequency_hz, angular_limits and min_turn_rate_rad_s, so give rotate_to_heading_min_angle_rad of at least twice that, {least}, so the drive holds its bearing, got {angle}"
     )]
-    AimBelowShortestTurn { angle: f64, finest: f64 },
+    AimBelowFinestYaw { angle: f64, finest: f64, least: f64 },
     #[error("parameter velocity_rolling_window_size must be at least 1")]
     EmptyWindow,
     #[error(transparent)]
     Seconds(#[from] SecondsParameterError),
+}
+
+/// A way move_base moves the base, by the limit of its fastest speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WayLimit {
+    /// Ahead: linear_limits' max_velocity.
+    Ahead,
+    /// Backward: linear_limits' min_velocity.
+    Backward,
+    /// Counterclockwise: angular_limits' max_rate.
+    Counterclockwise,
+    /// Clockwise: angular_limits' min_rate.
+    Clockwise,
+}
+
+impl WayLimit {
+    const ALL: [Self; 4] = [
+        Self::Ahead,
+        Self::Backward,
+        Self::Counterclockwise,
+        Self::Clockwise,
+    ];
+
+    /// The way's fastest speed (a magnitude) on `axes`, and its axis's
+    /// deadband.
+    fn speed_and_deadband(self, axes: &BaseAxes) -> (f64, f64) {
+        let BaseAxes { linear, angular } = *axes;
+        match self {
+            Self::Ahead => (linear.max_velocity, linear.deadband),
+            Self::Backward => (-linear.min_velocity, linear.deadband),
+            Self::Counterclockwise => (angular.max_velocity, angular.deadband),
+            Self::Clockwise => (-angular.min_velocity, angular.deadband),
+        }
+    }
+
+    /// The parameter that sets the way's fastest speed.
+    fn parameter(self) -> &'static str {
+        match self {
+            Self::Ahead => "linear_limits.max_velocity",
+            Self::Backward => "linear_limits.min_velocity",
+            Self::Counterclockwise => "angular_limits.max_rate",
+            Self::Clockwise => "angular_limits.min_rate",
+        }
+    }
+
+    /// What the node takes for the way's limit on an axis whose deadband is
+    /// `deadband`.
+    fn taken(self, deadband: f64) -> String {
+        match self {
+            Self::Ahead => format!("a max_velocity above {deadband}"),
+            Self::Backward => format!(
+                "a min_velocity below -{deadband}, or 0 for a base that does not drive backward"
+            ),
+            Self::Counterclockwise => format!("a max_rate above {deadband}"),
+            Self::Clockwise => format!("a min_rate below -{deadband}"),
+        }
+    }
 }
 
 /// The limits of one axis of the base's motion, as describe_base answers them
@@ -148,7 +227,6 @@ impl AxisSpec {
             negative: way(-self.min_velocity, slowest_negative),
             acceleration: self.max_acceleration,
             deceleration: self.max_deceleration,
-            deadband: self.deadband,
         }
     }
 }
@@ -409,9 +487,10 @@ fn positive(name: &'static str, value: f64) -> Result<f64, ConfigError> {
 }
 
 /// Nav2 1.5.2's default floors (nav2_bringup params/nav2_params.yaml): Spin's
-/// min_rotational_vel (:455), and BackUp's and DriveOnHeading's
-/// minimum_speed (:439, :444).
+/// min_rotational_vel (:455), BackUp's minimum_speed (:439) and
+/// DriveOnHeading's (:444).
 const NAV2_TURN_FLOOR: &str = "Spin's min_rotational_vel in Nav2's defaults, 0.4";
+const NAV2_BACKUP_FLOOR: &str = "BackUp's minimum_speed in Nav2's defaults, 0.1";
 const NAV2_DRIVE_FLOOR: &str = "DriveOnHeading's minimum_speed in Nav2's defaults, 0.1";
 
 /// A floor of move_base's turn or drive, `name`, above 0, as the Nav2
@@ -443,6 +522,17 @@ impl BaseParameters {
             return Err(ConfigError::OneWayTurn);
         }
         let limiter = axes.limiter_settings(params.smoothing_frequency_hz)?;
+        let dead_way = WayLimit::ALL.into_iter().find_map(|way| {
+            let (speed, deadband) = way.speed_and_deadband(&axes);
+            (speed > 0.0 && speed <= deadband).then_some(ConfigError::DeadWay {
+                way,
+                speed,
+                deadband,
+            })
+        });
+        if let Some(refused) = dead_way {
+            return Err(refused);
+        }
         let step_ns = limiter.period_ns;
         let odometry_window = NonZeroUsize::new(params.velocity_rolling_window_size as usize)
             .ok_or(ConfigError::EmptyWindow)?;
@@ -460,24 +550,31 @@ impl BaseParameters {
             backward: floor(
                 "min_backward_speed_m_s",
                 params.min_backward_speed_m_s,
-                NAV2_DRIVE_FLOOR,
+                NAV2_BACKUP_FLOOR,
             )?,
         };
-        let move_axes = axes.move_axes(slowest, seconds(step_ns));
-        let shortest_turn = move_axes.finest.yaw;
-        if shortest_turn.is_nan() || shortest_turn > LONGEST_SHORTEST_TURN {
-            return Err(ConfigError::ShortestTurnPastLongest {
-                turn: shown_finest(shortest_turn),
+        let dt = seconds(step_ns);
+        let move_axes = axes.move_axes(slowest, dt);
+        let finest_yaw = move_axes.finest.yaw;
+        if finest_yaw.is_nan() || finest_yaw > NAV2_GOAL_YAW_TOLERANCE_RAD {
+            let largest = move_axes
+                .angular
+                .fastest_floor_within(NAV2_GOAL_YAW_TOLERANCE_RAD, dt);
+            return Err(ConfigError::TurnOvershootPastNav2GoalYaw {
+                overshoot: shown_finest(finest_yaw),
+                largest: shown_largest(largest),
             });
         }
         let rotate_to_heading_min_angle_rad = positive(
             "rotate_to_heading_min_angle_rad",
             params.rotate_to_heading_min_angle_rad,
         )?;
-        if finer_than(rotate_to_heading_min_angle_rad, shortest_turn) {
-            return Err(ConfigError::AimBelowShortestTurn {
+        let least_aim = move_axes.least_aim();
+        if finer_than(rotate_to_heading_min_angle_rad, least_aim) {
+            return Err(ConfigError::AimBelowFinestYaw {
                 angle: rotate_to_heading_min_angle_rad,
-                finest: shown_finest(shortest_turn),
+                finest: shown_finest(finest_yaw),
+                least: shown_finest(least_aim),
             });
         }
         let stop_answer_timeout =

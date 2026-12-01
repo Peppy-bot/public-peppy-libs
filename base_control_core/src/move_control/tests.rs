@@ -7,10 +7,10 @@ use control_core::time::nanoseconds;
 use hegel::TestCase;
 use hegel::generators as gs;
 
-use crate::config::{AxisSpec, BaseAxes, SlowestSpeeds};
+use crate::config::{AxisSpec, BaseAxes, BaseParameters, BaseParams, SlowestSpeeds};
 use crate::test_rig::{
     AXES, BOTSHARE_SIM_AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, MIN_TURN_RATE_RAD_S,
-    ROTATE_TO_HEADING_MIN_ANGLE_RAD, botshare_sim_move_axes, move_axes,
+    ROTATE_TO_HEADING_MIN_ANGLE_RAD, botshare_sim_move_axes, move_axes, params, params_with,
 };
 
 /// The profiles of the rig's axes, floored at the rig's slowest speeds.
@@ -25,7 +25,6 @@ const LINEAR: AxisProfile = AxisProfile {
     },
     acceleration: 1.0,
     deceleration: 2.0,
-    deadband: 0.005,
 };
 const ANGULAR: AxisProfile = AxisProfile {
     positive: Way {
@@ -38,7 +37,6 @@ const ANGULAR: AxisProfile = AxisProfile {
     },
     acceleration: 3.0,
     deceleration: 4.0,
-    deadband: 0.01,
 };
 
 const TOLERANCES: Tolerances = Tolerances {
@@ -49,18 +47,26 @@ const TOLERANCES: Tolerances = Tolerances {
 const FREQUENCY_HZ: f64 = 20.0;
 const DT: f64 = 0.05;
 const STEP_NS: i64 = 50_000_000;
-/// How long after its planned end a move through the limiter comes to rest
-/// within its tolerances at the latest (s).
+/// How long after its planned end, and after the legs its drive's aim adds, a
+/// move through the limiter comes to rest within its tolerances at the latest
+/// (s) ([`LimitedRun::start`]).
 const TAIL_S: f64 = 10.0;
 
 fn pose(x: f64, y: f64, yaw: f64) -> PlanarPose {
     PlanarPose::new(x, y, yaw).expect("a finite pose")
 }
 
+/// The steering of the move to `target` along `plan` within `tolerances`, its
+/// drive steered as on the rig ([`MoveAxes::steering`]).
+fn rig_controller(target: PlanarPose, plan: MovePlan, tolerances: Tolerances) -> MoveController {
+    let steering = move_axes(&AXES).steering(tolerances.yaw, ROTATE_TO_HEADING_MIN_ANGLE_RAD);
+    MoveController::new(target, plan, tolerances, steering)
+}
+
 /// The steering of the fastest move to `target` within [`TOLERANCES`].
 fn fastest_move_to(target: PlanarPose) -> MoveController {
     let plan = plan_move(target, TOLERANCES.position, LINEAR, ANGULAR, 0.0);
-    MoveController::new(target, plan, TOLERANCES, ROTATE_TO_HEADING_MIN_ANGLE_RAD)
+    rig_controller(target, plan, TOLERANCES)
 }
 
 /// The command of `controller` at `pose` on a base whose limiter reached
@@ -117,68 +123,50 @@ fn a_stopping_distance_is_the_limiters_steps_to_rest() {
     close(-0.4, -0.0175);
 }
 
-// The limiter speeds up by 0.15 rad/s a step toward a faster command of the
-// same way, and slows by 0.15 rad/s otherwise, through 0 toward a command
-// the other way.
+// A turn runs while at least Spin's 1e-6 rad of it remains, and ends once
+// less remains or it passed its angle (spin.cpp:118-122).
 #[test]
-fn a_next_speed_is_the_limiters_step() {
-    let angular = botshare_sim_move_axes().angular;
-    let close = |speed: f64, command: f64, next: f64| {
-        let stepped = angular.next_speed(speed, command, DT);
-        assert!(
-            (stepped - next).abs() < 1e-15,
-            "{speed} to {command}: {stepped}"
-        );
-    };
-    close(0.0, 0.4, 0.15);
-    close(0.3, 0.4, 0.4);
-    close(0.4, 0.0, 0.25);
-    close(-0.1, 0.4, 0.05);
+fn a_turn_ends_once_less_than_spins_end_remains() {
+    let controller = fastest_move_to(pose(0.0, 0.0, 0.5));
+    let runs = |turning: Turning, angle: f64| controller.turn(turning, angle, DT).is_some();
+    assert!(runs(Turning::Counterclockwise, TURN_END_RAD));
+    assert!(!runs(Turning::Counterclockwise, 0.999 * TURN_END_RAD));
+    assert!(!runs(Turning::Counterclockwise, -0.01));
+    assert!(runs(Turning::Clockwise, -TURN_END_RAD));
+    assert!(!runs(Turning::Clockwise, 0.01));
 }
 
-// A turn that holds the 0.4 rad/s floor turns 0.02 rad a step and stops in
-// 0.0175 rad more: it ends once 0.0275 rad or less remain, its stop landing
-// within 0.01 rad of its end, half a step at the floor. Spin ends once less
-// than 1e-6 rad remains (spin.cpp:119), and the stop from 0.4 rad/s, 0.0175
-// rad, then lands past its end.
-#[hegel::test]
-fn a_turn_at_its_floor_ends_with_its_stop_within_half_a_step_of_its_end(tc: TestCase) {
-    let angular = botshare_sim_move_axes().angular;
-    let start: f64 = tc.draw(gs::floats().min_value(0.04).max_value(1.0));
-    let mut remaining = start;
-    while !angular.ends(remaining, 0.4, 0.4, DT) {
-        remaining -= 0.4 * DT;
-    }
-    let landing = remaining - angular.stopping_distance(0.4, DT);
-    assert!(remaining <= 0.0275 + 1e-12, "{remaining} of {start}");
-    assert!(landing.abs() <= 0.01 + 1e-12, "{landing} of {start}");
+// A drive runs while its target lies ahead along the way it drives, and ends
+// once the target lies 0 or less ahead that way (drive_on_heading.hpp:131-134):
+// the way the limiter moves the base, and toward the target from rest.
+#[test]
+fn a_drive_ends_once_its_target_lies_0_or_less_ahead_along_its_way() {
+    let controller = fastest_move_to(pose(1.0, 0.0, 0.0));
+    let runs = |ahead: f64, speed: f64| controller.drive(ahead, speed, DT).is_some();
+    assert!(
+        runs(1e-9, 0.0) && runs(-1e-9, 0.0) && !runs(0.0, 0.0),
+        "from rest"
+    );
+    assert!(
+        runs(1e-9, 0.1) && !runs(0.0, 0.1) && !runs(-0.01, 0.1),
+        "ahead"
+    );
+    assert!(
+        runs(-1e-9, -0.1) && !runs(0.0, -0.1) && !runs(0.01, -0.1),
+        "backward"
+    );
 }
 
-// A leg on its stopping speed ends on its end: the limiter's stop from the
-// speed it reached covers what remains. A millimetre more and the next
-// stopping speed, about 0.6 rad/s, lands its stop on the end a step later.
+// At botshare_sim's limits and 20 Hz a turn at its 0.4 rad/s floor turns
+// 0.02 rad a step and stops from it in 0.0175 rad, at 0.25 and 0.10 rad/s,
+// and a drive at its 0.1 m/s floor drives 5 mm a step and stops within the
+// step, below the 0.125 m/s step of the deceleration: the finest tolerances,
+// which their sums land a few units in the last place above 0.0375 rad and
+// 5 mm. The rig's floors, 0.03 rad/s and 0.02 m/s, lie below a step of its
+// decelerations: 1.5 mrad and 1 mm. Each decimal is no finer than its finest
+// and shows it, and a value past the slack below it is finer.
 #[test]
-fn a_leg_on_its_stopping_speed_ends_with_its_stop_on_its_end() {
-    let speed = 0.8;
-    let ends = |remaining: f64| {
-        let command = ANGULAR.turn_rate(Turning::Counterclockwise, remaining, DT);
-        ANGULAR.ends(remaining, speed, command, DT)
-    };
-    let remaining = ANGULAR.stopping_distance(speed, DT);
-    assert!(ends(remaining));
-    assert!(!ends(remaining + 0.001));
-}
-
-// From rest the limiter's first step toward a floor turns at 0.15 rad/s,
-// 0.0075 rad, and drives at 0.05 m/s, 2.5 mm, each stopping in the step: a
-// turn at rest within half of it of its end ends there. The finest
-// tolerances are the shortest drive and the shortest turn, which their sums
-// land a few units in the last place above 2.5 mm and 7.5 mrad. The rig's
-// base drives at its 0.02 m/s floor, 1 mm, and turns at its 0.03 rad/s, 1.5
-// mrad. Each decimal is no finer than its finest and shows it, and a value
-// past the slack below it is finer.
-#[test]
-fn the_finest_tolerances_take_and_show_the_decimals_of_the_shortest_drive_and_turn() {
+fn the_finest_tolerances_are_a_step_at_the_floor_and_the_stop_from_it() {
     let taken = |finest: Tolerances, position: f64, yaw: f64| {
         for (finest, decimal) in [(finest.position, position), (finest.yaw, yaw)] {
             assert!(!finer_than(decimal, finest), "{decimal} of {finest}");
@@ -189,11 +177,88 @@ fn the_finest_tolerances_take_and_show_the_decimals_of_the_shortest_drive_and_tu
             assert_eq!(shown_finest(finest), decimal, "{finest}");
         }
     };
-    taken(botshare_sim_move_axes().finest, 0.0025, 0.0075);
+    taken(botshare_sim_move_axes().finest, 0.005, 0.0375);
     taken(move_axes(&AXES).finest, 0.001, 0.0015);
-    let rest = botshare_sim_move_axes().angular;
-    assert!(rest.ends(0.00375, 0.0, 0.4, DT));
-    assert!(!rest.ends(0.0038, 0.0, 0.4, DT));
+}
+
+// A drive comes to rest at most its overshoot bound, the finest position
+// tolerance, past its end, and the sums of its steps can land it a few units
+// in the last place past the bound. At a position tolerance exactly at the
+// finest, a target behind the base by a millionth of a millionth more than
+// the bound lies within the drive's own overshoot, and the base turns toward
+// it; one behind by a hundredth more than the bound lies past it, and the
+// base, once its drive has come to rest, backs up to it.
+#[test]
+fn a_drive_backs_up_only_to_a_target_past_its_own_overshoot() {
+    let finest = move_axes(&AXES).finest.position;
+    let tolerances = Tolerances {
+        position: finest,
+        yaw: PI,
+    };
+    let backs_up = |past: f64| {
+        backs_up_after_passing(
+            tolerances,
+            ROTATE_TO_HEADING_MIN_ANGLE_RAD,
+            pose(-0.01, 0.0, 0.0),
+            pose(past, 0.0, 0.0),
+        )
+    };
+    assert!(!backs_up(finest * (1.0 + 1e-12)), "its own overshoot");
+    assert!(backs_up(finest * 1.01), "past its own overshoot");
+}
+
+// A drive backs up to a target past its own overshoot bound, 1 mm on the
+// rig, however coarse the move's position tolerance: within 5 cm and an aim
+// of a half turn, a target the drive passed by 1 cm and lies 6 cm abeam of,
+// 6.08 cm away and so outside the tolerance, is backed up to.
+#[test]
+fn a_drive_backs_up_past_its_overshoot_within_a_coarser_tolerance() {
+    let coarse = Tolerances {
+        position: 0.05,
+        yaw: PI,
+    };
+    assert!(backs_up_after_passing(
+        coarse,
+        PI,
+        pose(-0.1, -0.06, 0.0),
+        pose(0.01, -0.06, 0.0)
+    ));
+}
+
+/// Whether the rig's base backs up within a few commands once it stands at
+/// `passed`, its limiter carrying the drive the move started at `start`, on
+/// a move to the goal frame's origin within `tolerances` and
+/// `rotate_to_heading_min_angle` (rad).
+fn backs_up_after_passing(
+    tolerances: Tolerances,
+    rotate_to_heading_min_angle: f64,
+    start: PlanarPose,
+    passed: PlanarPose,
+) -> bool {
+    let axes = move_axes(&AXES);
+    let target = PlanarPose::IDENTITY;
+    let plan = plan_move(target, tolerances.position, axes.linear, axes.angular, 0.0);
+    let steering = axes.steering(tolerances.yaw, rotate_to_heading_min_angle);
+    let mut controller = MoveController::new(target, plan, tolerances, steering);
+    let mut velocity = PlanarTwist::ZERO;
+    command_reached(&mut controller, start, &mut velocity);
+    (0..4)
+        .map(|_| command_reached(&mut controller, passed, &mut velocity))
+        .any(|command| command.linear_x() < 0.0)
+}
+
+// The drive's aim is the yaw tolerance, at least twice the finest yaw and at
+// most the rotate-to-heading angle: on botshare_sim, whose finest yaw is
+// 0.0375 rad, a yaw tolerance at the finest aims within 0.075 rad, a wider
+// one within itself, and a free heading within the launcher's 0.785 rad.
+#[test]
+fn the_drives_aim_is_the_yaw_tolerance_at_least_twice_the_finest_yaw() {
+    let axes = botshare_sim_move_axes();
+    assert_eq!(shown_finest(axes.least_aim()), 0.075);
+    let aim = |yaw_tolerance: f64| axes.aim(yaw_tolerance, ROTATE_TO_HEADING_MIN_ANGLE_RAD);
+    assert_eq!(aim(axes.finest.yaw), axes.least_aim());
+    assert_eq!(aim(0.2), 0.2);
+    assert_eq!(aim(PI), ROTATE_TO_HEADING_MIN_ANGLE_RAD);
 }
 
 // A finest shows rounded up to 9 significant digits from half the slack below
@@ -276,7 +341,9 @@ fn each_leg_goes_at_the_speed_of_its_way() {
 }
 
 // A base that cannot drive backward turns toward a target it drove past,
-// and commands no backward speed.
+// and commands no backward speed. One that drives backward backs up to a
+// target that lies behind it past the drive's overshoot bound, once the
+// limiter has brought the drive ahead to rest.
 #[test]
 fn a_base_that_cannot_drive_backward_turns_toward_a_target_it_passed() {
     let ahead_only = AxisProfile {
@@ -288,8 +355,7 @@ fn a_base_that_cannot_drive_backward_turns_toward_a_target_it_passed() {
     };
     let target = pose(1.0, 0.0, 0.0);
     let plan = plan_move(target, TOLERANCES.position, ahead_only, ANGULAR, 0.0);
-    let mut controller =
-        MoveController::new(target, plan, TOLERANCES, ROTATE_TO_HEADING_MIN_ANGLE_RAD);
+    let mut controller = rig_controller(target, plan, TOLERANCES);
     let mut velocity = PlanarTwist::ZERO;
     let driving = command_reached(&mut controller, pose(0.0, 0.0, 0.0), &mut velocity);
     assert!(driving.linear_x() > 0.0, "{driving:?}");
@@ -303,11 +369,16 @@ fn a_base_that_cannot_drive_backward_turns_toward_a_target_it_passed() {
     let mut reversing = fastest_move_to(target);
     let mut velocity = PlanarTwist::ZERO;
     command_reached(&mut reversing, pose(0.0, 0.0, 0.0), &mut velocity);
-    command_reached(&mut reversing, pose(1.1, 0.0, 0.0), &mut velocity);
+    let passed = pose(1.1, 0.0, 0.0);
+    let stopping = command_reached(&mut reversing, passed, &mut velocity);
     assert_eq!(
-        reversing.leg,
-        Some(Leg::Drive),
-        "a base that reverses backs up"
+        (reversing.leg, stopping),
+        (Some(Leg::Drive), PlanarTwist::ZERO)
+    );
+    let backing = command_reached(&mut reversing, passed, &mut velocity);
+    assert!(
+        backing.linear_x() < 0.0,
+        "a base that reverses backs up: {backing:?}"
     );
 }
 
@@ -367,11 +438,6 @@ fn the_turn_rate_is_nav2_spins() {
     assert_eq!(
         ANGULAR.turn_rate(Turning::Clockwise, 1e-6, DT),
         -ANGULAR.negative.floor
-    );
-    // Past its angle, at the floor.
-    assert_eq!(
-        ANGULAR.turn_rate(Turning::Counterclockwise, -0.1, DT),
-        ANGULAR.positive.floor
     );
 }
 
@@ -481,7 +547,7 @@ fn a_drive_with_its_heading_free_turns_toward_a_target_past_the_rotate_to_headin
     };
     let target = pose(1.0, 0.0, 0.0);
     let plan = plan_move(target, free.position, LINEAR, ANGULAR, 0.0);
-    let mut controller = MoveController::new(target, plan, free, ROTATE_TO_HEADING_MIN_ANGLE_RAD);
+    let mut controller = rig_controller(target, plan, free);
     let mut velocity = PlanarTwist::ZERO;
     let first = command_reached(&mut controller, PlanarPose::IDENTITY, &mut velocity);
     assert!(first.linear_x() > 0.0);
@@ -543,7 +609,7 @@ fn a_heading_left_free_reaches_the_position_alone() {
     };
     let target = pose(1.0, 0.0, 2.0);
     let plan = plan_move(target, free.position, LINEAR, ANGULAR, 0.0);
-    let mut controller = MoveController::new(target, plan, free, ROTATE_TO_HEADING_MIN_ANGLE_RAD);
+    let mut controller = rig_controller(target, plan, free);
     assert_eq!(
         controller.command(pose(0.99, 0.0, 0.0), PlanarTwist::ZERO, DT),
         PlanarTwist::ZERO
@@ -556,8 +622,7 @@ fn a_slow_plan_commands_the_floor() {
     // 0.1 m in 60 s peaks at about 3.3 mm/s, below the 20 mm/s floor.
     let target = pose(0.1, 0.0, 0.0);
     let plan = plan_move(target, TOLERANCES.position, LINEAR, ANGULAR, 60.0);
-    let mut controller =
-        MoveController::new(target, plan, TOLERANCES, ROTATE_TO_HEADING_MIN_ANGLE_RAD);
+    let mut controller = rig_controller(target, plan, TOLERANCES);
     assert_eq!(
         controller.command(PlanarPose::IDENTITY, PlanarTwist::ZERO, DT),
         PlanarTwist::new(LINEAR.positive.floor, 0.0, 0.0).unwrap()
@@ -570,8 +635,7 @@ fn a_slow_plan_commands_the_floor() {
 fn a_drive_keeps_its_scaled_speed_and_the_acceleration() {
     let target = pose(2.0, 0.0, 0.0);
     let plan = plan_move(target, TOLERANCES.position, LINEAR, ANGULAR, 20.0);
-    let mut controller =
-        MoveController::new(target, plan, TOLERANCES, ROTATE_TO_HEADING_MIN_ANGLE_RAD);
+    let mut controller = rig_controller(target, plan, TOLERANCES);
     let dt = 0.02;
     let mut pose = PlanarPose::IDENTITY;
     let mut last = 0.0;
@@ -613,19 +677,58 @@ struct LimitedMove {
     rotate_to_heading_min_angle: f64,
 }
 
+/// How a run through the limiter falls short of resting within its
+/// tolerances, and where the base stands then.
+#[derive(Debug)]
+enum Unsettled {
+    /// Outside the tolerances, executing 0 on both axes, for more steps in a
+    /// row than its axes spend below their deadbands ([`idle_steps`]).
+    Idle(PlanarPose),
+    /// Outside the tolerances, or moving, at the run's horizon.
+    Late(PlanarPose),
+}
+
 /// `run` planned and steered along `move_axes` through the limiter of
 /// `axes`, a step of [`DT`] at a time, on a base that executes what the
-/// limiter gives and stands still below `stuck_below` ([`moved`]).
+/// limiter gives and stands still below `stuck_below` ([`moved`]), up to its
+/// horizon of `steps` steps.
 struct LimitedRun {
     controller: MoveController,
     limiter: Limiter,
     planned_s: f64,
+    steps: i64,
+    idle_steps: u32,
     stuck_below: [f64; 2],
     pose: PlanarPose,
     now_ns: i64,
 }
 
+/// The slowest floor of the ways `axis` moves.
+fn slowest_floor(axis: AxisProfile) -> f64 {
+    [axis.positive, axis.negative]
+        .into_iter()
+        .filter(|way| way.speed > 0.0)
+        .map(|way| way.floor)
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The most steps in a row a base on `axes` executes 0 on both axes between
+/// legs: the ramp of each axis from rest up to its deadband, the tail of each
+/// stop below it, and the steps a leg ends and the next starts on.
+fn idle_steps(axes: &BaseAxes) -> u32 {
+    let below_deadband = |spec: AxisSpec| {
+        let steps = |rate: f64| (spec.deadband / (rate * DT)).ceil() as u32;
+        steps(spec.max_acceleration) + steps(spec.max_deceleration)
+    };
+    below_deadband(axes.linear) + below_deadband(axes.angular) + 2
+}
+
 impl LimitedRun {
+    /// The run of `run`, its drive steered as the node steers it
+    /// ([`MoveAxes::steering`]), its horizon TAIL_S past its planned end and the
+    /// time the slowest floor of each axis takes over the legs the drive's
+    /// aim adds past the plan: a half turn toward the target, a half turn back
+    /// to its yaw, and the target's distance.
     fn start(
         axes: &BaseAxes,
         move_axes: &MoveAxes,
@@ -639,33 +742,44 @@ impl LimitedRun {
             move_axes.angular,
             run.duration_s,
         );
+        let distance = run.target.x().hypot(run.target.y());
+        let after_end_s = TAIL_S
+            + 2.0 * PI / slowest_floor(move_axes.angular)
+            + distance / slowest_floor(move_axes.linear);
+        let steering = move_axes.steering(run.tolerances.yaw, run.rotate_to_heading_min_angle);
         Self {
-            controller: MoveController::new(
-                run.target,
-                plan,
-                run.tolerances,
-                run.rotate_to_heading_min_angle,
-            ),
+            controller: MoveController::new(run.target, plan, run.tolerances, steering),
             limiter: axes
                 .limiter_settings(FREQUENCY_HZ)
                 .expect("the test's axes")
                 .start(),
             planned_s: plan.duration_s,
+            steps: ((plan.duration_s + after_end_s) / DT).ceil() as i64,
+            idle_steps: idle_steps(axes),
             stuck_below,
             pose: PlanarPose::IDENTITY,
             now_ns: 0,
         }
     }
 
-    /// The steps from the start to `after_end_s` (s) past the planned end.
-    fn steps_to(&self, after_end_s: f64) -> i64 {
-        ((self.planned_s + after_end_s) / DT).ceil() as i64
+    /// This run with the base rolling ahead at `speed` (m/s) as the move
+    /// starts, as on a move admitted the moment a leader's stream ends: the
+    /// limiter held at `speed` over two seconds of steps before the start,
+    /// longer than its ramp to `speed` takes, the base where it stands.
+    fn rolling(mut self, speed: f64) -> Self {
+        let roll = PlanarTwist::new(speed, 0.0, 0.0).expect("a finite speed");
+        for step in -40..=0 {
+            let now_ns = step * STEP_NS;
+            self.limiter.take_setpoint(roll, now_ns);
+            self.limiter.tick(now_ns);
+        }
+        assert_eq!(self.limiter.last_velocity(), roll, "the limiter at {speed}");
+        self
     }
 
-    /// Whether the run has not yet reached `after_end_s` (s) past the planned
-    /// end.
-    fn before(&self, after_end_s: f64) -> bool {
-        self.now_ns < self.steps_to(after_end_s) * STEP_NS
+    /// Whether the run has not yet reached its horizon.
+    fn before_horizon(&self) -> bool {
+        self.now_ns < self.steps * STEP_NS
     }
 
     /// One step: the move's command at the pose, the limiter at the velocity
@@ -690,26 +804,13 @@ impl LimitedRun {
             && self.controller.within_tolerances(self.pose)
     }
 
-    /// The pose of the base TAIL_S after the planned end: none once, at or
-    /// after the planned end, the base rests within both tolerances.
-    fn unsettled(mut self) -> Option<PlanarPose> {
-        while self.before(TAIL_S) {
-            self.step();
-            if self.settled() {
-                return None;
-            }
-        }
-        Some(self.pose)
-    }
-
-    /// The first pose at which the base has stood outside the tolerances,
-    /// executing 0 on both axes, for more than `idle_steps` steps in a row,
-    /// up to `after_end_s` (s) past the planned end: none when no such
-    /// stretch lasts longer, the run ending once, at or after the planned
-    /// end, the base rests within both tolerances.
-    fn idle(mut self, after_end_s: f64, idle_steps: u32) -> Option<PlanarPose> {
+    /// Steps the run until, at or after the planned end, the base rests
+    /// within both tolerances: unsettled once it stands outside them
+    /// executing 0 on both axes for more than its idle steps in a row, or at
+    /// the horizon.
+    fn settle(mut self) -> Result<(), Unsettled> {
         let mut idle = 0;
-        while self.before(after_end_s) {
+        while self.before_horizon() {
             let executed = self.step();
             let outside = !self.controller.within_tolerances(self.pose);
             idle = if outside && executed == PlanarTwist::ZERO {
@@ -717,26 +818,47 @@ impl LimitedRun {
             } else {
                 0
             };
-            if idle > idle_steps {
-                return Some(self.pose);
+            if idle > self.idle_steps {
+                return Err(Unsettled::Idle(self.pose));
             }
             if self.settled() {
-                return None;
+                return Ok(());
+            }
+        }
+        Err(Unsettled::Late(self.pose))
+    }
+
+    /// The farthest pose the base reaches the way it first moves along the
+    /// axis `along` of a velocity: the pose before the step at which the
+    /// limiter's velocity along it comes to 0 or turns the other way, as it
+    /// does once the leg ends, whether the base comes to rest or the next leg
+    /// turns it back. None when it does not move along the axis by the
+    /// horizon.
+    fn farthest(mut self, along: fn(PlanarTwist) -> f64) -> Option<PlanarPose> {
+        let mut way = None;
+        while self.before_horizon() {
+            let before = self.pose;
+            let executed = along(self.step());
+            way = way.or((executed != 0.0).then_some(executed.signum()));
+            if way.is_some_and(|way| way * along(self.limiter.last_velocity()) <= 0.0) {
+                return Some(before);
             }
         }
         None
     }
 }
 
-/// The pose of the base TAIL_S after the planned end of `run` through the
-/// limiter ([`LimitedRun::unsettled`]).
-fn unsettled_move(
-    axes: &BaseAxes,
-    move_axes: &MoveAxes,
-    stuck_below: [f64; 2],
-    run: LimitedMove,
-) -> Option<PlanarPose> {
-    LimitedRun::start(axes, move_axes, stuck_below, run).unsettled()
+/// Asserts that `run` through the limiter of `axes` comes to rest within its
+/// tolerances ([`LimitedRun::settle`]).
+fn assert_settles(axes: &BaseAxes, move_axes: &MoveAxes, stuck_below: [f64; 2], run: LimitedMove) {
+    let moving = format!("{run:?} on {axes:?}, stuck below {stuck_below:?},");
+    match LimitedRun::start(axes, move_axes, stuck_below, run).settle() {
+        Ok(()) => {}
+        Err(Unsettled::Idle(pose)) => {
+            panic!("{moving} stands still at {pose:?} outside its tolerances")
+        }
+        Err(Unsettled::Late(pose)) => panic!("{moving} stands at {pose:?} at its horizon"),
+    }
 }
 
 /// The rig's axes, with their deadbands or none, as the launcher's simulated
@@ -767,32 +889,123 @@ fn target_within(tc: &TestCase, reach: f64) -> PlanarPose {
     )
 }
 
-// A target 0.4 mm ahead and 1 mm to the left lies 1.08 mm away, outside the
-// rig's finest position tolerance, 1 mm, the shortest drive, at a bearing of
-// 1.19 rad, within a rotate-to-heading angle of 1.5 rad and a yaw tolerance
-// of π, which leaves the heading free. A drive from rest toward a target
-// within half the shortest drive ends where it starts, so the base turns
-// toward the target, then drives to it.
+/// A move along `move_axes`: its tolerances from the finest the axes take up
+/// to 5 cm, or twice the finest, and past a half turn, its target within 3 m
+/// or within four position tolerances of the robot frame, any duration up to
+/// 60 s, and a rotate-to-heading angle from the least the node takes, twice
+/// the finest yaw, up to a half turn.
+fn drawn_move(tc: &TestCase, move_axes: &MoveAxes) -> LimitedMove {
+    let finest = move_axes.finest;
+    let tolerances = Tolerances {
+        position: tc.draw(
+            gs::floats()
+                .min_value(finest.position)
+                .max_value(0.05_f64.max(2.0 * finest.position)),
+        ),
+        yaw: tc.draw(gs::floats().min_value(finest.yaw).max_value(3.5)),
+    };
+    let reach = match tc.draw(gs::booleans()) {
+        true => 3.0,
+        false => 4.0 * tolerances.position,
+    };
+    LimitedMove {
+        target: target_within(tc, reach),
+        duration_s: tc.draw(gs::floats().min_value(0.0).max_value(60.0)),
+        tolerances,
+        rotate_to_heading_min_angle: tc
+            .draw(gs::floats().min_value(move_axes.least_aim()).max_value(PI)),
+    }
+}
+
+/// A deadband of `spec`: a whole number of steps of its acceleration or
+/// deceleration up to four, on which the limiter's ramp lands, or any up to
+/// four steps of its acceleration.
+fn drawn_deadband(tc: &TestCase, spec: AxisSpec) -> f64 {
+    if tc.draw(gs::booleans()) {
+        let steps: u32 = tc.draw(gs::integers().min_value(0).max_value(4));
+        let rate = match tc.draw(gs::booleans()) {
+            true => spec.max_acceleration,
+            false => spec.max_deceleration,
+        };
+        return f64::from(steps) * (rate / FREQUENCY_HZ);
+    }
+    tc.draw(
+        gs::floats()
+            .min_value(0.0)
+            .max_value(4.0 * spec.max_acceleration * DT),
+    )
+}
+
+// A drive toward a target 0.5 mm ahead and 0.9 mm to the left, 1.03 mm away,
+// outside the rig's finest position tolerance, 1 mm, at a bearing of 1.06
+// rad, within an aim of 1.2 rad, runs at the rig's 0.02 m/s floor, 1 mm a
+// step, and passes the target, which then lies 0.5 mm behind, within the
+// position tolerance, and 0.9 mm abeam. The base turns toward the target and
+// drives to it, and never backs up: a drive backs up only to a target behind
+// the base past its overshoot bound, 1 mm on the rig.
 #[test]
-fn a_target_the_drive_cannot_close_from_rest_is_turned_toward() {
+fn a_drive_that_passes_a_target_abeam_turns_toward_it() {
     let axes = move_axes(&AXES);
     let run = LimitedMove {
-        target: pose(0.0004, 0.001, 0.0),
+        target: pose(0.0005, 0.0009, 0.0),
         duration_s: 0.0,
         tolerances: Tolerances {
             position: axes.finest.position,
             yaw: PI,
         },
-        rotate_to_heading_min_angle: 1.5,
+        rotate_to_heading_min_angle: 1.2,
     };
     let mut limited = LimitedRun::start(&AXES, &axes, [0.0; 2], run);
-    let first = limited.step();
-    let unsettled = limited.unsettled();
-    assert!(unsettled.is_none(), "{run:?} stands at {unsettled:?}");
-    assert!(
-        first.linear_x() == 0.0 && first.angular_z() > 0.0,
-        "{first:?}"
-    );
+    while !limited.settled() {
+        assert!(
+            limited.before_horizon(),
+            "{run:?} stands at {:?}",
+            limited.pose
+        );
+        let executed = limited.step();
+        assert!(
+            executed.linear_x() >= 0.0,
+            "{run:?} backs up at {:?}",
+            limited.pose
+        );
+    }
+}
+
+// A move admitted the moment a leader's stream ends starts with the limiter
+// still carrying the base ahead. On the rig's limits at 0.5 m/s, toward a
+// target 13 mm ahead within 2 cm, the base rolls past the target and out of
+// the tolerance: the limiter brings it to rest, and it backs up to the target
+// and rests there, its heading held, the base never turning.
+#[test]
+fn a_base_rolling_past_its_target_backs_up_to_it() {
+    let axes = move_axes(&AXES);
+    let run = LimitedMove {
+        target: pose(0.013, 0.0, 0.0),
+        duration_s: 0.0,
+        tolerances: Tolerances {
+            position: 0.02,
+            yaw: 0.05,
+        },
+        rotate_to_heading_min_angle: ROTATE_TO_HEADING_MIN_ANGLE_RAD,
+    };
+    let mut limited = LimitedRun::start(&AXES, &axes, [0.0; 2], run).rolling(0.5);
+    let mut backed_up = false;
+    while !limited.settled() {
+        assert!(
+            limited.before_horizon(),
+            "{run:?} rolling at 0.5 m/s stands at {:?}",
+            limited.pose
+        );
+        let executed = limited.step();
+        assert_eq!(
+            executed.angular_z(),
+            0.0,
+            "{run:?} turns at {:?}",
+            limited.pose
+        );
+        backed_up |= executed.linear_x() < 0.0;
+    }
+    assert!(backed_up, "{run:?} rests at {:?}", limited.pose);
 }
 
 /// The rig's base turning at up to 1 rad/s, at 1 rad/s^2 each way, with a
@@ -809,180 +1022,297 @@ const DEADBAND_OF_FOUR_STEPS: BaseAxes = BaseAxes {
     ..AXES
 };
 
-// A stop and a ramp count only the steps at or above the deadband: from 0.4
-// rad/s the stop executes at 0.35, 0.3, 0.25 and 0.2 rad/s, 0.055 rad, and
-// the ramp from rest toward the floor first executes at 0.2 rad/s, so the
-// shortest turn is 0.01 rad.
-#[test]
-fn a_stop_and_a_ramp_count_only_the_steps_at_or_above_the_deadband() {
-    let axes = move_axes(&DEADBAND_OF_FOUR_STEPS);
-    let angular = axes.angular;
-    let stopping = angular.stopping_distance(0.4, DT);
-    assert!((stopping - 0.055).abs() < 1e-15, "{stopping}");
-    let first = angular
-        .first_executing(0.0, angular.positive.floor, DT)
-        .expect("a floor above the deadband");
-    assert!((first - 0.2).abs() < 1e-15, "{first}");
-    assert!((axes.finest.yaw - 0.01).abs() < 1e-15, "{axes:?}");
-}
-
 // A turn of 0.5 rad in place through a deadband of four steps of the
-// acceleration, its floor raised to just above the deadband, within the
-// finest yaw tolerance, 0.01 rad: its end counts only the steps that
-// execute, so it ends where they land it, and the base rests within its
-// tolerances.
+// acceleration, its floor raised to just above the deadband, 0.2 rad/s: the
+// finest yaw tolerance is a step at the floor, 0.01 rad, and the stop from
+// it at 0.15, 0.1 and 0.05 rad/s, 0.015 rad, each step counted though the
+// limiter executes those below the deadband as 0. The base rests within that
+// tolerance.
 #[test]
 fn a_turn_through_a_deadband_of_several_steps_rests_within_its_tolerances() {
     let axes = move_axes(&DEADBAND_OF_FOUR_STEPS);
+    assert!((axes.finest.yaw - 0.025).abs() < 1e-6, "{axes:?}");
     let run = LimitedMove {
         target: pose(0.0, 0.0, 0.5),
         duration_s: 0.0,
         tolerances: axes.finest,
         rotate_to_heading_min_angle: ROTATE_TO_HEADING_MIN_ANGLE_RAD,
     };
-    let unsettled = unsettled_move(&DEADBAND_OF_FOUR_STEPS, &axes, [0.0; 2], run);
-    assert!(unsettled.is_none(), "{run:?} stands at {unsettled:?}");
+    assert_settles(&DEADBAND_OF_FOUR_STEPS, &axes, [0.0; 2], run);
 }
 
-// A turn at rest with 0.01 rad left, more than half the shortest turn through
-// a deadband of four steps, ramps through three steps that execute 0 and
-// lands on its end with its one step that executes, at 0.2 rad/s: the base
-// rests within a yaw tolerance of half the shortest turn, which the test
-// gives to see the landing.
+/// The rig's base turning at 1.7 rad/s^2 up and 0.85 rad/s^2 down, with a
+/// deadband of 0.17 rad/s, two steps of the acceleration and four of the
+/// deceleration at 20 Hz: the limiter's ramp from rest comes to
+/// 0.16999999999999998 rad/s on its second step, a unit in the last place
+/// below the deadband, and executes 0 there.
+const DEADBAND_ON_THE_STEP_LATTICE: BaseAxes = BaseAxes {
+    angular: AxisSpec {
+        max_acceleration: 1.7,
+        max_deceleration: 0.85,
+        deadband: 0.17,
+        ..AXES.angular
+    },
+    ..AXES
+};
+
+// A turn of 0.0095 rad from rest through DEADBAND_ON_THE_STEP_LATTICE at a
+// floor of 0.4 rad/s ramps until a step executes, passes its end, and comes
+// past it by at most the finest yaw tolerance: a step at the floor, 0.02 rad,
+// and the stop from it at 0.0425 rad/s a step, 0.084375 rad. The move is
+// given a yaw tolerance below the turn, finer than the node takes, so that
+// the turn runs.
 #[test]
-fn a_turn_from_rest_through_a_deadband_lands_on_its_end() {
-    let axes = move_axes(&DEADBAND_OF_FOUR_STEPS);
+fn a_turn_through_a_deadband_on_the_limiters_step_lattice_moves_and_passes_its_end_within_its_finest()
+ {
+    let slowest = SlowestSpeeds {
+        turn_rate: 0.4,
+        forward: MIN_FORWARD_SPEED_M_S,
+        backward: MIN_BACKWARD_SPEED_M_S,
+    };
+    let axes = DEADBAND_ON_THE_STEP_LATTICE.move_axes(slowest, DT);
+    assert!((axes.finest.yaw - 0.104_375).abs() < 1e-12, "{axes:?}");
     let run = LimitedMove {
-        target: pose(0.0, 0.0, 0.01),
+        target: pose(0.0, 0.0, 0.0095),
         duration_s: 0.0,
         tolerances: Tolerances {
             position: axes.finest.position,
-            yaw: axes.finest.yaw / 2.0,
+            yaw: 0.001,
         },
         rotate_to_heading_min_angle: ROTATE_TO_HEADING_MIN_ANGLE_RAD,
     };
-    let unsettled = unsettled_move(&DEADBAND_OF_FOUR_STEPS, &axes, [0.0; 2], run);
-    assert!(unsettled.is_none(), "{run:?} stands at {unsettled:?}");
+    let past = LimitedRun::start(&DEADBAND_ON_THE_STEP_LATTICE, &axes, [0.0; 2], run)
+        .farthest(|velocity| velocity.angular_z())
+        .map(|farthest| farthest.yaw() - run.target.yaw());
+    assert!(
+        past.is_some_and(|past| (0.0..=axes.finest.yaw).contains(&past)),
+        "{run:?} comes {past:?} rad past its end"
+    );
 }
 
-// A move to any target within reach, for any duration up to 60 s and
-// tolerances down to 1 mm and 2 mrad, comes to rest within both tolerances
-// by its planned end plus TAIL_S, on a base that executes what the velocity
-// limiter gives.
-#[hegel::test]
-fn a_move_through_the_limiter_rests_within_its_tolerances(tc: TestCase) {
+// On the rig's limits without deadbands and every floor at 0.5, a turn at its
+// floor passes its end by up to the finest yaw, 0.045 rad. A move asked for 4
+// s to a target 0.5 m to the left within 0.125 m and that yaw tolerance turns
+// toward the target, which then lies within the finest yaw of the heading,
+// and its drive, aimed within twice that, holds its bearing: the base rests
+// within its tolerances by TAIL_S past its planned end.
+#[test]
+fn a_drive_aimed_within_twice_the_finest_yaw_holds_its_bearing() {
+    let axes = BaseAxes {
+        linear: AxisSpec {
+            deadband: 0.0,
+            ..AXES.linear
+        },
+        angular: AxisSpec {
+            deadband: 0.0,
+            ..AXES.angular
+        },
+    };
+    let slowest = SlowestSpeeds {
+        turn_rate: 0.5,
+        forward: 0.5,
+        backward: 0.5,
+    };
+    let move_axes = axes.move_axes(slowest, DT);
+    assert!(
+        (move_axes.finest.yaw - 0.045).abs() < 1e-12,
+        "{move_axes:?}"
+    );
     let run = LimitedMove {
-        target: target_within(&tc, 3.0),
-        duration_s: tc.draw(gs::floats().min_value(0.0).max_value(60.0)),
+        target: pose(0.0, 0.5, 1.0),
+        duration_s: 4.0,
         tolerances: Tolerances {
-            position: tc.draw(gs::floats().min_value(0.001).max_value(0.05)),
-            yaw: tc.draw(gs::floats().min_value(0.002).max_value(0.05)),
+            position: 0.125,
+            yaw: move_axes.finest.yaw,
         },
         rotate_to_heading_min_angle: ROTATE_TO_HEADING_MIN_ANGLE_RAD,
     };
-    let axes = any_rig_axes(&tc);
-    if let Some(pose) = unsettled_move(&axes, &move_axes(&axes), [0.0; 2], run) {
-        panic!("{run:?} stands at {pose:?} {TAIL_S} s after its planned end");
+    let mut limited = LimitedRun::start(&axes, &move_axes, [0.0; 2], run);
+    let settled_by_ns = nanoseconds(limited.planned_s + TAIL_S);
+    while !limited.settled() {
+        assert!(
+            limited.now_ns < settled_by_ns,
+            "{run:?} stands at {:?} {TAIL_S} s after its planned end",
+            limited.pose
+        );
+        limited.step();
     }
+}
+
+// A turn floor of 1 urad/s on an axis without a deadband turns 50 nrad a step
+// at 20 Hz, below Spin's end: the node takes the base, its finest yaw
+// tolerance is Spin's end, and a turn of more than it runs to its end, the
+// base resting within it.
+#[test]
+fn the_finest_yaw_tolerance_is_at_least_spins_end() {
+    let mut slow_turn = params();
+    slow_turn.min_turn_rate_rad_s = 1e-6;
+    slow_turn.angular.deadband = 0.0;
+    let axes = BaseParameters::parse(&slow_turn)
+        .expect("the node takes the base")
+        .move_axes;
+    assert_eq!(axes.finest.yaw, TURN_END_RAD);
+    let without_deadband = BaseAxes {
+        angular: AxisSpec {
+            deadband: 0.0,
+            ..AXES.angular
+        },
+        ..AXES
+    };
+    for yaw in [5e-7, 1.5e-6, 1e-5, -3e-6] {
+        let run = LimitedMove {
+            target: pose(0.0, 0.0, yaw),
+            duration_s: 0.0,
+            tolerances: axes.finest,
+            rotate_to_heading_min_angle: ROTATE_TO_HEADING_MIN_ANGLE_RAD,
+        };
+        assert_settles(&without_deadband, &axes, [0.0; 2], run);
+    }
+}
+
+// On the rig's limits, with their deadbands or none, any move comes to rest
+// within both tolerances ([`drawn_move`], [`LimitedRun::settle`]).
+#[hegel::test]
+fn a_move_through_the_limiter_rests_within_its_tolerances(tc: TestCase) {
+    let axes = any_rig_axes(&tc);
+    let move_axes = move_axes(&axes);
+    let run = drawn_move(&tc, &move_axes);
+    assert_settles(&axes, &move_axes, [0.0; 2], run);
 }
 
 // While the base stands outside its tolerances, it moves again within the
-// steps its axes spend below their deadbands: the ramp of each from rest up
-// to its deadband, the tail of each stop below it, and the steps a leg ends
-// and the next starts on. For the rig's limits with deadbands from 0 up to
-// four steps of the acceleration on each axis, floors from the rig's slowest
-// speeds up to the speed, raised to just above the deadband ([`leg_floor`]),
-// a target within reach, or within a few position
-// tolerances of the robot frame, any duration up to 60 s, tolerances from the
-// finest the axes take up to 5 cm and past a half turn, and a
-// rotate-to-heading angle from the shortest turn up to a half turn. The move
-// runs to its planned end plus TAIL_S and the time the slower floor of each
-// axis takes over the legs the drive's aim adds past the plan: a half turn
-// toward the target, a half turn back to its yaw, and the target's distance.
+// steps its axes spend below their deadbands, and it comes to rest within its
+// tolerances ([`LimitedRun::settle`]): on the rig's limits with each
+// deadband drawn ([`drawn_deadband`]), floors from the rig's slowest speeds
+// up to the speed, each raised to just above the deadband ([`leg_floor`]),
+// on the limits the node takes ([`BaseParameters::parse`]), and any move
+// ([`drawn_move`]).
 #[hegel::test(test_cases = 500)]
-fn a_base_outside_its_tolerances_moves_again_past_its_deadbands(tc: TestCase) {
-    let deadband = |spec: AxisSpec| {
-        let most = 4.0 * spec.max_acceleration * DT;
-        AxisSpec {
-            deadband: tc.draw(gs::floats().min_value(0.0).max_value(most)),
-            ..spec
-        }
-    };
+fn a_base_outside_its_tolerances_moves_again_and_rests_within_them(tc: TestCase) {
     let axes = BaseAxes {
-        linear: deadband(AXES.linear),
-        angular: deadband(AXES.angular),
+        linear: AxisSpec {
+            deadband: drawn_deadband(&tc, AXES.linear),
+            ..AXES.linear
+        },
+        angular: AxisSpec {
+            deadband: drawn_deadband(&tc, AXES.angular),
+            ..AXES.angular
+        },
     };
-    let floor = |spec: AxisSpec, slowest: f64| {
-        tc.draw(gs::floats().min_value(slowest).max_value(spec.max_velocity))
-    };
+    let floor =
+        |slowest: f64, fastest: f64| tc.draw(gs::floats().min_value(slowest).max_value(fastest));
     let slowest = SlowestSpeeds {
-        turn_rate: floor(axes.angular, MIN_TURN_RATE_RAD_S),
-        forward: floor(axes.linear, MIN_FORWARD_SPEED_M_S),
-        backward: floor(axes.linear, MIN_BACKWARD_SPEED_M_S),
+        turn_rate: floor(MIN_TURN_RATE_RAD_S, axes.angular.max_velocity),
+        forward: floor(MIN_FORWARD_SPEED_M_S, axes.linear.max_velocity),
+        backward: floor(MIN_BACKWARD_SPEED_M_S, axes.linear.max_velocity),
     };
-    let move_axes = axes.move_axes(slowest, DT);
-    let finest = move_axes.finest;
-    let tolerances = Tolerances {
-        position: tc.draw(gs::floats().min_value(finest.position).max_value(0.05)),
-        yaw: tc.draw(gs::floats().min_value(finest.yaw).max_value(3.5)),
+    let Ok(taken) = BaseParameters::parse(&params_with(&axes, slowest)) else {
+        tc.reject()
     };
-    let reach = match tc.draw(gs::booleans()) {
-        true => 3.0,
-        false => 4.0 * tolerances.position,
-    };
-    let run = LimitedMove {
-        target: target_within(&tc, reach),
-        duration_s: tc.draw(gs::floats().min_value(0.0).max_value(60.0)),
-        tolerances,
-        rotate_to_heading_min_angle: tc.draw(gs::floats().min_value(finest.yaw).max_value(PI)),
-    };
-    let slower_floor = |axis: AxisProfile| axis.positive.floor.min(axis.negative.floor);
-    let distance = run.target.x().hypot(run.target.y());
-    let after_end_s = TAIL_S
-        + 2.0 * PI / slower_floor(move_axes.angular)
-        + distance / slower_floor(move_axes.linear);
-    let below_deadband = |axis: AxisProfile| {
-        let steps = |rate: f64| (axis.deadband / (rate * DT)).ceil() as u32;
-        steps(axis.acceleration) + steps(axis.deceleration)
-    };
-    let idle_steps = below_deadband(move_axes.linear) + below_deadband(move_axes.angular) + 2;
-    let limited = LimitedRun::start(&axes, &move_axes, [0.0; 2], run);
-    if let Some(pose) = limited.idle(after_end_s, idle_steps) {
-        panic!(
-            "{run:?} on {axes:?} floored at {slowest:?} stands at {pose:?} outside its \
-             tolerances for more than {idle_steps} steps"
-        );
-    }
+    let run = drawn_move(&tc, &taken.move_axes);
+    assert_settles(&axes, &taken.move_axes, [0.0; 2], run);
 }
 
-// On botshare_sim's floors, above a step of the deceleration, a move to any
-// target within reach, for any duration up to 60 s and tolerances down to
-// the finest the axes take, comes to rest within both tolerances by
-// its planned end plus TAIL_S, on a base that executes what the limiter
-// gives, or one that stands still below 0.01 m/s and 0.05 rad/s, the turn at
-// which Isaac Sim's botshare base stands.
+// On botshare_sim's floors, above a step of the deceleration, any move comes
+// to rest within both tolerances ([`drawn_move`]), on a base that executes
+// what the limiter gives, or one that stands still below 0.01 m/s and 0.05
+// rad/s, the turn at which Isaac Sim's botshare base stands.
 #[hegel::test]
 fn a_move_on_floors_above_a_step_of_the_deceleration_rests_within_its_tolerances(tc: TestCase) {
     let axes = botshare_sim_move_axes();
-    let run = LimitedMove {
-        target: target_within(&tc, 3.0),
-        duration_s: tc.draw(gs::floats().min_value(0.0).max_value(60.0)),
-        tolerances: Tolerances {
-            position: tc.draw(gs::floats().min_value(axes.finest.position).max_value(0.05)),
-            yaw: tc.draw(gs::floats().min_value(axes.finest.yaw).max_value(0.05)),
-        },
-        rotate_to_heading_min_angle: ROTATE_TO_HEADING_MIN_ANGLE_RAD,
-    };
+    let run = drawn_move(&tc, &axes);
     let stuck_below = match tc.draw(gs::booleans()) {
         true => [0.01, 0.05],
         false => [0.0; 2],
     };
-    if let Some(pose) = unsettled_move(&BOTSHARE_SIM_AXES, &axes, stuck_below, run) {
-        panic!(
-            "{run:?}, the base stuck below {stuck_below:?}, stands at {pose:?} {TAIL_S} s after \
-             its planned end"
-        );
-    }
+    assert_settles(&BOTSHARE_SIM_AXES, &axes, stuck_below, run);
+}
+
+// A leg comes past its end by at most the finest tolerance of its axis
+// ([`LimitedRun::farthest`]), a turn also no more than Spin's end short of
+// it: on drawn speeds, accelerations, decelerations, deadbands
+// ([`drawn_deadband`]) and floors up to the speed, on the limits the node
+// takes ([`BaseParameters::parse`]), for any duration up to 60 s, a turn in
+// place through up to 3 rad or a drive ahead of up to 3 m. The move is given
+// tolerances below the leg, finer than the node takes, so that the leg runs.
+#[hegel::test(test_cases = 500)]
+fn a_leg_comes_to_rest_past_its_end_within_its_finest_tolerance(tc: TestCase) {
+    let axis = |fastest: f64| {
+        let speed = tc.draw(gs::floats().min_value(fastest / 10.0).max_value(fastest));
+        let spec = AxisSpec {
+            min_velocity: -speed,
+            max_velocity: speed,
+            max_acceleration: tc.draw(gs::floats().min_value(0.5).max_value(5.0)),
+            max_deceleration: tc.draw(gs::floats().min_value(0.5).max_value(5.0)),
+            deadband: 0.0,
+        };
+        AxisSpec {
+            deadband: drawn_deadband(&tc, spec),
+            ..spec
+        }
+    };
+    let (linear, angular) = (axis(1.0), axis(3.0));
+    let floor = |spec: AxisSpec| {
+        tc.draw(
+            gs::floats()
+                .min_value(spec.max_velocity / 100.0)
+                .max_value(spec.max_velocity),
+        )
+    };
+    let slowest = SlowestSpeeds {
+        turn_rate: floor(angular),
+        forward: floor(linear),
+        backward: floor(linear),
+    };
+    let drawn = BaseParams {
+        rotate_to_heading_min_angle_rad: PI,
+        ..params_with(&BaseAxes { linear, angular }, slowest)
+    };
+    let Ok(taken) = BaseParameters::parse(&drawn) else {
+        tc.reject()
+    };
+    let finest = taken.move_axes.finest;
+    let turning = tc.draw(gs::booleans());
+    let target = match turning {
+        true => {
+            let yaw: f64 = tc.draw(gs::floats().min_value(1e-5).max_value(3.0));
+            pose(0.0, 0.0, if tc.draw(gs::booleans()) { yaw } else { -yaw })
+        }
+        false => pose(
+            tc.draw(gs::floats().min_value(1e-6).max_value(3.0)),
+            0.0,
+            0.0,
+        ),
+    };
+    let run = LimitedMove {
+        target,
+        duration_s: tc.draw(gs::floats().min_value(0.0).max_value(60.0)),
+        tolerances: Tolerances {
+            position: 1e-9,
+            yaw: 1e-9,
+        },
+        rotate_to_heading_min_angle: PI,
+    };
+    let along: fn(PlanarTwist) -> f64 = match turning {
+        true => |velocity| velocity.angular_z(),
+        false => |velocity| velocity.linear_x(),
+    };
+    let farthest = LimitedRun::start(&taken.axes, &taken.move_axes, [0.0; 2], run)
+        .farthest(along)
+        .unwrap_or_else(|| panic!("{run:?} on {:?} does not move", taken.axes));
+    let (past, most, least) = match turning {
+        true => (
+            target.yaw().signum() * normalize_angle(farthest.yaw() - target.yaw()),
+            finest.yaw,
+            -TURN_END_RAD,
+        ),
+        false => (farthest.x() - target.x(), finest.position, 0.0),
+    };
+    assert!(
+        past >= least && past <= most + 1e-12,
+        "{run:?} on {:?} comes {past} past its end, the finest {most}",
+        taken.axes
+    );
 }
 
 // A move that starts while the limiter still carries the base ahead brings
@@ -993,8 +1323,7 @@ fn a_move_started_rolling_ahead_winds_the_roll_down_before_it_turns() {
     let target = pose(0.0, 0.0, 1.57);
     let plan = plan_move(target, TOLERANCES.position, LINEAR, ANGULAR, 0.0);
     let rolling = PlanarTwist::new(0.3, 0.0, 0.0).unwrap();
-    let mut controller =
-        MoveController::new(target, plan, TOLERANCES, ROTATE_TO_HEADING_MIN_ANGLE_RAD);
+    let mut controller = rig_controller(target, plan, TOLERANCES);
     let first = controller.command(PlanarPose::IDENTITY, rolling, DT);
     assert_eq!(first.angular_z(), 0.0, "{first:?}");
     assert!(

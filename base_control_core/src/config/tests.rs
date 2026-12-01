@@ -1,8 +1,13 @@
 use super::*;
 
+use std::f64::consts::PI;
+
 use control_core::odometry::WheelGeometry;
 
-use crate::test_rig::{REST_LINEAR_M_S, params as parameters};
+use crate::test_rig::{
+    ANGULAR_DEADBAND_RAD_S, BOTSHARE_SIM_AXES, BOTSHARE_SIM_SLOWEST, LINEAR_DEADBAND_M_S,
+    REST_LINEAR_M_S, SMOOTHING_FREQUENCY_HZ, params as parameters, params_with,
+};
 
 /// What spoils one parameter of a base the node takes.
 type Spoil = fn(&mut BaseParams);
@@ -77,9 +82,10 @@ fn a_positive_number_not_above_zero_is_refused_by_name() {
     );
 }
 
-// move_base ends a turn or a drive at the stop nearest its end, which a floor
-// above 0 reaches: a floor of 0 or below, or not finite, is refused by name,
-// the message giving Nav2's default of the same floor.
+// move_base's turns and drives command at least their floor until they reach
+// their end: a floor of 0 or below, or not finite, is refused by name, the
+// message giving Nav2's default of the same floor, BackUp's for the drive
+// backward.
 #[test]
 fn a_floor_not_above_zero_is_refused_by_name() {
     assert_refused(
@@ -97,22 +103,33 @@ fn a_floor_not_above_zero_is_refused_by_name() {
         ],
         |error, field| matches!(error, ConfigError::FloorNotPositive { name, .. } if *name == field),
     );
-    let mut params = parameters();
-    params.min_turn_rate_rad_s = 0.0;
-    assert_eq!(
+    let refusal = |spoil: Spoil| {
+        let mut params = parameters();
+        spoil(&mut params);
         BaseParameters::parse(&params)
-            .expect_err("a turn floor of 0")
-            .to_string(),
-        "parameter min_turn_rate_rad_s: move_base ends a turn or a drive at the stop nearest \
-         its end, which a floor above 0 reaches, so give min_turn_rate_rad_s above 0, such as \
-         Spin's min_rotational_vel in Nav2's defaults, 0.4"
+            .expect_err("a floor of 0")
+            .to_string()
+    };
+    assert_eq!(
+        refusal(|p| p.min_turn_rate_rad_s = 0.0),
+        "parameter min_turn_rate_rad_s: move_base's turns and drives command at least their \
+         floor until they reach their end, so give min_turn_rate_rad_s above 0, such as Spin's \
+         min_rotational_vel in Nav2's defaults, 0.4"
+    );
+    assert!(
+        refusal(|p| p.min_forward_speed_m_s = 0.0)
+            .ends_with("such as DriveOnHeading's minimum_speed in Nav2's defaults, 0.1")
+    );
+    assert!(
+        refusal(|p| p.min_backward_speed_m_s = 0.0)
+            .ends_with("such as BackUp's minimum_speed in Nav2's defaults, 0.1")
     );
 }
 
 // Each floor is the node's slowest speed of its way, raised to just above the
-// deadband and held to the way's speed; the finest yaw tolerance is the
-// shortest turn from rest, one step of the limiter toward the floor: at the
-// rig's 0.03 rad/s, 1.5 mrad.
+// deadband and held to the way's speed; the finest yaw tolerance is a step at
+// the floor and the stop from it: at the rig's 0.03 rad/s, below the 0.2
+// rad/s step of its deceleration, 1.5 mrad.
 #[test]
 fn the_move_axes_are_floored_at_the_slowest_speeds() {
     let mut params = parameters();
@@ -132,62 +149,160 @@ fn the_move_axes_are_floored_at_the_slowest_speeds() {
 }
 
 // move_base's drive turns toward its target again past
-// rotate_to_heading_min_angle_rad, so an angle below the shortest turn from
-// rest is refused, naming both: at the rig's 0.03 rad/s, 1.5 mrad. At a
-// floor of 0.4 rad/s and the rig's 3 rad/s^2, botshare_sim's, the first step
-// turns at 0.15 rad/s, whose sum lands the shortest turn a few units in the
-// last place above 7.5 mrad: 7.5 mrad is taken, and an angle past the slack
-// below it is refused, naming 7.5 mrad.
+// rotate_to_heading_min_angle_rad, and its turn toward the target comes to
+// rest within the finest yaw tolerance of it, so an angle below twice the
+// finest yaw is refused, naming both: at the rig's 0.03 rad/s, 1.5 mrad and 3
+// mrad. At a floor of 0.4 rad/s the rig's turn steps 0.02 rad and stops from
+// it in a step at 0.2 rad/s, 0.01 rad, whose sums land the finest a few units
+// in the last place above 0.03 rad: 0.06 rad is taken, and an angle past the
+// slack below it is refused, naming it. At botshare_sim's limits and floors,
+// a finest yaw of 0.0375 rad, the launcher's 0.785 rad and 0.075 rad are
+// taken, and an angle past the slack below 0.075 rad is refused.
 #[test]
-fn a_rotate_to_heading_angle_below_the_shortest_turn_is_refused() {
+fn a_rotate_to_heading_angle_below_twice_the_finest_yaw_is_refused() {
     let refusal = |min_turn_rate: f64, angle: f64| {
         let mut params = parameters();
         params.min_turn_rate_rad_s = min_turn_rate;
         params.rotate_to_heading_min_angle_rad = angle;
         BaseParameters::parse(&params).map(|taken| taken.rotate_to_heading_min_angle_rad)
     };
-    let refused = refusal(0.03, 0.001).expect_err("below the shortest turn");
+    let refused = refusal(0.03, 0.001).expect_err("below twice the finest yaw");
     assert!(
-        matches!(refused, ConfigError::AimBelowShortestTurn { angle, .. } if angle == 0.001),
+        matches!(refused, ConfigError::AimBelowFinestYaw { angle, .. } if angle == 0.001),
         "{refused:?}"
     );
-    let message = |finest: &str, angle: &str| {
+    let message = |finest: &str, least: &str, angle: &str| {
         format!(
             "parameter rotate_to_heading_min_angle_rad: move_base's drive turns toward its \
-             target again past this bearing, and the shortest turn from rest at angular_limits \
-             and min_turn_rate_rad_s is {finest} rad, so give rotate_to_heading_min_angle_rad of \
-             at least {finest}, got {angle}"
+             target again past this bearing, and its turn toward the target comes to rest within \
+             {finest} rad of it at smoothing_frequency_hz, angular_limits and \
+             min_turn_rate_rad_s, so give rotate_to_heading_min_angle_rad of at least twice \
+             that, {least}, so the drive holds its bearing, got {angle}"
         )
     };
-    assert_eq!(refused.to_string(), message("0.0015", "0.001"));
-    assert_eq!(refusal(0.4, 0.0075).expect("the shortest turn"), 0.0075);
+    assert_eq!(refused.to_string(), message("0.0015", "0.003", "0.001"));
+    assert_eq!(refusal(0.4, 0.06).expect("twice the finest yaw"), 0.06);
     assert_eq!(
-        refusal(0.4, 0.007_499_999_985)
+        refusal(0.4, 0.059_999_999_9)
             .expect_err("past the slack")
             .to_string(),
-        message("0.0075", "0.007499999985")
+        message("0.03", "0.06", "0.0599999999")
+    );
+    let botshare_sim = |angle: f64| {
+        BaseParameters::parse(&BaseParams {
+            rotate_to_heading_min_angle_rad: angle,
+            ..params_with(&BOTSHARE_SIM_AXES, BOTSHARE_SIM_SLOWEST)
+        })
+        .map(|taken| taken.rotate_to_heading_min_angle_rad)
+    };
+    assert_eq!(botshare_sim(0.785).expect("the launcher's"), 0.785);
+    assert_eq!(botshare_sim(0.075).expect("twice the finest yaw"), 0.075);
+    assert_eq!(
+        botshare_sim(0.074_999_999_9)
+            .expect_err("past the slack")
+            .to_string(),
+        message("0.0375", "0.075", "0.0749999999")
     );
 }
 
-// The shortest turn from rest past 2 rad is refused, naming it and every
-// limit that sets it: at a floor of 1.5 rad/s, the rig's fastest turn,
-// reached in one step at 30 rad/s^2, and slowed by 0.5 rad/s^2, the turn
-// takes 0.075 rad in its first step and 2.2125 rad to stop.
+// A turn at its floor that comes to rest past its end by more than 0.25 rad,
+// Nav2's default goal yaw tolerance (nav2_controller/plugins/
+// simple_goal_checker.cpp:55), is refused. On a deceleration of two floors a
+// step the turn stops from its floor within the step, so it comes to rest a
+// step at the floor past its end: a floor whose step is 0.24999975 rad is
+// taken, its finest yaw that step, and one whose step is 0.25000025 rad is
+// refused.
 #[test]
-fn a_shortest_turn_past_two_radians_is_refused() {
-    let mut params = parameters();
-    params.min_turn_rate_rad_s = 1.5;
-    params.angular.max_acceleration = 30.0;
-    params.angular.max_deceleration = 0.5;
-    let refused = BaseParameters::parse(&params).expect_err("past 2 rad");
+fn a_turn_overshoot_past_nav2s_goal_yaw_tolerance_is_refused() {
+    let dt = 1.0 / SMOOTHING_FREQUENCY_HZ;
+    let stepping = |step: f64| {
+        let floor = step / dt;
+        let mut params = parameters();
+        params.min_turn_rate_rad_s = floor;
+        params.angular.min_velocity = -2.0 * floor;
+        params.angular.max_velocity = 2.0 * floor;
+        params.angular.max_deceleration = 2.0 * floor / dt;
+        params.rotate_to_heading_min_angle_rad = PI;
+        BaseParameters::parse(&params).map(|taken| taken.move_axes.finest.yaw)
+    };
+    let taken = stepping(0.249_999_75).expect("just within 0.25 rad");
+    assert!((taken - 0.249_999_75).abs() < 1e-15, "{taken}");
+    let refused = stepping(0.250_000_25).expect_err("just past 0.25 rad");
+    assert!(
+        matches!(refused, ConfigError::TurnOvershootPastNav2GoalYaw { .. }),
+        "{refused:?}"
+    );
+}
+
+// The refusal of a turn floor past Nav2's default goal yaw tolerance gives
+// the fastest floor whose overshoot bound lies within it, to type in its
+// place, and names each other way to shorten the bound. On the rig's turn,
+// slowed by 0.2 rad/s a step, a floor of 1.5 rad/s steps 0.075 rad and stops
+// in 0.245 rad, 0.32 rad. The fastest floor within 0.25 rad, 1.3142857 rad/s,
+// shows as 1.31428571, which is taken.
+#[test]
+fn a_turn_floor_past_nav2s_goal_yaw_tolerance_is_refused_naming_the_fastest_taken() {
+    let turning_at = |min_turn_rate: f64| {
+        let mut params = parameters();
+        params.min_turn_rate_rad_s = min_turn_rate;
+        BaseParameters::parse(&params)
+    };
     assert_eq!(
-        refused.to_string(),
-        "parameter min_turn_rate_rad_s: the shortest turn from rest at smoothing_frequency_hz, \
-         angular_limits and min_turn_rate_rad_s is 2.2875 rad, past 2 rad, the longest at which \
-         move_base reaches every position tolerance it takes, so give a larger \
-         smoothing_frequency_hz or angular_limits max_deceleration, a smaller angular_limits \
-         max_acceleration or deadband, or a smaller min_turn_rate_rad_s while it lies above \
-         that deadband"
+        turning_at(1.5).expect_err("past 0.25 rad").to_string(),
+        "parameter min_turn_rate_rad_s: a move_base turn at its floor comes to rest up to 0.32 \
+         rad past its end at smoothing_frequency_hz, angular_limits and min_turn_rate_rad_s, past \
+         0.25 rad, Nav2's default goal yaw tolerance, within which the base must come to rest, so \
+         give a min_turn_rate_rad_s of at most 1.31428571, or a smaller angular_limits deadband \
+         while min_turn_rate_rad_s lies below it, a higher smoothing_frequency_hz, or a larger \
+         angular_limits max_deceleration while the floor lies above one step of it"
+    );
+    assert!(turning_at(1.314_285_71).is_ok());
+}
+
+// A leg along a way whose fastest speed lies above 0 and within its axis's
+// deadband commands at most that speed, which base_state's limiter executes
+// as 0: each such way is refused by the parameter that sets its speed, a
+// speed of the deadband itself among them, and the message says what to
+// give.
+#[test]
+fn a_way_whose_speed_lies_within_its_deadband_is_refused_by_name() {
+    assert_refused(
+        &[
+            ("linear_limits.max_velocity", |p| {
+                p.linear.max_velocity = 0.004
+            }),
+            ("linear_limits.max_velocity", |p| {
+                p.linear.max_velocity = LINEAR_DEADBAND_M_S
+            }),
+            ("linear_limits.min_velocity", |p| {
+                p.linear.min_velocity = -0.004
+            }),
+            ("angular_limits.max_rate", |p| {
+                p.angular.max_velocity = ANGULAR_DEADBAND_RAD_S
+            }),
+            ("angular_limits.min_rate", |p| {
+                p.angular.min_velocity = -0.005
+            }),
+        ],
+        |error, field| matches!(error, ConfigError::DeadWay { way, .. } if way.parameter() == field),
+    );
+    let mut slow_back = parameters();
+    slow_back.linear.min_velocity = -0.004;
+    assert_eq!(
+        BaseParameters::parse(&slow_back)
+            .expect_err("a drive backward within the deadband")
+            .to_string(),
+        "parameter linear_limits.min_velocity: move_base's legs that way command at most 0.004 \
+         in magnitude, which base_state's limiter executes as 0 within the deadband of 0.005, so \
+         give a min_velocity below -0.005, or 0 for a base that does not drive backward"
+    );
+    let mut slow_clockwise = parameters();
+    slow_clockwise.angular.min_velocity = -0.005;
+    assert!(
+        BaseParameters::parse(&slow_clockwise)
+            .expect_err("a turn clockwise within the deadband")
+            .to_string()
+            .ends_with("so give a min_rate below -0.01"),
     );
 }
 
