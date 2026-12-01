@@ -238,7 +238,7 @@ fn goal_motion<P: BasePort>(
                         seen_from_start(request.target, start),
                         plan,
                         request.tolerances,
-                        request.rotate_to_heading_min_angle,
+                        request.steering,
                     ),
                     planned_end_ns,
                     settle_timeout_ns: request.settle_timeout_ns,
