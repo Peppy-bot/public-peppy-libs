@@ -505,55 +505,58 @@ macro_rules! joint_path_handler {
             >,
         ) -> ::peppygen::Result<()> {
             let mut handle = $path::ActionHandle::expose(&runner).await?;
-            loop {
-                let accepted_goal = $crate::__private::control_core::serving::Accepted::default();
-                let accepted = handle
-                    .handle_goal_next_request(|req| {
-                        let fields = $crate::actions::path::PathGoalFields {
-                            arms: req
-                                .data
-                                .arms
-                                .iter()
-                                .map(|arm| $crate::actions::path::PathArmFields {
-                                    arm_name: &arm.arm_name,
-                                    waypoints: arm
-                                        .waypoints
-                                        .iter()
-                                        .map(|waypoint| waypoint.joint_positions)
-                                        .collect(),
-                                    expected_start_joint_positions: arm
-                                        .expected_start_joint_positions
-                                        .clone(),
-                                    settle_tolerances_rad: arm.settle_tolerances_rad,
-                                })
-                                .collect(),
-                            duration_s: req.data.duration_s,
-                            settle_timeout_s: req.data.settle_timeout_s,
-                            contact_gap_m: req.data.contact_gap_m,
-                        };
-                        let admitted = $crate::actions::path::admit_joint_path(
-                            &fields,
-                            &limits,
-                            &readiness,
-                            &activity,
-                            &move_slots,
-                        )
-                        .map_err(|f| f.for_member($path::FailureKind::parse));
-                        Ok(accepted_goal.decide(
-                            admitted,
-                            $path::GoalDecision::accept,
-                            $path::GoalDecision::refuse,
-                        ))
-                    })
-                    .await?;
-                let Some(ctx) = accepted else { return Ok(()) };
-                let admitted = accepted_goal.take();
-                let requests = requests.clone();
-                $crate::__private::tokio::spawn(async move {
-                    $crate::actions::path::run_joint_path_goal(&requests, admitted, $context(ctx))
-                        .await;
-                });
-            }
+            $crate::__private::control_core::serving::serve_goals(
+                async move |accepted_goal| {
+                    handle
+                        .handle_goal_next_request(|req| {
+                            let fields = $crate::actions::path::PathGoalFields {
+                                arms: req
+                                    .data
+                                    .arms
+                                    .iter()
+                                    .map(|arm| $crate::actions::path::PathArmFields {
+                                        arm_name: &arm.arm_name,
+                                        waypoints: arm
+                                            .waypoints
+                                            .iter()
+                                            .map(|waypoint| waypoint.joint_positions)
+                                            .collect(),
+                                        expected_start_joint_positions: arm
+                                            .expected_start_joint_positions
+                                            .clone(),
+                                        settle_tolerances_rad: arm.settle_tolerances_rad,
+                                    })
+                                    .collect(),
+                                duration_s: req.data.duration_s,
+                                settle_timeout_s: req.data.settle_timeout_s,
+                                contact_gap_m: req.data.contact_gap_m,
+                            };
+                            let admitted = $crate::actions::path::admit_joint_path(
+                                &fields,
+                                &limits,
+                                &readiness,
+                                &activity,
+                                &move_slots,
+                            )
+                            .map_err(|f| f.for_member($path::FailureKind::parse));
+                            Ok(accepted_goal.decide(
+                                admitted,
+                                $path::GoalDecision::accept,
+                                $path::GoalDecision::refuse,
+                            ))
+                        })
+                        .await
+                },
+                async move |goal, ctx| {
+                    let requests = requests.clone();
+                    $crate::__private::tokio::spawn(async move {
+                        $crate::actions::path::run_joint_path_goal(&requests, goal, $context(ctx))
+                            .await;
+                    });
+                    ::core::ops::ControlFlow::Continue(())
+                },
+            )
+            .await
         }
     };
 }

@@ -14,6 +14,9 @@ pub const ARMS: usize = 2;
 /// Each arm's joint limits, in joint order, the arms in place order.
 pub type JointLimits = PerArm<[Limit; ARM_DOF], ARMS>;
 
+/// A posture of the robot: each arm's joint targets, the arms in place order.
+pub type Posture = PerArm<JointVec, ARMS>;
+
 /// Every arm's joints, in place order.
 pub const DUAL_DOF: usize = ARMS * ARM_DOF;
 
@@ -73,7 +76,7 @@ pub enum ModelError {
 pub fn postures_of(
     driven: &Driven<ARM_DOF, ARMS>,
     state: &'static str,
-) -> Result<PerArm<JointVec, ARMS>, ModelError> {
+) -> Result<Posture, ModelError> {
     driven.state(state).map_err(|arm| ModelError::NoPosture {
         model: driven.model().id(),
         arm,
