@@ -16,8 +16,8 @@ use std::time::Duration;
 use crate::robot::gripper_in;
 use control_core::move_seconds::MoveSeconds;
 use control_core::move_slot::SlotRelease;
+use control_core::serving::hand_over;
 use robot_description::ArmId;
-use tracing::error;
 
 use crate::actions::{GRIPPER_WORDS, MoveSlots, admit_limb};
 use crate::failure::{Failure, FailureKind};
@@ -114,11 +114,12 @@ pub async fn start_gripper_move(
         reply: GripperReply::MoveGripper(ctx),
         move_slot,
     };
-    if goal_txs[arm].send(goal).await.is_err() {
-        error!("move_gripper: coordinator channel closed");
-        return ControlFlow::Break(());
-    }
-    ControlFlow::Continue(())
+    hand_over(
+        &goal_txs[arm],
+        goal,
+        "move_gripper: coordinator channel closed",
+    )
+    .await
 }
 
 /// Declares a node's handler of limb_motion's `move_gripper` goals.

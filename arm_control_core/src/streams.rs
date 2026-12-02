@@ -24,11 +24,11 @@ use control_core::geometry::{Pose, Stamped};
 use control_core::receiving::{Tagged, receive, tagged};
 use control_core::robot_tree::Placer;
 use control_core::stream_window::StreamWindow;
-use control_core::throttle::{LOG_WINDOW, Throttle};
+use control_core::throttle::DropLog;
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec};
 use tokio::sync::watch;
-use tracing::{error, warn};
+use tracing::error;
 
 use crate::robot::{ARMS, arm_name};
 use crate::upstream::Upstream;
@@ -261,7 +261,7 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing, E: Display>(
 ) where
     Parsing: Future<Output = Result<Parsed, Reason>>,
 {
-    let mut reject_warn = Throttle::new(LOG_WINDOW);
+    let mut drop_log = DropLog::default();
     let stream = what.to_owned();
     let named_errors = async move || {
         next_message()
@@ -279,11 +279,10 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing, E: Display>(
                     activity[arm].note();
                 }
             }
-            Err(reason) => {
-                if reject_warn.admit() {
-                    warn!("{stream}: dropping {} message with {reason}", arm_name(arm));
-                }
-            }
+            Err(reason) => drop_log.warn(format_args!(
+                "{stream}: dropping {} message with {reason}",
+                arm_name(arm)
+            )),
         }
         ControlFlow::Continue(())
     })

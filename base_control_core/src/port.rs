@@ -6,7 +6,6 @@
 //! ([`BaseStatesWire`], [`DriveStatesWire`]); a node declares it with
 //! [`base_port!`](crate::base_port).
 
-use std::fmt::Display;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::time::SystemTime;
@@ -130,14 +129,6 @@ pub trait GoalContext: Send + Sync + 'static {
             }
         }
     }
-}
-
-/// What a generated goal context's end or feedback `sent` gives, as [`GoalContext`] and
-/// [`MoveFeedback`] give it: its error in words.
-pub async fn error_in_words<E: Display>(
-    sent: impl Future<Output = Result<(), E>>,
-) -> Result<(), String> {
-    sent.await.map_err(|e| e.to_string())
 }
 
 /// The feedback of an accepted move_base goal.
@@ -505,7 +496,7 @@ macro_rules! base_goal_contexts {
                 distance_remaining_m: f64,
                 angle_remaining_rad: f64,
             ) -> ::core::result::Result<(), String> {
-                $crate::port::error_in_words(
+                $crate::__private::control_core::serving::error_in_words(
                     self.0
                         .publish_feedback(distance_remaining_m, angle_remaining_rad),
                 )
@@ -526,7 +517,7 @@ macro_rules! base_goal_contexts {
                 final_pose: $crate::port::FinalPose,
                 action_time_s: f64,
             ) -> ::core::result::Result<(), String> {
-                $crate::port::error_in_words(self.0.complete(
+                $crate::__private::control_core::serving::error_in_words(self.0.complete(
                     $crate::__final_pose!(final_pose => $action::$final_pose),
                     action_time_s,
                 ))
@@ -539,7 +530,7 @@ macro_rules! base_goal_contexts {
                 final_pose: $crate::port::FinalPose,
                 action_time_s: f64,
             ) -> ::core::result::Result<(), String> {
-                $crate::port::error_in_words(self.0.complete_cancelled(
+                $crate::__private::control_core::serving::error_in_words(self.0.complete_cancelled(
                     reason,
                     $crate::__final_pose!(final_pose => $action::$final_pose),
                     action_time_s,
@@ -552,7 +543,10 @@ macro_rules! base_goal_contexts {
                 failure: $crate::failure::Failure,
             ) -> ::core::result::Result<(), String> {
                 let (kind, message) = failure.for_member($action::FailureKind::parse);
-                $crate::port::error_in_words(self.0.fail(kind, message)).await
+                $crate::__private::control_core::serving::error_in_words(
+                    self.0.fail(kind, message),
+                )
+                .await
             }
         }
     };

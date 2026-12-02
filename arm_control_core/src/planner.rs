@@ -37,6 +37,7 @@ use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::node_clock::{RuntimeClock, wire_from_ns};
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use control_core::positive_finite::PositiveFinite;
+use control_core::serving::error_in_words;
 use control_core::time::{duration_from_secs, ticks_within};
 use control_core::timing::MotionClock;
 use robot_description::{ArmId, PerArm};
@@ -196,11 +197,11 @@ pub struct PostureShare {
 pub type GoalEnd<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
 /// The end `end` a generated goal context sends, as the context traits give
-/// it: the error of the end, in words.
-pub fn goal_end<'a, E: Display>(
+/// it: the error of the end, in words ([`error_in_words`]).
+pub fn goal_end<'a, E: Display + 'a>(
     end: impl Future<Output = Result<(), E>> + Send + 'a,
 ) -> GoalEnd<'a> {
-    Box::pin(async move { end.await.map_err(|e| e.to_string()) })
+    Box::pin(error_in_words(end))
 }
 
 /// A `move_arm_joints` goal as the planner that runs it reads its cancel and
@@ -3323,19 +3324,6 @@ mod tests {
         assert_eq!(
             planner.root_ee_pose_on(&lowest, &home[LEFT]),
             reference.root_ee_pose(&lowest, &home[LEFT])
-        );
-    }
-
-    // A goal's end reaches its caller as it went, its error in words.
-    #[tokio::test]
-    async fn a_goal_end_gives_the_error_of_its_end_in_words() {
-        assert_eq!(
-            goal_end(std::future::ready(Ok::<(), &str>(()))).await,
-            Ok(())
-        );
-        assert_eq!(
-            goal_end(std::future::ready(Err::<(), _>("the caller is gone"))).await,
-            Err("the caller is gone".to_string())
         );
     }
 

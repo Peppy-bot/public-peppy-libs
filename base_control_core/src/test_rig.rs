@@ -4,15 +4,18 @@
 //! and botshare_sim's axes.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use control_core::node_clock::NodeClock;
+use control_core::odometry::WheelSetpoint;
+use control_core::port::PortError;
 use control_core::robot_tree::{Placer, RobotTree};
+use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
 
 use crate::config::{AxisSpec, BaseAxes, BaseParams, SlowestSpeeds};
 use crate::failure::Failure;
 use crate::move_control::MoveAxes;
-use crate::port::{FinalPose, GoalContext, MoveFeedback};
+use crate::port::{BasePort, BaseState, DriveState, FinalPose, GoalContext, MoveFeedback};
 use crate::transforms::robot_frame;
 
 /// The words of a goal of another part that holds the base.
@@ -148,9 +151,26 @@ pub fn params() -> BaseParams {
 /// A placer in the robot frame on an empty robot's tree on the wall clock,
 /// which places a value in the robot frame as it is given.
 pub fn placer() -> Placer {
+    placer_holding(Vec::new())
+}
+
+/// A placer in the robot frame on a robot's tree on the wall clock that holds `transforms`,
+/// each static.
+pub fn placer_holding(transforms: Vec<TransformRecord>) -> Placer {
     let tree =
         RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0");
+    let initializer = Publisher {
+        core_node: "core".to_owned(),
+        instance_id: "initializer".to_owned(),
+    };
+    tree.take_static(&initializer, &StaticMessage { transforms })
+        .expect("the static transforms");
     Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO)
+}
+
+/// The node's clock at 1 s.
+pub fn at_one_second() -> Result<i64, String> {
+    Ok(1_000_000_000)
 }
 
 /// The goal context of a port or a loop that takes no goal.
@@ -181,5 +201,56 @@ impl MoveFeedback for NoGoal {
         _angle_remaining_rad: f64,
     ) -> Result<(), String> {
         match *self {}
+    }
+}
+
+/// A goal context that names its goal, and whose ends and feedback reach their caller.
+pub struct Named(pub &'static str);
+
+impl GoalContext for Named {
+    fn cancel_reason(&self) -> Option<String> {
+        None
+    }
+
+    async fn complete(&self, _: FinalPose, _: f64) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn complete_cancelled(&self, _: String, _: FinalPose, _: f64) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn fail(&self, _: Failure) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl MoveFeedback for Named {
+    async fn publish_feedback(&self, _: f64, _: f64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A port whose messages reach no one, each goal's context named.
+pub struct Unsent;
+
+impl BasePort for Unsent {
+    type DriveContext = Named;
+    type MoveContext = Named;
+
+    async fn send_wheel_setpoint(&self, _: SystemTime, _: WheelSetpoint) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn send_base_state(&self, _: BaseState) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn send_drive_state(&self, _: DriveState) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn send_transforms(&self, _: MovingMessage) -> Result<(), PortError> {
+        Ok(())
     }
 }
