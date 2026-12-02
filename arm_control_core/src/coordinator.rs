@@ -9,15 +9,16 @@
 //! actually allowed to go.
 //!
 //! A robot's lift, when it has one, runs beside the arms ([`crate::lift`]):
-//! the loop reads its measurement once each tick and stands each planner on
-//! the frame of that position, every governor query of the tick takes it as
-//! the mount's position, the lift's command is judged with the arms where the
-//! tick governed them, and each report, stamped at the time of the joints it
-//! carries, stands on the frame of the lift's newest measurement that counts
-//! at or before that time on the runtime clock ([`crate::lift`]). While the
-//! lift's sensing is silent with the lift away from its command, the arms
-//! are held where they stand and each gripper holds where it was last
-//! governed, silent on its wire.
+//! the loop reads its measurement once each tick, writes whether its sensing
+//! reports for the goal handlers ([`crate::lift::LiftStatus`]) and stands
+//! each planner on the frame of that position, every governor query of the
+//! tick takes it as the mount's position, the lift's command is judged with
+//! the arms where the tick governed them, and each report, stamped at the
+//! time of the joints it carries, stands on the frame of the lift's newest
+//! measurement that counts at or before that time on the runtime clock
+//! ([`crate::lift`]). While the lift's sensing is silent with the lift away
+//! from its command, the arms are held where they stand and each gripper
+//! holds where it was last governed, silent on its wire.
 //!
 //! An arm whose follower has stopped delivering state is frozen at its held
 //! setpoint and its wire goes silent, and the first delivery after the gap
@@ -562,12 +563,17 @@ struct LiftReading {
 
 impl LiftReading {
     /// The reading of `lift` this tick, at `now_ns` on the runtime clock.
+    /// The lift's status takes whether it reports
+    /// ([`LiftStatus`](crate::lift::LiftStatus)), so a goal's admission reads
+    /// what the tick acts on.
     fn of(lift: &mut Lift<impl LiftOutputs>, now_ns: Option<i64>) -> Self {
         lift.note_clock(now_ns);
         let newest = lift.read(now_ns);
+        let reporting = lift.reporting(now_ns).is_some();
+        lift.status().set_reports(reporting);
         Self {
             newest,
-            reporting: lift.reporting(now_ns).is_some(),
+            reporting,
             commanded: lift.commanded(),
         }
     }
@@ -1826,7 +1832,7 @@ fn published_velocity<const N: usize>(
 mod tests {
     use super::*;
     use crate::bringup::{Bringup, NodeEnds, bringup};
-    use crate::lift::{LIFT_GOAL_RUNS, LiftControl, LiftGoal, LiftStep, NoLift};
+    use crate::lift::{LIFT_GOAL_RUNS, LiftControl, LiftGoal, LiftStatus, LiftStep, NoLift};
     use crate::planner::{GoalEnd, Outcome, PlanConfig};
     use crate::settle::{ContactGap, Settle};
     use crate::test_support::{
@@ -3828,6 +3834,7 @@ mod tests {
             measured,
             goals,
             slot.clone(),
+            LiftStatus::default(),
             Box::new(Idle { running }),
             outputs,
         );
@@ -3979,6 +3986,45 @@ mod tests {
         );
         let after = arrival + lift_silence() + Duration::from_nanos(1);
         assert!(!LiftReading::of(&mut lift, Some(ns_of(after))).reporting);
+    }
+
+    /// The lift's status follows each tick's reading: it does not report
+    /// before the first tick, reports on a tick that reads a fresh sample,
+    /// and does not report on a tick the runtime clock gives no time.
+    #[test]
+    fn the_lifts_status_follows_each_ticks_reading() {
+        let at = measured_at();
+        let (_measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        let status = lift.status().clone();
+        lift.seed(Some(ns_of(at)));
+        assert!(!status.reports(), "before the first tick");
+        assert!(LiftReading::of(&mut lift, Some(ns_of(at))).reporting);
+        assert!(status.reports(), "a tick that reads a fresh sample");
+        assert!(!LiftReading::of(&mut lift, None).reporting);
+        assert!(!status.reports(), "a tick the clock gives no time");
+    }
+
+    /// The last sample of a lift's follower, stamped 10 s ahead of the
+    /// runtime clock, counts at its arrival: the lift's status reports on
+    /// the tick that takes it and is silent on a tick 1 s later, while the
+    /// sample's stamp still lies ahead of the clock.
+    #[test]
+    fn the_lifts_status_is_silent_a_second_after_a_last_sample_stamped_ahead() {
+        let at = measured_at();
+        let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        let status = lift.status().clone();
+        lift.seed(Some(ns_of(at)));
+        let arrival = at + Duration::from_millis(10);
+        let ahead = arrival + Duration::from_secs(10);
+        measured_tx.send_replace(Some(lift_at(0.11, ahead)));
+        LiftReading::of(&mut lift, Some(ns_of(arrival)));
+        assert!(status.reports(), "the tick that takes the sample");
+        let a_second_later = arrival + Duration::from_secs(1);
+        let reading = LiftReading::of(&mut lift, Some(ns_of(a_second_later)));
+        assert_eq!(reading.newest, lift_at(0.11, ahead));
+        assert!(!status.reports(), "1 s after the sample's arrival");
     }
 
     /// The time `ns` nanoseconds from the Unix epoch, before it for `ns`
