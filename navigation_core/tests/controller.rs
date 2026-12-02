@@ -11,123 +11,32 @@
 
 mod common;
 
+use common::controllers::{
+    MAX_SPEED, MIN_RADIUS, free_grid, goal_checker, inflation, inflation_scaled_by, moving, origin,
+    params, path_handler, straight, with_block,
+};
 use common::finite::{non_negative, positive};
-use common::footprints::padded;
 use common::poses::planar;
 use control_core::planar_pose::PlanarPose;
 use control_core::twist::PlanarTwist;
 use hegel::TestCase;
 use hegel::generators as gs;
-use navigation_core::PaddedFootprint;
 use navigation_core::controller::{
     ControlError, InvertedLookahead, Lookahead, PurePursuit, PurePursuitParams,
     VelocityScaledLookahead,
 };
-use navigation_core::goal_checker::GoalCheckerParams;
-use navigation_core::grid::{CostGrid, FREE, GridGeometry, LETHAL};
-use navigation_core::inflation::{Inflation, InflationParams};
-use navigation_core::path_handler::{GlobalPlan, PathHandlerParams, PrunedPlan};
+use navigation_core::grid::{CostGrid, LETHAL};
+use navigation_core::path_handler::{GlobalPlan, PrunedPlan};
 
 /// The slack of a comparison of two computed speeds.
 const TOLERANCE: f64 = 1e-9;
-/// The forward speed of a straight arc far from obstacles, in m/s.
-const MAX_SPEED: f64 = 0.5;
-/// The arc radius below which the speed falls with the curvature, in m.
-const MIN_RADIUS: f64 = 0.9;
-
-fn params() -> PurePursuitParams {
-    PurePursuitParams {
-        max_linear_vel_m_s: positive(MAX_SPEED),
-        lookahead: Lookahead::Fixed(positive(0.3)),
-        rotate_to_heading_angular_vel_rad_s: positive(1.8),
-        rotate_to_heading_min_angle_rad: non_negative(0.785),
-        max_angular_accel_rad_s2: positive(3.2),
-        min_approach_linear_velocity_m_s: positive(0.05),
-        approach_velocity_scaling_dist_m: non_negative(0.6),
-        regulated_linear_scaling_min_radius_m: non_negative(MIN_RADIUS),
-        regulated_linear_scaling_min_speed_m_s: non_negative(0.05),
-        cost_scaling_dist_m: positive(0.6),
-        cost_scaling_gain: non_negative(1.0),
-        max_allowed_time_to_collision_up_to_carrot_s: non_negative(1.0),
-        min_distance_to_obstacle_m: None,
-        controller_frequency_hz: positive(20.0),
-    }
-}
-
-/// The inflation of the grids the controller drives on: Nav2's defaults.
-fn inflation() -> Inflation {
-    inflation_scaled_by(3.0)
-}
-
-/// The inflation of Nav2's default radius whose cost falls by `cost_scaling_factor`.
-fn inflation_scaled_by(cost_scaling_factor: f64) -> Inflation {
-    Inflation::parse(
-        InflationParams {
-            inflation_radius_m: non_negative(0.55),
-            cost_scaling_factor: non_negative(cost_scaling_factor),
-        },
-        &footprint(),
-    )
-    .expect("Nav2's radius covers the footprint's inscribed radius")
-}
-
-fn footprint() -> PaddedFootprint {
-    padded(
-        &[[-0.15, -0.1], [0.15, -0.1], [0.15, 0.1], [-0.15, 0.1]],
-        0.0,
-    )
-}
-
-fn goal_checker() -> GoalCheckerParams {
-    GoalCheckerParams {
-        xy_goal_tolerance_m: non_negative(0.25),
-        xy_goal_tolerance_buffer_m: non_negative(0.0),
-        yaw_goal_tolerance_rad: non_negative(0.25),
-        path_length_tolerance_m: non_negative(1.0),
-    }
-}
-
-/// A free grid of 12 m a side about the origin, in cells of 5 cm.
-fn free_grid() -> CostGrid {
-    let geometry = GridGeometry::new(240, 240, positive(0.05), [-6.0, -6.0]).expect("a grid");
-    CostGrid::filled(geometry, FREE)
-}
-
-/// `grid` with `cost` over the cells whose centers lie in the rectangle
-/// from `low` to `high`.
-fn with_block(grid: &CostGrid, low: [f64; 2], high: [f64; 2], cost: u8) -> CostGrid {
-    let geometry = grid.geometry();
-    let costs = geometry
-        .cells()
-        .map(|cell| {
-            let [x, y] = geometry.center_of(cell);
-            let inside = (low[0]..=high[0]).contains(&x) && (low[1]..=high[1]).contains(&y);
-            if inside { cost } else { grid.cost(cell) }
-        })
-        .collect();
-    CostGrid::from_costs(geometry, costs).expect("the same grid")
-}
-
 /// The plan of `poses`, with its goal checker, and the plan pruned for a base at `pose`.
 fn pruned(poses: Vec<PlanarPose>, pose: PlanarPose, grid: &CostGrid) -> (GlobalPlan, PrunedPlan) {
-    let handler = PathHandlerParams {
-        max_robot_pose_search_dist_m: non_negative(3.0),
-        prune_distance_m: non_negative(2.0),
-    };
-    let mut plan = GlobalPlan::new(poses, handler, goal_checker()).expect("a path");
+    let mut plan = GlobalPlan::new(poses, path_handler(), goal_checker()).expect("a path");
     let ahead = plan
         .prune(pose, PlanarPose::IDENTITY, &grid.geometry())
         .expect("on the grid");
     (plan, ahead)
-}
-
-/// A straight plan from the origin along +X, `length` long, in steps of
-/// 5 cm.
-fn straight(length: f64) -> Vec<PlanarPose> {
-    let steps = (length / 0.05).round() as u32;
-    (0..=steps)
-        .map(|i| planar(f64::from(i) * 0.05, 0.0, 0.0))
-        .collect()
 }
 
 /// An arc of `radius` from the origin, leaving along +X and turning left,
@@ -139,14 +48,6 @@ fn arc(radius: f64) -> Vec<PlanarPose> {
             planar(radius * angle.sin(), radius * (1.0 - angle.cos()), angle)
         })
         .collect()
-}
-
-fn origin() -> PlanarPose {
-    planar(0.0, 0.0, 0.0)
-}
-
-fn moving(linear: f64, angular: f64) -> PlanarTwist {
-    PlanarTwist::new(linear, 0.0, angular).expect("finite")
 }
 
 /// The command of a fresh controller for a base at `pose` moving at
@@ -557,5 +458,6 @@ fn inverted_lookahead_bounds_are_refused() {
         "{inverted}"
     );
     assert_eq!(parse(0.3, 0.3).expect("equal bounds").max_m(), 0.3);
-    assert_eq!(parse(0.2, 0.7).expect("ordered bounds").max_m(), 0.7);
+    let ordered = parse(0.2, 0.7).expect("ordered bounds");
+    assert_eq!((ordered.min_m(), ordered.max_m()), (0.2, 0.7));
 }

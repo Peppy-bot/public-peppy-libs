@@ -44,6 +44,10 @@
 //!   obstacles and on the approach to the goal, a turn in place towards a
 //!   heading far off the base's, and the footprint checked along the arc
 //!   ahead.
+//! - [`controller_server`]: a follow of a plan, cycle by cycle, as Nav2's
+//!   controller server runs one over these four: the plan pruned, the goal
+//!   judged, the progress judged and the command computed, with the server's
+//!   failure tolerance for the cycles that have no valid command.
 //! - [`stop`]: the commanded velocity slowed so that, at each step of the
 //!   projection the slowed velocity covers within a time, no point of a
 //!   source's newest frame lies inside the padded footprint, as Nav2's
@@ -65,6 +69,7 @@
 
 pub mod behaviors;
 pub mod controller;
+pub mod controller_server;
 pub mod costmap;
 mod footprint;
 pub mod goal_checker;

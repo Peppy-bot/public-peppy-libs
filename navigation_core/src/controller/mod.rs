@@ -112,6 +112,11 @@ impl VelocityScaledLookahead {
         })
     }
 
+    /// The shortest lookahead, in meters (`min_lookahead_dist`).
+    pub fn min_m(&self) -> f64 {
+        self.min_m.get()
+    }
+
     /// The longest lookahead, in meters (`max_lookahead_dist`).
     pub fn max_m(&self) -> f64 {
         self.max_m.get()

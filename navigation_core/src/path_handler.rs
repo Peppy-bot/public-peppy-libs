@@ -273,6 +273,32 @@ mod tests {
         assert_eq!(pruned.poses()[0].x(), 0.5);
     }
 
+    // A plan that goes out 2 m and comes back the same way: a base 0.5 m
+    // out stands on a pose of the way there and on its twin of the way back.
+    // While the twin lies past the search distance along the plan, the base
+    // takes the pose of the way there. Once the search reaches the twin, the
+    // base takes it, the later of two equally near poses, and the pruned
+    // plan leads back.
+    #[test]
+    fn on_a_path_that_comes_back_onto_itself_the_handler_takes_the_way_back_within_its_search_distance()
+     {
+        let there = line(5);
+        let back = there.iter().rev().skip(1).copied();
+        let there_and_back: Vec<PlanarPose> = there.iter().copied().chain(back).collect();
+        let base = pose(0.5, 0.0);
+        let pruned_with_search = |search_m: f64| {
+            let mut plan = GlobalPlan::new(
+                there_and_back.clone(),
+                params(search_m, 1.0),
+                goal_checker(),
+            )
+            .unwrap();
+            xs(&plan.prune(base, IDENTITY, &geometry()).unwrap())
+        };
+        assert_eq!(pruned_with_search(2.9), [0.5, 1.0, 1.5]);
+        assert_eq!(pruned_with_search(3.5), [0.5, 0.0]);
+    }
+
     // A base past the plan's end takes the last pose but one, so the pruned
     // plan holds the last two.
     #[test]
