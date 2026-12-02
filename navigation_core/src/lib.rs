@@ -24,7 +24,9 @@
 //!   drops them.
 //! - [`planner`]: Smac 2D's A* on a cost grid to the goal's cell
 //!   ([`planner::search`]) and its path, smoothed by Smac's smoother
-//!   ([`planner::plan`]), with the failures [`planner::PlanError`] names.
+//!   ([`planner::plan`]), with the failures [`planner::PlanError`] names, and
+//!   the path through goals, its legs joined as Nav2's planner server joins
+//!   them ([`planner::plan_through`]).
 //! - [`path_handler`]: a planner's path pruned to the poses ahead of the
 //!   base, the nearest pose found in the plan's frame and the poses ahead and
 //!   the goal placed in the cost grid's, as Nav2's controller server hands it

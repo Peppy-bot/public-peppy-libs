@@ -32,7 +32,8 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
 - `goals` holds the poses a plan passes through, in their order, and drops the ones a base
   has passed as Nav2's RemovePassedGoals drops them.
 - `planner` holds Smac 2D's planner: `search`, its A* to the goal's cell, and `plan`, its
-  path, smoothed by its smoother.
+  path, smoothed by its smoother; and `plan_through`, the path through goals, its legs
+  joined as Nav2's planner server joins them.
 - `path_handler` prunes a planner's path to the poses ahead of the base, as Nav2's
   controller server hands it to its controller (`GlobalPlan::prune`, the feasible path
   handler): the plan's frame placed in the cost grid's, the base read in the plan's frame
@@ -153,6 +154,13 @@ and a goal in one cell before any test, where both tests run here first; and it 
 `StartOccupied` for any search that ends after one iteration, where a free start walled in
 fails `NoPath` here. The planner reads no clock: it runs as Smac 2D runs with a
 `max_planning_time` no search reaches.
+
+`plan_through` is `PlannerServer::computePlanThroughPoses` with `allow_partial_planning`
+false: the path through `Goals`, the poses a plan passes through in their order, at least
+one. Its first leg is `plan` from the start, and each later leg is `plan` from the last
+pose of the path so far. The path holds the pose where two legs meet once, and a leg whose
+start and goal share a cell adds its one pose. A leg that gives no path ends the plan with
+a `LegError`: the place of its goal among the goals, and its `PlanError`.
 
 `Goals::remove_passed` is `RemovePassedGoals::tick`: while more than one goal is left and
 the first lies within a radius of the base, the first leaves, a goal at the radius among

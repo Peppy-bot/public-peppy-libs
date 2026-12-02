@@ -3,13 +3,15 @@
 //! a start or a goal in an obstacle, and a goal a wall closes off, give their failures; a
 //! goal never seen plans with unknown cells passable and is occupied without; the
 //! iteration bound ends a search; and on live obstacles recentered under the base, a plan
-//! starts in the start's own cell of the new columns.
+//! starts in the start's own cell of the new columns. A plan through goals joins the paths
+//! of its legs as Nav2's planner server joins them, and a leg that gives no path gives its
+//! place and its failure.
 
 mod common;
 
 use std::num::{NonZeroU32, NonZeroUsize};
 
-use common::finite::multiplier;
+use common::finite::{multiplier, non_negative};
 use common::footprints::padded;
 use common::poses::planar;
 use common::properties::{
@@ -21,10 +23,12 @@ use frame_tree::FrameName;
 use hegel::TestCase;
 use hegel::generators as gs;
 use navigation_core::PaddedFootprint;
-use navigation_core::grid::{Cell, CostGrid, FREE, GridGeometry, UNKNOWN};
+use navigation_core::goals::Goals;
+use navigation_core::grid::{Cell, CostGrid, FREE, GridGeometry, INSCRIBED, LETHAL, UNKNOWN};
 use navigation_core::obstacles::{LiveObstacles, ObstacleHeights, ObstacleHeightsParams};
 use navigation_core::planner::{
-    CostTravelMultiplier, PlanError, PlannerParams, SearchParams, plan, search,
+    CostTravelMultiplier, LegError, PlanError, PlannerParams, SearchParams, SmootherParams, plan,
+    plan_through, search,
 };
 use occupancy_map::Bounds;
 
@@ -538,4 +542,215 @@ fn a_start_and_a_goal_in_one_cell_keep_the_start_heading_on_a_final_approach() {
         ),
         Ok(vec![goal])
     );
+}
+
+/// A free grid of 8 by 8 cells of 1 m, its origin at 0.
+fn free_grid() -> CostGrid {
+    let geometry = GridGeometry::new(8, 8, PositiveFinite::parse(1.0).unwrap(), [0.0; 2]).unwrap();
+    CostGrid::filled(geometry, FREE)
+}
+
+/// The planner's settings of the plans through goals: no smoother, the goal's heading.
+fn through_params() -> PlannerParams {
+    planner_params(SearchParams {
+        cost_travel_multiplier: multiplier(1.0),
+        allow_unknown: false,
+        max_iterations: NonZeroU32::new(10_000).unwrap(),
+    })
+}
+
+/// The cell of `grid` that holds `point`.
+fn cell_at(grid: &CostGrid, point: [f64; 2]) -> Cell {
+    grid.geometry().cell_of(point).expect("a point on the grid")
+}
+
+fn goals(poses: &[PlanarPose]) -> Goals {
+    Goals::new(poses.to_vec()).expect("at least one goal")
+}
+
+#[test]
+fn a_plan_through_one_goal_is_the_plan_to_it() {
+    let (grid, footprint, params) = (free_grid(), small_footprint(), through_params());
+    let (start, goal) = (planar(0.5, 0.5, 0.0), planar(3.5, 2.5, 1.0));
+    assert_eq!(
+        plan_through(&grid, &footprint, start, &Goals::one(goal), &params),
+        plan(&grid, &footprint, start, goal, &params).map_err(|error| LegError { leg: 0, error })
+    );
+}
+
+// The path is the first leg's poses, then the second leg's after its first: the pose where
+// the two meet, the first goal, stands in the path once.
+#[test]
+fn legs_join_with_the_pose_where_they_meet_held_once() {
+    let (grid, footprint, params) = (free_grid(), small_footprint(), through_params());
+    let start = planar(0.5, 0.5, 0.0);
+    let (first, second) = (planar(3.5, 0.5, 0.0), planar(3.5, 3.5, 1.5));
+    let path = plan_through(&grid, &footprint, start, &goals(&[first, second]), &params)
+        .expect("a path on a free grid");
+    let to_first = plan(&grid, &footprint, start, first, &params).expect("the first leg");
+    let to_second = plan(&grid, &footprint, first, second, &params).expect("the second leg");
+    assert!(to_second.len() > 1);
+    assert_eq!(path, [&to_first[..], &to_second[1..]].concat());
+    assert_eq!(path.iter().filter(|&&pose| pose == first).count(), 1);
+    assert_eq!(path.last(), Some(&second));
+}
+
+// Two goals in one cell: the second leg is its goal alone, which the path takes whole.
+#[test]
+fn a_leg_of_one_pose_is_added_whole() {
+    let (grid, footprint, params) = (free_grid(), small_footprint(), through_params());
+    let start = planar(0.5, 0.5, 0.0);
+    let (first, second) = (planar(3.25, 0.5, 0.0), planar(3.75, 0.25, 1.0));
+    let path = plan_through(&grid, &footprint, start, &goals(&[first, second]), &params)
+        .expect("a path on a free grid");
+    let to_first = plan(&grid, &footprint, start, first, &params).expect("the first leg");
+    assert_eq!(path, [&to_first[..], &[second]].concat());
+}
+
+// With the final approach's heading asked for, the first leg ends heading along its last
+// step, and a second leg of one pose takes its start's heading: that of the path's last
+// pose, where the first goal's own heading is another.
+#[test]
+fn each_leg_starts_at_the_last_pose_of_the_path_so_far() {
+    let (grid, footprint) = (free_grid(), small_footprint());
+    let params = PlannerParams {
+        use_final_approach_orientation: true,
+        ..through_params()
+    };
+    let start = planar(0.5, 0.5, 0.0);
+    let (first, second) = (planar(3.25, 0.5, 2.0), planar(3.75, 0.25, 1.0));
+    let path = plan_through(&grid, &footprint, start, &goals(&[first, second]), &params)
+        .expect("a path on a free grid");
+    let to_first = plan(&grid, &footprint, start, first, &params).expect("the first leg");
+    let approach = to_first.last().expect("a leg holds a pose").yaw();
+    assert_ne!(approach, first.yaw());
+    assert_eq!(path.last(), Some(&planar(second.x(), second.y(), approach)));
+}
+
+// A leg that gives no path ends the plan with the place of its goal and the planner's
+// failure: a start in an obstacle at the first leg, a goal in one and a goal walled in at
+// the second.
+#[test]
+fn a_leg_that_fails_gives_its_place_and_its_failure() {
+    let (footprint, params) = (small_footprint(), through_params());
+    let start = planar(0.5, 0.5, 0.0);
+    let (first, second) = (planar(3.5, 0.5, 0.0), planar(6.5, 6.5, 0.0));
+    let through =
+        |grid: &CostGrid| plan_through(grid, &footprint, start, &goals(&[first, second]), &params);
+    let free = free_grid();
+    let start_cell = cell_at(&free, [0.5, 0.5]);
+    assert_eq!(
+        through(&with_cost(&free, start_cell, LETHAL)),
+        Err(LegError {
+            leg: 0,
+            error: PlanError::StartOccupied(start_cell)
+        })
+    );
+    let second_cell = cell_at(&free, [6.5, 6.5]);
+    assert_eq!(
+        through(&with_cost(&free, second_cell, LETHAL)),
+        Err(LegError {
+            leg: 1,
+            error: PlanError::GoalOccupied(second_cell)
+        })
+    );
+    let walled_in = [
+        [5.5, 5.5],
+        [6.5, 5.5],
+        [7.5, 5.5],
+        [5.5, 6.5],
+        [7.5, 6.5],
+        [5.5, 7.5],
+        [6.5, 7.5],
+        [7.5, 7.5],
+    ]
+    .iter()
+    .fold(free.clone(), |grid, &point| {
+        with_cost(&grid, cell_at(&grid, point), LETHAL)
+    });
+    assert_eq!(
+        through(&walled_in),
+        Err(LegError {
+            leg: 1,
+            error: PlanError::NoPath
+        })
+    );
+}
+
+// A goal on a cell of the highest cost a base's center may stand on: the leg to it ends
+// there, and the next leg starts there and passes the planner's test of its start.
+#[test]
+fn a_later_legs_start_passes_the_start_test() {
+    let (footprint, params) = (small_footprint(), through_params());
+    let free = free_grid();
+    let grid = with_cost(&free, cell_at(&free, [3.5, 0.5]), INSCRIBED - 1);
+    let start = planar(0.5, 0.5, 0.0);
+    let (first, second) = (planar(3.5, 0.5, 0.0), planar(3.5, 3.5, 0.0));
+    let path = plan_through(&grid, &footprint, start, &goals(&[first, second]), &params)
+        .expect("a path through a passable cell");
+    assert_eq!(path.last(), Some(&second));
+}
+
+/// The most goals a drawn plan passes through.
+const MOST_GOALS: usize = 3;
+/// The largest side, in cells, of the free grids the plans through goals are drawn on: long
+/// enough for legs that the smoother smooths.
+const THROUGH_SIDE: u32 = 24;
+/// The share of the bound of a path's gap that rounding may add.
+const GAP_ROUNDING: f64 = 1e-9;
+
+// On a drawn free grid, through drawn goals, with a smoother whose weights keep
+// `w_data + 2 w_smooth` at 1 or under: the path begins with the planner's path to the first
+// goal, holds each goal's position in the goals' order, and holds no two poses in a row
+// farther apart than 2 sqrt(2) cells.
+#[hegel::test]
+fn a_plan_through_goals_passes_each_in_order_in_steps_of_cells(tc: TestCase) {
+    let drawn = tc.draw(grids(THROUGH_SIDE));
+    let grid = CostGrid::filled(drawn.geometry(), FREE);
+    let cells: Vec<Cell> = grid.geometry().cells().collect();
+    let point = |tc: &TestCase| {
+        let cell = tc.draw(gs::sampled_from(&cells));
+        let offset: [f64; 2] = tc.draw(gs::arrays(gs::floats().min_value(-0.4).max_value(0.4)));
+        let [x, y] = grid.geometry().center_of(cell);
+        let side = grid.geometry().resolution_m();
+        planar(x + offset[0] * side, y + offset[1] * side, 0.0)
+    };
+    let start = point(&tc);
+    let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(MOST_GOALS));
+    let through: Vec<PlanarPose> = (0..count).map(|_| point(&tc)).collect();
+    let params = PlannerParams {
+        smoother: Some(SmootherParams {
+            tolerance_m: non_negative(1e-10),
+            max_iterations: NonZeroU32::new(1000).unwrap(),
+            w_data: non_negative(0.2),
+            w_smooth: non_negative(0.3),
+            refinements: 2,
+        }),
+        ..through_params()
+    };
+    let footprint = small_footprint();
+    let path = plan_through(&grid, &footprint, start, &goals(&through), &params)
+        .expect("a path on a free grid");
+    let to_first = plan(&grid, &footprint, start, through[0], &params).expect("the first leg");
+    assert_eq!(path[..to_first.len()], to_first[..]);
+    let reached = through.iter().try_fold(0, |from, goal| {
+        path[from..]
+            .iter()
+            .position(|pose| xy(*pose) == xy(*goal))
+            .map(|at| from + at)
+    });
+    assert!(
+        reached.is_some(),
+        "the path {path:?} misses a goal of {through:?}"
+    );
+    let bound = 2.0 * std::f64::consts::SQRT_2 * grid.geometry().resolution_m();
+    for step in path.windows(2) {
+        let gap = step[0].distance_to(step[1]);
+        assert!(
+            gap <= bound * (1.0 + GAP_ROUNDING),
+            "{:?} and {:?} lie {gap} m apart, above {bound} m",
+            step[0],
+            step[1]
+        );
+    }
 }
