@@ -438,3 +438,22 @@ async fn base_states_carries_the_parts_flag_at_its_timestamp() {
     let no_limbs = Rig::standing().await;
     assert!(no_limbs.sent.last_base_state().parts_within_footprint);
 }
+
+// A clock that steps back starts the grid of the steps over: the loop steps at once on the
+// grid point at or before the clock's reading, then on each grid point the clock passes from
+// there.
+#[tokio::test]
+async fn a_clock_that_steps_back_starts_the_grid_over_at_its_reading() {
+    let mut rig = Rig::standing().await;
+    let step_ns = rig.step_ns();
+    rig.advance_to(10 * step_ns).await;
+    assert_eq!(rig.base.last_step.time(), Some(10 * step_ns));
+    rig.advance_to(3 * step_ns + step_ns / 2).await;
+    assert_eq!(
+        rig.base.last_step.time(),
+        Some(3 * step_ns),
+        "the grid point at or before the reading"
+    );
+    rig.advance_to(5 * step_ns).await;
+    assert_eq!(rig.base.last_step.time(), Some(5 * step_ns));
+}
