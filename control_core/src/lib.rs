@@ -11,10 +11,10 @@
 //! locking and reading a watch from synchronous code, the reason a robot stop
 //! gives each move it ends, drive_link's window and follow_state, the mapping
 //! of a person's drive controls to drive_link's setpoints, the arms a request
-//! names, and the messaging a node's port sends through, for robot nodes and
-//! the kinematics crates that plan their moves; and the glue a robot node
-//! expands over its generated crate: its messaging, its followers of a link of
-//! transforms and the payload of its transforms.
+//! names, and the messaging a node's port sends through with its outbound
+//! slots, for robot nodes and the kinematics crates that plan their moves; and
+//! the glue a robot node expands over its generated crate: its messaging, its
+//! followers of a link of transforms and the payload of its transforms.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
@@ -101,8 +101,10 @@
 //! - [`throttle`]: admitting a repeating event at most once per window, and
 //!   the window of a node's throttled failure log.
 //! - [`port`]: why a message a library's loop sends through its node's port
-//!   did not go out, the throttled failure log of each of its outputs, and the
-//!   messaging the port sends through ([`Messaging`](port::Messaging)).
+//!   did not go out, the throttled failure log of each of its outputs, the
+//!   messaging the port sends through ([`Messaging`](port::Messaging)), and
+//!   one outbound slot of the port, its publisher declared with the slot's
+//!   build ([`Outbound`](port::Outbound)).
 //! - [`report_once`]: marking a run of repeated failures, so only its first is
 //!   reported.
 //! - [`latched_log`]: one log line per run of repeated failures, re-armed by

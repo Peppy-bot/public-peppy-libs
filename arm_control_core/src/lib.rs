@@ -36,9 +36,11 @@
 //!   limb's readiness for a move.
 //! - [`arm_order`]: the arms a goal names, in its order.
 //! - [`coordinator`]: the coordination loop, and the requests it answers.
-//! - [`outputs`]: the output port the loop sends through, which a node
-//!   implements over its publishers, and the outputs it sends on, each
-//!   message stamped and each failed send logged once per window.
+//! - [`outputs`]: the output port the loop sends through, and the outputs it
+//!   sends on, each by its name, each message stamped and each failed send
+//!   logged once per window.
+//! - [`port`]: the output port over a node's messaging, each slot's publisher
+//!   declared with its generated build, and the shaping of each message.
 //! - [`transforms`]: the transforms of the joints the loop measures, as each
 //!   snapshot's message on transforms.
 //!
@@ -49,11 +51,13 @@
 //! through; a reported pose stands on the frame of the lift at the time of
 //! its joints.
 //!
-//! The macro a node expands over its generated crate, documented with its
-//! input, what it gives and the generated members it needs:
+//! The macros a node expands over its generated crate, each documented with
+//! its input, what it gives and the generated members it needs:
 //!
 //! - [`arm_params!`]: the arms' parameters of the node's generated
 //!   parameters, field for field.
+//! - [`arm_port!`]: the node's output port of the coordination loop, an
+//!   [`ArmPort`](port::ArmPort) over its messaging, and its declaration.
 
 #![forbid(unsafe_code)]
 
@@ -70,6 +74,7 @@ pub mod liveness;
 pub mod outputs;
 pub mod path_checks;
 pub mod planner;
+pub mod port;
 pub mod robot;
 pub mod settle;
 pub mod streams;
@@ -78,3 +83,10 @@ pub mod test_support;
 pub mod transforms;
 pub mod types;
 pub mod upstream;
+
+/// The crates the macros' bodies name, reached through this crate from the
+/// node that expands them.
+#[doc(hidden)]
+pub mod __private {
+    pub use control_core;
+}
