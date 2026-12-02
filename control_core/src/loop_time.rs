@@ -234,12 +234,7 @@ impl NodeTime {
 mod tests {
     use super::*;
 
-    use crate::test_support::loops::{RUNTIME_NS, runtime_clock};
-
-    /// A runtime clock before its domain's first tick.
-    fn unticked() -> Result<i64, String> {
-        Err("clock not ready: no tick yet".to_owned())
-    }
+    use crate::test_support::{RUNTIME_NS, runtime_clock, unticked};
 
     /// How far the runtime clock of [`stepping_clock`] moves on at each read.
     const CLOCK_STEP: Duration = Duration::from_millis(1);

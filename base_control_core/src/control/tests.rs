@@ -1,6 +1,5 @@
 use super::*;
 
-use std::cell::Cell;
 use std::sync::Mutex;
 
 use control_core::drive_link::FollowState;
@@ -10,19 +9,10 @@ use control_core::odometry::WheelSetpoint;
 use control_core::port::PortError;
 use control_core::stream_window::SILENT_AFTER_NS;
 use control_core::sync::lock_ignoring_poison;
+use control_core::test_support::{RUNTIME_NS, runtime_clock};
 
 use crate::config::BaseParameters;
 use crate::test_rig::{AXES, HOLDER, NoGoal, params};
-
-thread_local! {
-    /// The rig's node clock (ns), which each test sets on its own thread.
-    static NOW_NS: Cell<i64> = const { Cell::new(0) };
-}
-
-/// The rig's node clock now.
-fn rig_clock() -> Result<i64, String> {
-    Ok(NOW_NS.get())
-}
 
 /// The rig's port: it keeps each base_states and the follow_state of each
 /// drive_states it sends.
@@ -101,7 +91,7 @@ impl Rig {
             slot.clone(),
             parts,
             Publishers::new(sent.clone(), Arc::new(tree), measured_by),
-            rig_clock,
+            runtime_clock,
         );
         Self {
             base,
@@ -129,7 +119,7 @@ impl Rig {
     /// The loop takes a measurement of `follower` with each wheel at `angle`
     /// (rad), taken at `at_ns`, the clock reading that time.
     async fn wheels_of(&mut self, follower: &str, at_ns: i64, angle: f64) {
-        NOW_NS.set(at_ns);
+        RUNTIME_NS.set(at_ns);
         let state = WheelState {
             positions: [angle; 2],
             timestamp_ns: at_ns,
@@ -146,7 +136,7 @@ impl Rig {
     /// The loop takes a setpoint of the leader of `velocity`, received at
     /// `at_ns`, the clock reading that time.
     async fn setpoint(&mut self, velocity: PlanarTwist, at_ns: i64) {
-        NOW_NS.set(at_ns);
+        RUNTIME_NS.set(at_ns);
         self.base
             .handle(Event::Setpoint {
                 velocity,
@@ -157,7 +147,7 @@ impl Rig {
 
     /// The clock reads `now_ns`, and the loop runs every step due.
     async fn advance_to(&mut self, now_ns: i64) {
-        NOW_NS.set(now_ns);
+        RUNTIME_NS.set(now_ns);
         self.base.advance().await;
     }
 }

@@ -1,12 +1,16 @@
 //! What the tests of this crate and of the crates and nodes on it share, behind
 //! the `testing` feature for theirs: how long a node's test rig waits in real
 //! time for what the node answers, the wait within it, a wire time as
-//! nanoseconds of the rig's clock, and the text logged while a test runs
-//! ([`Logged`]); and what this crate's loop tests share.
+//! nanoseconds of the rig's clock, the text logged while a test runs
+//! ([`Logged`]), a runtime clock a test sets ([`runtime_clock`]), one every
+//! thread of a test reads ([`shared_runtime_clock`]) and one before its first
+//! tick ([`unticked`]); and what this crate's loop tests share.
 
+use std::cell::Cell;
 use std::fmt::Display;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use crate::node_clock::ns_from_wire;
@@ -14,6 +18,55 @@ use crate::sync::lock_ignoring_poison;
 
 #[cfg(test)]
 pub(crate) mod loops;
+
+thread_local! {
+    /// The runtime clock of a test (ns), which each test sets on its own thread.
+    pub static RUNTIME_NS: Cell<i64> = const { Cell::new(0) };
+}
+
+/// The runtime clock of a test ([`RUNTIME_NS`]), a
+/// [`RuntimeClock`](crate::node_clock::RuntimeClock).
+pub fn runtime_clock() -> Result<i64, String> {
+    Ok(RUNTIME_NS.get())
+}
+
+/// The runtime clock every thread of a test reads (ns), at the reading the
+/// test that holds it took it at ([`SharedRuntimeClock`]).
+static SHARED_RUNTIME_NS: AtomicI64 = AtomicI64::new(0);
+
+/// Who holds [`SHARED_RUNTIME_NS`]: one test at a time.
+static SHARED_RUNTIME_HOLDER: Mutex<()> = Mutex::new(());
+
+/// A test's hold on the runtime clock every thread of it reads
+/// ([`shared_runtime_clock`]), for a test whose tasks run on several threads:
+/// while the hold lives, the clock reads the reading the test took it at, and
+/// another test that holds it waits for the hold to drop.
+pub struct SharedRuntimeClock {
+    _held: MutexGuard<'static, ()>,
+}
+
+impl SharedRuntimeClock {
+    /// Hold the shared runtime clock, reading `now_ns`.
+    pub fn hold(now_ns: i64) -> Self {
+        let held = Self {
+            _held: lock_ignoring_poison(&SHARED_RUNTIME_HOLDER),
+        };
+        SHARED_RUNTIME_NS.store(now_ns, Ordering::Relaxed);
+        held
+    }
+}
+
+/// The runtime clock every thread of a test reads, at the reading the test
+/// that holds it took it at ([`SharedRuntimeClock`]), a
+/// [`RuntimeClock`](crate::node_clock::RuntimeClock).
+pub fn shared_runtime_clock() -> Result<i64, String> {
+    Ok(SHARED_RUNTIME_NS.load(Ordering::Relaxed))
+}
+
+/// A runtime clock before its domain's first tick, which gives no time.
+pub fn unticked() -> Result<i64, String> {
+    Err("clock not ready: no tick yet".to_owned())
+}
 
 /// How long a rig waits in real time for what the node answers: a bound on a
 /// test that fails.
@@ -116,5 +169,26 @@ mod tests {
     #[should_panic(expected = "a time of the rig's clock")]
     fn a_time_before_the_clocks_origin_fails_the_test() {
         ns(UNIX_EPOCH - Duration::from_nanos(1));
+    }
+
+    // Every thread reads the shared runtime clock at the reading its holder took it at, and the
+    // holder takes the clock alone; once its hold drops, the next hold reads its own reading.
+    #[test]
+    fn every_thread_reads_the_shared_runtime_clock_at_its_holders_reading() {
+        let read_elsewhere = || {
+            std::thread::spawn(shared_runtime_clock)
+                .join()
+                .expect("the reader ends")
+        };
+        let held = SharedRuntimeClock::hold(5);
+        assert_eq!(read_elsewhere(), Ok(5));
+        assert!(
+            SHARED_RUNTIME_HOLDER.try_lock().is_err(),
+            "the holder takes it alone"
+        );
+        drop(held);
+        assert!(SHARED_RUNTIME_HOLDER.try_lock().is_ok());
+        let _held = SharedRuntimeClock::hold(7);
+        assert_eq!(read_elsewhere(), Ok(7));
     }
 }

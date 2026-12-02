@@ -11,11 +11,9 @@
 extern crate self as peppygen;
 extern crate self as peppylib;
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::f64::consts::FRAC_PI_2;
 use std::fmt;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +29,9 @@ use control_core::footprint::PartsWithinFootprint;
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::robot_tree::{Placer, RobotTree};
+use control_core::test_support::{
+    RUNTIME_NS, SharedRuntimeClock, runtime_clock, shared_runtime_clock,
+};
 use frame_tree::arithmetic::quaternion_of_yaw;
 use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
 use tokio::sync::{mpsc, oneshot};
@@ -553,16 +554,6 @@ action!(
 /// The node's wrapper of a generated goal context.
 pub struct Generated<C>(pub C);
 
-thread_local! {
-    /// The node's clock (ns), which each test sets on its own thread.
-    static NOW_NS: Cell<i64> = const { Cell::new(0) };
-}
-
-/// The node's clock ([`NOW_NS`]).
-fn clock() -> std::result::Result<i64, String> {
-    Ok(NOW_NS.get())
-}
-
 mod port {
     use peppygen::{base_states, drive_base, drive_states, joint_setpoints, move_base};
 
@@ -597,7 +588,7 @@ mod actions {
     base_control_core::base_motion_handlers! {
         context: Generated,
         port: Port,
-        clock: crate::clock,
+        clock: control_core::test_support::shared_runtime_clock,
         drive_base: drive_base,
         move_base: move_base,
     }
@@ -610,13 +601,17 @@ mod streams {
 
     base_control_core::base_listeners! {
         port: Port,
-        clock: crate::clock,
+        clock: control_core::test_support::runtime_clock,
         wheel_joint_states: joint_states,
         drive_setpoints: drive_setpoints,
     }
 }
 
 const NANOS_PER_MILLI: i64 = 1_000_000;
+
+/// The reading a test on a multi-thread runtime holds the shared runtime clock at
+/// ([`SharedRuntimeClock`]), which its handlers and its control loop read on every thread.
+const SHARED_NS: i64 = 1_000 * NANOS_PER_MILLI;
 const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// The parameters of the base of the tests: each of its limits a value of its own, so a
@@ -707,7 +702,7 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
         MoveSlot::default(),
         PartsWithinFootprint::NoLimbs,
         publishers,
-        clock,
+        runtime_clock,
     );
     let (events, receiving) = mpsc::channel(8);
     let (stop, stopped) = oneshot::channel::<()>();
@@ -715,7 +710,7 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
         let _ = stopped.await;
     }));
     for (at_ns, angle) in [(FIRST_NS, FIRST_ANGLE), (MOVED_NS, MOVED_ANGLE)] {
-        NOW_NS.set(at_ns);
+        RUNTIME_NS.set(at_ns);
         let measured = WheelState {
             positions: [angle; 2],
             timestamp_ns: at_ns,
@@ -904,6 +899,7 @@ async fn a_goal_context_ends_its_goal_through_the_generated_one_field_for_field(
 // the generated decider's does, on a multi-thread runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_goal_is_answered_in_its_actions_failure_kind() {
+    let _clock = SharedRuntimeClock::hold(SHARED_NS);
     let runner = Arc::new(NodeRunner::default());
     let drive = drive_base::GoalRequestData {
         velocity: drive_base::GoalVelocity {
@@ -977,11 +973,17 @@ async fn a_refused_goal_is_answered_in_its_actions_failure_kind() {
         hold_duration_s: drive.hold_duration_s,
         settle_timeout_s: drive.settle_timeout_s,
     };
-    let (kind, message) =
-        base_control_core::goal::admit_drive(&drive_goal, &config, &placer, &status, &slot, clock)
-            .err()
-            .expect("a velocity that is not finite")
-            .for_member(drive_base::FailureKind::parse);
+    let (kind, message) = base_control_core::goal::admit_drive(
+        &drive_goal,
+        &config,
+        &placer,
+        &status,
+        &slot,
+        shared_runtime_clock,
+    )
+    .err()
+    .expect("a velocity that is not finite")
+    .for_member(drive_base::FailureKind::parse);
     assert_eq!(kind, drive_base::FailureKind::Rejected);
     assert_eq!(
         *runner.drive_decisions.lock().expect("an unpoisoned lock"),
@@ -999,11 +1001,17 @@ async fn a_refused_goal_is_answered_in_its_actions_failure_kind() {
         settle_orientation_tolerance_rad: moving.settle_orientation_tolerance_rad,
         settle_timeout_s: moving.settle_timeout_s,
     };
-    let (kind, message) =
-        base_control_core::goal::admit_move(&move_goal, &config, &placer, &status, &slot, clock)
-            .err()
-            .expect("silent wheels")
-            .for_member(move_base::FailureKind::parse);
+    let (kind, message) = base_control_core::goal::admit_move(
+        &move_goal,
+        &config,
+        &placer,
+        &status,
+        &slot,
+        shared_runtime_clock,
+    )
+    .err()
+    .expect("silent wheels")
+    .for_member(move_base::FailureKind::parse);
     assert_eq!(kind, move_base::FailureKind::ResourceUnavailable);
     assert_eq!(
         *runner.move_decisions.lock().expect("an unpoisoned lock"),
@@ -1011,21 +1019,12 @@ async fn a_refused_goal_is_answered_in_its_actions_failure_kind() {
     );
 }
 
-/// The clock of a control loop the tests run on a multi-thread runtime, which every thread
-/// reads alike (ns).
-static LOOP_NOW_NS: AtomicI64 = AtomicI64::new(0);
-
-/// The clock of a control loop on a multi-thread runtime ([`LOOP_NOW_NS`]).
-fn loop_clock() -> std::result::Result<i64, String> {
-    Ok(LOOP_NOW_NS.load(Ordering::Relaxed))
-}
-
 /// A base's status as its control loop writes it once its wheels measured it standing and a
-/// base_states reported their odometry: the loop runs on its own clock ([`loop_clock`]), takes
-/// one measurement, and answers a robot stop, which it takes after the measurement.
-async fn reporting_status(config: &Arc<BaseConfig>) -> BaseStatus {
-    const MEASURED_NS: i64 = 1_000 * NANOS_PER_MILLI;
-    LOOP_NOW_NS.store(MEASURED_NS, Ordering::Relaxed);
+/// base_states reported their odometry, and the hold on the runtime clock every thread reads,
+/// at [`SHARED_NS`], for the test to keep: the loop runs on that clock, takes one measurement at
+/// its reading, and answers a robot stop, which it takes after the measurement.
+async fn reporting_status(config: &Arc<BaseConfig>) -> (BaseStatus, SharedRuntimeClock) {
+    let clock = SharedRuntimeClock::hold(SHARED_NS);
     let runner = NodeRunner::default();
     let tree = Arc::new(
         RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0"),
@@ -1040,13 +1039,13 @@ async fn reporting_status(config: &Arc<BaseConfig>) -> BaseStatus {
         MoveSlot::default(),
         PartsWithinFootprint::NoLimbs,
         publishers,
-        loop_clock,
+        shared_runtime_clock,
     );
     let (events, receiving) = mpsc::channel(2);
     let control_loop = tokio::spawn(control::run(base, receiving, std::future::pending()));
     let measured = WheelState {
         positions: [0.0; 2],
-        timestamp_ns: MEASURED_NS,
+        timestamp_ns: SHARED_NS,
         follower: "wheels".to_owned(),
     };
     events
@@ -1064,7 +1063,7 @@ async fn reporting_status(config: &Arc<BaseConfig>) -> BaseStatus {
     stopped.await.expect("the control loop answers the stop");
     control_loop.abort();
     assert!(status.reports() && status.odometry_start().is_some());
-    status
+    (status, clock)
 }
 
 // Each handler gives its goal's fields to the admission field for field, each a value of its
@@ -1075,7 +1074,7 @@ async fn reporting_status(config: &Arc<BaseConfig>) -> BaseStatus {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admitted_goal_reaches_the_control_loop_field_for_field() {
     let config = Arc::new(config());
-    let status = reporting_status(&config).await;
+    let (status, _clock) = reporting_status(&config).await;
     let placer = Arc::new(placer_holding(vec![
         TransformRecord::new(ODOMETRY_FRAME, ROBOT_FRAME, [0.0; 3], IDENTITY),
         TransformRecord::new(
@@ -1158,7 +1157,7 @@ async fn an_admitted_goal_reaches_the_control_loop_field_for_field() {
         &placer,
         &status,
         &MoveSlot::default(),
-        clock,
+        shared_runtime_clock,
     ) else {
         panic!("the same drive is admitted");
     };
@@ -1196,7 +1195,7 @@ async fn an_admitted_goal_reaches_the_control_loop_field_for_field() {
         &placer,
         &status,
         &MoveSlot::default(),
-        clock,
+        shared_runtime_clock,
     ) else {
         panic!("the same move is admitted");
     };
@@ -1210,7 +1209,7 @@ async fn an_admitted_goal_reaches_the_control_loop_field_for_field() {
 #[tokio::test]
 async fn the_listeners_hand_each_message_to_the_control_loop_field_for_field() {
     const ARRIVAL_NS: i64 = 5_000 * NANOS_PER_MILLI;
-    NOW_NS.set(ARRIVAL_NS);
+    RUNTIME_NS.set(ARRIVAL_NS);
     let runner = Arc::new(NodeRunner::default());
     let measured_at = UNIX_EPOCH + Duration::from_secs(4);
     runner.wheels.lock().expect("an unpoisoned lock").push((
