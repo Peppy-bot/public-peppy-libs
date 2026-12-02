@@ -22,7 +22,8 @@
 //! - [`model`]: the differential base a robot model's URDF gives: its wheels and its outline.
 //! - [`control`]: the control loop, its events and its run.
 //! - [`port`]: what the control loop sends through its node: the messages of the base's
-//!   streams and the replies of its goals.
+//!   streams and the replies of its goals, and the port over a node's messaging, each message
+//!   built from the fields its topic carries.
 //! - [`goal`]: the base_motion goals, parsed off the wire, placed by the robot's tree, held to
 //!   the floor plane and to the base's limits, and admitted on the base's state.
 //! - [`status`]: what the goal handlers admit a goal on, the admitted goal's claim on the
@@ -31,10 +32,12 @@
 //! - [`transforms`]: the odometry frame and the robot frame, and the transforms the base
 //!   measures as the transforms contract carries them.
 //!
-//! The macro a node expands over its generated crate, documented with its input, what it gives
-//! and the generated members it needs:
+//! The macros a node expands over its generated crate, each documented with its input, what it
+//! gives and the generated members it needs:
 //!
 //! - [`base_params!`]: the base's parameters of the node's generated parameters, field for field.
+//! - [`base_port!`]: the node's port of the base's control loop, a
+//!   [`BaseWirePort`](port::BaseWirePort) over its messaging, and its declaration.
 
 #![forbid(unsafe_code)]
 
@@ -52,3 +55,10 @@ pub mod status;
 #[cfg(test)]
 mod test_rig;
 pub mod transforms;
+
+/// The crates the macros' bodies name, reached through this crate from the
+/// node that expands them.
+#[doc(hidden)]
+pub mod __private {
+    pub use control_core;
+}
