@@ -149,6 +149,12 @@ class TestTheLiftsCommand:
         past = JointSetpoint.parse_lift([position], [])
         assert lift_command(LIFT, past, 1.0, LiftCommand(start, 0.0), start).target == end
 
+    @pytest.mark.parametrize("velocity", [0.05, -0.05])
+    def test_the_setpoints_velocity_is_held_within_the_lifts_top_speed(self, velocity):
+        fast = JointSetpoint.parse_lift([0.2], [velocity])
+        command = lift_command(LIFT, fast, STEP_S, LiftCommand(0.2, 0.0), 0.2)
+        assert command.velocity == math.copysign(LIFT.max_velocity, velocity)
+
     def test_a_step_of_no_time_leaves_the_target_where_it_starts(self):
         assert lift_command(LIFT, JointSetpoint.parse_lift([0.3], []), 0.0, None, 0.1).target == 0.1
 
