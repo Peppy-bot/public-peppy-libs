@@ -589,6 +589,14 @@ impl Placer {
     }
 }
 
+/// A node as a publisher of the robot's tree: its core node and its instance id.
+pub fn measured_by(core_node: &str, instance_id: &str) -> Publisher {
+    Publisher {
+        core_node: core_node.to_owned(),
+        instance_id: instance_id.to_owned(),
+    }
+}
+
 /// Takes into `tree` each message of `transforms` that `next` receives with its publisher,
 /// until `cancelled` resolves or the subscription closes, as [`receiving::receive`]
 /// receives a subscription. A message the tree refuses, whole or in part, is logged once
@@ -1879,5 +1887,17 @@ mod tests {
     fn a_window_of_zero_is_refused() {
         let clock = NodeClock::simulation().0;
         assert!(RobotTree::new(Duration::ZERO, clock).is_err());
+    }
+
+    // A node as a publisher of the tree is its core node and its instance id.
+    #[test]
+    fn a_node_measures_as_its_core_node_and_its_instance() {
+        assert_eq!(
+            measured_by("botshare_backbone", "backbone_inst"),
+            Publisher {
+                core_node: "botshare_backbone".to_string(),
+                instance_id: "backbone_inst".to_string(),
+            }
+        );
     }
 }

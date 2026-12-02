@@ -38,7 +38,8 @@
 //!   deadline on it, whether it went back between two looks, and a time of it
 //!   on the wire and back.
 //! - [`robot_tree`]: a robot's tree of frames as a node holds it, its followers
-//!   that fill it from the messages of transforms, the lookups in it that wait
+//!   that fill it from the messages of transforms, a node as a publisher of it
+//!   ([`measured_by`](robot_tree::measured_by)), the lookups in it that wait
 //!   on the node's clock until the tree answers them
 //!   ([`lookup_within`](robot_tree::RobotTree::lookup_within),
 //!   [`lookup_within_through`](robot_tree::RobotTree::lookup_within_through)),
@@ -83,7 +84,8 @@
 //!   and a field of a request parsed into one
 //!   ([`PositiveFinite::parse_field`](positive_finite::PositiveFinite::parse_field)).
 //! - [`receiving`]: the loop that receives one subscription for the life of
-//!   a node, with the pause after a receive error.
+//!   a node, with the pause after a receive error, and a listener's subscribe
+//!   of one stream and its follow ([`listen_one`](receiving::listen_one)).
 //! - [`serving`]: the loop that serves one service for the life of a node,
 //!   with the pause after a runtime error, the goal an action's decider
 //!   accepts, kept until its handler takes it, and the loop that serves an
@@ -106,7 +108,8 @@
 //!   did not go out, the throttled failure log of each of its outputs, the
 //!   messaging the port sends through ([`Messaging`](port::Messaging)), and
 //!   one outbound slot of the port, its publisher declared with the slot's
-//!   build ([`Outbound`](port::Outbound)).
+//!   build ([`Outbound`](port::Outbound)), the build of a message of
+//!   transforms among them ([`TransformsBuild`](port::TransformsBuild)).
 //! - [`report_once`]: marking a run of repeated failures, so only its first is
 //!   reported.
 //! - [`latched_log`]: one log line per run of repeated failures, re-armed by

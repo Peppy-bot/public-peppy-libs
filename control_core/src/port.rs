@@ -9,6 +9,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::time::Instant;
 
+use frame_tree::MovingMessage;
 use tracing::{error, warn};
 
 use crate::throttle::{LOG_WINDOW, Throttle};
@@ -55,6 +56,11 @@ pub trait Messaging: Send + Sync + 'static {
 
 /// A message built for one of `M`'s publishers, or why it was not built.
 pub type Built<M> = Result<<M as Messaging>::Payload, <M as Messaging>::Error>;
+
+/// The build of a message of transforms: the transforms of one measurement,
+/// each a record of a child frame placed in its parent frame, and when they all
+/// started.
+pub type TransformsBuild<M> = fn(MovingMessage) -> Built<M>;
 
 /// One outbound slot of a node's port: its declared publisher and the slot's
 /// build, the function that builds each of its messages.
