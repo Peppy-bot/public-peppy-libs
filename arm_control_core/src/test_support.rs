@@ -40,7 +40,7 @@ use crate::planner::{
     FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext, PathGoal,
     PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
 };
-use crate::robot::{self, ARMS};
+use crate::robot::{self, ARMS, Posture};
 use crate::settle::{ContactGap, Settle};
 use crate::streams::{ArmState, PoseSetpoint};
 
@@ -131,7 +131,7 @@ pub fn fixed_base(model: &Arm) -> BaseFrame {
 }
 
 /// Each arm's posture in the state `state` of `model`'s description.
-pub fn postures(model: &str, state: &'static str) -> PerArm<JointVec, ARMS> {
+pub fn postures(model: &str, state: &'static str) -> Posture {
     robot::postures_of(driven(model), state).expect("each arm's posture")
 }
 

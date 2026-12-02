@@ -45,7 +45,6 @@ use control_core::move_seconds::MoveSeconds;
 use control_core::move_slot::SlotRelease;
 use control_core::node_clock::RuntimeClock;
 use robot_description::{ArmId, PerArm};
-use srs_model::JointVec;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, warn};
 
@@ -60,7 +59,7 @@ use crate::liveness::{ArmReadiness, Readiness, SharedReadiness};
 use crate::planner::{
     Goal, GoalEnd, GoalSenders, JointReply, Outcome, PostureShare, Unmeasured, clock_now,
 };
-use crate::robot::{ARMS, arm_name};
+use crate::robot::{ARMS, Posture, arm_name};
 use crate::streams::{Activity, LeaderActivity};
 use crate::types::limb_names;
 
@@ -107,13 +106,13 @@ impl<G> Limbs<G> {
 /// the release of each gripper's, each in the order of the arms; and the
 /// duration the goal asks for. The goal's shares carry the claims, and
 /// dropping one frees its limb.
-pub struct PostureClaims<'g> {
+pub struct PostureClaims {
     arms: Vec<SlotRelease>,
-    closes: Option<(&'g Limbs<GripperGoal>, Vec<SlotRelease>)>,
+    closes: Option<(Limbs<GripperGoal>, Vec<SlotRelease>)>,
     duration: Duration,
 }
 
-impl PostureClaims<'_> {
+impl PostureClaims {
     /// The duration the goal asks for, as its admission parsed it.
     pub fn duration(&self) -> Duration {
         self.duration
@@ -136,12 +135,12 @@ impl PostureClaims<'_> {
 /// - a limb that executes another move: `precondition_failed`.
 ///
 /// A refusal leaves no slot held.
-pub fn admit_posture<'g>(
+pub fn admit_posture(
     duration_s: f64,
     arms: &Limbs<Goal>,
     arms_readiness: &ArmReadiness,
-    grippers: Option<&'g Limbs<GripperGoal>>,
-) -> std::result::Result<PostureClaims<'g>, Failure> {
+    grippers: Option<&Limbs<GripperGoal>>,
+) -> std::result::Result<PostureClaims, Failure> {
     let duration = MoveSeconds::from_wire("duration_s", duration_s)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?
         .duration();
@@ -163,7 +162,7 @@ pub fn admit_posture<'g>(
     let arm_claims = arms.claim_both(&ARM_WORDS)?;
     Ok(PostureClaims {
         arms: arm_claims,
-        closes: Some((grippers, grippers.claim_both(&GRIPPER_WORDS)?)),
+        closes: Some((grippers.clone(), grippers.claim_both(&GRIPPER_WORDS)?)),
         duration,
     })
 }
@@ -314,8 +313,8 @@ pub async fn run_posture(
     action: &str,
     ctx: &impl PostureContext,
     arms: &Limbs<Goal>,
-    claims: PostureClaims<'_>,
-    posture: &PerArm<JointVec, ARMS>,
+    claims: PostureClaims,
+    posture: &Posture,
     duration: Duration,
 ) -> PostureEnd {
     let PostureClaims {
@@ -328,7 +327,7 @@ pub async fn run_posture(
         let closes = run_shares(
             action,
             ctx,
-            grippers,
+            &grippers,
             gripper_claims,
             GripperGoal::close,
             &cancelled,
@@ -453,8 +452,8 @@ pub async fn run_posture_goal(
     action: &str,
     ctx: impl PostureContext,
     arms: &Limbs<Goal>,
-    claims: PostureClaims<'_>,
-    posture: &PerArm<JointVec, ARMS>,
+    claims: PostureClaims,
+    posture: &Posture,
     requests: &mpsc::Sender<CoordinatorRequest>,
     robot_frame: &str,
     clock: RuntimeClock,
@@ -594,10 +593,7 @@ macro_rules! posture_handlers {
         pub async fn $run(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             arms: $crate::actions::postures::Limbs<$crate::planner::Goal>,
-            posture: $crate::__private::robot_description::PerArm<
-                $crate::__private::srs_model::JointVec,
-                { $crate::robot::ARMS },
-            >,
+            posture: $crate::robot::Posture,
             arms_readiness: $crate::liveness::ArmReadiness,
             grippers: Option<$crate::actions::postures::Limbs<$crate::gripper_move::GripperGoal>>,
             requests: $crate::__private::tokio::sync::mpsc::Sender<
@@ -606,37 +602,43 @@ macro_rules! posture_handlers {
             robot_frame: &'static str,
         ) -> ::peppygen::Result<()> {
             let mut handle = $action::ActionHandle::expose(&runner).await?;
-            loop {
-                let accepted_claims = $crate::__private::control_core::serving::Accepted::default();
-                let accepted = handle
-                    .handle_goal_next_request(|req| {
-                        let admitted = $crate::actions::postures::admit_posture(
-                            req.data.duration_s,
-                            &arms,
-                            &arms_readiness,
-                            grippers.as_ref(),
-                        )
-                        .map_err(|f| f.for_member($action::FailureKind::parse));
-                        Ok(accepted_claims.decide(
-                            admitted,
-                            $action::GoalDecision::accept,
-                            $action::GoalDecision::refuse,
-                        ))
-                    })
-                    .await?;
-                let Some(ctx) = accepted else { return Ok(()) };
-                $crate::actions::postures::run_posture_goal(
-                    $name,
-                    $context(ctx),
-                    &arms,
-                    accepted_claims.take(),
-                    &posture,
-                    &requests,
-                    robot_frame,
-                    $clock,
-                )
-                .await;
-            }
+            let moved_arms = arms.clone();
+            let robot_frame = robot_frame.to_owned();
+            $crate::__private::control_core::serving::serve_goals(
+                async move |accepted_claims| {
+                    handle
+                        .handle_goal_next_request(|req| {
+                            let admitted = $crate::actions::postures::admit_posture(
+                                req.data.duration_s,
+                                &arms,
+                                &arms_readiness,
+                                grippers.as_ref(),
+                            )
+                            .map_err(|f| f.for_member($action::FailureKind::parse));
+                            Ok(accepted_claims.decide(
+                                admitted,
+                                $action::GoalDecision::accept,
+                                $action::GoalDecision::refuse,
+                            ))
+                        })
+                        .await
+                },
+                async move |claims, ctx| {
+                    $crate::actions::postures::run_posture_goal(
+                        $name,
+                        $context(ctx),
+                        &moved_arms,
+                        claims,
+                        &posture,
+                        &requests,
+                        &robot_frame,
+                        $clock,
+                    )
+                    .await;
+                    ::core::ops::ControlFlow::Continue(())
+                },
+            )
+            .await
         }
     };
     (
@@ -668,6 +670,7 @@ macro_rules! posture_handlers {
 mod tests {
     use super::*;
     use control_core::move_slot::MoveSlot;
+    use srs_model::JointVec;
 
     use robot_description::states;
     use srs_model::nalgebra::{Isometry3, Vector3};
@@ -695,19 +698,16 @@ mod tests {
     }
 
     /// [`admit_posture`] on a robot whose arms deliver fresh state.
-    fn admit<'g>(
+    fn admit(
         duration_s: f64,
         arms: &Limbs<Goal>,
-        grippers: Option<&'g Limbs<GripperGoal>>,
-    ) -> std::result::Result<PostureClaims<'g>, Failure> {
+        grippers: Option<&Limbs<GripperGoal>>,
+    ) -> std::result::Result<PostureClaims, Failure> {
         admit_posture(duration_s, arms, &fresh_arms(), grippers)
     }
 
     /// The claims of a goal [`admit`] admits.
-    fn admitted<'g>(
-        arms: &Limbs<Goal>,
-        grippers: Option<&'g Limbs<GripperGoal>>,
-    ) -> PostureClaims<'g> {
+    fn admitted(arms: &Limbs<Goal>, grippers: Option<&Limbs<GripperGoal>>) -> PostureClaims {
         admit(0.0, arms, grippers).expect("a posture goal on free limbs")
     }
 
@@ -749,8 +749,8 @@ mod tests {
             claims
                 .closes
                 .as_ref()
-                .is_some_and(|(closed, held)| std::ptr::eq(*closed, &grippers) && held.len() == 2),
-            "the claims carry the grippers the goal closes with their releases"
+                .is_some_and(|(closed, releases)| held(closed) == BOTH_HELD && releases.len() == 2),
+            "the claims carry the grippers the goal closes, their slots shared, with their releases"
         );
         drop(claims);
         assert_eq!(held(&grippers), NONE_HELD, "the claims free the grippers");

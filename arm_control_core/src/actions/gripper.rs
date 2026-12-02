@@ -197,42 +197,42 @@ macro_rules! gripper_move_handler {
             activity: $crate::streams::Activity,
         ) -> ::peppygen::Result<()> {
             let mut handle = $gripper::ActionHandle::expose(&runner).await?;
-            loop {
-                let accepted_goal = $crate::__private::control_core::serving::Accepted::default();
-                let accepted = handle
-                    .handle_goal_next_request(|req| {
-                        let d = &req.data;
-                        let fields = $crate::actions::gripper::GripperGoalFields {
-                            gripper_name: &d.gripper_name,
-                            opening: d.opening,
-                            max_effort: d.max_effort,
-                            settle_timeout_s: d.settle_timeout_s,
-                        };
-                        let admitted = $crate::actions::gripper::admit_gripper_move(
-                            &fields,
-                            &readiness,
-                            &activity,
-                            &move_slots,
-                        )
-                        .map_err(|f| f.for_member($gripper::FailureKind::parse));
-                        Ok(accepted_goal.decide(
-                            admitted,
-                            $gripper::GoalDecision::accept,
-                            $gripper::GoalDecision::refuse,
-                        ))
-                    })
-                    .await?;
-                let Some(ctx) = accepted else { return Ok(()) };
-                let started = $crate::actions::gripper::start_gripper_move(
-                    &goal_txs,
-                    accepted_goal.take(),
-                    ::std::boxed::Box::new($context(ctx)),
-                )
-                .await;
-                if started.is_break() {
-                    return Ok(());
-                }
-            }
+            $crate::__private::control_core::serving::serve_goals(
+                async move |accepted_goal| {
+                    handle
+                        .handle_goal_next_request(|req| {
+                            let d = &req.data;
+                            let fields = $crate::actions::gripper::GripperGoalFields {
+                                gripper_name: &d.gripper_name,
+                                opening: d.opening,
+                                max_effort: d.max_effort,
+                                settle_timeout_s: d.settle_timeout_s,
+                            };
+                            let admitted = $crate::actions::gripper::admit_gripper_move(
+                                &fields,
+                                &readiness,
+                                &activity,
+                                &move_slots,
+                            )
+                            .map_err(|f| f.for_member($gripper::FailureKind::parse));
+                            Ok(accepted_goal.decide(
+                                admitted,
+                                $gripper::GoalDecision::accept,
+                                $gripper::GoalDecision::refuse,
+                            ))
+                        })
+                        .await
+                },
+                async move |goal, ctx| {
+                    $crate::actions::gripper::start_gripper_move(
+                        &goal_txs,
+                        goal,
+                        ::std::boxed::Box::new($context(ctx)),
+                    )
+                    .await
+                },
+            )
+            .await
         }
     };
 }
