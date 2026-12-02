@@ -25,7 +25,8 @@
 //! directory, which no listing reads. A removal renames the map's directory to a temporary
 //! directory before it deletes it: the map is gone once the rename is done, and a failure to
 //! flush or delete after it is logged. A temporary directory's name starts with `.`, so it is
-//! no map's name.
+//! no map's name, and no directory of the store has the name when a writer takes it, so a
+//! save or a removal never writes into a temporary directory that an earlier writer left.
 
 use crate::saved_map::{LoadError, MapSummary, RoomMap, SaveError};
 use std::fmt;
@@ -276,13 +277,20 @@ impl MapStore {
         self.directory.join(name.as_str())
     }
 
-    /// A temporary directory that no other writer of the store writes: its name starts with
-    /// `.` and holds the process's id and a count of the process's temporary directories.
+    /// A temporary directory that no other writer of the store writes and that does not
+    /// exist yet: its name starts with `.` and holds the process's id and a count of the
+    /// process's temporary directories, the next one whose path does not exist.
     fn temporary_path(&self) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let index = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.directory
-            .join(format!(".{}-{index}.tmp", std::process::id()))
+        loop {
+            let index = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = self
+                .directory
+                .join(format!(".{}-{index}.tmp", std::process::id()));
+            if !path.exists() {
+                return path;
+            }
+        }
     }
 }
 
@@ -420,5 +428,43 @@ mod tests {
             assert!(MapName::parse(&file).is_err(), "{file} is no map's name");
             assert!(file.contains(&std::process::id().to_string()), "{file}");
         }
+    }
+
+    /// The leftovers planted at the counts after one the test draws: more than the other
+    /// tests of the module draw, so the count that the removal draws next is one of them.
+    const LEFTOVERS: u64 = 8;
+
+    #[test]
+    fn a_removal_takes_a_temporary_directory_that_no_leftover_has() {
+        let directory = scratch("leftovers");
+        let store = MapStore::open(&directory).expect("the store opens");
+        fs::create_dir(directory.join("lab")).expect("a map's directory");
+        let process = std::process::id();
+        let drawn: u64 = store
+            .temporary_path()
+            .file_name()
+            .and_then(|file| file.to_str())
+            .and_then(|file| file.strip_prefix(&format!(".{process}-")))
+            .and_then(|file| file.strip_suffix(".tmp"))
+            .and_then(|count| count.parse().ok())
+            .expect("a count");
+        // Temporary directories of an earlier process with this process's id, each with a
+        // torn file.
+        let leftovers: Vec<PathBuf> = (drawn + 1..=drawn + LEFTOVERS)
+            .map(|count| directory.join(format!(".{process}-{count}.tmp")))
+            .collect();
+        for leftover in &leftovers {
+            fs::create_dir(leftover).expect("a leftover");
+            fs::write(leftover.join("meta.json"), "{").expect("a torn file");
+        }
+        let lab = MapName::parse("lab").expect("a name");
+        store.remove(&lab).expect("the map is removed");
+        assert!(!store.contains(&lab).expect("the names read"));
+        assert!(
+            leftovers
+                .iter()
+                .all(|leftover| leftover.join("meta.json").is_file()),
+            "{leftovers:?}"
+        );
     }
 }
