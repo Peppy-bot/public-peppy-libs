@@ -28,9 +28,9 @@ impl<D: Copy + PartialOrd> StreamWindow<D> {
 pub const SILENT_AFTER_NS: i64 = 500_000_000;
 
 /// Whether a measurement stamped `stamp_ns` is at most [`SILENT_AFTER_NS`]
-/// old at `at_ns`.
+/// old at `at_ns`, judged for any two times the clock's nanoseconds hold.
 pub fn fresh_at(stamp_ns: i64, at_ns: i64) -> bool {
-    at_ns - stamp_ns <= SILENT_AFTER_NS
+    at_ns <= stamp_ns.saturating_add(SILENT_AFTER_NS)
 }
 
 #[cfg(test)]
@@ -60,6 +60,15 @@ mod tests {
         assert!(fresh_at(1_000, 1_000 + SILENT_AFTER_NS));
         assert!(!fresh_at(1_000, 1_000 + SILENT_AFTER_NS + 1));
         assert!(fresh_at(2_000, 1_000), "a stamp after the time judged at");
+    }
+
+    // Freshness holds for any two times the clock's nanoseconds hold: a stamp
+    // at the far end of them from the reading is judged without overflow.
+    #[test]
+    fn freshness_is_judged_at_the_ends_of_the_clocks_nanoseconds() {
+        assert!(!fresh_at(i64::MIN, i64::MAX));
+        assert!(fresh_at(i64::MAX, i64::MIN));
+        assert!(fresh_at(i64::MAX - 1, i64::MAX));
     }
 
     // On a monotonic clock, a command after now counts as one at now.
