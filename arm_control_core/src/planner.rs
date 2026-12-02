@@ -39,7 +39,7 @@ use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use control_core::positive_finite::PositiveFinite;
 use control_core::time::{duration_from_secs, ticks_within};
 use control_core::timing::MotionClock;
-use robot_description::ArmId;
+use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 use srs_model::chain_kinematics::{EeCaps, StepLimits, clamp_into, rate_step_toward};
 use srs_model::nalgebra::{Isometry3, Translation3, UnitQuaternion};
@@ -49,7 +49,7 @@ use tracing::{error, info};
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
 use crate::governor::{HandBasis, PathArms};
-use crate::robot::arm_name;
+use crate::robot::{ARMS, arm_name};
 use crate::settle::{
     ContactGap, PoseTolerance, Settle, Verdict, joint_shortfall, pose_shortfall, verdict,
 };
@@ -424,6 +424,9 @@ pub struct ArmMoveRequest {
     pub orientation: Option<UnitQuaternion<f64>>,
     pub duration: Duration,
 }
+
+/// The sender of each limb's goals of type `G`, the limbs in place order.
+pub type GoalSenders<G> = PerArm<mpsc::Sender<G>, ARMS>;
 
 /// A goal accepted by an action handler and handed to the planner, with the
 /// release of the claim its admission made on the arm's move slot, so

@@ -28,6 +28,7 @@ use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, RobotDescription}
 use srs_model::{ARM_DOF, Arm, BaseFrame, JointVec, Limit};
 use tokio::sync::mpsc;
 
+use crate::actions::MoveSlots;
 use crate::arm_order::ArmOrder;
 use crate::config::{ArmLaunch, ArmParams};
 use crate::failure::{Failure, PathFailure};
@@ -302,7 +303,7 @@ pub fn claimed_move_slot() -> (MoveSlot, SlotRelease) {
 /// The move slots of both arms, those of `arms` claimed as the action's
 /// admission claims them, and the releases of the claims in the order of
 /// `arms`.
-pub fn claimed(arms: &ArmOrder) -> (PerArm<MoveSlot, ARMS>, Vec<SlotRelease>) {
+pub fn claimed(arms: &ArmOrder) -> (MoveSlots, Vec<SlotRelease>) {
     let move_slots = PerArm::from_fn(|_| MoveSlot::default());
     let claims = arms
         .ids()

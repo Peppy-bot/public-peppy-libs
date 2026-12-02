@@ -13,17 +13,17 @@
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use crate::robot::{ARMS, gripper_in};
+use crate::robot::gripper_in;
 use control_core::move_seconds::MoveSeconds;
-use control_core::move_slot::{MoveSlot, SlotRelease};
-use robot_description::{ArmId, PerArm};
-use tokio::sync::mpsc;
+use control_core::move_slot::SlotRelease;
+use robot_description::ArmId;
 use tracing::error;
 
-use crate::actions::{GRIPPER_WORDS, admit_limb};
+use crate::actions::{GRIPPER_WORDS, MoveSlots, admit_limb};
 use crate::failure::{Failure, FailureKind};
 use crate::gripper_move::{EffortCap, GripperGoal, GripperReply, MoveGripperContext};
-use crate::liveness::SharedReadiness;
+use crate::liveness::ArmReadiness;
+use crate::planner::GoalSenders;
 use crate::streams::Activity;
 
 /// The fields of a `move_gripper` goal, field for field.
@@ -76,9 +76,9 @@ pub fn gripper_goal_request(
 /// its claim.
 pub fn admit_gripper_move(
     fields: &GripperGoalFields<'_>,
-    readiness: &PerArm<SharedReadiness, ARMS>,
+    readiness: &ArmReadiness,
     activity: &Activity,
-    move_slots: &PerArm<MoveSlot, ARMS>,
+    move_slots: &MoveSlots,
 ) -> std::result::Result<(GripperGoalRequest, SlotRelease), Failure> {
     let request = gripper_goal_request(fields)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
@@ -96,7 +96,7 @@ pub fn admit_gripper_move(
 /// with `ctx`, the goal's context, which the coordinator ends: `Break` once
 /// the coordinator's channel is closed, which the handler's loop ends on.
 pub async fn start_gripper_move(
-    goal_txs: &PerArm<mpsc::Sender<GripperGoal>, ARMS>,
+    goal_txs: &GoalSenders<GripperGoal>,
     (request, move_slot): (GripperGoalRequest, SlotRelease),
     ctx: Box<dyn MoveGripperContext>,
 ) -> ControlFlow<()> {
@@ -191,18 +191,9 @@ macro_rules! gripper_move_handler {
         /// the move slot when the move ends.
         pub async fn run_move_gripper(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
-            goal_txs: $crate::__private::robot_description::PerArm<
-                $crate::__private::tokio::sync::mpsc::Sender<$crate::gripper_move::GripperGoal>,
-                { $crate::robot::ARMS },
-            >,
-            move_slots: $crate::__private::robot_description::PerArm<
-                $crate::__private::control_core::move_slot::MoveSlot,
-                { $crate::robot::ARMS },
-            >,
-            readiness: $crate::__private::robot_description::PerArm<
-                $crate::liveness::SharedReadiness,
-                { $crate::robot::ARMS },
-            >,
+            goal_txs: $crate::planner::GoalSenders<$crate::gripper_move::GripperGoal>,
+            move_slots: $crate::actions::MoveSlots,
+            readiness: $crate::liveness::ArmReadiness,
             activity: $crate::streams::Activity,
         ) -> ::peppygen::Result<()> {
             let mut handle = $gripper::ActionHandle::expose(&runner).await?;
@@ -249,6 +240,9 @@ macro_rules! gripper_move_handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use control_core::move_slot::MoveSlot;
+    use robot_description::PerArm;
+    use tokio::sync::mpsc;
 
     use crate::liveness::Readiness;
     use crate::robot::gripper_name;

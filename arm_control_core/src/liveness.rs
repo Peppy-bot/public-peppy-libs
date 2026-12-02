@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use control_core::sync::lock_ignoring_poison;
+use robot_description::PerArm;
+
+use crate::robot::ARMS;
 
 /// How many follower state periods of silence before a limb is declared
 /// stale. A healthy follower delivers every period, so this tolerates four
@@ -189,6 +192,9 @@ impl Readiness {
 /// Clones share it.
 #[derive(Clone, Debug, Default)]
 pub struct SharedReadiness(Arc<Mutex<Readiness>>);
+
+/// Each arm's [`SharedReadiness`], in place order.
+pub type ArmReadiness = PerArm<SharedReadiness, ARMS>;
 
 impl SharedReadiness {
     /// The readiness the loop wrote last.
