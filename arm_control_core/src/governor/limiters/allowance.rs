@@ -60,7 +60,7 @@ impl Allowance {
     /// way to `target` is not bit-identical to `target` in floating point, and
     /// both the passthrough paths and the followers require an unrestricted DOF
     /// to carry the commanded value itself, not a value one ulp away from it.
-    pub fn apply(&self, step: &Step) -> [f64; GOV_DOF] {
+    pub(crate) fn apply(&self, step: &Step) -> [f64; GOV_DOF] {
         std::array::from_fn(|i| match self.0[i] {
             f if f >= 1.0 => step.target[i],
             f if f <= 0.0 => step.prev[i],

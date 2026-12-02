@@ -74,7 +74,7 @@ pub struct GripperState {
 /// a follower would still follow the stream, and the burst after a grip is
 /// released reads as one unbroken stream. It covers the gaps of a stream at
 /// 4 Hz or faster.
-pub const LEADER_STREAMING_WINDOW: Duration = Duration::from_millis(250);
+const LEADER_STREAMING_WINDOW: Duration = Duration::from_millis(250);
 
 /// A leader's stream of one limb, on the monotonic clock: live within
 /// [`LEADER_STREAMING_WINDOW`] of its newest command.
@@ -94,7 +94,7 @@ impl LeaderActivity {
     /// stamped an hour ahead, so no test host is slow enough to end the
     /// stream.
     #[cfg(test)]
-    pub fn streaming_always() -> Self {
+    pub(crate) fn streaming_always() -> Self {
         let ahead = Instant::now() + Duration::from_secs(3600);
         Self {
             last: Arc::new(Mutex::new(Some(ahead))),
@@ -102,7 +102,7 @@ impl LeaderActivity {
     }
 
     /// A leader command arrived now.
-    pub fn note(&self) {
+    pub(crate) fn note(&self) {
         *self.last.lock().expect("stamp lock poisoned") = Some(Instant::now());
     }
 

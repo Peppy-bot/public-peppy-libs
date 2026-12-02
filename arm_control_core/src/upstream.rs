@@ -14,7 +14,7 @@ use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
 
 /// Which upstream slot kind this instance follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UpstreamMode {
     /// The `joint_link` follower slots: the leader has already solved the arm.
     Joints,

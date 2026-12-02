@@ -22,9 +22,10 @@ use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::node_clock::ns_from_wire;
 use control_core::port::{PortError, Slot};
 use control_core::positive_finite::PositiveFinite;
-use control_core::stream_window::{SILENT_AFTER_NS, fresh_at};
+use control_core::stream_window::fresh_at;
+use control_core::sync::take_newest;
 use tokio::sync::{mpsc, watch};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::path_checks::Verdict;
@@ -36,23 +37,105 @@ use crate::settle::Settle;
 pub const LIFT_GOAL_RUNS: &str =
     "a goal of lift_motion runs on the lift: wait for it to end, then retry";
 
-/// The refusal of a goal of an arm, and of a plan check, while the arm is
-/// held for the lift's silence ([`crate::liveness::Readiness::LiftHeld`]).
-pub const LIFT_SILENT: &str = "the lift's position sensing is silent and the lift may still move: retry once lift_states reports";
+/// The words of the refusal of the lift's silence ([`lift_silent_refusal`]).
+const LIFT_SILENT: &str = "the lift's position sensing is silent and the lift may still move: retry once lift_states reports";
 
 /// The spacing of the probes of a move of the lift that the loop judges
 /// before the lift moves, as a fraction of the lift's range: lift_motion's
 /// 0.005, MoveIt's longest valid segment fraction.
 const CHECK_SPACING_OF_RANGE: f64 = 0.005;
 
+/// The refusal of a goal of an arm or a gripper, of a plan check and of a
+/// joint path while the loop holds the limbs for the lift's silence
+/// ([`crate::liveness::Readiness::LiftHeld`]).
+pub fn lift_silent_refusal() -> Failure {
+    Failure::new(FailureKind::ResourceUnavailable, LIFT_SILENT)
+}
+
+/// The words of the failure of the lift's silence that come before what the
+/// part it fails does ([`lift_silent_arm_failure`],
+/// [`lift_silent_gripper_failure`]).
+const LIFT_FELL_SILENT: &str =
+    "the lift's position sensing fell silent with the lift away from its command";
+
 /// The failure of a running move of an arm the loop holds for the lift's
 /// silence.
-pub fn lift_silent_failure() -> Failure {
+pub fn lift_silent_arm_failure() -> Failure {
     Failure::new(
         FailureKind::AttemptFailed,
-        "the lift's position sensing fell silent with the lift away from its command: the arm \
-         holds where it stands",
+        format!("{LIFT_FELL_SILENT}: the arm holds where it stands"),
     )
+}
+
+/// The failure of a running move of a gripper the loop holds for the lift's
+/// silence.
+pub fn lift_silent_gripper_failure() -> Failure {
+    Failure::new(
+        FailureKind::AttemptFailed,
+        format!("{LIFT_FELL_SILENT}: the gripper holds its last setpoint"),
+    )
+}
+
+/// The time a measurement counts at on the runtime clock (ns): the earlier
+/// of its stamp and its arrival, the clock's reading when the loop takes it.
+/// One rule holds at every reading:
+/// - a sample stamped a few milliseconds ahead of the clock counts at its
+///   arrival: its time moves earlier, never later;
+/// - a late sample from before a step back of the clock counts at its
+///   arrival after the step, and stands as the newest until a sample that
+///   counts after it, or at its time with a later stamp, arrives.
+///
+/// A stamp that no time of the clock's nanoseconds holds ([`ns_from_wire`]),
+/// one before the clock's origin or past the last of them, counts at no
+/// time, and the window does not keep its measurement.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub(crate) struct CountedAt(i64);
+
+impl CountedAt {
+    /// The time a measurement stamped `stamp` counts at, taken by the loop
+    /// at `arrival_ns` on the runtime clock; `None` for a stamp that no time
+    /// of the clock's nanoseconds holds.
+    pub(crate) fn of(stamp: SystemTime, arrival_ns: i64) -> Option<Self> {
+        ns_from_wire(stamp).map(|stamp_ns| Self(stamp_ns.min(arrival_ns)))
+    }
+
+    /// The time in nanoseconds of the runtime clock.
+    pub(crate) fn ns(self) -> i64 {
+        self.0
+    }
+
+    /// Whether a measurement that counts at this time is at most lift_state's
+    /// silence
+    /// ([`SILENT_AFTER_NS`](control_core::stream_window::SILENT_AFTER_NS))
+    /// old at `at_ns`, judged for any two times the clock's nanoseconds hold.
+    fn fresh_at(self, at_ns: i64) -> bool {
+        fresh_at(self.0, at_ns)
+    }
+}
+
+/// A measurement of the lift the loop keeps, as its follower stamped it, and
+/// the time it counts at.
+#[derive(Clone, Copy)]
+struct Kept {
+    measured: LiftState,
+    at: CountedAt,
+}
+
+impl Kept {
+    /// `measured`, taken by the loop at `now_ns` on the runtime clock; `None`
+    /// while the clock gives no time, and for a stamp that counts at no time
+    /// ([`CountedAt::of`]).
+    fn on_arrival(measured: LiftState, now_ns: Option<i64>) -> Option<Self> {
+        let at = CountedAt::of(measured.timestamp, now_ns?)?;
+        Some(Self { measured, at })
+    }
+
+    /// Where the measurement stands in the window's order: by the time it
+    /// counts at, then by its stamp, so of two that count at one time on a
+    /// clock that moves in steps the later stamped is the newer.
+    fn order(&self) -> (CountedAt, SystemTime) {
+        (self.at, self.measured.timestamp)
+    }
 }
 
 /// One measurement of the lift: the position (m) and the velocity (m/s) of
@@ -67,7 +150,7 @@ pub struct LiftState {
 /// What a move_lift goal asks for, parsed: the position to move the lift's
 /// joint to, within its limits, the least time the move takes, and its
 /// settle.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct LiftRequest {
     pub target: f64,
     pub duration: Duration,
@@ -253,10 +336,13 @@ pub struct Lift<L> {
     outputs: L,
     setpoints: Slot,
     states: Slot,
-    /// The lift's measurements stamped within lift_state's silence of the
-    /// newest, in timestamp order, the newest last: the one the loop read
-    /// last on each tick.
-    window: VecDeque<LiftState>,
+    /// The lift's measurements that count within lift_state's silence of
+    /// the newest, one at each time they count at, in the order of those
+    /// times ([`Kept::order`]), the newest last, none at a time after the
+    /// runtime clock's last reading.
+    window: VecDeque<Kept>,
+    /// The runtime clock's reading on the last tick it gave one.
+    clock_ns: Option<i64>,
     /// The command the loop sent last, from the seed on the position the lift
     /// first measured.
     commanded: f64,
@@ -288,6 +374,7 @@ impl<L: LiftOutputs> Lift<L> {
             setpoints: Slot::new(format!("{} joint_setpoints", lift.name)),
             states: Slot::new("lift_states"),
             window: VecDeque::new(),
+            clock_ns: None,
             commanded: 0.0,
         }
     }
@@ -328,10 +415,20 @@ impl<L: LiftOutputs> Lift<L> {
         &mut *self.control
     }
 
-    /// Take the lift's first measurement, which the seed waited for, and
-    /// command the lift where it stands.
-    pub(crate) fn seed(&mut self) {
-        self.commanded = self.read().position;
+    /// Take the lift's first measurement, which the seed waited for, at
+    /// `now_ns` on the runtime clock, and command the lift where it stands.
+    /// The window keeps it while the clock gives a time and its stamp counts
+    /// at one ([`Kept::on_arrival`]).
+    pub(crate) fn seed(&mut self, now_ns: Option<i64>) {
+        self.note_clock(now_ns);
+        let first = self
+            .measured
+            .borrow_and_update()
+            .expect("the seed waited for the lift's first measurement");
+        if let Some(kept) = Kept::on_arrival(first, now_ns) {
+            self.keep(kept);
+        }
+        self.commanded = first.position;
     }
 
     /// The command the loop sent last.
@@ -344,61 +441,84 @@ impl<L: LiftOutputs> Lift<L> {
         self.commanded = command;
     }
 
-    /// The newest measurement kept, which the seed proved there is.
+    /// The lift's newest measurement, which the seed proved there is.
     pub(crate) fn newest(&self) -> LiftState {
-        *self
-            .window
-            .back()
+        self.measured
+            .borrow()
             .expect("the seed took the lift's first measurement")
     }
 
-    /// Read the lift's measurement once, keeping it when it is new: the
-    /// newest measurement, which the seed proved there is.
-    pub(crate) fn read(&mut self) -> LiftState {
-        let newest = self
-            .measured
-            .borrow_and_update()
-            .expect("the seed waited for the lift's first measurement");
-        self.keep(newest);
+    /// Note `now_ns`, the runtime clock's reading on a tick. When the clock
+    /// went back since the last reading it gave, the window lets go of each
+    /// measurement that counts after `now_ns`, so it holds no time after the
+    /// clock's reading; one that counts at or before it stays, and the lift
+    /// reports on it while it is fresh.
+    pub(crate) fn note_clock(&mut self, now_ns: Option<i64>) {
+        let Some(now_ns) = now_ns else {
+            return;
+        };
+        let went_back = self.clock_ns.is_some_and(|last_ns| now_ns < last_ns);
+        self.clock_ns = Some(now_ns);
+        if went_back {
+            warn!("the runtime clock went back to {now_ns} ns: the lift's measurements start over");
+            self.window.retain(|kept| kept.at.ns() <= now_ns);
+        }
+    }
+
+    /// Read the lift's measurement once at `now_ns` on the runtime clock,
+    /// keeping a measurement that arrived since the last read, counted at
+    /// that reading, when it is new ([`Lift::keep`]); one that arrives while
+    /// the clock gives no time, or whose stamp counts at no time
+    /// ([`Kept::on_arrival`]), is not kept. One borrow reads the measurement,
+    /// marks it seen and says whether it arrived since the last read
+    /// ([`take_newest`]). The newest measurement, which the seed proved there
+    /// is.
+    pub(crate) fn read(&mut self, now_ns: Option<i64>) -> LiftState {
+        let (newest, arrived) = take_newest(&mut self.measured);
+        let newest = newest.expect("the seed waited for the lift's first measurement");
+        if arrived && let Some(kept) = Kept::on_arrival(newest, now_ns) {
+            self.keep(kept);
+        }
         newest
     }
 
-    /// Keep `measurement` in the window when it is newer than the newest kept,
-    /// and let go of each measurement stamped more than lift_state's silence
-    /// before it.
-    fn keep(&mut self, measurement: LiftState) {
+    /// Keep `measurement` in the window when it comes after the newest kept
+    /// ([`Kept::order`]), and let go of each measurement that counts at its
+    /// time or more than lift_state's silence before it.
+    fn keep(&mut self, measurement: Kept) {
         if self
             .window
             .back()
-            .is_some_and(|newest| newest.timestamp >= measurement.timestamp)
+            .is_some_and(|newest| newest.order() >= measurement.order())
         {
             return;
         }
-        let silence = Duration::from_nanos(SILENT_AFTER_NS.unsigned_abs());
-        self.window.retain(|kept| {
-            measurement
-                .timestamp
-                .duration_since(kept.timestamp)
-                .is_ok_and(|age| age <= silence)
-        });
+        self.window
+            .retain(|kept| kept.at < measurement.at && kept.at.fresh_at(measurement.at.ns()));
         self.window.push_back(measurement);
     }
 
     /// The newest measurement kept, `None` while lift_state's silence holds
     /// at `now_ns` on the runtime clock, and while that clock gives no time.
     pub(crate) fn reporting(&self, now_ns: Option<i64>) -> Option<LiftState> {
-        let newest = *self.window.back()?;
-        let stamp_ns = ns_from_wire(newest.timestamp)?;
-        fresh_at(stamp_ns, now_ns?).then_some(newest)
+        let newest = self.window.back()?;
+        newest.at.fresh_at(now_ns?).then_some(newest.measured)
     }
 
-    /// The newest measurement kept that is stamped at or before `at`.
-    pub(crate) fn at_or_before(&self, at: SystemTime) -> Option<LiftState> {
+    /// The times of the measurements the window keeps (ns), oldest first.
+    #[cfg(test)]
+    pub(crate) fn kept_ns(&self) -> Vec<i64> {
+        self.window.iter().map(|kept| kept.at.ns()).collect()
+    }
+
+    /// The newest measurement kept that counts at or before `at`, as its
+    /// follower stamped it.
+    pub(crate) fn at_or_before(&self, at: CountedAt) -> Option<LiftState> {
         self.window
             .iter()
             .rev()
-            .find(|kept| kept.timestamp <= at)
-            .copied()
+            .find(|kept| kept.at <= at)
+            .map(|kept| kept.measured)
     }
 
     /// Send the lift's command at `timestamp`: its position, and the velocity

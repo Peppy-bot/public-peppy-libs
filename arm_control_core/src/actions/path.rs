@@ -226,7 +226,7 @@ fn summarize(arms: &ArmOrder, reports: Vec<ShareReport>, cancel: Option<String>)
 /// One arm of the result of an `execute_joint_path` goal, field for field: the
 /// arm's name, the joints it reports, and whether its own contact ended the
 /// move.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct PathArmResult {
     pub arm_name: String,
     pub final_joint_positions: JointVec,
