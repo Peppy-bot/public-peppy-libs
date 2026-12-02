@@ -1014,6 +1014,66 @@ fn a_link_the_lift_carries_stands_where_the_lift_puts_it() {
     assert_eq!(sorted_names(&fixed), ["base"]);
 }
 
+/// A robot of two lifts side by side: a box 0.2 m on a side at the root, and a carriage box
+/// 0.1 m on a side on each of the prismatic joints `left_lift` and `right_lift`, which lift
+/// it along z from 0.5 m above the root, 0.3 m to its side.
+const TWO_LIFTS: &str = r#"<robot name="two_lifts">
+    <link name="base">
+      <collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision>
+    </link>
+    <joint name="left_lift" type="prismatic">
+      <parent link="base"/><child link="left_carriage"/><origin xyz="0 0.3 0.5"/>
+      <axis xyz="0 0 1"/><limit lower="0" upper="0.4" effort="1" velocity="1"/>
+    </joint>
+    <link name="left_carriage">
+      <collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>
+    </link>
+    <joint name="right_lift" type="prismatic">
+      <parent link="base"/><child link="right_carriage"/><origin xyz="0 -0.3 0.5"/>
+      <axis xyz="0 0 1"/><limit lower="0" upper="0.4" effort="1" velocity="1"/>
+    </joint>
+    <link name="right_carriage">
+      <collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>
+    </link>
+  </robot>"#;
+
+/// With the two lifts as its mount joints, each carriage stands where the position of its
+/// own lift puts it: with one lift at 0 and the other at 0.3 m, the body holds the middle of
+/// each carriage at its own lift's height and neither at the other lift's.
+#[test]
+fn each_link_stands_where_its_own_mount_joint_puts_it() {
+    let lifts = ["left_lift".to_owned(), "right_lift".to_owned()];
+    let body = BodyGeometry::from_urdf(TWO_LIFTS, meshes_dir(), &lifts)
+        .expect("the body of two lifts fits");
+    assert_eq!(
+        sorted_names(&body),
+        ["base", "left_carriage", "right_carriage"]
+    );
+    let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
+    for [left, right] in [[0.0, 0.3], [0.3, 0.0]] {
+        let grown = body
+            .place(&[left, right])
+            .expect("a position for each lift")
+            .mask(none);
+        let placed = grown.placed();
+        for (carriage, y, own, other) in [
+            ("left_carriage", 0.3, left, right),
+            ("right_carriage", -0.3, right, left),
+        ] {
+            let middle_at = |lift: f64| Point3::new(0.0, y, 0.5 + lift);
+            assert!(
+                placed.contains(&middle_at(own)),
+                "{carriage} stands off its lift's {own} with the lifts at {left} and {right}"
+            );
+            assert!(
+                !placed.contains(&middle_at(other)),
+                "{carriage} stands at the other lift's {other} with the lifts at {left} and \
+                 {right}"
+            );
+        }
+    }
+}
+
 /// A body takes one position for each of its mount joints: none, or two, for the one lift
 /// are refused, naming it. A mount joint that is no movable joint of the URDF, a fixed one
 /// or one the URDF lacks, is refused, naming it.

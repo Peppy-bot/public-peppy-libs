@@ -141,8 +141,9 @@ impl OnShape for NeverTouchingPairsStayApart {
 
 // The pairs each model's SRDF disables as never touching stay NEVER_TOUCHING_LEAST_M or
 // farther apart over the grid of the joints between each pair's two bodies within their
-// limits, and a pair of two bodies rigid to one another, which no movable joint moves
-// apart, stands apart, checked once.
+// limits and over the whole stroke of a lift that slides one past the other, and a pair of
+// two bodies rigid to one another, which no movable joint moves apart, stands apart,
+// checked once.
 #[test]
 fn the_pairs_disabled_as_never_touching_stay_apart_within_the_joint_limits() {
     check_every_model(NeverTouchingPairsStayApart);
