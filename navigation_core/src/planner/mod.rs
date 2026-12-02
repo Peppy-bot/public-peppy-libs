@@ -43,6 +43,7 @@ use std::num::NonZeroU32;
 use control_core::planar_pose::{PlanarPose, PlanarPoseError};
 
 use crate::footprint::PaddedFootprint;
+use crate::goals::Goals;
 use crate::grid::{Cell, CostGrid, GridPoint};
 use crate::planner::search::{SearchLimits, a_star, in_collision};
 use crate::pose::heading;
@@ -268,6 +269,49 @@ pub fn plan(
             )
         })
         .collect())
+}
+
+/// The leg of a plan through goals that gives no path: the place of its goal
+/// among the goals, from 0, and why.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("the leg to goal {leg}")]
+pub struct LegError {
+    pub leg: usize,
+    #[source]
+    pub error: PlanError,
+}
+
+/// The path on `grid` from `start` through `goals` in their order, as Nav2
+/// 1.5.2's `PlannerServer::computePlanThroughPoses` joins the paths of its
+/// legs (nav2_planner/src/planner_server.cpp:403-469) with
+/// `allow_partial_planning` false: the first leg is [`plan`] from `start`,
+/// each later leg is [`plan`] from the last pose of the path so far, and the
+/// path holds the pose where two legs meet once, a leg of one pose added
+/// whole.
+pub fn plan_through(
+    grid: &CostGrid,
+    footprint: &PaddedFootprint,
+    start: PlanarPose,
+    goals: &Goals,
+    params: &PlannerParams,
+) -> Result<Vec<PlanarPose>, LegError> {
+    goals
+        .poses()
+        .iter()
+        .enumerate()
+        .try_fold(Vec::new(), |path: Vec<PlanarPose>, (leg, &goal)| {
+            let leg_start = path.last().copied().unwrap_or(start);
+            let leg_path = plan(grid, footprint, leg_start, goal, params)
+                .map_err(|error| LegError { leg, error })?;
+            // A later leg starts at the path's last pose, which the path holds once; a leg of
+            // one pose adds it whole.
+            let added = if leg > 0 && leg_path.len() > 1 {
+                &leg_path[1..]
+            } else {
+                &leg_path[..]
+            };
+            Ok(path.into_iter().chain(added.iter().copied()).collect())
+        })
 }
 
 /// A pose of the path while the planner builds it: its position along x and
