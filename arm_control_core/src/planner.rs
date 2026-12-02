@@ -24,6 +24,7 @@
 //! ([`MoveArmJointsContext`], [`MoveArmContext`]): the planner reads its cancel
 //! there each tick and ends the goal there.
 
+use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -159,6 +160,18 @@ pub enum PlanCheck {
     Unreachable(String),
 }
 
+impl PlanCheck {
+    /// The answer as check_arm_move's response carries it: whether a plan
+    /// reaches the pose, the words of the failure where none does, and the
+    /// seconds the move would take where one does.
+    pub fn answer(self) -> (bool, String, f64) {
+        match self {
+            Self::Reachable(duration) => (true, String::new(), duration.as_secs_f64()),
+            Self::Unreachable(reason) => (false, reason, 0.0),
+        }
+    }
+}
+
 /// How the share of an arm in a posture goal (move_to_ready or move_to_home)
 /// settles: each measured joint within 0.1 rad of the posture, the tolerance
 /// the robots' endpoint calls usual for a joint move, by 2 s after the
@@ -181,6 +194,14 @@ pub struct PostureShare {
 /// How a goal's context ends the goal on the wire: the error of the end, in
 /// words, when it does not reach the caller.
 pub type GoalEnd<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// The end `end` a generated goal context sends, as the context traits give
+/// it: the error of the end, in words.
+pub fn goal_end<'a, E: Display>(
+    end: impl Future<Output = Result<(), E>> + Send + 'a,
+) -> GoalEnd<'a> {
+    Box::pin(async move { end.await.map_err(|e| e.to_string()) })
+}
 
 /// A `move_arm_joints` goal as the planner that runs it reads its cancel and
 /// ends it: a node implements it over the goal's generated context. The first
@@ -3299,6 +3320,32 @@ mod tests {
         assert_eq!(
             planner.root_ee_pose_on(&lowest, &home[LEFT]),
             reference.root_ee_pose(&lowest, &home[LEFT])
+        );
+    }
+
+    // A goal's end reaches its caller as it went, its error in words.
+    #[tokio::test]
+    async fn a_goal_end_gives_the_error_of_its_end_in_words() {
+        assert_eq!(
+            goal_end(std::future::ready(Ok::<(), &str>(()))).await,
+            Ok(())
+        );
+        assert_eq!(
+            goal_end(std::future::ready(Err::<(), _>("the caller is gone"))).await,
+            Err("the caller is gone".to_string())
+        );
+    }
+
+    // A plan check answers as check_arm_move's response carries it.
+    #[test]
+    fn a_plan_check_answers_its_reach_its_words_and_its_seconds() {
+        assert_eq!(
+            PlanCheck::Reachable(Duration::from_millis(1500)).answer(),
+            (true, String::new(), 1.5)
+        );
+        assert_eq!(
+            PlanCheck::Unreachable("no plan".to_string()).answer(),
+            (false, "no plan".to_string(), 0.0)
         );
     }
 }

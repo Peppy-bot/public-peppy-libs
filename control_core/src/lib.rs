@@ -85,7 +85,8 @@
 //! - [`receiving`]: the loop that receives one subscription for the life of
 //!   a node, with the pause after a receive error.
 //! - [`serving`]: the loop that serves one service for the life of a node,
-//!   with the pause after a runtime error.
+//!   with the pause after a runtime error, and the goal an action's decider
+//!   accepts, kept until its handler takes it.
 //! - [`asking`]: the loop that asks another node until it answers, with the
 //!   pause after a failed ask, the wait until another node is ready
 //!   ([`ask_until_ready`](asking::ask_until_ready)), and the ask of a loop of the
