@@ -1,8 +1,9 @@
 //! The control loop: it owns the velocity limiter, the follower of
 //! drive_link's leader, the odometry, the wheel stream, the goal in flight
-//! and the topics of the wheels, the base's state and its transforms, whose
-//! messages it sends through the node's port ([`BasePort`]), and it runs
-//! every event the node receives and every step on the node's clock.
+//! and the topics of the wheels, the base's state and its transforms, each
+//! named once ([`Output`]), whose messages it sends through the node's port
+//! ([`BasePort`]), and it runs every event the node receives and every step
+//! on the node's clock.
 //!
 //! Events run in arrival order: a wheel measurement, the leader's setpoint, an
 //! accepted goal, a robot stop. After each event, and at each wall-time poll,
@@ -494,6 +495,26 @@ impl<P: BasePort> RunningGoal<P> {
     }
 }
 
+/// A topic the loop publishes on.
+pub enum Output {
+    Wheels,
+    BaseStates,
+    DriveStates,
+    Transforms,
+}
+
+impl Output {
+    /// The name its declaration and its failure log give the output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wheels => "wheel joint_setpoints",
+            Self::BaseStates => "base_states",
+            Self::DriveStates => "drive_states",
+            Self::Transforms => "transforms",
+        }
+    }
+}
+
 /// Every topic the loop publishes on, through the node's port.
 pub struct Publishers<P> {
     port: P,
@@ -515,10 +536,10 @@ impl<P: BasePort> Publishers<P> {
     pub fn new(port: P, tree: Arc<RobotTree>, measured_by: TreePublisher) -> Self {
         Self {
             port,
-            wheels: Slot::new("wheel joint_setpoints"),
-            base_states: Slot::new("base_states"),
-            drive_states: Slot::new("drive_states"),
-            transforms: Slot::new("transforms"),
+            wheels: Slot::new(Output::Wheels.name()),
+            base_states: Slot::new(Output::BaseStates.name()),
+            drive_states: Slot::new(Output::DriveStates.name()),
+            transforms: Slot::new(Output::Transforms.name()),
             tree,
             measured_by,
         }

@@ -11,6 +11,7 @@ use control_core::robot_tree::{Placer, RobotTree};
 
 use crate::config::{AxisSpec, BaseAxes, BaseParams, SlowestSpeeds};
 use crate::move_control::MoveAxes;
+use crate::port::{GoalContext, GoalEnd, MoveFeedback};
 use crate::transforms::robot_frame;
 
 /// The words of a goal of another part that holds the base.
@@ -149,4 +150,27 @@ pub fn placer() -> Placer {
     let tree =
         RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0");
     Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO)
+}
+
+/// The goal context of a port or a loop that takes no goal.
+pub enum NoGoal {}
+
+impl GoalContext for NoGoal {
+    fn cancel_reason(&self) -> Option<String> {
+        match *self {}
+    }
+
+    async fn end(&self, _end: GoalEnd) -> Result<(), String> {
+        match *self {}
+    }
+}
+
+impl MoveFeedback for NoGoal {
+    async fn publish_feedback(
+        &self,
+        _distance_remaining_m: f64,
+        _angle_remaining_rad: f64,
+    ) -> Result<(), String> {
+        match *self {}
+    }
 }
