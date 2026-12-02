@@ -29,6 +29,8 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
 - `inflation` inflates a grid around its lethal cells, as Nav2's inflation layer does.
 - `costmap` composes an obstacle layer, over a saved grid when one is loaded, and inflates
   them, as Nav2's layered cost map composes its layers.
+- `goals` holds the poses a plan passes through, in their order, and drops the ones a base
+  has passed as Nav2's RemovePassedGoals drops them.
 - `planner` holds Smac 2D's planner: `search`, its A* to the goal's cell, and `plan`, its
   path, smoothed by its smoother.
 - `path_handler` prunes a planner's path to the poses ahead of the base, as Nav2's
@@ -151,6 +153,10 @@ and a goal in one cell before any test, where both tests run here first; and it 
 `StartOccupied` for any search that ends after one iteration, where a free start walled in
 fails `NoPath` here. The planner reads no clock: it runs as Smac 2D runs with a
 `max_planning_time` no search reaches.
+
+`Goals::remove_passed` is `RemovePassedGoals::tick`: while more than one goal is left and
+the first lies within a radius of the base, the first leaves, a goal at the radius among
+them.
 
 ## The layers
 
@@ -378,6 +384,6 @@ amd64 build, so it runs with no ROS on the machine.
 ## Tests
 
 `cargo test` runs the parity tests above and the properties and cases of each module on
-drawn grids, maps, scenes and plans (`tests/planner.rs`, `tests/inflation.rs`,
-`tests/obstacles.rs`, `tests/controller.rs`, `tests/goal_checker.rs`,
+drawn grids, maps, scenes and plans (`tests/planner.rs`, `tests/goals.rs`,
+`tests/inflation.rs`, `tests/obstacles.rs`, `tests/controller.rs`, `tests/goal_checker.rs`,
 `tests/progress_checker.rs`, `tests/stop.rs`, `tests/behaviors.rs`).

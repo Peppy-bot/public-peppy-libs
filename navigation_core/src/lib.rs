@@ -19,6 +19,9 @@
 //!   inflation layer inflates one.
 //! - [`costmap`]: an obstacle layer, over a saved grid when one is loaded,
 //!   composed and inflated as Nav2's layered cost map composes its layers.
+//! - [`goals`]: the poses a plan passes through, in their order, and the
+//!   poses a base has passed dropped from them as Nav2's RemovePassedGoals
+//!   drops them.
 //! - [`planner`]: Smac 2D's A* on a cost grid to the goal's cell
 //!   ([`planner::search`]) and its path, smoothed by Smac's smoother
 //!   ([`planner::plan`]), with the failures [`planner::PlanError`] names.
@@ -60,6 +63,7 @@ pub mod controller;
 pub mod costmap;
 mod footprint;
 pub mod goal_checker;
+pub mod goals;
 pub mod grid;
 pub mod inflation;
 pub mod obstacles;
