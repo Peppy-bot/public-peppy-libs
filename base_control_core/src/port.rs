@@ -6,6 +6,7 @@
 //! ([`BaseStatesWire`], [`DriveStatesWire`]); a node declares it with
 //! [`base_port!`](crate::base_port).
 
+use std::fmt::Display;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::time::SystemTime;
@@ -16,7 +17,8 @@ use control_core::port::{Built, Messaging, Outbound, PortError, TransformsBuild}
 use frame_tree::MovingMessage;
 
 use crate::config::MotionLimits;
-use crate::control::Outcome;
+use crate::control::{Ending, Outcome};
+use crate::failure::Failure;
 
 /// base_states' mode: standing while the base rests by base_state's rule, moving otherwise.
 #[derive(Clone, Copy, Debug)]
@@ -81,13 +83,61 @@ pub struct FinalPose {
 }
 
 /// An accepted goal of base_motion, as the node's action handler holds it: the node wraps the
-/// generated goal context of each action in one.
+/// generated goal context of each action in one. The first end of a goal ends it, and a later
+/// one does nothing.
 pub trait GoalContext: Send + Sync + 'static {
     /// The reason of the cancel the goal's caller sent, if it did.
     fn cancel_reason(&self) -> Option<String>;
 
-    /// Ends the goal on `end`, or says why the end did not reach the goal's caller.
-    fn end(&self, end: GoalEnd) -> impl Future<Output = Result<(), String>> + Send;
+    /// Completes the goal with its final pose and the time it ran (s), or says why the end did
+    /// not reach the goal's caller.
+    fn complete(
+        &self,
+        final_pose: FinalPose,
+        action_time_s: f64,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Ends the goal cancelled for `reason`, with its final pose and the time it ran (s), or says
+    /// why the end did not reach the goal's caller.
+    fn complete_cancelled(
+        &self,
+        reason: String,
+        final_pose: FinalPose,
+        action_time_s: f64,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Fails the goal, or says why the end did not reach the goal's caller.
+    fn fail(&self, failure: Failure) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Ends the goal on `end`: completed or cancelled with its final pose and the time it ran,
+    /// or failed; or says why the end did not reach the goal's caller.
+    fn end(&self, end: GoalEnd) -> impl Future<Output = Result<(), String>> + Send {
+        async move {
+            let GoalEnd {
+                outcome,
+                final_pose,
+                action_time_s,
+            } = end;
+            match outcome {
+                Outcome::Ending(Ending::Completed) => {
+                    self.complete(final_pose, action_time_s).await
+                }
+                Outcome::Ending(Ending::Cancelled(reason)) => {
+                    self.complete_cancelled(reason, final_pose, action_time_s)
+                        .await
+                }
+                Outcome::Failed(failure) => self.fail(failure).await,
+            }
+        }
+    }
+}
+
+/// What a generated goal context's end or feedback `sent` gives, as [`GoalContext`] and
+/// [`MoveFeedback`] give it: its error in words.
+pub async fn error_in_words<E: Display>(
+    sent: impl Future<Output = Result<(), E>>,
+) -> Result<(), String> {
+    sent.await.map_err(|e| e.to_string())
 }
 
 /// The feedback of an accepted move_base goal.
@@ -415,6 +465,115 @@ macro_rules! base_port {
     };
 }
 
+/// Declares a node's goal contexts of base_motion's drive_base and move_base: each generated
+/// context behind [`GoalContext`], and move_base's behind [`MoveFeedback`].
+///
+/// Input: the node's wrapper of a generated goal context, and the generated module of each
+/// action, as the node has `use`d them:
+///
+/// ```text
+/// base_control_core::base_goal_contexts! {
+///     context: Generated,
+///     drive_base: drive_base,
+///     move_base: move_base,
+/// }
+/// ```
+///
+/// Emits [`GoalContext`] for `Generated<drive_base::GoalContext>` and
+/// `Generated<move_base::GoalContext>`, through which the control loop reads each accepted
+/// goal's cancel and ends it, its final pose given as the action's item; and [`MoveFeedback`]
+/// for `Generated<move_base::GoalContext>`. An end or a feedback that does not reach the goal's
+/// caller gives its error in words. The two generated contexts carry distinct types with an
+/// identical surface, and each gets the same [`GoalContext`].
+///
+/// Needs: in each action's module, the generated `GoalContext` and `FailureKind`, and the item of
+/// its result's final pose, `DriveBaseResultFinalPose` in `drive_base`'s and
+/// `MoveBaseResultFinalPose` in `move_base`'s; the node's wrapper a tuple struct of the context.
+#[macro_export]
+macro_rules! base_goal_contexts {
+    (
+        context: $context:ident,
+        drive_base: $drive:ident,
+        move_base: $move:ident $(,)?
+    ) => {
+        $crate::base_goal_contexts!(@context $context, $drive, DriveBaseResultFinalPose);
+        $crate::base_goal_contexts!(@context $context, $move, MoveBaseResultFinalPose);
+
+        impl $crate::port::MoveFeedback for $context<$move::GoalContext> {
+            async fn publish_feedback(
+                &self,
+                distance_remaining_m: f64,
+                angle_remaining_rad: f64,
+            ) -> ::core::result::Result<(), String> {
+                $crate::port::error_in_words(
+                    self.0
+                        .publish_feedback(distance_remaining_m, angle_remaining_rad),
+                )
+                .await
+            }
+        }
+    };
+    (@context $context:ident, $action:ident, $final_pose:ident) => {
+        impl $crate::port::GoalContext for $context<$action::GoalContext> {
+            fn cancel_reason(&self) -> Option<String> {
+                self.0
+                    .cancel_cause()
+                    .map(|cause| cause.reason().to_string())
+            }
+
+            async fn complete(
+                &self,
+                final_pose: $crate::port::FinalPose,
+                action_time_s: f64,
+            ) -> ::core::result::Result<(), String> {
+                $crate::port::error_in_words(self.0.complete(
+                    $crate::__final_pose!(final_pose => $action::$final_pose),
+                    action_time_s,
+                ))
+                .await
+            }
+
+            async fn complete_cancelled(
+                &self,
+                reason: String,
+                final_pose: $crate::port::FinalPose,
+                action_time_s: f64,
+            ) -> ::core::result::Result<(), String> {
+                $crate::port::error_in_words(self.0.complete_cancelled(
+                    reason,
+                    $crate::__final_pose!(final_pose => $action::$final_pose),
+                    action_time_s,
+                ))
+                .await
+            }
+
+            async fn fail(
+                &self,
+                failure: $crate::failure::Failure,
+            ) -> ::core::result::Result<(), String> {
+                let (kind, message) = failure.for_member($action::FailureKind::parse);
+                $crate::port::error_in_words(self.0.fail(kind, message)).await
+            }
+        }
+    };
+}
+
+/// The final pose `$final_pose` as `$item`, field for field: each action's result generates an
+/// item type of its own.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __final_pose {
+    ($final_pose:expr => $($item:ident)::+) => {{
+        let final_pose: $crate::port::FinalPose = $final_pose;
+        $($item)::+ {
+            frame: final_pose.frame.to_owned(),
+            timestamp: final_pose.timestamp,
+            position: final_pose.position,
+            orientation: final_pose.orientation,
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,6 +774,79 @@ mod tests {
                     )
                 ),
                 ("transforms", Message::Transforms(moved)),
+            ]
+        );
+    }
+
+    /// A goal context that records each end it is asked for, in words, and reached its caller.
+    #[derive(Default)]
+    struct Ends(Mutex<Vec<String>>);
+
+    impl Ends {
+        fn note(&self, end: String) -> Result<(), String> {
+            self.0.lock().expect("no panic while noting").push(end);
+            Ok(())
+        }
+    }
+
+    impl GoalContext for Ends {
+        fn cancel_reason(&self) -> Option<String> {
+            None
+        }
+
+        async fn complete(&self, pose: FinalPose, action_time_s: f64) -> Result<(), String> {
+            self.note(format!(
+                "completed at {:?} after {action_time_s} s",
+                pose.position
+            ))
+        }
+
+        async fn complete_cancelled(
+            &self,
+            reason: String,
+            pose: FinalPose,
+            action_time_s: f64,
+        ) -> Result<(), String> {
+            self.note(format!(
+                "cancelled for {reason} at {:?} after {action_time_s} s",
+                pose.position
+            ))
+        }
+
+        async fn fail(&self, failure: Failure) -> Result<(), String> {
+            self.note(format!("failed: {failure:?}"))
+        }
+    }
+
+    // A goal ends on its outcome: completed or cancelled for its reason with its final pose
+    // and the time it ran, or failed with its failure.
+    #[tokio::test]
+    async fn a_goal_ends_on_its_outcome() {
+        let ends = Ends::default();
+        let end = |outcome| GoalEnd {
+            outcome,
+            final_pose: FinalPose {
+                frame: "odom",
+                timestamp: UNIX_EPOCH,
+                position: [1.0, 2.0, 0.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            },
+            action_time_s: 3.5,
+        };
+        let failure = Failure::new(crate::failure::FailureKind::Timeout, "unsettled");
+        for outcome in [
+            Outcome::Ending(Ending::Completed),
+            Outcome::Ending(Ending::Cancelled("stopped: operator".to_string())),
+            Outcome::Failed(failure.clone()),
+        ] {
+            assert_eq!(ends.end(end(outcome)).await, Ok(()));
+        }
+        assert_eq!(
+            *ends.0.lock().expect("no panic while noting"),
+            [
+                "completed at [1.0, 2.0, 0.0] after 3.5 s".to_string(),
+                "cancelled for stopped: operator at [1.0, 2.0, 0.0] after 3.5 s".to_string(),
+                format!("failed: {failure:?}"),
             ]
         );
     }

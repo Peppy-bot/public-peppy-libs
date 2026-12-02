@@ -10,8 +10,9 @@ use control_core::node_clock::NodeClock;
 use control_core::robot_tree::{Placer, RobotTree};
 
 use crate::config::{AxisSpec, BaseAxes, BaseParams, SlowestSpeeds};
+use crate::failure::Failure;
 use crate::move_control::MoveAxes;
-use crate::port::{GoalContext, GoalEnd, MoveFeedback};
+use crate::port::{FinalPose, GoalContext, MoveFeedback};
 use crate::transforms::robot_frame;
 
 /// The words of a goal of another part that holds the base.
@@ -160,7 +161,15 @@ impl GoalContext for NoGoal {
         match *self {}
     }
 
-    async fn end(&self, _end: GoalEnd) -> Result<(), String> {
+    async fn complete(&self, _: FinalPose, _: f64) -> Result<(), String> {
+        match *self {}
+    }
+
+    async fn complete_cancelled(&self, _: String, _: FinalPose, _: f64) -> Result<(), String> {
+        match *self {}
+    }
+
+    async fn fail(&self, _: Failure) -> Result<(), String> {
         match *self {}
     }
 }
