@@ -602,6 +602,7 @@ mod tests {
 
     use std::f64::consts::{FRAC_PI_2, PI};
 
+    use control_core::test_support::Logged;
     use frame_tree::TransformRecord;
     use frame_tree::arithmetic::{quaternion_of_yaw, rotate};
     use tokio::sync::mpsc;
@@ -1150,9 +1151,11 @@ mod tests {
     }
 
     // Each admitted goal goes to the control loop as its action's goal, with its context, and
-    // keeps the handler serving; once the control loop has ended, a start breaks it.
+    // keeps the handler serving; once the control loop has ended, a start breaks it, logging
+    // that the control loop of its action is not running.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_hands_the_goal_to_the_control_loop_and_breaks_once_it_ended() {
+        let (logged, _guard) = Logged::capture();
         let (config, placer, status, slot) = (
             config(),
             placer_at_odometry_origin(),
@@ -1206,5 +1209,9 @@ mod tests {
         .expect("a move ahead");
         let started = start_move(&events, movement, Named("fourth")).await;
         assert_eq!(started, ControlFlow::Break(()));
+        let not_running = ["drive_base", "move_base"].map(|action| {
+            logged.lines_holding(&format!("{action}: the control loop is not running"))
+        });
+        assert_eq!(not_running, [1, 1]);
     }
 }

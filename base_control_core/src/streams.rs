@@ -278,6 +278,7 @@ mod tests {
     use std::future::pending;
     use std::time::{Duration, UNIX_EPOCH};
 
+    use control_core::test_support::Logged;
     use frame_tree::TransformRecord;
     use frame_tree::arithmetic::quaternion_of_yaw;
     use tokio::sync::mpsc;
@@ -440,10 +441,11 @@ mod tests {
         assert!(control_loop.recv().await.is_none());
     }
 
-    // A follower ends once the control loop has ended: the measurement or the setpoint it
-    // cannot hand over is the last it reads.
+    // A follower ends once the control loop has ended, with no log line: the measurement or
+    // the setpoint it cannot hand over is the last it reads.
     #[tokio::test]
     async fn a_follower_ends_once_the_control_loop_has_ended() {
+        let (logged, _guard) = Logged::capture();
         let (events, control_loop) = mpsc::channel::<Event<Unsent>>(1);
         drop(control_loop);
         let measurements = vec![
@@ -463,5 +465,6 @@ mod tests {
             events,
         )
         .await;
+        assert_eq!(logged.lines_holding(""), 0);
     }
 }
