@@ -7,11 +7,12 @@
 //! receive and ask loops, the fault that ends a node, the tasks a node runs
 //! for its life, whose first to end ends it, the model a component is
 //! configured for, latched failure logging, a node's wall or simulation clock,
-//! a robot's tree of frames with the lookups that wait on that clock, waiting
-//! and locking from synchronous code, the reason a robot stop gives each move
-//! it ends, drive_link's window and follow_state, the mapping of a person's
-//! drive controls to drive_link's setpoints, and the arms a request names, for
-//! robot nodes and the kinematics crates that plan their moves.
+//! a robot's tree of frames with the lookups that wait on that clock, waiting,
+//! locking and reading a watch from synchronous code, the reason a robot stop
+//! gives each move it ends, drive_link's window and follow_state, the mapping
+//! of a person's drive controls to drive_link's setpoints, and the arms a
+//! request names, for robot nodes and the kinematics crates that plan their
+//! moves.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
@@ -103,8 +104,8 @@
 //!   reported.
 //! - [`latched_log`]: one log line per run of repeated failures, re-armed by
 //!   a success.
-//! - [`sync`]: waiting on a future and taking a lock from synchronous code
-//!   inside the runtime.
+//! - [`sync`]: waiting on a future, taking a lock and reading a watch's
+//!   newest value from synchronous code inside the runtime.
 //! - [`stop_reason`]: the reason a robot stop gives each move it ends, the
 //!   stop and the reason of the stop request.
 //! - [`stream_window`]: whether a leader's stream of commands is live, its
