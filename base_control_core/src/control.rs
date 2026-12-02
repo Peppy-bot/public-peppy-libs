@@ -100,6 +100,10 @@ pub enum Event<P: BasePort> {
     },
 }
 
+/// The sender of the loop's events, which the node's streams, goal handlers and robot stop
+/// hold.
+pub type EventSender<P> = mpsc::Sender<Event<P>>;
+
 /// A receipt time that puts a setpoint past drive_link's 0.5 s at `now_ns`:
 /// the limiter takes such a setpoint as one that stopped, brings the base to
 /// rest at its deceleration limits and then gives nothing.

@@ -41,6 +41,9 @@
 //! - [`base_goal_contexts!`]: the node's goal contexts of drive_base and move_base, each
 //!   generated context behind [`GoalContext`](port::GoalContext) and move_base's behind
 //!   [`MoveFeedback`](port::MoveFeedback).
+//! - [`base_motion_handlers!`]: the node's handlers of drive_base and move_base, each goal
+//!   admitted ([`goal::admit_drive`], [`goal::admit_move`]) and handed to the control loop
+//!   ([`goal::start_drive`], [`goal::start_move`]).
 
 #![forbid(unsafe_code)]
 
