@@ -15,7 +15,8 @@
 //! - [`streams`]: what the streams the loop reads deliver: each arm's measured
 //!   joints, each gripper's measured opening and a leader's command, the
 //!   runtime governor controls, and when a leader last streamed a limb; the
-//!   parse of each message and the receive policy of a paired stream.
+//!   subscription of a pairing's two slots, the follower of each stream,
+//!   which parses each message, and the receive policy of a paired stream.
 //! - [`upstream`]: what a leader commands an arm with, and which kind a
 //!   backbone follows.
 //! - [`failure`]: why a move is refused or fails, and the kind of the same
@@ -58,6 +59,8 @@
 //!   parameters, field for field.
 //! - [`arm_port!`]: the node's output port of the coordination loop, an
 //!   [`ArmPort`](port::ArmPort) over its messaging, and its declaration.
+//! - [`arm_listeners!`]: the node's listeners of the streams the loop reads,
+//!   each subscribing a pairing's two slots and following the stream.
 
 #![forbid(unsafe_code)]
 
@@ -89,4 +92,5 @@ pub mod upstream;
 #[doc(hidden)]
 pub mod __private {
     pub use control_core;
+    pub use tokio;
 }
