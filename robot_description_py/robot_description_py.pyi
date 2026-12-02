@@ -207,6 +207,18 @@ class Wheel:
     @property
     def width_m(self) -> float: ...
 
+class LiftError(ValueError):
+    """Why a description gives no lift it can run: ``kind``, the rule its lift breaks, one of the
+    class attributes below."""
+
+    TWO_LIFTS: ClassVar[str]
+    ON_A_MOVING_LINK: ClassVar[str]
+    AXIS: ClassVar[str]
+    LIMITS: ClassVar[str]
+    MIMICS: ClassVar[str]
+    SHARED_POSITION: ClassVar[str]
+    kind: str
+
 @final
 class Lift:
     @property

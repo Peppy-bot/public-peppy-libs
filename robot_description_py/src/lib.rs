@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyKeyError, PyValueError};
+use pyo3::exceptions::{PyBaseException, PyKeyError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyTuple};
+use pyo3::types::{PyBytes, PyTuple, PyType};
 use robot_description::chain_kinematics::Mimic;
 use robot_description::chain_kinematics::nalgebra::Isometry3;
 use robot_description::{
@@ -30,17 +30,28 @@ create_exception!(
      holds, and `grouped`, those a group holds, each empty for every other kind."
 );
 
-/// Each kind of a [`NoDifferentialBase`], the name of a variant of robot_description's
-/// enum: a constant of this module, and the class attribute of the same name.
+create_exception!(
+    robot_description_py,
+    LiftError,
+    PyValueError,
+    "Why a description gives no lift it can run, its message robot_description's: `kind`, the \
+     rule its lift breaks, one of the class's attributes TWO_LIFTS, ON_A_MOVING_LINK, AXIS, \
+     LIMITS, MIMICS and SHARED_POSITION."
+);
+
+/// Each kind of a refusal, the name of a variant of robot_description's enum of it: a
+/// constant of this module, and the class attribute of the same name; `$kinds`, each kind by
+/// the name of its class attribute.
 macro_rules! refusal_kinds {
-    ($($attribute:ident = $kind:literal),+ $(,)?) => {
+    ($kinds:ident: $($attribute:ident = $kind:literal),+ $(,)?) => {
         $(const $attribute: &str = $kind;)+
         /// Each kind by the name of its class attribute.
-        const REFUSAL_KINDS: &[(&str, &str)] = &[$((stringify!($attribute), $attribute)),+];
+        const $kinds: &[(&str, &str)] = &[$((stringify!($attribute), $attribute)),+];
     };
 }
 
 refusal_kinds! {
+    NO_DIFFERENTIAL_BASE_KINDS:
     WHEEL_COUNT = "wheel_count",
     WHEEL_AXIS = "wheel_axis",
     NO_AXLE = "no_axle",
@@ -49,6 +60,28 @@ refusal_kinds! {
     WHEEL_SHAPE = "wheel_shape",
     WHEEL_OFF_AXIS = "wheel_off_axis",
     WHEEL_CARRIES = "wheel_carries",
+}
+
+refusal_kinds! {
+    LIFT_ERROR_KINDS:
+    TWO_LIFTS = "two_lifts",
+    ON_A_MOVING_LINK = "on_a_moving_link",
+    AXIS = "axis",
+    LIMITS = "limits",
+    MIMICS = "mimics",
+    SHARED_POSITION = "shared_position",
+}
+
+/// `error` with the attributes `describe` sets on its value, or the failure to set them.
+fn described(
+    py: Python<'_>,
+    error: PyErr,
+    describe: impl FnOnce(&Bound<'_, PyBaseException>) -> PyResult<()>,
+) -> PyErr {
+    match describe(error.value(py)) {
+        Ok(()) => error,
+        Err(failure) => failure,
+    }
 }
 
 /// The [`NoDifferentialBase`] of `refusal`, its `kind` the kind of the refusal's variant, and
@@ -65,16 +98,45 @@ fn no_differential_base(py: Python<'_>, refusal: &robot_description::NoDifferent
         Refusal::WheelOffAxis { .. } => (WHEEL_OFF_AXIS, &[], &[]),
         Refusal::WheelCarries { .. } => (WHEEL_CARRIES, &[], &[]),
     };
-    let error = NoDifferentialBase::new_err(refusal.to_string());
-    let value = error.value(py);
-    let described = value.setattr("kind", kind).and_then(|()| {
-        value.setattr("found", PyTuple::new(py, found)?)?;
-        value.setattr("grouped", PyTuple::new(py, grouped)?)
-    });
-    match described {
-        Ok(()) => error,
-        Err(failure) => failure,
+    described(
+        py,
+        NoDifferentialBase::new_err(refusal.to_string()),
+        |value| {
+            value.setattr("kind", kind)?;
+            value.setattr("found", PyTuple::new(py, found)?)?;
+            value.setattr("grouped", PyTuple::new(py, grouped)?)
+        },
+    )
+}
+
+/// The [`LiftError`] of `refusal`, its `kind` the kind of the refusal's variant.
+fn lift_error(py: Python<'_>, refusal: &robot_description::LiftError) -> PyErr {
+    use robot_description::LiftError as Refusal;
+    let kind = match refusal {
+        Refusal::TwoLifts { .. } => TWO_LIFTS,
+        Refusal::OnAMovingLink { .. } => ON_A_MOVING_LINK,
+        Refusal::Axis { .. } => AXIS,
+        Refusal::Limits { .. } => LIMITS,
+        Refusal::Mimics { .. } => MIMICS,
+        Refusal::SharedPosition { .. } => SHARED_POSITION,
+    };
+    described(py, LiftError::new_err(refusal.to_string()), |value| {
+        value.setattr("kind", kind)
+    })
+}
+
+/// Adds the exception `exception` to `module` under `name`, each kind of `kinds` a class
+/// attribute of it.
+fn add_refusal(
+    module: &Bound<'_, PyModule>,
+    name: &str,
+    exception: Bound<'_, PyType>,
+    kinds: &[(&str, &str)],
+) -> PyResult<()> {
+    for (attribute, kind) in kinds {
+        exception.setattr(*attribute, *kind)?;
     }
+    module.add(name, exception)
 }
 
 /// The Python bindings of robot_description, for the Python nodes and the
@@ -106,11 +168,18 @@ fn robot_description_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyWheel>()?;
     module.add_class::<PyLift>()?;
     module.add_class::<PyNamedState>()?;
-    let no_differential_base = module.py().get_type::<NoDifferentialBase>();
-    for (attribute, kind) in REFUSAL_KINDS {
-        no_differential_base.setattr(*attribute, *kind)?;
-    }
-    module.add("NoDifferentialBase", no_differential_base)?;
+    add_refusal(
+        module,
+        "NoDifferentialBase",
+        module.py().get_type::<NoDifferentialBase>(),
+        NO_DIFFERENTIAL_BASE_KINDS,
+    )?;
+    add_refusal(
+        module,
+        "LiftError",
+        module.py().get_type::<LiftError>(),
+        LIFT_ERROR_KINDS,
+    )?;
     module.add_function(wrap_pyfunction!(model, module)?)?;
     module.add_function(wrap_pyfunction!(models, module)?)?;
     Ok(())
@@ -318,12 +387,13 @@ impl PyRobotDescription {
     /// The robot's lift: the SRDF group of one prismatic joint that no arm
     /// group holds and that is no end effector's group, or None for a robot
     /// of no such group. A lift that robot_description refuses raises
-    /// ValueError, naming the group and the cause.
-    fn lift(&self) -> PyResult<Option<PyLift>> {
+    /// LiftError, a ValueError naming the group and the cause, with the kind
+    /// of the rule its lift breaks.
+    fn lift(&self, py: Python<'_>) -> PyResult<Option<PyLift>> {
         self.0
             .lift()
             .map(|lift| lift.map(PyLift))
-            .map_err(|refusal| PyValueError::new_err(refusal.to_string()))
+            .map_err(|refusal| lift_error(py, &refusal))
     }
 
     /// The transform of every fixed joint of the URDF, in the URDF's order
