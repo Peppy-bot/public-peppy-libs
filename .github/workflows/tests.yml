@@ -12,9 +12,10 @@ name: Tests
 # instance, RunsOn runs the failed jobs again in the next attempt, but only
 # after attempt 1 or 2, and a re-run by hand is also an attempt. So each
 # runs-on label adds spot=false from attempt 3, and AWS cannot interrupt a job
-# that RunsOn does not run again. The runner `peppy-ci-ubuntu-24.04-x86_64`
-# and the image `peppy-ubuntu24` come from the org config of RunsOn in
-# Peppy-bot/.github-private.
+# that RunsOn does not run again. Each label names a runner class (ci-small,
+# ci-8core) of the org config of RunsOn in Peppy-bot/.github-private, which
+# sets its size, its instance types, its spot strategy and its image,
+# `peppy-ubuntu24`.
 #
 # The last job, `test`, is the status check of this workflow that the
 # rulesets require on main. It is green only when every other job of this
@@ -42,6 +43,7 @@ jobs:
   # smallest RunsOn runner: it reads the changed paths and builds nothing.
   changes:
     runs-on: runs-on=${{ github.run_id }}/runner=ci-small${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
@@ -114,12 +116,14 @@ jobs:
     name: Rust crates
     needs: changes
     if: needs.changes.outputs.rust_crates == 'true'
-    # 8 vCPU with 16 or 32 GB on the AMD families c8a, c7a, m8a and m7a,
-    # where one vCPU is a full core: a run keeps 3 cores busy on average and
-    # 5 at its peak, and uses near 2 GB. The root disk is 50 GB
-    # (a run writes under 10 GB there), and the sticky disk holds the shared
-    # target directory and the cargo registry.
+    # 8 physical cores (ci-8core): a run keeps 3 cores busy on average and 5
+    # at its peak, and uses near 2 GB. The root disk is 50 GB (a run writes
+    # under 10 GB there), and the sticky disk holds the shared target
+    # directory and the cargo registry.
     runs-on: runs-on=${{ github.run_id }}/runner=ci-8core/volume=50gb:gp3:500mbs:6000iops/sticky=rust-crates:60gb:lazy-init${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
+    # A run takes 17 minutes at p90 with a warm sticky disk. A run that starts
+    # from an empty disk compiles every dependency.
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
@@ -194,7 +198,8 @@ jobs:
     name: Python libs
     needs: changes
     if: needs.changes.outputs.python_libs == 'true'
-    runs-on: runs-on=${{ github.run_id }}/runner=ci-4core${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
+    # The smallest RunsOn runner, ci-small: uv and pytest end in 2 minutes.
+    runs-on: runs-on=${{ github.run_id }}/runner=ci-small${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
     timeout-minutes: 20
     permissions:
       contents: read
