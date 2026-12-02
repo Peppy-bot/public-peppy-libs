@@ -2057,11 +2057,11 @@ mod tests {
     use control_core::node_clock::{NodeClock, TickFeed};
     use control_core::port::PortError;
     use control_core::stream_window::SILENT_AFTER_NS;
+    use control_core::test_support::{Logged, RUNTIME_NS, runtime_clock};
     use robot_description::states;
     use srs_model::JointVec;
 
-    use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use control_core::path_timing::RoundedPath;
@@ -3039,9 +3039,11 @@ mod tests {
     /// started, runs on: the left arm's path, claimed before the loop read
     /// the step back, ends, and the right arm's, claimed after it, holds its
     /// arm and reports nothing. The claims and the read of the step back
-    /// stand on instants one millisecond apart.
+    /// stand on instants one millisecond apart. The loop's one warning names
+    /// the left arm's move as the move admitted before the step back.
     #[tokio::test]
     async fn a_step_back_ends_the_moves_admitted_before_it_and_leaves_a_path_admitted_after_it() {
+        let (logged, _guard) = Logged::capture();
         let (mut channels, mut planners) = both_arms();
         let now = Instant::now();
         let read_at = now + Duration::from_millis(1);
@@ -3087,6 +3089,10 @@ mod tests {
             "the right arm's path runs on"
         );
         assert!(channels[RIGHT].move_slot.is_claimed());
+        let warning =
+            "the runtime clock went back to 0 ns: the moves of left_arm, admitted before it, end";
+        assert_eq!(logged.lines_holding("the runtime clock went back"), 1);
+        assert_eq!(logged.lines_holding(warning), 1);
     }
 
     /// When the follower of one arm of a path of both arms goes stale, the
@@ -5303,15 +5309,10 @@ mod tests {
             control_core::node_clock::NodeClock::wall(),
         )
         .expect("a window");
-        // The runtime clock the relay reads, which each case sets.
-        static NOW_NS: AtomicI64 = AtomicI64::new(0);
-        fn now_ns() -> Result<i64, String> {
-            Ok(NOW_NS.load(Ordering::Relaxed))
-        }
         let mut publishers = Publishers::new(
             Relaying::default(),
             crate::outputs::Stamping::new(
-                now_ns,
+                runtime_clock,
                 crate::transforms::JointTransforms::new(
                     description(PLATFORM),
                     Some(&platform_lift()),
@@ -5327,7 +5328,7 @@ mod tests {
         let live = PerArm::new([Admission::Live, Admission::Live]);
         let silent = at + lift_silence() + Duration::from_nanos(1);
         for (now, poses) in [(at, true), (silent, false)] {
-            NOW_NS.store(ns_of(now), Ordering::Relaxed);
+            RUNTIME_NS.set(ns_of(now));
             publishers.port().relayed.lock().expect("no panic").clear();
             relay_upstream(
                 &mut publishers,
@@ -5350,18 +5351,6 @@ mod tests {
     }
 
     // --- the loop's run ----------------------------------------------------
-
-    thread_local! {
-        /// The runtime clock of a run of the loop (ns), which its port steps
-        /// ([`Scripted`]). A test's run drives the loop on the test's own
-        /// thread, so each test reads its own clock.
-        static RUN_NOW_NS: Cell<i64> = const { Cell::new(0) };
-    }
-
-    /// The runtime clock of a run of the loop ([`RUN_NOW_NS`]).
-    fn run_clock() -> Result<i64, String> {
-        Ok(RUN_NOW_NS.with(Cell::get))
-    }
 
     /// The silence the loop allows the followers of a run that sets no limit
     /// of its own: a run's followers deliver once, at the seed, and no run of
@@ -5406,7 +5395,7 @@ mod tests {
     /// Set the runtime clock of a run to `now_ns`, then the node's clock
     /// `ticks` on a run on it.
     fn set_run_clock(ticks: Option<&TickFeed>, now_ns: i64) {
-        RUN_NOW_NS.with(|now| now.set(now_ns));
+        RUNTIME_NS.set(now_ns);
         if let Some(ticks) = ticks {
             ticks.tick(u64::try_from(now_ns).expect("a time after the epoch"));
         }
@@ -5414,20 +5403,20 @@ mod tests {
 
     /// The runtime clock's time of a run, on the wire.
     fn run_now() -> SystemTime {
-        control_core::node_clock::wire_from_ns(RUN_NOW_NS.with(Cell::get))
+        control_core::node_clock::wire_from_ns(RUNTIME_NS.get())
     }
 
     impl Scene {
         /// Step the runtime clock on by `by`, then the node's clock to the same
         /// time on a run on it.
         fn step_clock(&self, by: Duration) {
-            self.set_clock(RUN_NOW_NS.with(Cell::get) + ns_in(by));
+            self.set_clock(RUNTIME_NS.get() + ns_in(by));
         }
 
         /// Step the runtime clock back by `by`, then the node's clock to the
         /// same time on a run on it.
         fn step_clock_back(&self, by: Duration) {
-            self.set_clock(RUN_NOW_NS.with(Cell::get) - ns_in(by));
+            self.set_clock(RUNTIME_NS.get() - ns_in(by));
         }
 
         /// Set the runtime clock to `now_ns`, then the node's clock on a run on
@@ -5445,7 +5434,7 @@ mod tests {
             let period = self.period;
             tokio::spawn(async move {
                 tokio::time::sleep(period).await;
-                set_run_clock(Some(&feed), RUN_NOW_NS.with(Cell::get) + ns_in(period));
+                set_run_clock(Some(&feed), RUNTIME_NS.get() + ns_in(period));
             });
         }
 
@@ -5696,13 +5685,13 @@ mod tests {
         scenario: impl FnMut(u32, &Scene) + Send + 'static,
     ) -> Recorded {
         let start = measured_at();
-        RUN_NOW_NS.with(|now| now.set(ns_of(start)));
+        RUNTIME_NS.set(ns_of(start));
         let (loop_time, ticks) = match time {
-            RunTime::Host => (LoopTime::host(run_clock), None),
+            RunTime::Host => (LoopTime::host(runtime_clock), None),
             RunTime::NodeClock => {
                 let (clock, feed) = NodeClock::simulation();
                 feed.tick(u64::try_from(ns_of(start)).expect("a time after the epoch"));
-                (LoopTime::node(run_clock, clock), Some(Arc::new(feed)))
+                (LoopTime::node(runtime_clock, clock), Some(Arc::new(feed)))
             }
         };
         let Bringup {
@@ -6359,9 +6348,11 @@ mod tests {
     // A robot stop that comes on the tick that reads a step back of the clock is answered
     // before the step back is handled: each move ends cancelled for the stop's reason and the
     // stop names each limb whose move it ended, and the left arm holds where it measures, as
-    // the stop holds it; the step back then finds no move in flight.
+    // the stop holds it; the step back then finds no move in flight, and the loop's one warning
+    // says so.
     #[tokio::test(start_paused = true)]
     async fn a_stop_on_the_tick_of_a_step_back_ends_each_move_cancelled_before_the_step_back() {
+        let (logged, _guard) = Logged::capture();
         let run = moves_through_a_step_back(RunTime::NodeClock, STEP_BACK_TICK).await;
         assert_eq!(run.arm, [(WitnessedEnd::Cancelled, false)]);
         assert_eq!(run.gripper, [(WitnessedEnd::Cancelled, false)]);
@@ -6378,6 +6369,11 @@ mod tests {
                 .to_vec())
         );
         assert_held_where_measured(&run.commanded);
+        assert_eq!(logged.lines_holding("the runtime clock went back"), 1);
+        assert_eq!(
+            logged.lines_holding("ns: no move admitted before it was in flight"),
+            1
+        );
     }
 
     // On the node's clock, a goal admitted before a step back of the runtime clock and taken by

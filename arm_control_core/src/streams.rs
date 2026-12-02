@@ -850,10 +850,10 @@ mod tests {
     use control_core::loop_time::LoopTime;
     use control_core::node_clock::NodeClock;
     use control_core::robot_tree::RobotTree;
+    use control_core::test_support::{RUNTIME_NS, runtime_clock};
     use frame_tree::{FrameName, MovingMessage, Publisher, TransformRecord};
     use srs_model::nalgebra::{Isometry3, Vector3};
 
-    use std::cell::Cell;
     use std::collections::VecDeque;
 
     use crate::test_support::{LEFT, RIGHT, measured_at, placer_waiting, pose_setpoint};
@@ -1199,17 +1199,6 @@ mod tests {
             parse_gripper_command(0.5, -1.0),
             Err("a negative max_effort")
         );
-    }
-
-    thread_local! {
-        /// The runtime clock of a test (ns), which each test sets on its own
-        /// thread.
-        static RUNTIME_NS: Cell<i64> = const { Cell::new(0) };
-    }
-
-    /// The runtime clock of a test ([`RUNTIME_NS`]).
-    fn runtime_clock() -> Result<i64, String> {
-        Ok(RUNTIME_NS.get())
     }
 
     /// A leader's activity on the instants of a node's runtime clock, [`runtime_clock`].
