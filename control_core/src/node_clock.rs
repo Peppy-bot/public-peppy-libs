@@ -199,7 +199,8 @@ pub fn wire_from_ns(time_ns: i64) -> SystemTime {
 }
 
 /// A wire time as nanoseconds on a node's clock, as its [`Stamp`] counts them, or `None`
-/// for a time no stamp holds: one before the clock's origin.
+/// for a time no stamp holds: one before the clock's origin, or one past the last
+/// nanosecond an `i64` counts.
 pub fn ns_from_wire(time: SystemTime) -> Option<i64> {
     Stamp::from_time(time)
         .ok()
