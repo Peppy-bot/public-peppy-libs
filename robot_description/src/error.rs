@@ -34,6 +34,16 @@ pub struct UnknownLink {
     pub link: String,
 }
 
+/// A joint or a link that [`RobotDescription::carries`](crate::RobotDescription::carries) is
+/// asked about and the description's URDF lacks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnknownJointOrLink {
+    #[error(transparent)]
+    Joint(#[from] UnknownJoint),
+    #[error(transparent)]
+    Link(#[from] UnknownLink),
+}
+
 /// A group that [`RobotDescription::group_arms`](crate::RobotDescription::group_arms) is
 /// asked about and that is no arm and no group of arms of the description's SRDF.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

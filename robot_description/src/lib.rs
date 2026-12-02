@@ -109,7 +109,8 @@ pub use description::{
 };
 pub use driven::{Driven, DrivenModels, UndrivenModel};
 pub use error::{
-    DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownLink, UnknownState,
+    DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownJointOrLink, UnknownLink,
+    UnknownState,
 };
 pub use lift::{Lift, LiftError, NamedState, NamedStates};
 pub use shape::{Body, NodeArms, OnShape, UnsupportedShape, on_shape};
