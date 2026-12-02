@@ -14,8 +14,8 @@ use std::future::Future;
 use std::time::SystemTime;
 
 use control_core::geometry::pose_arrays;
-use control_core::port::{Built, Messaging, Outbound, PortError};
-use frame_tree::{MovingMessage, Publisher as TreePublisher};
+use control_core::port::{Built, Messaging, Outbound, PortError, TransformsBuild};
+use frame_tree::MovingMessage;
 use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
@@ -45,10 +45,6 @@ pub type StatusBuild<M> = fn(SystemTime, f64, String, String, bool, bool) -> Bui
 /// The whole-robot state snapshot: its frame, the time it holds at, and its
 /// fields as limb_states carries them.
 pub type LimbStateBuild<M> = fn(String, SystemTime, LimbStatesWire) -> Built<M>;
-
-/// The transforms of one measurement, each a record of a child frame placed
-/// in its parent frame, and when they all started.
-pub type TransformsBuild<M> = fn(MovingMessage) -> Built<M>;
 
 /// Every publisher the coordination loop sends on, declared once at bringup.
 pub struct ArmPort<M: Messaging> {
@@ -87,15 +83,6 @@ pub async fn declare_arms<M: Messaging, B>(
         Outbound::declare(&output(ArmId::new(0)).name(), left_declaring, left_build).await?,
         Outbound::declare(&output(ArmId::new(1)).name(), right_declaring, right_build).await?,
     ]))
-}
-
-/// The backbone as a publisher of the robot's tree: its core node and its
-/// instance id.
-pub fn measured_by(core_node: &str, instance_id: &str) -> TreePublisher {
-    TreePublisher {
-        core_node: core_node.to_owned(),
-        instance_id: instance_id.to_owned(),
-    }
 }
 
 /// Send one limb's joint vector on `slot`. Efforts ride empty: the backbone
@@ -253,7 +240,7 @@ impl<M: Messaging> Outputs for ArmPort<M> {
 /// the slot ([`Output::name`]) and the node's startup error, sends the
 /// transforms on `transforms`, and gives the loop's [`Publishers`] over the
 /// port, its transforms taken into `tree` as this instance publishes them
-/// ([`measured_by`]).
+/// ([`measured_by`](control_core::robot_tree::measured_by)).
 ///
 /// Needs: in each slot's module, the generated `declare_publisher` and
 /// `build_message` of the schema of its alias ([`JointBuild`],
@@ -309,7 +296,7 @@ macro_rules! arm_port {
             use $crate::outputs::{LimbStatesWire, Output, Publishers};
             use $crate::port::{
                 ApertureBuild, ArmPort, JointBuild, LimbStateBuild, OpeningBuild, PoseBuild,
-                StatusBuild, TransformsBuild, declare_arms, measured_by,
+                StatusBuild, declare_arms,
             };
 
             let processor = runner.processor();
@@ -407,10 +394,11 @@ macro_rules! arm_port {
                 .await?,
                 transforms: Outbound::new(
                     transforms,
-                    $($payload)::+ as TransformsBuild<$messaging>,
+                    $($payload)::+
+                        as $crate::__private::control_core::port::TransformsBuild<$messaging>,
                 ),
             };
-            let measured_by = measured_by(
+            let measured_by = $crate::__private::control_core::robot_tree::measured_by(
                 processor.bound_core_node(),
                 processor.bound_instance_id(),
             );
