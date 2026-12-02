@@ -1,17 +1,19 @@
 //! What the node runs on: its parameters as the launcher gives them
-//! ([`BaseParams`]), parsed once at setup ([`BaseParameters`]), the limits of
-//! the base's motion along x and of its turn, linear_limits and
-//! angular_limits as describe_base answers them and base_state's limiter
-//! holds every velocity to, the axes as move_base plans and steers along them,
-//! each way floored at the node's slowest turn rate and drive speeds
-//! ([`MoveAxes`]), the rest velocity, and the odometry's window; and, once
-//! the robot's initializer names the robot's model, the model's base
-//! ([`BaseModel`]) with them ([`BaseConfig`]): the wheel geometry and the
-//! odometry it starts from, the rest bounds the geometry gives the rest
-//! velocity ([`RestBounds`]), and the outline; and from the limits and the
-//! rest bounds, linear_limits and angular_limits as describe_base answers
-//! them and drive_states carries them ([`MotionLimits`]). A launch with a
-//! value the node cannot run on is refused at setup, by parameter name.
+//! ([`BaseParams`]), taken from its generated parameters by
+//! [`base_params!`](crate::base_params), parsed once at setup
+//! ([`BaseParameters`]), the limits of the base's motion along x and of its
+//! turn, linear_limits and angular_limits as describe_base answers them and
+//! base_state's limiter holds every velocity to, the axes as move_base plans
+//! and steers along them, each way floored at the node's slowest turn rate
+//! and drive speeds ([`MoveAxes`]), the rest velocity, and the odometry's
+//! window; and, once the robot's initializer names the robot's model, the
+//! model's base ([`BaseModel`]) with them ([`BaseConfig`]): the wheel
+//! geometry and the odometry it starts from, the rest bounds the geometry
+//! gives the rest velocity ([`RestBounds`]), and the outline; and from the
+//! limits and the rest bounds, linear_limits and angular_limits as
+//! describe_base answers them and drive_states carries them
+//! ([`MotionLimits`]). A launch with a value the node cannot run on is
+//! refused at setup, by parameter name.
 
 use std::num::NonZeroUsize;
 use std::time::{Duration, SystemTime};
@@ -380,6 +382,56 @@ pub struct BaseParams {
     pub stop_answer_timeout_s: f64,
     pub cache_window_s: f64,
     pub lookup_timeout_s: f64,
+}
+
+/// The base's parameters ([`BaseParams`]) of a node's generated parameters,
+/// field for field.
+///
+/// Input: an expression of the node's generated `Parameters`, or of a
+/// reference to them, as in `base_control_core::base_params!(params)`.
+///
+/// Gives: a [`BaseParams`]: linear_limits along x as `linear`, its
+/// rest_velocity apart, angular_limits as `angular`, its min_rate and
+/// max_rate the range of the turn, and each other field the parameter of the
+/// same name.
+///
+/// Needs: in `Parameters`, `linear_limits` with `min_velocity`,
+/// `max_velocity`, `max_acceleration`, `max_deceleration`, `deadband` and
+/// `rest_velocity`; `angular_limits` with `min_rate`, `max_rate`,
+/// `max_acceleration`, `max_deceleration` and `deadband`; and a field of each
+/// other name, each of the type of the field it fills.
+#[macro_export]
+macro_rules! base_params {
+    ($params:expr) => {{
+        let params = &$params;
+        let (linear, angular) = (&params.linear_limits, &params.angular_limits);
+        $crate::config::BaseParams {
+            linear: $crate::config::AxisSpec {
+                min_velocity: linear.min_velocity,
+                max_velocity: linear.max_velocity,
+                max_acceleration: linear.max_acceleration,
+                max_deceleration: linear.max_deceleration,
+                deadband: linear.deadband,
+            },
+            rest_velocity: linear.rest_velocity,
+            angular: $crate::config::AxisSpec {
+                min_velocity: angular.min_rate,
+                max_velocity: angular.max_rate,
+                max_acceleration: angular.max_acceleration,
+                max_deceleration: angular.max_deceleration,
+                deadband: angular.deadband,
+            },
+            smoothing_frequency_hz: params.smoothing_frequency_hz,
+            velocity_rolling_window_size: params.velocity_rolling_window_size,
+            rotate_to_heading_min_angle_rad: params.rotate_to_heading_min_angle_rad,
+            min_turn_rate_rad_s: params.min_turn_rate_rad_s,
+            min_forward_speed_m_s: params.min_forward_speed_m_s,
+            min_backward_speed_m_s: params.min_backward_speed_m_s,
+            stop_answer_timeout_s: params.stop_answer_timeout_s,
+            cache_window_s: params.cache_window_s,
+            lookup_timeout_s: params.lookup_timeout_s,
+        }
+    }};
 }
 
 /// The node's parameters, parsed.

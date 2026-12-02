@@ -16,8 +16,9 @@
 //! wheel rate the base's limits allow. The measured wheel angles feed control_core's wheel
 //! odometry.
 //!
-//! - [`config`]: the node's parameters, parsed once at setup, and the base's configuration for
-//!   the robot's model, with the limits describe_base answers and drive_states carries.
+//! - [`config`]: the node's parameters, taken from its generated parameters by
+//!   [`base_params!`], parsed once at setup, and the base's configuration for the robot's model,
+//!   with the limits describe_base answers and drive_states carries.
 //! - [`model`]: the differential base a robot model's URDF gives: its wheels and its outline.
 //! - [`control`]: the control loop, its events and its run.
 //! - [`port`]: what the control loop sends through its node: the messages of the base's
@@ -29,6 +30,11 @@
 //! - [`failure`]: why the base refuses or fails a goal.
 //! - [`transforms`]: the odometry frame and the robot frame, and the transforms the base
 //!   measures as the transforms contract carries them.
+//!
+//! The macro a node expands over its generated crate, documented with its input, what it gives
+//! and the generated members it needs:
+//!
+//! - [`base_params!`]: the base's parameters of the node's generated parameters, field for field.
 
 #![forbid(unsafe_code)]
 
