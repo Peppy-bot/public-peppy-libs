@@ -12,8 +12,7 @@ use control_core::stream_window::SILENT_AFTER_NS;
 use control_core::sync::lock_ignoring_poison;
 
 use crate::config::BaseParameters;
-use crate::port::MoveFeedback;
-use crate::test_rig::{AXES, HOLDER, params};
+use crate::test_rig::{AXES, HOLDER, NoGoal, params};
 
 thread_local! {
     /// The rig's node clock (ns), which each test sets on its own thread.
@@ -23,29 +22,6 @@ thread_local! {
 /// The rig's node clock now.
 fn rig_clock() -> Result<i64, String> {
     Ok(NOW_NS.get())
-}
-
-/// The goal context of the rig's loop, which takes no goal.
-enum NoGoal {}
-
-impl GoalContext for NoGoal {
-    fn cancel_reason(&self) -> Option<String> {
-        match *self {}
-    }
-
-    async fn end(&self, _end: GoalEnd) -> Result<(), String> {
-        match *self {}
-    }
-}
-
-impl MoveFeedback for NoGoal {
-    async fn publish_feedback(
-        &self,
-        _distance_remaining_m: f64,
-        _angle_remaining_rad: f64,
-    ) -> Result<(), String> {
-        match *self {}
-    }
 }
 
 /// The rig's port: it keeps each base_states and the follow_state of each
@@ -184,6 +160,27 @@ impl Rig {
         NOW_NS.set(now_ns);
         self.base.advance().await;
     }
+}
+
+// Each output of the control loop is named for its declaration and its failure log by the
+// topic it publishes on.
+#[test]
+fn each_output_is_named_by_its_topic() {
+    let outputs = [
+        Output::Wheels,
+        Output::BaseStates,
+        Output::DriveStates,
+        Output::Transforms,
+    ];
+    assert_eq!(
+        outputs.map(Output::name),
+        [
+            "wheel joint_setpoints",
+            "base_states",
+            "drive_states",
+            "transforms"
+        ]
+    );
 }
 
 #[test]
