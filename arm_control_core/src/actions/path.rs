@@ -3,7 +3,7 @@
 //! the waypoints, the expected starts, the duration and the settle it asks
 //! for), refusing a value it does not take with `rejected`, refuses it while
 //! a moved arm's follower delivers no fresh state or a leader streams it, and
-//! claims the moved arms' move slots ([`admit_arms`]).
+//! claims the moved arms' move slots ([`admit_arms`], [`admit_joint_path`]).
 //!
 //! Each accepted goal runs on its own task. It hands the path to the
 //! coordinator and waits until the coordinator takes it: the coordinator
@@ -12,8 +12,9 @@
 //! started. The task then waits for each arm's share ([`collect_ends`]) and
 //! ends the goal from them: a goal that completes or ends cancelled gives
 //! each arm's joints as its share reports them and the time since the path
-//! started.
+//! started ([`run_joint_path_goal`], through a node's [`JointPathContext`]).
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -25,6 +26,7 @@ use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 use srs_model::{JointVec, Limit, take_targets};
 use tokio::sync::{mpsc, oneshot};
+use tracing::error;
 
 use crate::actions::arm::joint_tolerances_from_wire;
 use crate::actions::{
@@ -34,7 +36,7 @@ use crate::coordinator::CoordinatorRequest;
 use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::liveness::SharedReadiness;
 use crate::planner::{
-    JointPath, Outcome, PathGoal, PathOrder, ShareReply, ShareReport, cancelled_reason,
+    GoalEnd, JointPath, Outcome, PathGoal, PathOrder, ShareReply, ShareReport, cancelled_reason,
 };
 use crate::settle::{ContactGap, Settle};
 use crate::streams::LeaderActivity;
@@ -329,6 +331,240 @@ pub async fn run_path(
     }
     let reports = collect_ends(shares, &mut done_rx, cancel_signal, &cancelled).await;
     summarize(&arms, reports, cancel_reason())
+}
+
+/// An `execute_joint_path` goal as its task reads its cancel and ends it: a
+/// node implements it over the goal's generated context. The first end of a
+/// goal ends it, and a later one does nothing.
+pub trait JointPathContext: Send + Sync {
+    /// Resolves once the goal receives a cancel.
+    fn cancel_signal(&self) -> impl Future<Output = ()> + Send + '_;
+
+    /// The reason of the cancel the goal received, or `None` before one.
+    fn cancel_reason(&self) -> Option<String>;
+
+    /// Complete the goal with each arm's result and the time since the path
+    /// started.
+    fn complete(&self, arms: Vec<PathArmResult>, action_time_s: f64) -> GoalEnd<'_>;
+
+    /// End the goal cancelled for `reason`, with each arm's result and the
+    /// time since the path started.
+    fn complete_cancelled(
+        &self,
+        reason: String,
+        arms: Vec<PathArmResult>,
+        action_time_s: f64,
+    ) -> GoalEnd<'_>;
+
+    /// Fail the goal.
+    fn fail(&self, failure: PathFailure) -> GoalEnd<'_>;
+}
+
+/// Admit an `execute_joint_path` goal of `fields`: parsed against `limits`
+/// ([`execute_joint_path_goal`]), a value it does not take refused with
+/// `rejected`, then its arms free and claimed ([`admit_arms`]), giving the
+/// goal and the release of each claim in the goal's order.
+pub fn admit_joint_path(
+    fields: &PathGoalFields<'_>,
+    limits: &PerArm<[Limit; ARM_DOF], ARMS>,
+    readiness: &PerArm<SharedReadiness, ARMS>,
+    activity: &PerArm<LeaderActivity, ARMS>,
+    move_slots: &PerArm<MoveSlot, ARMS>,
+) -> std::result::Result<(ExecuteJointPathGoal, Vec<SlotRelease>), Failure> {
+    let goal = execute_joint_path_goal(fields, limits)
+        .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
+    let claims = admit_arms(&goal.path.arms, readiness, activity, move_slots)?;
+    Ok((goal, claims))
+}
+
+/// Run an admitted goal's path through the coordinator over `requests`
+/// ([`run_path`]), then end the goal through `ctx` from how its path ends:
+/// completed or cancelled with each arm's result and the time since the
+/// path started, or failed. An end that does not reach the caller is logged.
+pub async fn run_joint_path_goal(
+    requests: &mpsc::Sender<CoordinatorRequest>,
+    (goal, claims): (ExecuteJointPathGoal, Vec<SlotRelease>),
+    ctx: impl JointPathContext,
+) {
+    let ending = run_path(requests, goal, claims, ctx.cancel_signal(), || {
+        ctx.cancel_reason()
+    })
+    .await;
+    let ended = match ending {
+        PathEnd::Failed(failure) => ctx.fail(failure).await,
+        PathEnd::Completed(reports) => {
+            let (arms, action_time) = path_result(&reports);
+            ctx.complete(arms, action_time).await
+        }
+        PathEnd::Cancelled(reason, reports) => {
+            let (arms, action_time) = cancelled_path_result(&reports);
+            let reason = path_cancel_reason(reason, &reports);
+            ctx.complete_cancelled(reason, arms, action_time).await
+        }
+    };
+    if let Err(e) = ended {
+        error!("execute_joint_path: end: {e}");
+    }
+}
+
+/// Declares a node's handler of limb_motion's `execute_joint_path` goals.
+///
+/// Input: the node's wrapper of a generated goal context and the generated
+/// module of the action, as the node has `use`d it:
+///
+/// ```text
+/// arm_control_core::joint_path_handler! {
+///     context: Generated,
+///     execute_joint_path: execute_joint_path,
+/// }
+/// ```
+///
+/// Emits [`JointPathContext`] for `Generated<execute_joint_path::GoalContext>`
+/// and `run_execute_joint_path`, which gives each goal's fields to the
+/// admission ([`admit_joint_path`]), answers a refusal in the member's failure
+/// kinds, and runs each accepted goal on a task of its own
+/// ([`run_joint_path_goal`]), so a goal on arms another goal moves is refused
+/// while that goal runs, and goals on different arms run side by side. It
+/// returns once its handle stops.
+///
+/// Needs: in the action's module, the generated `ActionHandle`,
+/// `GoalContext`, `GoalDecision`, `FailureKind`, `GoalRequestData` and
+/// `ExecuteJointPathResultArmsItem`; the node's dependency `peppygen` under
+/// that name, as the path `::peppygen` names it where the macro expands.
+#[macro_export]
+macro_rules! joint_path_handler {
+    (
+        context: $context:ident,
+        execute_joint_path: $path:ident $(,)?
+    ) => {
+        /// The arms of a result, field for field.
+        fn result_arms(
+            arms: Vec<$crate::actions::path::PathArmResult>,
+        ) -> Vec<$path::ExecuteJointPathResultArmsItem> {
+            arms.into_iter()
+                .map(|arm| $path::ExecuteJointPathResultArmsItem {
+                    arm_name: arm.arm_name,
+                    final_joint_positions: arm.final_joint_positions,
+                    ended_on_contact: arm.ended_on_contact,
+                })
+                .collect()
+        }
+
+        impl $crate::actions::path::JointPathContext for $context<$path::GoalContext> {
+            fn cancel_signal(
+                &self,
+            ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send + '_ {
+                self.0.cancel_signal()
+            }
+
+            fn cancel_reason(&self) -> Option<String> {
+                self.0
+                    .cancel_cause()
+                    .map(|cause| cause.reason().to_string())
+            }
+
+            fn complete(
+                &self,
+                arms: Vec<$crate::actions::path::PathArmResult>,
+                action_time_s: f64,
+            ) -> $crate::planner::GoalEnd<'_> {
+                $crate::planner::goal_end(self.0.complete(result_arms(arms), action_time_s))
+            }
+
+            fn complete_cancelled(
+                &self,
+                reason: String,
+                arms: Vec<$crate::actions::path::PathArmResult>,
+                action_time_s: f64,
+            ) -> $crate::planner::GoalEnd<'_> {
+                $crate::planner::goal_end(self.0.complete_cancelled(
+                    reason,
+                    result_arms(arms),
+                    action_time_s,
+                ))
+            }
+
+            fn fail(&self, failure: $crate::failure::PathFailure) -> $crate::planner::GoalEnd<'_> {
+                let (kind, message) = failure.for_member($path::FailureKind::parse);
+                $crate::planner::goal_end(self.0.fail(kind, message))
+            }
+        }
+
+        /// Expose `execute_joint_path`: parse each goal and claim its arms,
+        /// and run each accepted goal on its own task (`run_joint_path_goal`),
+        /// so a goal on arms another goal moves is refused while that goal
+        /// runs, and goals on different arms run side by side.
+        pub async fn run_execute_joint_path(
+            runner: ::std::sync::Arc<::peppygen::NodeRunner>,
+            move_slots: $crate::__private::robot_description::PerArm<
+                $crate::__private::control_core::move_slot::MoveSlot,
+                { $crate::robot::ARMS },
+            >,
+            readiness: $crate::__private::robot_description::PerArm<
+                $crate::liveness::SharedReadiness,
+                { $crate::robot::ARMS },
+            >,
+            activity: $crate::streams::Activity,
+            limits: $crate::__private::robot_description::PerArm<
+                [$crate::__private::srs_model::Limit; $crate::__private::srs_model::ARM_DOF],
+                { $crate::robot::ARMS },
+            >,
+            requests: $crate::__private::tokio::sync::mpsc::Sender<
+                $crate::coordinator::CoordinatorRequest,
+            >,
+        ) -> ::peppygen::Result<()> {
+            let mut handle = $path::ActionHandle::expose(&runner).await?;
+            loop {
+                let accepted_goal = $crate::__private::control_core::serving::Accepted::default();
+                let accepted = handle
+                    .handle_goal_next_request(|req| {
+                        let fields = $crate::actions::path::PathGoalFields {
+                            arms: req
+                                .data
+                                .arms
+                                .iter()
+                                .map(|arm| $crate::actions::path::PathArmFields {
+                                    arm_name: &arm.arm_name,
+                                    waypoints: arm
+                                        .waypoints
+                                        .iter()
+                                        .map(|waypoint| waypoint.joint_positions)
+                                        .collect(),
+                                    expected_start_joint_positions: arm
+                                        .expected_start_joint_positions
+                                        .clone(),
+                                    settle_tolerances_rad: arm.settle_tolerances_rad,
+                                })
+                                .collect(),
+                            duration_s: req.data.duration_s,
+                            settle_timeout_s: req.data.settle_timeout_s,
+                            contact_gap_m: req.data.contact_gap_m,
+                        };
+                        let admitted = $crate::actions::path::admit_joint_path(
+                            &fields,
+                            &limits,
+                            &readiness,
+                            &activity,
+                            &move_slots,
+                        )
+                        .map_err(|f| f.for_member($path::FailureKind::parse));
+                        Ok(accepted_goal.decide(
+                            admitted,
+                            $path::GoalDecision::accept,
+                            $path::GoalDecision::refuse,
+                        ))
+                    })
+                    .await?;
+                let Some(ctx) = accepted else { return Ok(()) };
+                let admitted = accepted_goal.take();
+                let requests = requests.clone();
+                $crate::__private::tokio::spawn(async move {
+                    $crate::actions::path::run_joint_path_goal(&requests, admitted, $context(ctx))
+                        .await;
+                });
+            }
+        }
+    };
 }
 
 #[cfg(test)]
@@ -774,5 +1010,154 @@ mod tests {
                 Failure::new(FailureKind::AttemptFailed, "a planner dropped the move").into()
             )
         );
+    }
+
+    /// The refusal of an admission that refuses.
+    fn refusal<T, E>(admitted: std::result::Result<T, E>) -> E {
+        match admitted {
+            Ok(_) => panic!("the admission refuses the goal"),
+            Err(refused) => refused,
+        }
+    }
+
+    /// A goal's context that records each end it is asked for, in words.
+    struct Recording {
+        ended: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Recording {
+        fn note(&self, end: String) -> GoalEnd<'_> {
+            self.ended.lock().expect("no panic while noting").push(end);
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    fn arm_names(arms: &[PathArmResult]) -> Vec<&str> {
+        arms.iter().map(|arm| arm.arm_name.as_str()).collect()
+    }
+
+    impl JointPathContext for Recording {
+        fn cancel_signal(&self) -> impl Future<Output = ()> + Send + '_ {
+            std::future::pending()
+        }
+
+        fn cancel_reason(&self) -> Option<String> {
+            None
+        }
+
+        fn complete(&self, arms: Vec<PathArmResult>, action_time_s: f64) -> GoalEnd<'_> {
+            self.note(format!(
+                "completed {:?} in {action_time_s} s",
+                arm_names(&arms)
+            ))
+        }
+
+        fn complete_cancelled(
+            &self,
+            reason: String,
+            arms: Vec<PathArmResult>,
+            action_time_s: f64,
+        ) -> GoalEnd<'_> {
+            self.note(format!(
+                "cancelled for {reason}: {:?} in {action_time_s} s",
+                arm_names(&arms)
+            ))
+        }
+
+        fn fail(&self, failure: PathFailure) -> GoalEnd<'_> {
+            self.note(format!("failed: {failure:?}"))
+        }
+    }
+
+    /// A coordinator that answers the start of the path with `started` and
+    /// then has the shares report as `reports` gives.
+    async fn coordinate(
+        mut requests: mpsc::Receiver<CoordinatorRequest>,
+        started: std::result::Result<(), Failure>,
+        reports: Vec<ShareReport>,
+    ) {
+        let Some(CoordinatorRequest::StartPath {
+            goal,
+            started: answer,
+        }) = requests.recv().await
+        else {
+            panic!("the goal starts its path");
+        };
+        answer.send(started).expect("the goal waits for its start");
+        for report in reports {
+            goal.reply
+                .done_tx
+                .send(report)
+                .await
+                .expect("the goal collects its shares");
+        }
+    }
+
+    // A goal is refused with `rejected` for a value it does not take.
+    #[test]
+    fn a_goal_of_a_value_the_backbone_does_not_take_is_refused_before_any_claim() {
+        let readiness = PerArm::from_fn(|_| shared(Readiness::Fresh));
+        let activity = PerArm::from_fn(|_| LeaderActivity::default());
+        let move_slots = PerArm::from_fn(|_| MoveSlot::default());
+        let refused = refusal(admit_joint_path(
+            &goal(&["no_arm"], &[joints(0.10, 0.12)], None),
+            &limits(),
+            &readiness,
+            &activity,
+            &move_slots,
+        ));
+        assert_eq!(refused.kind, FailureKind::Rejected);
+        assert!(!move_slots[LEFT].is_claimed());
+    }
+
+    // A goal ends through its context as its path ends: completed or
+    // cancelled for the stop's reason with each arm's result, or failed with
+    // the coordinator's refusal.
+    #[tokio::test]
+    async fn a_goal_ends_through_its_context_as_its_path_ends() {
+        let left = [0.1; ARM_DOF];
+        let stopped = "stopped: operator".to_string();
+        let refusal = stale_failure();
+        let cases = [
+            (
+                Ok(()),
+                vec![report(LEFT, Outcome::Complete, left, true)],
+                "completed [\"left_arm\"] in 1.5 s".to_string(),
+            ),
+            (
+                Ok(()),
+                vec![report(
+                    LEFT,
+                    Outcome::Cancelled(stopped.clone()),
+                    left,
+                    true,
+                )],
+                format!("cancelled for {stopped}: [\"left_arm\"] in 1.5 s"),
+            ),
+            (
+                Err(refusal.clone()),
+                Vec::new(),
+                format!("failed: {:?}", PathFailure::from(refusal)),
+            ),
+        ];
+        for (started, reports, end) in cases {
+            let admitted = (
+                execute_joint_path_goal(
+                    &goal(&["left_arm"], &[joints(0.10, 0.12)], None),
+                    &limits(),
+                )
+                .expect("a goal the backbone takes"),
+                Vec::new(),
+            );
+            let (requests, asked) = mpsc::channel(1);
+            let coordinator = tokio::spawn(coordinate(asked, started, reports));
+            let ended = Arc::default();
+            let ctx = Recording {
+                ended: Arc::clone(&ended),
+            };
+            run_joint_path_goal(&requests, admitted, ctx).await;
+            coordinator.await.expect("the coordinator answers");
+            assert_eq!(*ended.lock().expect("no panic while noting"), [end]);
+        }
     }
 }

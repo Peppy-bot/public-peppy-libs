@@ -15,21 +15,35 @@
 //! answers whether a plan exists, or the refusal a goal would get, as an
 //! error reply.
 
+use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime};
 
 use crate::robot::{ARMS, arm_in};
+use control_core::asking::ask_loop;
 use control_core::geometry::{PoseTarget, Stamped};
 use control_core::move_seconds::MoveSeconds;
+use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, Unplaced};
+use control_core::sync::wait_for;
 use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 use srs_model::{JointVec, Limit, take_targets};
+use tokio::sync::{mpsc, oneshot};
+use tracing::error;
 
-use crate::actions::contact_gap_from_wire;
+use crate::actions::{
+    ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, admit_limb, check_limb_free,
+    contact_gap_from_wire,
+};
+use crate::coordinator::CoordinatorRequest;
 use crate::failure::{Failure, FailureKind, TargetFailure};
-use crate::planner::ArmMoveRequest;
+use crate::liveness::SharedReadiness;
+use crate::planner::{
+    ArmMoveRequest, Goal, JointReply, MoveArmContext, MoveArmJointsContext, PlanCheck,
+};
 use crate::settle::{ContactGap, PoseTolerance, Settle};
+use crate::streams::Activity;
 
 /// Parse the wire pair of the `settle_position_tolerance_m` and
 /// `settle_orientation_tolerance_rad` fields, each a positive finite number, or the
@@ -212,6 +226,460 @@ pub fn joint_move_request(
     })
 }
 
+/// Admit a `move_arm_joints` goal of `fields`: its values parsed against
+/// `limits`, a value it does not take refused with `rejected`, then its arm
+/// free and claimed ([`admit_limb`]), giving the request and the release of
+/// its claim.
+pub fn admit_joint_move(
+    fields: &JointMoveFields<'_>,
+    limits: &PerArm<[Limit; ARM_DOF], ARMS>,
+    readiness: &PerArm<SharedReadiness, ARMS>,
+    activity: &Activity,
+    move_slots: &PerArm<MoveSlot, ARMS>,
+) -> std::result::Result<(JointMoveRequest, SlotRelease), Failure> {
+    let request = joint_move_request(fields, limits)
+        .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
+    let arm = request.arm;
+    let move_slot = admit_limb(
+        &readiness[arm],
+        &activity[arm],
+        &move_slots[arm],
+        &ARM_WORDS,
+    )?;
+    Ok((request, move_slot))
+}
+
+/// Hand an admitted `move_arm_joints` goal to its arm's planner over
+/// `goal_txs`, with `ctx`, the goal's context, which the planner ends: `Break`
+/// once the coordinator's channel is closed, which the handler's loop ends on.
+pub async fn start_joint_move(
+    goal_txs: &PerArm<mpsc::Sender<Goal>, ARMS>,
+    (request, move_slot): (JointMoveRequest, SlotRelease),
+    ctx: Box<dyn MoveArmJointsContext>,
+) -> ControlFlow<()> {
+    let goal = Goal::Joint {
+        target: request.target,
+        duration: request.duration,
+        reply: JointReply::MoveArmJoints {
+            ctx,
+            settle: request.settle,
+            contact: request.contact,
+        },
+        move_slot,
+    };
+    if goal_txs[request.arm].send(goal).await.is_err() {
+        error!("move_arm_joints: coordinator channel closed");
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
+}
+
+/// Admit a `move_arm` goal of `fields`: parsed and its target placed by
+/// `placer` ([`move_arm_goal`]), then its arm free and claimed
+/// ([`admit_limb`]), giving the goal and the release of its claim.
+pub fn admit_move_arm(
+    placer: &Placer,
+    fields: MoveArmFields<'_>,
+    readiness: &PerArm<SharedReadiness, ARMS>,
+    activity: &Activity,
+    move_slots: &PerArm<MoveSlot, ARMS>,
+) -> std::result::Result<(MoveArmGoal, SlotRelease), TargetFailure> {
+    let goal = move_arm_goal(placer, fields)?;
+    let arm = goal.request.arm;
+    let move_slot = admit_limb(
+        &readiness[arm],
+        &activity[arm],
+        &move_slots[arm],
+        &ARM_WORDS,
+    )?;
+    Ok((goal, move_slot))
+}
+
+/// Hand an admitted `move_arm` goal to its arm's planner over `goal_txs`,
+/// its target as admitted, with `ctx`, the goal's context, which the planner
+/// ends: `Break` once the coordinator's channel is closed, as
+/// [`start_joint_move`].
+pub async fn start_move_arm(
+    goal_txs: &PerArm<mpsc::Sender<Goal>, ARMS>,
+    (goal, move_slot): (MoveArmGoal, SlotRelease),
+    ctx: Box<dyn MoveArmContext>,
+) -> ControlFlow<()> {
+    let MoveArmGoal {
+        request,
+        settle,
+        contact,
+    } = goal;
+    let goal = Goal::Cartesian {
+        request,
+        settle,
+        contact,
+        ctx,
+        move_slot,
+    };
+    if goal_txs[request.arm].send(goal).await.is_err() {
+        error!("move_arm: coordinator channel closed");
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
+}
+
+/// Whether a `move_arm` goal of these fields has a plan: its fields parsed and
+/// its target placed as `move_arm`'s, its arm free ([`check_limb_free`]),
+/// then the coordinator asked over `requests`, which asks the arm's planner
+/// for a plan from the held setpoint and moves nothing. A coordinator that
+/// does not answer gives `attempt_failed`, logged.
+pub fn check_arm_move(
+    placer: &Placer,
+    requests: &mpsc::Sender<CoordinatorRequest>,
+    readiness: &PerArm<SharedReadiness, ARMS>,
+    activity: &Activity,
+    arm_name: &str,
+    target: TargetFields<'_>,
+    duration_s: f64,
+) -> std::result::Result<PlanCheck, TargetFailure> {
+    let request = placed_request(placer, arm_move_fields(arm_name, target, duration_s)?)?;
+    let arm = request.arm;
+    check_limb_free(readiness[arm].get(), activity[arm].streaming(), &ARM_WORDS)?;
+    let (reply, answer) = oneshot::channel();
+    let checked = wait_for(ask_loop(
+        COORDINATOR,
+        requests,
+        CoordinatorRequest::CheckArmMove { request, reply },
+        answer,
+        COORDINATOR_REPLY_TIMEOUT,
+    ))
+    .map_err(|reason| {
+        error!("check_arm_move: {reason}");
+        Failure::new(FailureKind::AttemptFailed, reason)
+    })??;
+    Ok(checked)
+}
+
+/// Declares a node's handlers of limb_motion's `move_arm_joints` and
+/// `move_arm` goals and of its `check_arm_move` service.
+///
+/// Input: the node's wrapper of a generated goal context and the generated
+/// modules of the two actions and the service, as the node has `use`d them:
+///
+/// ```text
+/// arm_control_core::arm_move_handlers! {
+///     context: Generated,
+///     move_arm_joints: move_arm_joints,
+///     move_arm: move_arm,
+///     check_arm_move: check_arm_move,
+/// }
+/// ```
+///
+/// Emits [`MoveArmJointsContext`] for `Generated<move_arm_joints::GoalContext>`
+/// and [`MoveArmContext`] for `Generated<move_arm::GoalContext>`, and
+/// `run_move_arm_joints`, `run_move_arm` and `run_check_arm_move`. Each
+/// handler gives its request's fields to the admission ([`admit_joint_move`],
+/// [`admit_move_arm`], [`check_arm_move`]), answers a refusal in its member's
+/// failure kinds, and hands an admitted goal to its arm's planner
+/// ([`start_joint_move`], [`start_move_arm`]) or answers the plan check; an
+/// action's handler returns once its handle stops or the coordinator's
+/// channel closes, and the service serves until its token cancels.
+///
+/// Needs: in each action's module, the generated `ActionHandle`,
+/// `GoalContext`, `GoalDecision`, `FailureKind` and `GoalRequestData`, and in
+/// `move_arm`'s, `MoveArmResultFinalPose`; in the service's,
+/// `handle_requests`, `RequestData`, `Response` and `Failure`; the node's
+/// dependencies `peppygen` and `peppylib` under those names, as the paths
+/// `::peppygen` and `::peppylib` name them where the macro expands.
+#[macro_export]
+macro_rules! arm_move_handlers {
+    (
+        context: $context:ident,
+        move_arm_joints: $joints:ident,
+        move_arm: $cartesian:ident,
+        check_arm_move: $check:ident $(,)?
+    ) => {
+        impl $crate::planner::MoveArmJointsContext for $context<$joints::GoalContext> {
+            fn cancel_reason(&self) -> Option<String> {
+                self.0
+                    .cancel_cause()
+                    .map(|cause| cause.reason().to_string())
+            }
+
+            fn complete(
+                &self,
+                final_joint_positions: $crate::__private::srs_model::JointVec,
+                ended_on_contact: bool,
+                action_time_s: f64,
+            ) -> $crate::planner::GoalEnd<'_> {
+                $crate::planner::goal_end(self.0.complete(
+                    final_joint_positions,
+                    ended_on_contact,
+                    action_time_s,
+                ))
+            }
+
+            fn complete_cancelled(
+                &self,
+                reason: String,
+                final_joint_positions: $crate::__private::srs_model::JointVec,
+                ended_on_contact: bool,
+                action_time_s: f64,
+            ) -> $crate::planner::GoalEnd<'_> {
+                $crate::planner::goal_end(self.0.complete_cancelled(
+                    reason,
+                    final_joint_positions,
+                    ended_on_contact,
+                    action_time_s,
+                ))
+            }
+
+            fn fail(&self, failure: $crate::failure::Failure) -> $crate::planner::GoalEnd<'_> {
+                let (kind, message) = failure.for_member($joints::FailureKind::parse);
+                $crate::planner::goal_end(self.0.fail(kind, message))
+            }
+        }
+
+        /// A result's final pose, field for field.
+        fn final_pose_of(pose: $crate::planner::FinalPose) -> $cartesian::MoveArmResultFinalPose {
+            $cartesian::MoveArmResultFinalPose {
+                frame: pose.frame,
+                timestamp: pose.timestamp,
+                position: pose.position,
+                orientation: pose.orientation,
+            }
+        }
+
+        impl $crate::planner::MoveArmContext for $context<$cartesian::GoalContext> {
+            fn cancel_reason(&self) -> Option<String> {
+                self.0
+                    .cancel_cause()
+                    .map(|cause| cause.reason().to_string())
+            }
+
+            fn complete(
+                &self,
+                final_pose: $crate::planner::FinalPose,
+                ended_on_contact: bool,
+                action_time_s: f64,
+            ) -> $crate::planner::GoalEnd<'_> {
+                $crate::planner::goal_end(self.0.complete(
+                    final_pose_of(final_pose),
+                    ended_on_contact,
+                    action_time_s,
+                ))
+            }
+
+            fn complete_cancelled(
+                &self,
+                reason: String,
+                final_pose: $crate::planner::FinalPose,
+                ended_on_contact: bool,
+                action_time_s: f64,
+            ) -> $crate::planner::GoalEnd<'_> {
+                $crate::planner::goal_end(self.0.complete_cancelled(
+                    reason,
+                    final_pose_of(final_pose),
+                    ended_on_contact,
+                    action_time_s,
+                ))
+            }
+
+            fn fail(&self, failure: $crate::failure::PathFailure) -> $crate::planner::GoalEnd<'_> {
+                let (kind, message) = failure.for_member($cartesian::FailureKind::parse);
+                $crate::planner::goal_end(self.0.fail(kind, message))
+            }
+        }
+
+        /// Expose `move_arm_joints`: validate + claim, then hand the goal to
+        /// the arm's planner with the release of its claim. The planner
+        /// releases the move slot when the move ends.
+        pub async fn run_move_arm_joints(
+            runner: ::std::sync::Arc<::peppygen::NodeRunner>,
+            goal_txs: $crate::__private::robot_description::PerArm<
+                $crate::__private::tokio::sync::mpsc::Sender<$crate::planner::Goal>,
+                { $crate::robot::ARMS },
+            >,
+            move_slots: $crate::__private::robot_description::PerArm<
+                $crate::__private::control_core::move_slot::MoveSlot,
+                { $crate::robot::ARMS },
+            >,
+            readiness: $crate::__private::robot_description::PerArm<
+                $crate::liveness::SharedReadiness,
+                { $crate::robot::ARMS },
+            >,
+            activity: $crate::streams::Activity,
+            limits: $crate::__private::robot_description::PerArm<
+                [$crate::__private::srs_model::Limit; $crate::__private::srs_model::ARM_DOF],
+                { $crate::robot::ARMS },
+            >,
+        ) -> ::peppygen::Result<()> {
+            let mut handle = $joints::ActionHandle::expose(&runner).await?;
+            loop {
+                let accepted_goal = $crate::__private::control_core::serving::Accepted::default();
+                let accepted = handle
+                    .handle_goal_next_request(|req| {
+                        let d = &req.data;
+                        let fields = $crate::actions::arm::JointMoveFields {
+                            arm_name: &d.arm_name,
+                            joint_positions: d.joint_positions,
+                            duration_s: d.duration_s,
+                            settle_tolerances_rad: d.settle_tolerances_rad,
+                            settle_timeout_s: d.settle_timeout_s,
+                            contact_gap_m: d.contact_gap_m,
+                        };
+                        let admitted = $crate::actions::arm::admit_joint_move(
+                            &fields,
+                            &limits,
+                            &readiness,
+                            &activity,
+                            &move_slots,
+                        )
+                        .map_err(|f| f.for_member($joints::FailureKind::parse));
+                        Ok(accepted_goal.decide(
+                            admitted,
+                            $joints::GoalDecision::accept,
+                            $joints::GoalDecision::refuse,
+                        ))
+                    })
+                    .await?;
+                let Some(ctx) = accepted else { return Ok(()) };
+                let started = $crate::actions::arm::start_joint_move(
+                    &goal_txs,
+                    accepted_goal.take(),
+                    ::std::boxed::Box::new($context(ctx)),
+                )
+                .await;
+                if started.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+
+        /// Expose `move_arm` (Cartesian): validate, place its target + claim,
+        /// then hand the goal to the arm's planner, which plans IK along the
+        /// path and runs it governed. The goal carries its target as the
+        /// decider placed it, the tree placing a target once, when the
+        /// backbone accepts its goal, and the release of its claim.
+        pub async fn run_move_arm(
+            runner: ::std::sync::Arc<::peppygen::NodeRunner>,
+            placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
+            goal_txs: $crate::__private::robot_description::PerArm<
+                $crate::__private::tokio::sync::mpsc::Sender<$crate::planner::Goal>,
+                { $crate::robot::ARMS },
+            >,
+            move_slots: $crate::__private::robot_description::PerArm<
+                $crate::__private::control_core::move_slot::MoveSlot,
+                { $crate::robot::ARMS },
+            >,
+            readiness: $crate::__private::robot_description::PerArm<
+                $crate::liveness::SharedReadiness,
+                { $crate::robot::ARMS },
+            >,
+            activity: $crate::streams::Activity,
+        ) -> ::peppygen::Result<()> {
+            let mut handle = $cartesian::ActionHandle::expose(&runner).await?;
+            loop {
+                let accepted_goal = $crate::__private::control_core::serving::Accepted::default();
+                let accepted = handle
+                    .handle_goal_next_request(|req| {
+                        let d = &req.data;
+                        let fields = $crate::actions::arm::MoveArmFields {
+                            arm_name: &d.arm_name,
+                            target: $crate::actions::arm::TargetFields {
+                                frame: placer.frame_of(d.target.frame.as_deref()),
+                                timestamp: d.target.timestamp,
+                                position: d.target.position,
+                                orientation: d.target.orientation,
+                            },
+                            duration_s: d.duration_s,
+                            settle_position_tolerance_m: d.settle_position_tolerance_m,
+                            settle_orientation_tolerance_rad: d.settle_orientation_tolerance_rad,
+                            settle_timeout_s: d.settle_timeout_s,
+                            contact_gap_m: d.contact_gap_m,
+                        };
+                        let admitted = $crate::actions::arm::admit_move_arm(
+                            &placer,
+                            fields,
+                            &readiness,
+                            &activity,
+                            &move_slots,
+                        )
+                        .map_err(|f| f.for_member($cartesian::FailureKind::parse));
+                        Ok(accepted_goal.decide(
+                            admitted,
+                            $cartesian::GoalDecision::accept,
+                            $cartesian::GoalDecision::refuse,
+                        ))
+                    })
+                    .await?;
+                let Some(ctx) = accepted else { return Ok(()) };
+                let started = $crate::actions::arm::start_move_arm(
+                    &goal_txs,
+                    accepted_goal.take(),
+                    ::std::boxed::Box::new($context(ctx)),
+                )
+                .await;
+                if started.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+
+        /// Expose `check_arm_move`: validate its fields as `move_arm` does,
+        /// give an error reply where `move_arm` refuses (a value it does not
+        /// take, no fresh follower state, a streaming leader, the arm busy
+        /// with a move or, on a robot with a lift, held by a goal of
+        /// lift_motion), then ask the coordinator, which asks the arm's
+        /// planner for a plan from the held setpoint and moves nothing. The
+        /// answer is whether a plan exists: the time the move would take, or
+        /// the words of the `move_arm` failure. A coordinator that does not
+        /// answer gives `attempt_failed`. Serves until `token` cancels.
+        pub async fn run_check_arm_move(
+            runner: ::std::sync::Arc<::peppygen::NodeRunner>,
+            token: ::peppylib::runtime::CancellationToken,
+            placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
+            requests: $crate::__private::tokio::sync::mpsc::Sender<
+                $crate::coordinator::CoordinatorRequest,
+            >,
+            readiness: $crate::__private::robot_description::PerArm<
+                $crate::liveness::SharedReadiness,
+                { $crate::robot::ARMS },
+            >,
+            activity: $crate::streams::Activity,
+        ) {
+            $crate::__private::control_core::serving::serve(
+                "check_arm_move",
+                token.cancelled(),
+                || {
+                    $check::handle_requests(&runner, |req| {
+                        let d = &req.data;
+                        let target = $crate::actions::arm::TargetFields {
+                            frame: placer.frame_of(d.target.frame.as_deref()),
+                            timestamp: d.target.timestamp,
+                            position: d.target.position,
+                            orientation: d.target.orientation,
+                        };
+                        $crate::actions::arm::check_arm_move(
+                            &placer,
+                            &requests,
+                            &readiness,
+                            &activity,
+                            &d.arm_name,
+                            target,
+                            d.duration_s,
+                        )
+                        .map(|checked| {
+                            let (reachable, reason, duration_s) = checked.answer();
+                            $check::Response::new(reachable, reason, duration_s)
+                        })
+                        .map_err(|f| {
+                            let (kind, message) = f.for_member($check::FailureKind::parse);
+                            $check::Failure::new(kind, message)
+                        })
+                    })
+                },
+            )
+            .await;
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,7 +688,7 @@ mod tests {
     use srs_model::TARGET_SLACK;
 
     use crate::robot::arm_name;
-    use crate::test_support::{LEFT, V2, postures};
+    use crate::test_support::{LEFT, RIGHT, V2, postures};
 
     use hegel::TestCase;
     use hegel::generators as gs;
@@ -367,5 +835,164 @@ mod tests {
                 orientation_rad: 0.087,
             })
         );
+    }
+
+    /// The refusal of an admission that refuses.
+    fn refusal<T, E>(admitted: std::result::Result<T, E>) -> E {
+        match admitted {
+            Ok(_) => panic!("the admission refuses the goal"),
+            Err(refused) => refused,
+        }
+    }
+
+    /// Both arms ready to move: fresh, no leader streaming, their move slots
+    /// free.
+    struct Admission {
+        readiness: PerArm<SharedReadiness, ARMS>,
+        activity: Activity,
+        move_slots: PerArm<MoveSlot, ARMS>,
+    }
+
+    impl Admission {
+        fn ready() -> Self {
+            Self {
+                readiness: PerArm::from_fn(|_| {
+                    crate::test_support::shared(crate::liveness::Readiness::Fresh)
+                }),
+                activity: PerArm::from_fn(|_| crate::streams::LeaderActivity::default()),
+                move_slots: PerArm::from_fn(|_| MoveSlot::default()),
+            }
+        }
+    }
+
+    fn limits() -> PerArm<[Limit; ARM_DOF], ARMS> {
+        PerArm::from_fn(|arm| crate::test_support::bundled_arm(V2, arm).limits())
+    }
+
+    fn joint_move(arm_name: &str, joint_positions: JointVec) -> JointMoveFields<'_> {
+        JointMoveFields {
+            arm_name,
+            joint_positions,
+            duration_s: 1.0,
+            settle_tolerances_rad: [0.03; ARM_DOF],
+            settle_timeout_s: 0.5,
+            contact_gap_m: 0.0,
+        }
+    }
+
+    // A joint move is refused with `rejected` for a value it does not take,
+    // as its arm's readiness refuses it on a stale arm, and as a busy arm
+    // when the move slot is taken; an admitted move claims its arm's slot.
+    #[test]
+    fn a_joint_move_is_admitted_on_a_free_arm_and_refused_otherwise() {
+        let admission = Admission::ready();
+        let limits = limits();
+        let admit = |fields: &JointMoveFields<'_>, admission: &Admission| {
+            admit_joint_move(
+                fields,
+                &limits,
+                &admission.readiness,
+                &admission.activity,
+                &admission.move_slots,
+            )
+        };
+        let refused = refusal(admit(
+            &joint_move(arm_name(LEFT), [f64::NAN; ARM_DOF]),
+            &admission,
+        ));
+        assert_eq!(
+            refused,
+            Failure::new(FailureKind::Rejected, "non-finite joint target")
+        );
+        admission.readiness[LEFT].set(crate::liveness::Readiness::Stale);
+        let stale = refusal(admit(
+            &joint_move(arm_name(LEFT), [0.1; ARM_DOF]),
+            &admission,
+        ));
+        assert_eq!(
+            Err(stale),
+            check_limb_free(crate::liveness::Readiness::Stale, false, &ARM_WORDS)
+        );
+        let (request, _claim) =
+            admit(&joint_move(arm_name(RIGHT), [0.1; ARM_DOF]), &admission).expect("a free arm");
+        assert_eq!(request.arm, RIGHT);
+        assert!(admission.move_slots[RIGHT].is_claimed());
+        let busy = refusal(admit(
+            &joint_move(arm_name(RIGHT), [0.1; ARM_DOF]),
+            &admission,
+        ));
+        assert_eq!(busy.kind, FailureKind::PreconditionFailed);
+    }
+
+    // A move whose coordinator is gone breaks its handler's loop; one the
+    // coordinator takes continues it.
+    #[tokio::test]
+    async fn a_start_breaks_the_handlers_loop_once_the_coordinator_is_gone() {
+        let admission = Admission::ready();
+        let limits = limits();
+        let admitted = || {
+            admit_joint_move(
+                &joint_move(arm_name(LEFT), [0.1; ARM_DOF]),
+                &limits,
+                &admission.readiness,
+                &admission.activity,
+                &admission.move_slots,
+            )
+            .expect("a free arm")
+        };
+        let context = |slot: &MoveSlot| {
+            let (witness, _) = crate::test_support::Witness::of(slot, None);
+            Box::new(witness)
+        };
+        let (open, mut goals) = mpsc::channel(1);
+        let goal_txs = PerArm::from_fn(|_| open.clone());
+        let started = start_joint_move(&goal_txs, admitted(), context(&admission.move_slots[LEFT]));
+        assert_eq!(started.await, ControlFlow::Continue(()));
+        assert!(matches!(goals.recv().await, Some(Goal::Joint { .. })));
+        drop(goals);
+        let started = start_joint_move(&goal_txs, admitted(), context(&admission.move_slots[LEFT]));
+        assert_eq!(started.await, ControlFlow::Break(()));
+    }
+
+    // A plan check of a free arm is the coordinator's answer; a coordinator
+    // that is gone gives `attempt_failed`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_check_answers_what_the_coordinator_answers() {
+        let admission = Admission::ready();
+        let placer = crate::test_support::placer_waiting(Duration::ZERO);
+        let target = || TargetFields {
+            frame: "base_link",
+            timestamp: None,
+            position: [0.3, 0.2, 0.4],
+            orientation: None,
+        };
+        let (requests, mut asked) = mpsc::channel(1);
+        tokio::spawn(async move {
+            if let Some(CoordinatorRequest::CheckArmMove { reply, .. }) = asked.recv().await {
+                let _ = reply.send(Ok(PlanCheck::Reachable(Duration::from_secs(2))));
+            }
+        });
+        let check = |requests: &mpsc::Sender<CoordinatorRequest>| {
+            check_arm_move(
+                &placer,
+                requests,
+                &admission.readiness,
+                &admission.activity,
+                arm_name(LEFT),
+                target(),
+                1.0,
+            )
+        };
+        let answered = tokio::task::block_in_place(|| check(&requests));
+        assert_eq!(answered, Ok(PlanCheck::Reachable(Duration::from_secs(2))));
+        let (gone, _) = mpsc::channel(1);
+        let failed = tokio::task::block_in_place(|| check(&gone)).expect_err("no coordinator");
+        assert!(matches!(
+            failed,
+            TargetFailure::Failed(Failure {
+                kind: FailureKind::AttemptFailed,
+                ..
+            })
+        ));
     }
 }

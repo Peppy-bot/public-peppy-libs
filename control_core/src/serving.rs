@@ -1,13 +1,16 @@
 //! The loop that serves one service for the life of a node, and the pause
-//! after a runtime error.
+//! after a runtime error; and the goal an action's decider accepts, kept
+//! until its handler takes it ([`Accepted`]).
 
 use std::fmt::Display;
 use std::future::Future;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tracing::warn;
 
 use crate::latched_log::LatchedLog;
+use crate::sync::lock_ignoring_poison;
 use crate::time::sleep_unless_cancelled;
 
 /// Pause after a service error before the loop listens again, so a broken
@@ -52,9 +55,85 @@ pub async fn serve<F, E>(
     }
 }
 
+/// The goal an action's decider accepts, kept from its decision until the
+/// handler takes it with the goal's context.
+pub struct Accepted<T>(Mutex<Option<T>>);
+
+impl<T> Default for Accepted<T> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<T> Accepted<T> {
+    /// Keep `goal`, the goal the decider accepts.
+    pub fn keep(&self, goal: T) {
+        *lock_ignoring_poison(&self.0) = Some(goal);
+    }
+
+    /// The goal the decider kept.
+    ///
+    /// # Panics
+    ///
+    /// When the decider kept none: a handler takes the goal only once its
+    /// decider accepted it.
+    pub fn take(&self) -> T {
+        lock_ignoring_poison(&self.0)
+            .take()
+            .expect("the decider keeps the goal it accepts")
+    }
+
+    /// The decision on `admitted`: an admitted goal kept and accepted, or a
+    /// refusal of the failure's kind and message.
+    pub fn decide<K, D>(
+        &self,
+        admitted: Result<T, (K, String)>,
+        accept: impl FnOnce() -> D,
+        refuse: impl FnOnce(K, String) -> D,
+    ) -> D {
+        match admitted {
+            Ok(goal) => {
+                self.keep(goal);
+                accept()
+            }
+            Err((kind, message)) => refuse(kind, message),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decision as a decider answers it: accepted, or refused with a kind
+    /// and a message.
+    #[derive(Debug, PartialEq)]
+    enum Decision {
+        Accept,
+        Refuse(&'static str, String),
+    }
+
+    // An admitted goal is accepted and kept for the handler; a refusal keeps
+    // nothing and carries the failure's kind and message.
+    #[test]
+    fn an_admitted_goal_is_accepted_and_kept_and_a_refused_one_is_not() {
+        let accepted = Accepted::default();
+        let refuse = |kind, message| Decision::Refuse(kind, message);
+        assert_eq!(
+            accepted.decide(Ok(7), || Decision::Accept, refuse),
+            Decision::Accept
+        );
+        assert_eq!(accepted.take(), 7);
+        assert_eq!(
+            accepted.decide(
+                Err(("rejected", "too far".to_string())),
+                || Decision::Accept,
+                refuse
+            ),
+            Decision::Refuse("rejected", "too far".to_string())
+        );
+        assert!(lock_ignoring_poison(&accepted.0).is_none());
+    }
 
     use tokio::time::Instant;
 
