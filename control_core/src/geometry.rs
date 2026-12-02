@@ -9,7 +9,8 @@
 //! other, 0 the Unix epoch; a target with no orientation gives none ([`PoseTarget`]). A
 //! planar member reads a pose or a twist on the floor plane through [`Pose::planar`] and
 //! [`Twist::planar`], which refuse a part off the plane by more than [`PLANAR_TOLERANCE`], and
-//! [`target_off_the_floor`] words such a refusal of a goal's target placed in a frame. Every
+//! [`pose_off_the_floor`] words such a refusal of a goal's pose placed in a frame, by the name
+//! its goal gives the pose, [`target_off_the_floor`] of a goal's target. Every
 //! refusal says what to send instead, each number in it printed as Rust's `Display` prints it,
 //! and control_core_py's geometry gives the same text for each refusal it also gives
 //! (`tests/fixtures/geometry_refusals.tsv`).
@@ -368,35 +369,34 @@ pub enum GeometryError {
     TiltingTurn { x: f64, y: f64 },
 }
 
-/// What to send in place of a goal's target off the floor plane in `frame`, the frame the goal
-/// runs in, as base_motion and base_navigation say: a target on the floor plane in `frame` or
-/// the robot frame.
-fn floor_target(frame: &str) -> String {
-    format!(
-        "send a target in {frame} or the robot frame with a position [x, y, 0] and an \
+/// The refusal of a pose of a goal that, placed in `frame`, the frame the goal runs in, lies off
+/// the floor plane, from [`Pose::planar`]'s `refusal`: the pose by its `name`, the part, its
+/// value placed in `frame`, and what to send, a pose on the floor plane in `frame` or the robot
+/// frame, called by its `noun`, as base_motion and base_navigation say.
+pub fn pose_off_the_floor(name: &str, noun: &str, refusal: &GeometryError, frame: &str) -> String {
+    let what_to_send = format!(
+        "send a {noun} in {frame} or the robot frame with a position [x, y, 0] and an \
          orientation [0, 0, sin(yaw/2), cos(yaw/2)]"
-    )
-}
-
-/// The refusal of a goal's target that, placed in `frame`, the frame the goal runs in, lies off
-/// the floor plane, from [`Pose::planar`]'s `refusal`: the part, its value placed in `frame`, and
-/// what to send, a target on the floor plane in `frame` or the robot frame.
-pub fn target_off_the_floor(refusal: &GeometryError, frame: &str) -> String {
+    );
     match refusal {
         GeometryError::OffFloor { z } => format!(
-            "the target's position, placed in {frame}, lies {z} m above the floor plane: {}",
-            floor_target(frame)
+            "{name}'s position, placed in {frame}, lies {z} m above the floor plane: {what_to_send}"
         ),
         GeometryError::Tilted {
             orientation,
             tilt_rad,
         } => format!(
-            "the target's orientation, placed in {frame}, {orientation} tilts {tilt_rad} rad off \
-             the vertical: {}",
-            floor_target(frame)
+            "{name}'s orientation, placed in {frame}, {orientation} tilts {tilt_rad} rad off \
+             the vertical: {what_to_send}"
         ),
-        other => format!("the target, placed in {frame}: {other}"),
+        other => format!("{name}, placed in {frame}: {other}"),
     }
+}
+
+/// The refusal of a goal's target that, placed in `frame`, lies off the floor plane:
+/// [`pose_off_the_floor`] of the target.
+pub fn target_off_the_floor(refusal: &GeometryError, frame: &str) -> String {
+    pose_off_the_floor("the target", "target", refusal, frame)
 }
 
 impl<const N: usize> From<NotFinite<N>> for GeometryError {
@@ -608,7 +608,7 @@ mod tests {
 
     // A target off the floor plane is refused naming its part and that part's value in the frame
     // it was placed in, an orientation as [x, y, z, w], and what to send: a planar target in that
-    // frame or the robot frame.
+    // frame or the robot frame. A pose of a list is refused the same under its own name.
     #[test]
     fn a_target_off_the_floor_is_refused_naming_the_part_placed_in_its_frame() {
         let refusal = |position: [f64; 3], orientation: [f64; 4]| {
@@ -628,6 +628,13 @@ mod tests {
             "the target's orientation, placed in map, [1, 0, 0, 0] tilts 3.141592653589793 rad \
              off the vertical: send a target in map or the robot frame with a position [x, y, 0] \
              and an orientation [0, 0, sin(yaw/2), cos(yaw/2)]"
+        );
+        let above = refusal([1.0, 0.0, 0.2], [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            pose_off_the_floor("poses[1]", "pose", &above, "odom"),
+            "poses[1]'s position, placed in odom, lies 0.2 m above the floor plane: send a pose \
+             in odom or the robot frame with a position [x, y, 0] and an orientation \
+             [0, 0, sin(yaw/2), cos(yaw/2)]"
         );
     }
 
