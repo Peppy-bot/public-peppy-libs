@@ -164,13 +164,17 @@ impl StampedFlags {
 
 /// nav2_util's `isPointInsidePolygon` (include/nav2_util/geometry_utils.hpp):
 /// whether a ray from (`px`, `py`) along +X crosses the polygon's edges an
-/// odd number of times. Inlined into its callers, so each runs it at its own
-/// optimization level: base_navigator's dev profile builds navigation_core,
-/// whose grid loops call it per cell, at 3.
+/// odd number of times, so a polygon of no points holds no point. Inlined
+/// into its callers, so each runs it at its own optimization level:
+/// base_navigator's dev profile builds navigation_core, whose grid loops call
+/// it per cell, at 3.
 #[inline]
 pub fn is_point_inside_polygon(px: f64, py: f64, polygon: &[[f64; 2]]) -> bool {
+    let Some(last) = polygon.len().checked_sub(1) else {
+        return false;
+    };
     let mut inside = false;
-    let mut i = polygon.len() - 1;
+    let mut i = last;
     for j in 0..polygon.len() {
         let (a, b) = (polygon[i], polygon[j]);
         if (py <= a[1]) == (py > b[1]) {
@@ -195,9 +199,13 @@ fn closed_edges(points: &[[f64; 2]]) -> impl Iterator<Item = ([f64; 2], [f64; 2]
 
 /// The convex hull of `points`, counterclockwise, by Andrew's monotone
 /// chain: each corner once and no point between two corners, so one point
-/// for points that are all one, and two for points on one line.
+/// for points that are all one, and two for points on one line. A coordinate
+/// of -0.0 is 0.0 to it ([`unsigned_zero`]).
 fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let mut sorted = points.to_vec();
+    let mut sorted: Vec<[f64; 2]> = points
+        .iter()
+        .map(|point| point.map(unsigned_zero))
+        .collect();
     sorted.sort_by(|p, q| p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])));
     sorted.dedup();
     if sorted.len() < 3 {
@@ -206,6 +214,13 @@ fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
     let lower = half_hull(sorted.iter().copied());
     let upper = half_hull(sorted.iter().rev().copied());
     [lower, upper].concat()
+}
+
+/// `coordinate` with -0.0 as 0.0: `total_cmp`, the hull's sort, orders -0.0
+/// before 0.0, and the monotone chain takes the points of one x as one run
+/// ordered by y.
+fn unsigned_zero(coordinate: f64) -> f64 {
+    if coordinate == 0.0 { 0.0 } else { coordinate }
 }
 
 /// The half of a convex hull that `sorted`, points in the order of one
@@ -385,6 +400,24 @@ mod tests {
         assert!(!is_point_inside_polygon(1.0, 0.0, &SQUARE));
         assert!(is_point_inside_polygon(0.0, 1.0, &SQUARE));
         assert!(!is_point_inside_polygon(0.0, -1.0, &SQUARE));
+    }
+
+    // A polygon of no points has no edge for the ray to cross, so no point is
+    // inside it, as nav2_util's loop over no edges answers.
+    #[test]
+    fn no_point_is_inside_a_polygon_of_no_points() {
+        assert!(!is_point_inside_polygon(0.0, 0.0, &[]));
+    }
+
+    // The hull takes -0.0 and 0.0 as one coordinate: a body with a point at
+    // x = -0.0 keeps the corner (0, -0.95) the 0.1 radius carries past the
+    // square's bottom edge, as the same body at x = 0.0 does.
+    #[test]
+    fn a_body_with_a_negative_zero_coordinate_is_judged_as_with_zero() {
+        let square = Footprint::parse(&SQUARE).expect("a square");
+        let body_at = |zero: f64| [[zero, 0.0], [0.0, -0.95], [0.0, 0.5], [0.5, 0.0]];
+        assert!(!square.holds(&body_at(0.0), radius(0.1)));
+        assert!(!square.holds(&body_at(-0.0), radius(0.1)));
     }
 
     // On a convex footprint a body is held while its rounded hull stays
