@@ -4,8 +4,9 @@ The control of a robot's two 7-joint arms with grippers, as a backbone runs
 it: the admission of each `limb_motion` and `postures` goal, each arm's
 planner, the self-collision governor over both arms and both grippers as one
 governed configuration of sixteen degrees of freedom, the gripper moves, the
-judgment of a joint path beside the loop, and the coordination loop that
-governs both arms each tick. It holds no generated type: a node gives it the
+lift that carries the arms on a robot with one, the judgment of a joint path
+beside the loop, and the coordination loop that governs both arms each tick
+and runs the lift beside them. It holds no generated type: a node gives it the
 glue its contracts generate.
 
 ## What a node supplies
@@ -17,13 +18,16 @@ glue its contracts generate.
 | the streams | `bringup::bringup`'s `NodeEnds`: the leader's commands, the measured arm and gripper, the queues of admitted goals and the move slots, which the node's listeners fill with what `streams`' parsers give and `streams::follow_pair` follows, and its handlers claim and send |
 | the output port | `outputs::Outputs` over its publishers: each governed setpoint, each relayed measurement, the proximity readout, the limb state snapshot and its transforms, each built under the timestamp the loop gives it and published, or the `control_core::port::PortError` of why not; the node hands it to `outputs::Publishers::new` with the runtime clock, the transforms `bringup` gives, the robot's tree and its own publisher of the tree |
 | the goal contexts | `planner::MoveArmJointsContext`, `planner::MoveArmContext`, `gripper_move::MoveGripperContext` and `actions::postures::PostureContext` over its generated contexts: the cancel a goal received, and its end |
+| the lift | on a robot with a lift, a `lift::Lift` over its measurements, the queue of its admitted goals and its move slot, with the run of its goals (`lift::LiftControl`), its sends (`lift::LiftOutputs` over its publishers of the lift's pairing slot and of lift_states) and each goal's context (`lift::LiftContext`); a node whose robot has none passes `None::<Lift<NoLift>>` |
 | the fields of each request | `actions::*::*Fields`, field for field from the generated request; each generated member takes the kind of the same name (`Failure::for_member`, `TargetFailure::for_member`, `PathFailure::for_member`) |
 | the clock | the clock peppy's runtime binds the node to, as control_core's `node_clock::RuntimeClock`, which `bringup::bringup` takes: the time of a result that has no measurement, which fails `attempt_failed` with the clock's error while it gives no time |
 
-Every pose of an arm in the robot frame passes through its planner
-(`Planner::root_ee_pose`), on the base frame the planner holds: what the loop
-relays and snapshots, what a result gives, and what a leader's pose stream steps
-toward.
+Every pose of an arm in the robot frame passes through its planner. What a
+result gives and what a leader's pose stream steps toward stand on the base
+frame the planner holds (`Planner::root_ee_pose`), which the loop moves to the
+lift's measured position at the head of each tick; what the loop relays and
+snapshots stands on the base frame of the lift's position at the time of the
+measured joints (`Planner::root_ee_pose_on`).
 
 ## Module map
 
@@ -31,7 +35,7 @@ toward.
 |---|---|---|
 | `robot.rs` | the robot a backbone on this crate is built for (`ARMS` arms of `ARM_DOF` joints, each arm's and gripper's name, `LIMB_NAMES`, with their lookups), a request's arm or gripper by name, the postures of a named state | a node declares the bodies it runs these arms on (robot_description's `NodeArms` of `LIMB_NAMES`), and a model of another shape or body ends it, naming the models it runs |
 | `config.rs` | the arms' parameters as the launcher gives them (`ArmParams`) and parsed (`ArmLaunch`), each refusal naming its parameter | the arms' half of every backbone's launch, read once |
-| `bringup.rs` | the arms' control built from the robot's description: the arm models and their bases (`Arm::base_frame_at(&[])`, an arm whose base fixed joints alone carry, as an OpenArm's do), the collision meshes on disk, the governor, the path checker, the joint limits check, the planners, the transforms and the channels between the loop and the node (`NodeEnds`) | one bringup for every backbone of these arms |
+| `bringup.rs` | the arms' control built from the robot's description: the arm models and their bases (`Arm::base_frame_at`, at the lift's lower limit on a robot with a lift, and on fixed joints alone, as an OpenArm's, on one with none), the collision meshes on disk, the governor, the path checker, the joint limits check, the planners, the transforms and the channels between the loop and the node (`NodeEnds`) | one bringup for every backbone of these arms |
 | `types.rs` | the limb tables, every arm's joints in one vector | shared primitives; `ArmId` and `PerArm` come from `robot_description`, `ARM_DOF` and `JointVec` from `srs_model` |
 | `upstream.rs` | `UpstreamMode` (which upstream slot kind is followed) + `Upstream` (the parsed joint or pose command) | one command authority per arm is unrepresentable, not checked per tick |
 | `arm_order.rs` | `ArmOrder`, the arms a request names in its order, on `control_core::requested_arms` | one reading of a request's `arms` for `execute_joint_path` |
@@ -39,6 +43,7 @@ toward.
 | `actions/` | the admission of each goal a caller sends: its fields parsed, field for field from the node's generated request (`JointMoveFields`, `MoveArmFields`, `GripperGoalFields`, `PathGoalFields`), its limbs checked and claimed, the posture and `execute_joint_path` goals run to their one result, and the plan check; the times and tolerances every move goal names by control_core's `MoveSeconds` and `PositiveFinite::parse_field` | execution belongs to the planner/coordinator that owns the state; the node's handlers hold the generated types |
 | `coordinator.rs` | the tick, each gripper's target and chase, the upstream relay, sent through the output port | IO orchestration; its seam with the safety core is exactly one `govern_along` call, which is why the governor is not folded into it |
 | `liveness.rs` | follower admission (`Live` / `Reanchor` / `Stale`) | delivery-cadence policy for the coordinator, independent of any message type |
+| `lift.rs` | the lift that carries the arms (`Lift`): its measurements over lift_state's silence, the goals of `lift_motion` a node's handler admits (`LiftGoal`), its move slot, the run of each goal the node implements (`LiftControl`, `LiftContext`), its sends through the port the node implements (`LiftOutputs`), and the refusal and the failure of the lift's silence | the loop runs the lift beside the arms: each arm's base stands on the lift's position, and the guard judges the lift's command with the arms where the tick governed them |
 | `planner.rs` | per-arm mode machine (Follow / joint move / Cartesian move / share of an `execute_joint_path` path) -> one rate-limited candidate + the stream-tick Jacobian | knows one arm only, but for the path its share follows; never the collision model |
 | `planner/path.rs` | the shares of an `execute_joint_path` path: its start on the arms it names (`start_path`), its judgment (`judge_path`, `resume_judged_path`), the pace a committed step plays its clock at, one pace for the two clocks of a path of both arms (`commit_both`) | reaches the collision model only through the `PathGuard` `judge_path` is handed |
 | `planner/stream_smoothing.rs` | the smoothing of a streamed pose's steps: one Butterworth per joint at MoveIt Servo's default cutoff for the control period | a smoother can overshoot its input, so the planner holds its output to the velocity limit |

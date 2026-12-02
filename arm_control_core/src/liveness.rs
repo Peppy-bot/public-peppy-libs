@@ -17,8 +17,7 @@
 //!
 //! What the goal handlers read of each limb is its [`Readiness`], which the
 //! loop writes every tick ([`SharedReadiness`]): its follower's freshness, and
-//! for an arm whether the loop holds it for the silence of the lift that
-//! carries it.
+//! whether the loop holds it for the silence of the lift that carries it.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,7 +45,7 @@ const MIN_DELIVERY_FRACTION: f64 = 0.75;
 
 /// A `follower_state_rate_hz` whose four-period window the backbone cannot
 /// honour.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 #[error(
     "four deliveries at {rate_hz} Hz span {window_s} s, outside \
      [one control period = {min_s} s, {max_s} s]"
@@ -84,7 +83,7 @@ pub fn stale_limit(
 
 /// A follower's delivery cadence crossed [`MIN_DELIVERY_FRACTION`] of its
 /// declared rate, in either direction, over the last [`CADENCE_WINDOW`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CadenceChange {
     Degraded { delivered: u32, expected: u32 },
     Recovered { delivered: u32, expected: u32 },
@@ -157,7 +156,7 @@ impl Cadence {
 }
 
 /// Whether a limb can take a move, as the loop judged it on its last tick.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Readiness {
     /// Its follower delivers fresh state.
     Fresh,
@@ -165,10 +164,10 @@ pub enum Readiness {
     /// after it stopped.
     #[default]
     Stale,
-    /// An arm whose follower delivers fresh state, held where it stands: the
-    /// lift that carries it is silent, and its last measurement lies the
-    /// governor's stop distance or farther from its last command, so the lift
-    /// may still move.
+    /// A limb whose follower delivers fresh state, held, an arm where it
+    /// stands and a gripper where it was last governed: the lift that carries
+    /// it is silent, and its last measurement lies the governor's stop
+    /// distance or farther from its last command, so the lift may still move.
     LiftHeld,
 }
 
@@ -204,7 +203,7 @@ impl SharedReadiness {
 }
 
 /// What the backbone may do with a limb this tick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Admission {
     /// Deliveries are current; command the limb normally.
     Live,

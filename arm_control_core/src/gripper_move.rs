@@ -4,11 +4,11 @@
 //! other DOF. Each tick the coordinator services each arm here: a queued
 //! goal is admitted into a free arm, and the move in flight ends once the
 //! jaws stand still from the planned end of the commanded travel on, at its
-//! settle timeout, at its travel timeout when it has one, on a cancel, or on
-//! a follower gone stale. The coordinator hands in the opening the governor
-//! published last tick ([`CommandedOpening`]) and the opening the follower
-//! measured ([`MeasuredOpening`]). The move holds its arm's move slot until
-//! it ends.
+//! settle timeout, at its travel timeout when it has one, on a cancel, on a
+//! follower gone stale, or once the loop holds the gripper for the lift's
+//! silence. The coordinator hands in the opening the governor published last
+//! tick ([`CommandedOpening`]) and the opening the follower measured
+//! ([`MeasuredOpening`]). The move holds its arm's move slot until it ends.
 
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::failure::{Failure, FailureKind, stale_failure};
-use crate::liveness::Admission;
+use crate::lift::{lift_silent_gripper_failure, lift_silent_refusal};
+use crate::liveness::Readiness;
 use crate::planner::{GoalEnd, Outcome, POSTURE_SETTLE, PostureShare};
 use crate::robot::gripper_name;
 
@@ -111,7 +112,7 @@ impl GripperGoal {
     /// leaves a gripper it cannot see as it stands, so a robot with a silent
     /// gripper still parks its arms. The move slot is freed before the end is
     /// built.
-    pub async fn end_on_stale_follower(self) {
+    async fn end_on_stale_follower(self) {
         drop(self.move_slot);
         match self.reply {
             GripperReply::MoveGripper(ctx) => fail_gripper_goal(&*ctx, stale_failure()).await,
@@ -182,10 +183,11 @@ impl GripperReply {
     /// gripper measured then, and `elapsed_s`, the time since its admission.
     /// A `move_gripper` goal that completes or ends cancelled reports them
     /// as `final_opening` and `action_time`, and `settled` true only when
-    /// the jaws stood still; a follower gone stale, or a travel that ran out
-    /// of its timeout, fails it with no result. A close reports its
-    /// [`Outcome`] to its `move_to_home` goal, and no opening. `claim` is
-    /// freed first, so a goal sent on the end finds the gripper's slot free.
+    /// the jaws stood still; a follower gone stale, the lift's silence, or a
+    /// travel that ran out of its timeout, fails it with no result. A close
+    /// reports its [`Outcome`] to its `move_to_home` goal, and no opening.
+    /// `claim` is freed first, so a goal sent on the end finds the gripper's
+    /// slot free.
     async fn finish(
         self,
         claim: SlotRelease,
@@ -207,6 +209,9 @@ impl GripperReply {
             GripperTerminal::SettleTimedOut => ctx.complete(false, measured_frac, elapsed_s).await,
             GripperTerminal::FollowerStale => {
                 return fail_gripper_goal(&*ctx, stale_failure()).await;
+            }
+            GripperTerminal::LiftSilent => {
+                return fail_gripper_goal(&*ctx, lift_silent_gripper_failure()).await;
             }
             GripperTerminal::TravelTimedOut(timeout) => {
                 return fail_gripper_goal(&*ctx, travel_timeout_failure(timeout)).await;
@@ -238,13 +243,15 @@ impl GripperReply {
 /// How the close of a gripper ends for its `move_to_home` goal. The close
 /// completes as a gripper move of limb_motion completes: once the jaws stand
 /// still, closed or on an item that they hold, and at the settle timeout,
-/// where they stand. It fails when its follower goes stale, and when its
-/// commanded travel runs out of its timeout.
+/// where they stand. It fails when its follower goes stale, when the loop
+/// holds the gripper for the lift's silence, and when its commanded travel
+/// runs out of its timeout.
 impl From<GripperTerminal> for Outcome {
     fn from(terminal: GripperTerminal) -> Self {
         match terminal {
             GripperTerminal::Settled | GripperTerminal::SettleTimedOut => Self::Complete,
             GripperTerminal::FollowerStale => Self::Failed(stale_failure()),
+            GripperTerminal::LiftSilent => Self::Failed(lift_silent_gripper_failure()),
             GripperTerminal::TravelTimedOut(timeout) => {
                 Self::Failed(travel_timeout_failure(timeout))
             }
@@ -467,6 +474,9 @@ pub enum GripperTerminal {
     /// The follower stopped reporting; the move fails with
     /// `resource_unavailable`.
     FollowerStale,
+    /// The loop holds the gripper for the lift's silence; the move fails
+    /// with `attempt_failed` ([`lift_silent_gripper_failure`]).
+    LiftSilent,
     /// The commanded travel did not end within the move's travel timeout,
     /// this long; the move fails with `timeout`.
     TravelTimedOut(Duration),
@@ -481,29 +491,32 @@ pub enum GripperTerminal {
 ///
 /// A cancel, `cancel` giving its reason, ends the move ahead of any other
 /// verdict of the same tick, and a follower gone stale fails it: the move
-/// can neither progress nor be verified. While the commanded travel runs
-/// ([`GripperMotion::travel_end`], fed `commanded`, the opening the governor
-/// published last tick), only the travel timeout of the move is judged, and
-/// a travel that ran out of it fails the move
-/// ([`GripperMotion::travel_timed_out`]). From the planned end on the move completes as soon
-/// as the openings delivered since it stand still, and at the latest once its
-/// settle timeout has passed, where the jaws stand: a gripper move never fails
-/// on its settle, since a grasp is expected to stop short of the target. An
-/// opening that merely stands since an earlier tick is no evidence that the
-/// jaws stopped.
+/// can neither progress nor be verified. A gripper the loop holds for the
+/// lift's silence (`readiness`) fails its move next. While the commanded
+/// travel runs ([`GripperMotion::travel_end`], fed `commanded`, the opening
+/// the governor published last tick), only the travel timeout of the move is
+/// judged, and a travel that ran out of it fails the move
+/// ([`GripperMotion::travel_timed_out`]). From the planned end on the move
+/// completes as soon as the openings delivered since it stand still, and at
+/// the latest once its settle timeout has passed, where the jaws stand: a
+/// gripper move never fails on its settle, since a grasp is expected to stop
+/// short of the target. An opening that merely stands since an earlier tick
+/// is no evidence that the jaws stopped.
 fn gripper_move_terminal(
     motion: &mut GripperMotion,
     commanded: CommandedOpening,
     measured: MeasuredOpening,
-    admission: Admission,
+    readiness: Readiness,
     cancel: Option<String>,
     now: Instant,
 ) -> Option<GripperTerminal> {
     if let Some(reason) = cancel {
         return Some(GripperTerminal::Cancelled(reason));
     }
-    if admission == Admission::Stale {
-        return Some(GripperTerminal::FollowerStale);
+    match readiness {
+        Readiness::Fresh => {}
+        Readiness::Stale => return Some(GripperTerminal::FollowerStale),
+        Readiness::LiftHeld => return Some(GripperTerminal::LiftSilent),
     }
     let Some(planned_end) = motion.travel_end(commanded, now) else {
         return motion
@@ -523,7 +536,9 @@ fn gripper_move_terminal(
 /// the move slot its admission claimed:
 /// - after a stop that came since its admission ([`MoveSlot::take_stop`]):
 ///   it ends cancelled for the stop's reason;
-/// - while the follower is stale ([`GripperGoal::end_on_stale_follower`]).
+/// - while the follower is stale ([`GripperGoal::end_on_stale_follower`]);
+/// - while the loop holds the gripper for the lift's silence (`readiness`):
+///   it is refused ([`lift_silent_refusal`]).
 ///
 /// A goal that finds another gripper move in flight fails. `commanded` is
 /// the opening the governor published last tick and whether the guard held
@@ -536,15 +551,17 @@ pub async fn service_gripper_move(
     move_slot: &MoveSlot,
     commanded: CommandedOpening,
     measured: MeasuredOpening,
-    admission: Admission,
+    readiness: Readiness,
     now: Instant,
 ) {
     // Drain fully: every queued goal is answered, never left parked.
     while let Ok(goal) = goals.try_recv() {
         if let Some(reason) = move_slot.take_stop() {
             goal.stop(&reason, measured.frac).await;
-        } else if admission == Admission::Stale {
+        } else if readiness == Readiness::Stale {
             goal.end_on_stale_follower().await;
+        } else if readiness == Readiness::LiftHeld {
+            goal.fail(lift_silent_refusal()).await;
         } else if mv.is_none() {
             *mv = Some(GripperMove {
                 motion: GripperMotion {
@@ -566,7 +583,7 @@ pub async fn service_gripper_move(
     let Some(m) = mv.as_mut() else { return };
     let cancel = m.reply.cancel_reason();
     let Some(terminal) =
-        gripper_move_terminal(&mut m.motion, commanded, measured, admission, cancel, now)
+        gripper_move_terminal(&mut m.motion, commanded, measured, readiness, cancel, now)
     else {
         return;
     };
@@ -677,7 +694,7 @@ mod tests {
             motion,
             free(MOVE_TARGET),
             measured,
-            Admission::Live,
+            Readiness::Fresh,
             None,
             now,
         )
@@ -762,7 +779,7 @@ mod tests {
                     &mut motion,
                     free(commanded),
                     fresh(0.9),
-                    Admission::Live,
+                    Readiness::Fresh,
                     None,
                     start + ms(10) * tick
                 ),
@@ -782,7 +799,7 @@ mod tests {
         let start = Instant::now();
         let mut motion = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
         let ends = |m: &mut GripperMotion, commanded, now| {
-            gripper_move_terminal(m, commanded, fresh(0.9), Admission::Live, None, now)
+            gripper_move_terminal(m, commanded, fresh(0.9), Readiness::Fresh, None, now)
         };
         assert_eq!(ends(&mut motion, free(0.94), start + ms(10)), None);
         assert_eq!(ends(&mut motion, held(0.94), start + ms(20)), None);
@@ -946,7 +963,7 @@ mod tests {
         let mut travelling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
         let ends = |m: &mut GripperMotion, commanded, now| {
             let cancel = Some(reason.to_string());
-            gripper_move_terminal(m, commanded, fresh(0.8), Admission::Live, cancel, now)
+            gripper_move_terminal(m, commanded, fresh(0.8), Readiness::Fresh, cancel, now)
         };
         assert_eq!(ends(&mut travelling, free(0.94), start + ms(10)), cancelled);
         let end = Instant::now();
@@ -961,7 +978,7 @@ mod tests {
     fn a_follower_gone_stale_fails_the_move_before_and_after_the_planned_end() {
         let start = Instant::now();
         let fails = |m: &mut GripperMotion, commanded, now| {
-            gripper_move_terminal(m, commanded, fresh(0.9), Admission::Stale, None, now)
+            gripper_move_terminal(m, commanded, fresh(0.9), Readiness::Stale, None, now)
         };
         let mut travelling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
         assert_eq!(
@@ -973,6 +990,25 @@ mod tests {
         assert_eq!(
             fails(&mut settling, free(MOVE_TARGET), end + ms(10)),
             Some(GripperTerminal::FollowerStale)
+        );
+    }
+
+    #[test]
+    fn the_lifts_silence_fails_the_move_before_and_after_the_planned_end() {
+        let start = Instant::now();
+        let fails = |m: &mut GripperMotion, commanded, now| {
+            gripper_move_terminal(m, commanded, fresh(0.9), Readiness::LiftHeld, None, now)
+        };
+        let mut travelling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
+        assert_eq!(
+            fails(&mut travelling, free(0.94), start + ms(10)),
+            Some(GripperTerminal::LiftSilent)
+        );
+        let end = Instant::now();
+        let mut settling = motion_ending_at(end);
+        assert_eq!(
+            fails(&mut settling, free(MOVE_TARGET), end + ms(10)),
+            Some(GripperTerminal::LiftSilent)
         );
     }
 
@@ -1007,7 +1043,7 @@ mod tests {
             move_slot,
             commanded,
             measured,
-            Admission::Live,
+            Readiness::Fresh,
             now,
         )
         .await;
@@ -1045,7 +1081,7 @@ mod tests {
             ..GripperMotion::new(0.0, MOVE_TIMEOUT, start)
         };
         let ends = |m: &mut GripperMotion, commanded, now| {
-            gripper_move_terminal(m, commanded, fresh(0.5), Admission::Live, None, now)
+            gripper_move_terminal(m, commanded, fresh(0.5), Readiness::Fresh, None, now)
         };
         assert_eq!(ends(&mut motion, free(0.49), start + ms(1000)), None);
         assert_eq!(
@@ -1070,7 +1106,7 @@ mod tests {
             ..GripperMotion::new(0.0, MOVE_TIMEOUT, start)
         };
         let ends = |m: &mut GripperMotion, measured: f64, now| {
-            gripper_move_terminal(m, free(0.0), fresh(measured), Admission::Live, None, now)
+            gripper_move_terminal(m, free(0.0), fresh(measured), Readiness::Fresh, None, now)
         };
         let landed = start + timeout - ms(10);
         assert_eq!(ends(&mut motion, 0.3, landed), None);
@@ -1094,7 +1130,7 @@ mod tests {
                 &mut motion,
                 free(0.9),
                 fresh(0.9),
-                Admission::Live,
+                Readiness::Fresh,
                 None,
                 start + Duration::from_secs(3600)
             ),
@@ -1226,11 +1262,70 @@ mod tests {
             &move_slot,
             CommandedOpening::idle(1.0),
             fresh(1.0),
-            Admission::Stale,
+            Readiness::Stale,
             Instant::now(),
         )
         .await;
         assert_eq!(ends.try_recv(), Ok(Outcome::Complete));
+        assert!(mv.is_none() && !move_slot.is_claimed());
+    }
+
+    /// A close that reaches a gripper the loop holds for the lift's silence
+    /// starts no move and is refused in the lift's words, led by the name of
+    /// its gripper; one the lift's silence finds running fails with the
+    /// failure of the lift's silence. Each frees its gripper.
+    #[tokio::test]
+    async fn the_lifts_silence_refuses_a_close_and_fails_one_that_runs() {
+        let (move_slot, claim) = claimed_move_slot();
+        let (queue, mut goals) = mpsc::channel(1);
+        let (goal, mut ends, _cancelled) = left_close(claim);
+        queue.try_send(goal).expect("queue the close");
+        let mut mv = None;
+        let start = Instant::now();
+        let idle = CommandedOpening::idle(1.0);
+        let held = Readiness::LiftHeld;
+        service_gripper_move(
+            &mut mv,
+            &mut goals,
+            &move_slot,
+            idle,
+            fresh(1.0),
+            held,
+            start,
+        )
+        .await;
+        assert_eq!(
+            ends.try_recv(),
+            Ok(Outcome::Failed(
+                lift_silent_refusal().labelled("left_gripper")
+            ))
+        );
+        assert!(mv.is_none() && !move_slot.is_claimed());
+
+        let claim = move_slot.claim().expect("the gripper is free");
+        let (goal, mut ends, _cancelled) = left_close(claim);
+        queue.try_send(goal).expect("queue the close");
+        tick_close(&mut mv, &mut goals, &move_slot, idle, fresh(1.0), start).await;
+        assert!(mv.is_some(), "the close starts");
+        let travelling = free(0.94);
+        let later = start + ms(10);
+        service_gripper_move(
+            &mut mv,
+            &mut goals,
+            &move_slot,
+            travelling,
+            fresh(1.0),
+            held,
+            later,
+        )
+        .await;
+        let failed = lift_silent_gripper_failure().labelled("left_gripper");
+        assert!(
+            failed.message.contains("the gripper") && !failed.message.contains("the arm"),
+            "the failure names the gripper: {}",
+            failed.message
+        );
+        assert_eq!(ends.try_recv(), Ok(Outcome::Failed(failed)));
         assert!(mv.is_none() && !move_slot.is_claimed());
     }
 
@@ -1255,7 +1350,7 @@ mod tests {
             &move_slot,
             free(0.94),
             stale_cached(1.0),
-            Admission::Stale,
+            Readiness::Stale,
             start + ms(10),
         )
         .await;
@@ -1380,8 +1475,14 @@ mod tests {
         for (terminal, end) in [
             (GripperTerminal::Settled, Completed),
             (GripperTerminal::SettleTimedOut, Completed),
-            (GripperTerminal::FollowerStale, Failed),
-            (GripperTerminal::TravelTimedOut(MOVE_TIMEOUT), Failed),
+            (
+                GripperTerminal::FollowerStale,
+                Failed(stale_failure().into()),
+            ),
+            (
+                GripperTerminal::TravelTimedOut(MOVE_TIMEOUT),
+                Failed(travel_timeout_failure(MOVE_TIMEOUT).into()),
+            ),
             (
                 GripperTerminal::Cancelled("stopped: operator".to_string()),
                 Cancelled,
@@ -1403,12 +1504,20 @@ mod tests {
         let (slot, claim) = claimed_move_slot();
         let (goal, stale) = witnessed_gripper_goal(MOVE_TARGET, &slot, claim, None);
         goal.end_on_stale_follower().await;
-        assert_eq!(seen(&stale), [(Failed, false)], "stale before taken");
+        assert_eq!(
+            seen(&stale),
+            [(Failed(stale_failure().into()), false)],
+            "stale before taken"
+        );
 
         let (slot, claim) = claimed_move_slot();
         let (goal, failed) = witnessed_gripper_goal(MOVE_TARGET, &slot, claim, None);
         goal.fail(stale_failure()).await;
-        assert_eq!(seen(&failed), [(Failed, false)], "failed before taken");
+        assert_eq!(
+            seen(&failed),
+            [(Failed(stale_failure().into()), false)],
+            "failed before taken"
+        );
     }
 
     // The close of a gripper frees its slot before it reports to its posture

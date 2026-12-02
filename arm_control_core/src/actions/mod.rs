@@ -27,7 +27,7 @@ use robot_description::{ArmId, PerArm};
 use tokio::sync::mpsc;
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, GRIPPER_BUSY};
-use crate::lift::LIFT_SILENT;
+use crate::lift::lift_silent_refusal;
 use crate::liveness::{Readiness, SharedReadiness};
 use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::settle::ContactGap;
@@ -85,8 +85,8 @@ pub const GRIPPER_WORDS: LimbWords = LimbWords {
 /// Whether a limb can take a move now, by its readiness and its leader's
 /// stream:
 /// - its follower delivers no fresh state: `resource_unavailable`;
-/// - the loop holds the arm for the lift's silence: `resource_unavailable`,
-///   in [`LIFT_SILENT`]'s words;
+/// - the loop holds the limb for the lift's silence: `resource_unavailable`
+///   ([`lift_silent_refusal`]);
 /// - a leader streams it: `leader_streaming`.
 pub fn check_limb_free(
     readiness: Readiness,
@@ -102,7 +102,7 @@ pub fn check_limb_free(
             ));
         }
         Readiness::LiftHeld => {
-            return Err(Failure::new(FailureKind::ResourceUnavailable, LIFT_SILENT));
+            return Err(lift_silent_refusal());
         }
     }
     if streaming {
