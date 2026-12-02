@@ -67,6 +67,8 @@
 //!   context.
 //! - [`joint_path_handler!`]: the node's handler of `execute_joint_path`, with
 //!   its context.
+//! - [`posture_handlers!`]: the node's handlers of `move_to_ready` and
+//!   `move_to_home`, with the context of each action.
 
 #![forbid(unsafe_code)]
 

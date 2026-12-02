@@ -28,7 +28,9 @@
 //! joint-state times. The coordinator measures both arms then, after the
 //! shares of both arms ended. When an arm has no fresh measurement then, the
 //! result gives no pose, at the time on the node's clock of that check. A
-//! goal that fails gives no result.
+//! goal that fails gives no result. A node's handlers, which
+//! [`posture_handlers!`](crate::posture_handlers) declares, run each goal and
+//! end it through its [`PostureContext`] ([`run_posture_goal`]).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -53,7 +55,7 @@ use crate::coordinator::{CoordinatorRequest, GraspMeasurement, MeasuredGrasp, ne
 use crate::failure::{Failure, FailureKind};
 use crate::gripper_move::GripperGoal;
 use crate::liveness::{Readiness, SharedReadiness};
-use crate::planner::{Goal, JointReply, Outcome, PostureShare, Unmeasured, clock_now};
+use crate::planner::{Goal, GoalEnd, JointReply, Outcome, PostureShare, Unmeasured, clock_now};
 use crate::robot::{ARMS, arm_name};
 use crate::streams::LeaderActivity;
 use crate::types::limb_names;
@@ -98,11 +100,20 @@ impl<G> Limbs<G> {
 
 /// The claims of an admitted posture goal: the release of each arm's move
 /// slot, and for a goal that closes the grippers, the grippers it closes with
-/// the release of each gripper's, each in the order of the arms. The goal's
-/// shares carry them, and dropping one frees its limb.
+/// the release of each gripper's, each in the order of the arms; and the
+/// duration the goal asks for. The goal's shares carry the claims, and
+/// dropping one frees its limb.
 pub struct PostureClaims<'g> {
     arms: Vec<SlotRelease>,
     closes: Option<(&'g Limbs<GripperGoal>, Vec<SlotRelease>)>,
+    duration: Duration,
+}
+
+impl PostureClaims<'_> {
+    /// The duration the goal asks for, as its admission parsed it.
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
 }
 
 /// Admit a posture goal of `duration_s` that moves both arms and first
@@ -127,14 +138,16 @@ pub fn admit_posture<'g>(
     arms_readiness: &PerArm<SharedReadiness, ARMS>,
     grippers: Option<&'g Limbs<GripperGoal>>,
 ) -> std::result::Result<PostureClaims<'g>, Failure> {
-    MoveSeconds::from_wire("duration_s", duration_s)
-        .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
+    let duration = MoveSeconds::from_wire("duration_s", duration_s)
+        .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?
+        .duration();
     let readiness = Readiness::of_all(arms_readiness.iter().map(SharedReadiness::get));
     check_limb_free(readiness, arms.leader_streams(), &ARM_WORDS)?;
     let Some(grippers) = grippers else {
         return Ok(PostureClaims {
             arms: arms.claim_both(&ARM_WORDS)?,
             closes: None,
+            duration,
         });
     };
     if grippers.leader_streams() {
@@ -147,6 +160,7 @@ pub fn admit_posture<'g>(
     Ok(PostureClaims {
         arms: arm_claims,
         closes: Some((grippers, grippers.claim_both(&GRIPPER_WORDS)?)),
+        duration,
     })
 }
 
@@ -226,15 +240,26 @@ fn summarize(shares: &Shares, cancel: Option<String>, words: &ShareWords) -> Pos
     }
 }
 
-/// The cancel of a posture goal, as the goal context of either postures
-/// action gives it: a node implements it over each generated context, distinct
-/// types with an identical surface.
+/// The cancel and the end of a posture goal, as the goal context of either
+/// postures action gives them: a node implements it over each generated
+/// context, distinct types with an identical surface. The first end of a goal
+/// ends it, and a later one does nothing.
 pub trait PostureContext {
     /// Resolves once the goal received its cancel signal.
     fn cancel_signal(&self) -> impl Future<Output = ()>;
 
     /// The reason of the cancel the goal received, or `None` before one.
     fn cancel_reason(&self) -> Option<String>;
+
+    /// Complete the goal with the grasp poses of the arms, in `frame`.
+    fn complete(&self, frame: String, poses: ArmPoses) -> GoalEnd<'_>;
+
+    /// End the goal cancelled for `reason`, with the grasp poses of the arms,
+    /// in `frame`.
+    fn complete_cancelled(&self, reason: String, frame: String, poses: ArmPoses) -> GoalEnd<'_>;
+
+    /// Fail the goal.
+    fn fail(&self, failure: Failure) -> GoalEnd<'_>;
 }
 
 /// Give each limb of `limbs` its share of the goal `ctx` of `action`, with
@@ -292,6 +317,7 @@ pub async fn run_posture(
     let PostureClaims {
         arms: arm_claims,
         closes,
+        ..
     } = claims;
     let cancelled = Arc::new(AtomicBool::new(false));
     if let Some((grippers, gripper_claims)) = closes {
@@ -406,6 +432,235 @@ pub async fn measured_arm_poses(
         )
     })?;
     Ok(arm_poses(answer, checked_at, action))
+}
+
+/// Run the admitted goal `ctx` of `action`, its `claims` the ones its
+/// admission made ([`run_posture`]), each arm to its `posture`, then end it:
+/// a goal that completes or ends cancelled gives the grasp poses that the
+/// coordinator measures then over `requests` ([`measured_arm_poses`], on
+/// `clock`, the node's clock), in `robot_frame`; one that fails, or whose
+/// poses have no time, fails. An end that does not reach the caller is
+/// logged.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the goal, its claims and the parts of its handler its end reads"
+)]
+pub async fn run_posture_goal(
+    action: &str,
+    ctx: impl PostureContext,
+    arms: &Limbs<Goal>,
+    claims: PostureClaims<'_>,
+    posture: &PerArm<JointVec, ARMS>,
+    requests: &mpsc::Sender<CoordinatorRequest>,
+    robot_frame: &str,
+    clock: RuntimeClock,
+) {
+    let duration = claims.duration();
+    let end = run_posture(action, &ctx, arms, claims, posture, duration).await;
+    let ended = match end {
+        PostureEnd::Failed(failure) => ctx.fail(failure).await,
+        PostureEnd::Completed => match measured_arm_poses(requests, action, clock).await {
+            Ok(poses) => ctx.complete(robot_frame.to_owned(), poses).await,
+            Err(failure) => ctx.fail(failure).await,
+        },
+        PostureEnd::Cancelled(reason) => match measured_arm_poses(requests, action, clock).await {
+            Ok(poses) => {
+                ctx.complete_cancelled(reason, robot_frame.to_owned(), poses)
+                    .await
+            }
+            Err(failure) => ctx.fail(failure).await,
+        },
+    };
+    if let Err(e) = ended {
+        error!("{action}: end: {e}");
+    }
+}
+
+/// Declares a node's handlers of the postures contract's `move_to_ready` and
+/// `move_to_home` goals.
+///
+/// Input: the node's wrapper of a generated goal context, the node's clock,
+/// and the generated module of each action with its item of grasp points, as
+/// the node has `use`d them:
+///
+/// ```text
+/// arm_control_core::posture_handlers! {
+///     context: Generated,
+///     clock: now_ns,
+///     move_to_ready: [move_to_ready, MoveToReadyResultGraspPointsItem],
+///     move_to_home: [move_to_home, MoveToHomeResultGraspPointsItem],
+/// }
+/// ```
+///
+/// Emits [`PostureContext`] for the generated context of each action, and
+/// `run_move_to_ready` and `run_move_to_home`. Each handler exposes its
+/// action, admits each goal ([`admit_posture`]), runs it and ends it
+/// ([`run_posture_goal`]): a goal that completes or ends cancelled gives the
+/// grasp poses that the coordinator measures then, in `robot_frame`, as the
+/// action's item of its grasp points. `posture` is each arm's posture the
+/// action moves it to. `arms_readiness` tells whether the arms can take a
+/// move. `grippers` are the grippers that the action closes ahead of the
+/// arms, or `None` for an action that sends them no command. One goal at a
+/// time; a goal arriving mid-move waits unread until this one ends, then
+/// claims the freed limbs.
+///
+/// Needs: in each action's module, the generated `ActionHandle`,
+/// `GoalContext`, `GoalDecision`, `FailureKind` and `GoalRequestData`, and
+/// its item of grasp points; the clock a [`RuntimeClock`]; the node's
+/// dependency `peppygen` under that name, as the path `::peppygen` names it
+/// where the macro expands.
+#[macro_export]
+macro_rules! posture_handlers {
+    (
+        @handler $context:ident,
+        $clock:path,
+        $run:ident,
+        $action:ident,
+        $grasp_point:ident,
+        $name:literal
+    ) => {
+        impl $crate::actions::postures::PostureContext for $context<$action::GoalContext> {
+            fn cancel_signal(&self) -> impl ::core::future::Future<Output = ()> {
+                self.0.cancel_signal()
+            }
+
+            fn cancel_reason(&self) -> Option<String> {
+                self.0
+                    .cancel_cause()
+                    .map(|cause| cause.reason().to_string())
+            }
+
+            fn complete(
+                &self,
+                frame: String,
+                poses: $crate::actions::postures::ArmPoses,
+            ) -> $crate::planner::GoalEnd<'_> {
+                $crate::planner::goal_end(self.0.complete(
+                    frame,
+                    poses.timestamp,
+                    poses.arm_names,
+                    poses
+                        .grasp_points
+                        .into_iter()
+                        .map(|(position, orientation)| $action::$grasp_point {
+                            position,
+                            orientation,
+                        })
+                        .collect(),
+                ))
+            }
+
+            fn complete_cancelled(
+                &self,
+                reason: String,
+                frame: String,
+                poses: $crate::actions::postures::ArmPoses,
+            ) -> $crate::planner::GoalEnd<'_> {
+                $crate::planner::goal_end(self.0.complete_cancelled(
+                    reason,
+                    frame,
+                    poses.timestamp,
+                    poses.arm_names,
+                    poses
+                        .grasp_points
+                        .into_iter()
+                        .map(|(position, orientation)| $action::$grasp_point {
+                            position,
+                            orientation,
+                        })
+                        .collect(),
+                ))
+            }
+
+            fn fail(&self, failure: $crate::failure::Failure) -> $crate::planner::GoalEnd<'_> {
+                let (kind, message) = failure.for_member($action::FailureKind::parse);
+                $crate::planner::goal_end(self.0.fail(kind, message))
+            }
+        }
+
+        #[doc = concat!(
+            "Expose `", $name, "`: admit each goal, run it and end it, a goal that completes ",
+            "or ends cancelled giving the grasp poses that the coordinator measures then, in ",
+            "`robot_frame`. `posture` is each arm's posture the action moves it to. ",
+            "`arms_readiness` tells whether the arms can take a move. `grippers` are the ",
+            "grippers that the action closes ahead of the arms, or `None` for an action that ",
+            "sends them no command. One goal at a time; a goal arriving mid-move waits unread ",
+            "until this one ends, then claims the freed limbs."
+        )]
+        pub async fn $run(
+            runner: ::std::sync::Arc<::peppygen::NodeRunner>,
+            arms: $crate::actions::postures::Limbs<$crate::planner::Goal>,
+            posture: $crate::__private::robot_description::PerArm<
+                $crate::__private::srs_model::JointVec,
+                { $crate::robot::ARMS },
+            >,
+            arms_readiness: $crate::__private::robot_description::PerArm<
+                $crate::liveness::SharedReadiness,
+                { $crate::robot::ARMS },
+            >,
+            grippers: Option<$crate::actions::postures::Limbs<$crate::gripper_move::GripperGoal>>,
+            requests: $crate::__private::tokio::sync::mpsc::Sender<
+                $crate::coordinator::CoordinatorRequest,
+            >,
+            robot_frame: &'static str,
+        ) -> ::peppygen::Result<()> {
+            let mut handle = $action::ActionHandle::expose(&runner).await?;
+            loop {
+                let accepted_claims = $crate::__private::control_core::serving::Accepted::default();
+                let accepted = handle
+                    .handle_goal_next_request(|req| {
+                        let admitted = $crate::actions::postures::admit_posture(
+                            req.data.duration_s,
+                            &arms,
+                            &arms_readiness,
+                            grippers.as_ref(),
+                        )
+                        .map_err(|f| f.for_member($action::FailureKind::parse));
+                        Ok(accepted_claims.decide(
+                            admitted,
+                            $action::GoalDecision::accept,
+                            $action::GoalDecision::refuse,
+                        ))
+                    })
+                    .await?;
+                let Some(ctx) = accepted else { return Ok(()) };
+                $crate::actions::postures::run_posture_goal(
+                    $name,
+                    $context(ctx),
+                    &arms,
+                    accepted_claims.take(),
+                    &posture,
+                    &requests,
+                    robot_frame,
+                    $clock,
+                )
+                .await;
+            }
+        }
+    };
+    (
+        context: $context:ident,
+        clock: $clock:path,
+        move_to_ready: [$ready:ident, $ready_point:ident $(,)?],
+        move_to_home: [$home:ident, $home_point:ident $(,)?] $(,)?
+    ) => {
+        $crate::posture_handlers!(
+            @handler $context,
+            $clock,
+            run_move_to_ready,
+            $ready,
+            $ready_point,
+            "move_to_ready"
+        );
+        $crate::posture_handlers!(
+            @handler $context,
+            $clock,
+            run_move_to_home,
+            $home,
+            $home_point,
+            "move_to_home"
+        );
+    };
 }
 
 #[cfg(test)]
@@ -627,6 +882,11 @@ mod tests {
     /// A posture goal that its caller does not cancel.
     struct Uncancelled;
 
+    /// The end of a goal whose end the test does not read.
+    fn unread_end<'a>() -> GoalEnd<'a> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     impl PostureContext for Uncancelled {
         fn cancel_signal(&self) -> impl Future<Output = ()> {
             std::future::pending()
@@ -634,6 +894,18 @@ mod tests {
 
         fn cancel_reason(&self) -> Option<String> {
             None
+        }
+
+        fn complete(&self, _: String, _: ArmPoses) -> GoalEnd<'_> {
+            unread_end()
+        }
+
+        fn complete_cancelled(&self, _: String, _: String, _: ArmPoses) -> GoalEnd<'_> {
+            unread_end()
+        }
+
+        fn fail(&self, _: Failure) -> GoalEnd<'_> {
+            unread_end()
         }
     }
 
@@ -647,6 +919,18 @@ mod tests {
 
         fn cancel_reason(&self) -> Option<String> {
             Some(CALLER.to_string())
+        }
+
+        fn complete(&self, _: String, _: ArmPoses) -> GoalEnd<'_> {
+            unread_end()
+        }
+
+        fn complete_cancelled(&self, _: String, _: String, _: ArmPoses) -> GoalEnd<'_> {
+            unread_end()
+        }
+
+        fn fail(&self, _: Failure) -> GoalEnd<'_> {
+            unread_end()
         }
     }
 
@@ -1133,5 +1417,121 @@ mod tests {
         assert!(poses.arm_names.is_empty(), "{:?}", poses.arm_names);
         assert!(poses.grasp_points.is_empty(), "{:?}", poses.grasp_points);
         assert_eq!(poses.timestamp, checked_at());
+    }
+
+    // A goal's claims carry the duration its admission parsed.
+    #[test]
+    fn a_goals_claims_carry_the_duration_it_asks_for() {
+        let arms = admitted_limbs::<Goal>();
+        let claims = admit(2.5, &arms, None).expect("a posture goal on free limbs");
+        assert_eq!(claims.duration(), Duration::from_millis(2500));
+    }
+
+    /// A posture goal its caller does not cancel, which records each end it
+    /// is asked for, in words.
+    struct Recording {
+        ended: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Recording {
+        fn note(&self, end: String) -> GoalEnd<'_> {
+            self.ended.lock().expect("no panic while noting").push(end);
+            unread_end()
+        }
+    }
+
+    impl PostureContext for Recording {
+        fn cancel_signal(&self) -> impl Future<Output = ()> {
+            std::future::pending()
+        }
+
+        fn cancel_reason(&self) -> Option<String> {
+            None
+        }
+
+        fn complete(&self, frame: String, poses: ArmPoses) -> GoalEnd<'_> {
+            self.note(format!("completed in {frame}: {:?}", poses.arm_names))
+        }
+
+        fn complete_cancelled(
+            &self,
+            reason: String,
+            frame: String,
+            poses: ArmPoses,
+        ) -> GoalEnd<'_> {
+            self.note(format!(
+                "cancelled for {reason} in {frame}: {:?}",
+                poses.arm_names
+            ))
+        }
+
+        fn fail(&self, failure: Failure) -> GoalEnd<'_> {
+            self.note(format!("failed: {failure:?}"))
+        }
+    }
+
+    /// The node's clock at 30 s.
+    fn clock_at_30_s() -> std::result::Result<i64, String> {
+        Ok(30_000_000_000)
+    }
+
+    // A goal ends through its context as its arms end: completed or
+    // cancelled for the stop's reason with the grasp poses the coordinator
+    // measures then, or failed with the failure of an arm, labelled with the
+    // arm.
+    #[tokio::test]
+    async fn a_goal_ends_through_its_context_as_its_arms_end() {
+        let unsettled = Failure::new(FailureKind::Timeout, "unsettled");
+        let labelled = unsettled.clone().labelled("left_arm");
+        let [stopped, _] = stopped_outcomes();
+        let Outcome::Cancelled(reason) = &stopped else {
+            panic!("a stopped share ends cancelled");
+        };
+        let cases = [
+            (
+                Outcome::Complete,
+                "completed in base_link: [\"left_arm\", \"right_arm\"]".to_string(),
+            ),
+            (
+                stopped.clone(),
+                format!("cancelled for {reason} in base_link: [\"left_arm\", \"right_arm\"]"),
+            ),
+            (Outcome::Failed(unsettled), format!("failed: {labelled:?}")),
+        ];
+        for (outcome, end) in cases {
+            let (arms, mut arm_queues) = limbs();
+            let claims = admitted(&arms, None);
+            let ready = postures(V2, states::READY);
+            let (requests, mut asked) = mpsc::channel(1);
+            let coordinator = tokio::spawn(async move {
+                if let Some(CoordinatorRequest::MeasureGrasps { reply }) = asked.recv().await {
+                    let _ = reply.send(both_measured(10, 11).expect("both arms measured"));
+                }
+            });
+            let ended = Arc::default();
+            let ctx = Recording {
+                ended: Arc::clone(&ended),
+            };
+            let run = run_posture_goal(
+                "move_to_ready",
+                ctx,
+                &arms,
+                claims,
+                &ready,
+                &requests,
+                "base_link",
+                clock_at_30_s,
+            );
+            let robot = async {
+                for arm in PerArm::<(), ARMS>::ids() {
+                    let (_, share) = next_arm_move(&mut arm_queues[arm]).await;
+                    share.report(arm_name(arm), outcome.clone()).await;
+                }
+            };
+            tokio::join!(run, robot);
+            drop(requests);
+            coordinator.await.expect("the coordinator answers");
+            assert_eq!(*ended.lock().expect("no panic while noting"), [end]);
+        }
     }
 }
