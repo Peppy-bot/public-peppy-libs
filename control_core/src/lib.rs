@@ -190,8 +190,8 @@ pub mod stop_reason;
 pub mod stream_window;
 pub mod supervision;
 pub mod sync;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "testing"))]
+pub mod test_support;
 pub mod throttle;
 pub mod time;
 pub mod timing;
