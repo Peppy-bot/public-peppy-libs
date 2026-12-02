@@ -10,9 +10,11 @@
 //! a robot's tree of frames with the lookups that wait on that clock, waiting,
 //! locking and reading a watch from synchronous code, the reason a robot stop
 //! gives each move it ends, drive_link's window and follow_state, the mapping
-//! of a person's drive controls to drive_link's setpoints, and the arms a
-//! request names, for robot nodes and the kinematics crates that plan their
-//! moves.
+//! of a person's drive controls to drive_link's setpoints, the arms a request
+//! names, and the messaging a node's port sends through, for robot nodes and
+//! the kinematics crates that plan their moves; and the glue a robot node
+//! expands over its generated crate: its messaging, its followers of a link of
+//! transforms and the payload of its transforms.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
@@ -99,7 +101,8 @@
 //! - [`throttle`]: admitting a repeating event at most once per window, and
 //!   the window of a node's throttled failure log.
 //! - [`port`]: why a message a library's loop sends through its node's port
-//!   did not go out, and the throttled failure log of each of its outputs.
+//!   did not go out, the throttled failure log of each of its outputs, and the
+//!   messaging the port sends through ([`Messaging`](port::Messaging)).
 //! - [`report_once`]: marking a run of repeated failures, so only its first is
 //!   reported.
 //! - [`latched_log`]: one log line per run of repeated failures, re-armed by
@@ -124,6 +127,16 @@
 //!   the request's order, the place of an arm or a gripper it names by name, the limb a
 //!   node's parameter names by its place, and the waypoints every arm of a joint path
 //!   passes through.
+//!
+//! The macros a robot node expands over its generated crate, each documented
+//! with its input, the items it emits and the generated members it needs:
+//!
+//! - [`messaging!`]: the node's [`Messaging`](port::Messaging) over peppylib's
+//!   publishers.
+//! - [`follow_tree!`]: the node's followers of a link of transforms, which fill
+//!   its [`RobotTree`](robot_tree::RobotTree).
+//! - [`transforms_payload!`]: the payload of a message of transforms as the
+//!   node's emitted transforms topic carries it.
 //!
 //! Each fallible operation names its own failure, so a signature says exactly
 //! what can go wrong with it.
@@ -167,3 +180,11 @@ pub mod throttle;
 pub mod time;
 pub mod timing;
 pub mod twist;
+
+/// The crates the macros' bodies name, reached through this crate from the
+/// node that expands them.
+#[doc(hidden)]
+pub mod __private {
+    pub use frame_tree;
+    pub use tokio;
+}

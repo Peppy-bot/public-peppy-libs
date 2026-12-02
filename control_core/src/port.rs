@@ -1,7 +1,11 @@
 //! What a library's loop learns of each message it sends through its node's
-//! port: the message went out, or why not ([`PortError`]); and the log of one
-//! output's failures, throttled ([`Slot`]).
+//! port: the message went out, or why not ([`PortError`]); the log of one
+//! output's failures, throttled ([`Slot`]); and the messaging a node's port
+//! sends through ([`Messaging`]), the node's own declared by
+//! [`messaging!`](crate::messaging).
 
+use std::fmt::Display;
+use std::future::Future;
 use std::time::Instant;
 
 use tracing::{error, warn};
@@ -14,6 +18,76 @@ use crate::throttle::{LOG_WINDOW, Throttle};
 pub enum PortError {
     Build(String),
     Publish(String),
+}
+
+/// The messaging a node's port sends through: a message built for one of its
+/// publishers, then published on that publisher. A node declares its own with
+/// [`messaging!`](crate::messaging).
+pub trait Messaging: Send + Sync + 'static {
+    /// One declared publisher of a topic.
+    type Publisher: Sync;
+    /// A message built for a publisher.
+    type Payload: Send;
+    /// Why a message was not built or not published.
+    type Error: Display + Send;
+
+    /// Publish `payload` on `publisher`.
+    fn publish(
+        publisher: &Self::Publisher,
+        payload: Self::Payload,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Publish `built` on `publisher`, or say why it was not built or not
+    /// published.
+    fn send(
+        publisher: &Self::Publisher,
+        built: Result<Self::Payload, Self::Error>,
+    ) -> impl Future<Output = Result<(), PortError>> + Send {
+        async move {
+            let payload = built.map_err(|e| PortError::Build(e.to_string()))?;
+            Self::publish(publisher, payload)
+                .await
+                .map_err(|e| PortError::Publish(e.to_string()))
+        }
+    }
+}
+
+/// Declares a node's [`Messaging`] over peppylib's publishers, each message
+/// built by the node's generated crate.
+///
+/// Input: the visibility and the name of the type, as in
+/// `control_core::messaging!(pub Peppy);`.
+///
+/// Emits `pub struct Peppy;` and its `Messaging` impl, whose publisher is
+/// `::peppylib::TopicPublisher`, whose payload is `::peppylib::Payload` and
+/// whose error is `::peppygen::Error`, the error of each generated
+/// `build_message` and of each publish. A port sends each message as
+/// `Peppy::send(&publisher, build_message(...))`, with `Messaging` in scope.
+///
+/// Needs: the node's dependencies `peppygen` and `peppylib` under those names,
+/// as the paths `::peppygen` and `::peppylib` name them where the macro
+/// expands.
+#[macro_export]
+macro_rules! messaging {
+    ($vis:vis $name:ident) => {
+        /// The node's messaging: peppylib's publishers, each message built by
+        /// the generated crate.
+        $vis struct $name;
+
+        impl $crate::port::Messaging for $name {
+            type Publisher = ::peppylib::TopicPublisher;
+            type Payload = ::peppylib::Payload;
+            type Error = ::peppygen::Error;
+
+            fn publish(
+                publisher: &Self::Publisher,
+                payload: Self::Payload,
+            ) -> impl ::core::future::Future<Output = ::core::result::Result<(), Self::Error>>
+            + ::core::marker::Send {
+                publisher.publish(payload)
+            }
+        }
+    };
 }
 
 /// One output a loop publishes on, named `what`, with the throttle of its
@@ -67,10 +141,88 @@ impl Slot {
 mod tests {
     use super::*;
 
+    use std::sync::Mutex;
+
+    use crate::sync::lock_ignoring_poison;
     use crate::test_support::Logged;
 
     fn build_failure() -> Result<(), PortError> {
         Err(PortError::Build("a field is missing".to_string()))
+    }
+
+    /// A messaging whose publishers record each payload they publish.
+    struct Recording;
+
+    /// A publisher of [`Recording`]: the payloads it published, or the reason
+    /// it refuses each.
+    #[derive(Default)]
+    struct RecordingPublisher {
+        refusal: Option<&'static str>,
+        published: Mutex<Vec<&'static str>>,
+    }
+
+    impl RecordingPublisher {
+        fn refusing(refusal: &'static str) -> Self {
+            Self {
+                refusal: Some(refusal),
+                ..Self::default()
+            }
+        }
+
+        fn published(&self) -> Vec<&'static str> {
+            lock_ignoring_poison(&self.published).clone()
+        }
+    }
+
+    impl Messaging for Recording {
+        type Publisher = RecordingPublisher;
+        type Payload = &'static str;
+        type Error = &'static str;
+
+        async fn publish(
+            publisher: &RecordingPublisher,
+            payload: &'static str,
+        ) -> Result<(), &'static str> {
+            if let Some(refusal) = publisher.refusal {
+                return Err(refusal);
+            }
+            lock_ignoring_poison(&publisher.published).push(payload);
+            Ok(())
+        }
+    }
+
+    // A built message goes out on its publisher.
+    #[tokio::test]
+    async fn a_send_publishes_a_built_message() {
+        let publisher = RecordingPublisher::default();
+        let sent = Recording::send(&publisher, Ok("base_states")).await;
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(publisher.published(), ["base_states"]);
+    }
+
+    // A message that was not built is a build failure with the builder's
+    // reason, and nothing is published.
+    #[tokio::test]
+    async fn a_send_of_an_unbuilt_message_is_a_build_failure() {
+        let publisher = RecordingPublisher::default();
+        let sent = Recording::send(&publisher, Err("a field is missing")).await;
+        assert!(
+            matches!(&sent, Err(PortError::Build(e)) if e == "a field is missing"),
+            "{sent:?}"
+        );
+        assert!(publisher.published().is_empty());
+    }
+
+    // A built message its publisher refuses is a publish failure with the
+    // publisher's reason.
+    #[tokio::test]
+    async fn a_send_its_publisher_refuses_is_a_publish_failure() {
+        let publisher = RecordingPublisher::refusing("no route");
+        let sent = Recording::send(&publisher, Ok("base_states")).await;
+        assert!(
+            matches!(&sent, Err(PortError::Publish(e)) if e == "no route"),
+            "{sent:?}"
+        );
     }
 
     // A message that went out logs nothing; the first that did not logs the
