@@ -1,9 +1,9 @@
 //! The fixture the tests share (included via `#[path]`): each robot model
 //! robot_description bundles, by its model id, with its description, the collision meshes
 //! its URDF names, its self model, its postures and its arms' chains; the measure of a
-//! pair of bodies over the joints between them; the run of a check on every bundled
-//! model, at the shape of its self model; and OpenArm, whose v1 is the model of the unit
-//! tests and the two-arm scenarios.
+//! pair of bodies over the joints between them and over the stroke of a lift that slides
+//! one past the other; the run of a check on every bundled model, at the shape of its self
+//! model; and OpenArm, whose v1 is the model of the unit tests and the two-arm scenarios.
 
 #![allow(dead_code)]
 
@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 
 use chain_kinematics::{Chain, ChainSpec, JointSelection};
 use collision_geometry::chain::ChainGeometry;
-use collision_geometry::gjk;
+use collision_geometry::gjk::{self, Hull, Placed, Support};
+use collision_geometry::nalgebra::{Isometry3, Point3, Vector3};
 use robot_description::{
     Arm, DescriptionError, OnShape, RobotDescription, on_shape, states, urdf_rs,
 };
@@ -150,9 +151,10 @@ const GRID_STEP_RAD: f64 = 0.05;
 /// The gripper openings on the grid, for a pair that holds a finger.
 const OPENINGS: [f64; 3] = [0.0, 0.5, 1.0];
 
-/// The positions on the grid of a mount joint that carries one body of a pair and not the
-/// other, such as a lift, each a fraction of the way from its lower limit to its upper.
-const MOUNT_FRACTIONS: [f64; 3] = [0.0, 0.5, 1.0];
+/// The positions of a mount joint that carries one body of a pair and not the other, such
+/// as a lift, each a fraction of the way from its lower limit to its upper: the two ends of
+/// its stroke, between which a prismatic joint moves the body along a straight line.
+const STROKE_ENDS: [f64; 2] = [0.0, 1.0];
 
 /// The most joints between two bodies the grid walks: its configurations grow as a
 /// power of them.
@@ -214,9 +216,11 @@ pub fn rigid(description: &RobotDescription, a: &str, b: &str) -> bool {
         .all(|joint| joint.joint_type == urdf_rs::JointType::Fixed)
 }
 
-/// The positions of the mount joints of `model` on the grid of the pair of `a` and `b`:
-/// each mount joint that carries one of the two bodies and not the other at each of
-/// [`MOUNT_FRACTIONS`] of its limits, every other mount joint at zero.
+/// The positions of the mount joints of `model` at the corners of the stroke of the pair of
+/// `a` and `b`: each mount joint that carries one of the two bodies and not the other at
+/// each of [`STROKE_ENDS`] of its limits, every other mount joint at zero. Such a joint is
+/// prismatic, so the hull of a piece at the corners holds every place the stroke takes it
+/// to.
 fn mount_positions<const N: usize, const K: usize>(
     model: &SelfCollisionModel<N, K>,
     description: &RobotDescription,
@@ -224,27 +228,50 @@ fn mount_positions<const N: usize, const K: usize>(
     b: &str,
 ) -> Vec<Vec<f64>> {
     let joints = model.mount_joints();
-    joints.iter().enumerate().fold(
-        vec![vec![0.0; joints.len()]],
-        |positions, (index, joint)| {
-            if carries(description, joint, a) == carries(description, joint, b) {
+    joints
+        .iter()
+        .enumerate()
+        .fold(vec![vec![0.0; joints.len()]], |positions, (index, name)| {
+            if carries(description, name, a) == carries(description, name, b) {
                 return positions;
             }
+            assert_eq!(
+                joint(description, name).joint_type,
+                urdf_rs::JointType::Prismatic,
+                "{name} slides {a} and {b} apart; the hull of the ends of its stroke holds \
+                 the travel of a prismatic joint alone"
+            );
             let [lower, upper] = description
-                .position_limits(joint)
+                .position_limits(name)
                 .expect("a mount joint of the URDF");
             positions
                 .iter()
                 .flat_map(|at| {
-                    MOUNT_FRACTIONS.iter().map(move |fraction| {
+                    STROKE_ENDS.iter().map(move |fraction| {
                         let mut at = at.clone();
                         at[index] = lower + (upper - lower) * fraction;
                         at
                     })
                 })
                 .collect()
-        },
-    )
+        })
+}
+
+/// The pieces of the body `name` of `bodies`, as [`SelfCollisionModel::pieces_in_root`]
+/// places them.
+fn pieces_of<'p, 'm>(bodies: &'p [(&str, Vec<Placed<'m>>)], name: &str) -> &'p [Placed<'m>] {
+    &bodies
+        .iter()
+        .find(|(body, _)| *body == name)
+        .unwrap_or_else(|| panic!("the model holds {name}"))
+        .1
+}
+
+/// The least distance between a piece of `on_a` and a piece of `on_b`.
+fn least_between(on_a: &[impl Support], on_b: &[impl Support]) -> f64 {
+    on_a.iter()
+        .flat_map(|a| on_b.iter().map(move |b| gjk::distance(a, b).distance))
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// The distance between the pieces of the bodies `a` and `b` at `q`.
@@ -255,21 +282,71 @@ pub fn distance_between<const N: usize, const K: usize>(
     b: &str,
 ) -> f64 {
     let bodies = model.pieces_in_root(q).expect("a finite configuration");
-    let pieces = |name: &str| {
-        &bodies
+    least_between(pieces_of(&bodies, a), pieces_of(&bodies, b))
+}
+
+/// A piece at each of the poses a stroke of the mount joints puts it at, as GJK reads the
+/// hull of the piece at all of them: the space it fills over the stroke, which prismatic
+/// joints move it through along straight lines.
+struct Swept<'m> {
+    hull: &'m Hull,
+    poses: Vec<Isometry3<f64>>,
+}
+
+impl Support for Swept<'_> {
+    fn core_support(&self, dir: &Vector3<f64>) -> Point3<f64> {
+        self.poses
             .iter()
-            .find(|(body, _)| *body == name)
-            .unwrap_or_else(|| panic!("the model holds {name}"))
-            .1
-    };
-    pieces(a)
+            .map(|pose| Placed::new(self.hull, *pose).core_support(dir))
+            .max_by(|first, second| first.coords.dot(dir).total_cmp(&second.coords.dot(dir)))
+            .expect("a stroke puts a piece at a pose or more")
+    }
+
+    fn radius(&self) -> f64 {
+        self.hull.radius()
+    }
+}
+
+/// The least distance between the pieces of the bodies `a` and `b` at `q` over the stroke
+/// whose corners are `mounts`, each a position of every mount joint: the distance between
+/// the pieces swept from corner to corner ([`Swept`]).
+fn distance_over_the_stroke<const N: usize, const K: usize>(
+    model: &mut SelfCollisionModel<N, K>,
+    q: &Joints<N, K>,
+    mounts: &[Vec<f64>],
+    a: &str,
+    b: &str,
+) -> f64 {
+    let poses_at_corners: Vec<[Vec<Isometry3<f64>>; 2]> = mounts
         .iter()
-        .flat_map(|on_a| {
-            pieces(b)
-                .iter()
-                .map(move |on_b| gjk::distance(on_a, on_b).distance)
+        .map(|mount| {
+            model
+                .set_mount_positions(mount)
+                .expect("a position for each mount joint");
+            let bodies = model.pieces_in_root(q).expect("a finite configuration");
+            [a, b].map(|name| {
+                pieces_of(&bodies, name)
+                    .iter()
+                    .map(|piece| *piece.pose())
+                    .collect()
+            })
         })
-        .fold(f64::INFINITY, f64::min)
+        .collect();
+    let bodies = model.pieces_in_root(q).expect("a finite configuration");
+    let [on_a, on_b]: [Vec<Swept<'_>>; 2] = std::array::from_fn(|body| {
+        pieces_of(&bodies, [a, b][body])
+            .iter()
+            .enumerate()
+            .map(|(piece, placed)| Swept {
+                hull: placed.hull(),
+                poses: poses_at_corners
+                    .iter()
+                    .map(|corner| corner[body][piece])
+                    .collect(),
+            })
+            .collect()
+    });
+    least_between(&on_a, &on_b)
 }
 
 /// The points from `lo` to `hi`, both included, every [`GRID_STEP_RAD`] or finer: `lo`
@@ -282,9 +359,9 @@ fn grid(lo: f64, hi: f64) -> impl Iterator<Item = f64> {
 /// The least distance between the pieces of the bodies `a` and `b` of `model`, the self
 /// model of `description`, over a grid of the joints between the two within their
 /// limits, every [`GRID_STEP_RAD`] or finer, every other joint at home, at each of
-/// [`OPENINGS`] where a finger is one of them, and at each of [`MOUNT_FRACTIONS`] of a
-/// mount joint that carries one of the two and not the other. Two bodies with more than
-/// [`MOST_GRID_JOINTS`] arm joints between them are refused.
+/// [`OPENINGS`] where a finger is one of them, and over the whole stroke of each mount
+/// joint that carries one of the two and not the other ([`distance_over_the_stroke`]).
+/// Two bodies with more than [`MOST_GRID_JOINTS`] arm joints between them are refused.
 pub fn least_distance_within_the_limits<const N: usize, const K: usize>(
     model: &mut SelfCollisionModel<N, K>,
     description: &RobotDescription,
@@ -339,14 +416,10 @@ pub fn least_distance_within_the_limits<const N: usize, const K: usize>(
     let mounts = mount_positions(model, description, a, b);
     openings
         .iter()
-        .flat_map(|&opening| mounts.iter().map(move |mount| (opening, mount)))
-        .flat_map(|(opening, mount)| configurations.iter().map(move |q| (opening, mount, q)))
-        .map(|(opening, mount, q)| {
+        .flat_map(|&opening| configurations.iter().map(move |q| (opening, q)))
+        .map(|(opening, q)| {
             model.set_gripper_openings(&[opening; K]);
-            model
-                .set_mount_positions(mount)
-                .expect("a position for each mount joint");
-            distance_between(model, q, a, b)
+            distance_over_the_stroke(model, q, &mounts, a, b)
         })
         .fold(f64::INFINITY, f64::min)
 }
