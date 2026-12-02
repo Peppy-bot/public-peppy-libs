@@ -205,3 +205,26 @@ fn positions_other_than_one_per_mount_joint_are_refused() {
         );
     }
 }
+
+// A refusal says what to give: one position for each mount joint, in their order, or none
+// (`&[]`) for a mount of no joint that moves.
+#[test]
+fn a_refusal_of_mount_positions_says_what_to_give() {
+    let on_the_column = chain::<4>(Some("column"), JointSelection::PathOrder)
+        .expect("the column's chain drives the lift and the arm");
+    assert_eq!(
+        on_the_column
+            .base_frame_at(&[0.1])
+            .expect_err("a mount of no joint that moves")
+            .to_string(),
+        "1 positions were given for a mount of no joint that moves: give none, `&[]`"
+    );
+    assert_eq!(
+        arm()
+            .base_frame_at(&[])
+            .expect_err("a mount of one joint")
+            .to_string(),
+        "0 positions were given for the mount joints [\"lift\"]: give one for each, in that \
+         order"
+    );
+}
