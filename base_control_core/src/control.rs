@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use control_core::drive_link;
 use control_core::footprint::PartsWithinFootprint;
 use control_core::limiter::Limiter;
+use control_core::loop_time::LastTick;
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{RuntimeClock, wire_from_ns};
 use control_core::odometry::{Odometry, WheelSetpoint};
@@ -617,7 +618,7 @@ pub struct Base<P: BasePort> {
     /// timestamp.
     parts: PartsWithinFootprint,
     /// The last step the loop ran, on the node's clock (ns).
-    last_step_ns: Option<i64>,
+    last_step: LastTick<i64>,
     /// The first step of the limiter's newest run of steps that each
     /// executed a velocity other than 0, on the node's clock (ns): `None`
     /// while it executes 0.
@@ -658,7 +659,7 @@ impl<P: BasePort> Base<P> {
             goal: None,
             slot,
             parts,
-            last_step_ns: None,
+            last_step: LastTick::none(),
             executing_since_ns: None,
             pending: PendingReports::default(),
             published: None,
@@ -814,7 +815,7 @@ impl<P: BasePort> Base<P> {
             .joint_transforms
             .message_at(wire_from_ns(state.timestamp_ns), state.positions);
         self.publish_transforms(wheels).await;
-        let judged_ns = self.last_step_ns.unwrap_or(state.timestamp_ns);
+        let judged_ns = self.last_step.time().unwrap_or(state.timestamp_ns);
         if self.wheels_report_at(judged_ns) {
             self.set_reporting(true, judged_ns);
         }
@@ -968,18 +969,19 @@ impl<P: BasePort> Base<P> {
 
     /// Run every step due on the node's clock, then publish the report of the
     /// newest measurement the clock has reached. A clock that reads earlier
-    /// than the last step starts the base's timing over first. With no step
-    /// yet, the first falls on the grid point at or before the clock's time,
-    /// so a clock that reads between grid points steps the base at once.
+    /// than the last step forgets the step ([`LastTick::went_back`]) and starts
+    /// the base's timing over first. With no step, the next falls on the grid
+    /// point at or before the clock's time, so a clock that reads between grid
+    /// points steps the base at once.
     async fn advance(&mut self) {
         let Some(now_ns) = self.now_ns() else {
             return;
         };
-        if self.last_step_ns.is_some_and(|last_ns| now_ns < last_ns) {
+        if self.last_step.went_back(now_ns) {
             self.start_timing_over(now_ns).await;
         }
         let step_ns = self.config.step_ns;
-        let mut next_ns = self.last_step_ns.map_or_else(
+        let mut next_ns = self.last_step.time().map_or_else(
             || grid_point_at_or_before(now_ns, step_ns),
             |last_ns| last_ns + step_ns,
         );
@@ -990,20 +992,19 @@ impl<P: BasePort> Base<P> {
         self.publish_reports(now_ns).await;
     }
 
-    /// The base's clock reads `now_ns`, earlier than the last step: the
-    /// base's timing starts over on that time. A goal in flight fails with
-    /// `resource_unavailable` and the base comes to rest through the
-    /// limiter, the steps fall on the grid of the new time, the leader's
-    /// stream and the robot stop's hold last on from `now_ns`, and an epoch
-    /// whose last measurement lies after `now_ns` closes, so the wheels
-    /// start a new epoch on their next measurement.
+    /// The base's clock reads `now_ns`, earlier than the last step, which the
+    /// loop forgot: the base's timing starts over on that time. A goal in
+    /// flight fails with `resource_unavailable` and the base comes to rest
+    /// through the limiter, the steps fall on the grid of the new time, the
+    /// leader's stream and the robot stop's hold last on from `now_ns`, and
+    /// an epoch whose last measurement lies after `now_ns` closes, so the
+    /// wheels start a new epoch on their next measurement.
     async fn start_timing_over(&mut self, now_ns: i64) {
         warn!("the base's clock went back to {now_ns} ns: its timing starts over");
         let failure = Failure::new(FailureKind::ResourceUnavailable, CLOCK_WENT_BACK);
         self.fail_goal_now(failure, now_ns).await;
         self.limits
             .take_setpoint(PlanarTwist::ZERO, expired_at(now_ns));
-        self.last_step_ns = None;
         self.executing_since_ns = None;
         self.follower.clock_went_back(now_ns);
         self.status.clock_went_back(now_ns);
@@ -1021,7 +1022,7 @@ impl<P: BasePort> Base<P> {
 
     /// One step of the limiter at `now_ns`, the wheels judged at that time.
     async fn step(&mut self, now_ns: i64) {
-        self.last_step_ns = Some(now_ns);
+        self.last_step.tick(now_ns);
         let reporting = self.wheels_report_at(now_ns);
         self.set_reporting(reporting, now_ns);
         if !reporting {
