@@ -71,6 +71,20 @@ pub struct LimbStatesWire {
     pub openings: Vec<f64>,
 }
 
+/// The grasp points of `$grasp_points`, each a position and an orientation
+/// [x, y, z, w], as `$item`s, field for field: each generated topic or result
+/// of grasp points generates an item type of its own.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __grasp_points {
+    ($grasp_points:expr => $($item:ident)::+) => {
+        $grasp_points
+            .into_iter()
+            .map(|(position, orientation)| $($item)::+ { position, orientation })
+            .collect()
+    };
+}
+
 /// An output the loop sends on: one of each arm's, or one of the robot's.
 pub enum Output {
     ArmSetpoints(ArmId),
