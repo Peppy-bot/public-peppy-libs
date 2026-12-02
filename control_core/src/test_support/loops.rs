@@ -1,5 +1,5 @@
-//! What the loop tests share: a record of when a scripted loop listened, the
-//! cancel a scripted step fires, and a runtime clock a test sets.
+//! What the loop tests share: a record of when a scripted loop listened, and
+//! the cancel a scripted step fires.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -39,16 +39,6 @@ impl Listened {
     pub(crate) fn count(&self) -> usize {
         self.at.borrow().len()
     }
-}
-
-thread_local! {
-    /// The runtime clock of a test (ns), which each test sets on its own thread.
-    pub(crate) static RUNTIME_NS: Cell<i64> = const { Cell::new(0) };
-}
-
-/// The runtime clock of a test ([`RUNTIME_NS`]).
-pub(crate) fn runtime_clock() -> Result<i64, String> {
-    Ok(RUNTIME_NS.get())
 }
 
 /// The sender that cancels a loop, held so a scripted step can fire it, and

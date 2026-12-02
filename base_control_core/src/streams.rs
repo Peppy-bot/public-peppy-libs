@@ -278,7 +278,7 @@ mod tests {
     use std::future::pending;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use control_core::test_support::Logged;
+    use control_core::test_support::{Logged, unticked};
     use frame_tree::TransformRecord;
     use frame_tree::arithmetic::quaternion_of_yaw;
     use tokio::sync::mpsc;
@@ -325,11 +325,6 @@ mod tests {
             linear_velocity,
             angular_velocity,
         }
-    }
-
-    /// The node's clock before its first tick.
-    fn unticked() -> Result<i64, String> {
-        Err("clock not ready: no tick yet".to_owned())
     }
 
     // Each measurement with every value finite reaches the control loop in arrival order, as
