@@ -234,17 +234,7 @@ impl NodeTime {
 mod tests {
     use super::*;
 
-    use std::cell::Cell;
-
-    thread_local! {
-        /// The runtime clock of a test (ns), which each test sets on its own thread.
-        static RUNTIME_NS: Cell<i64> = const { Cell::new(0) };
-    }
-
-    /// The runtime clock of a test ([`RUNTIME_NS`]).
-    fn runtime_clock() -> Result<i64, String> {
-        Ok(RUNTIME_NS.get())
-    }
+    use crate::test_support::loops::{RUNTIME_NS, runtime_clock};
 
     /// A runtime clock before its domain's first tick.
     fn unticked() -> Result<i64, String> {

@@ -1,62 +1,42 @@
-//! What the loop tests share: a record of when a scripted loop listened, the
-//! cancel a scripted step fires, and the text logged while a test runs.
+//! What the tests of this crate and of the crates and nodes on it share, behind
+//! the `testing` feature for theirs: how long a node's test rig waits in real
+//! time for what the node answers, the wait within it, a wire time as
+//! nanoseconds of the rig's clock, and the text logged while a test runs
+//! ([`Logged`]); and what this crate's loop tests share.
 
-use std::cell::{Cell, RefCell};
+use std::fmt::Display;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
-use tokio::sync::oneshot;
-use tokio::time::Instant;
-
+use crate::node_clock::ns_from_wire;
 use crate::sync::lock_ignoring_poison;
 
-/// When a scripted loop listened for each request or message, on the test's
-/// clock. A listen past the most the test expects fails the test at once, so
-/// a loop that runs on past a cancel ends the test with a failure.
-pub(crate) struct Listened {
-    most: usize,
-    pub(crate) at: RefCell<Vec<Instant>>,
+#[cfg(test)]
+pub(crate) mod loops;
+
+/// How long a rig waits in real time for what the node answers: a bound on a
+/// test that fails.
+pub const ANSWER_BUDGET: Duration = Duration::from_secs(30);
+
+/// `answer`, which `what` names, within [`ANSWER_BUDGET`] of real time.
+///
+/// # Panics
+///
+/// When `answer` is not ready within [`ANSWER_BUDGET`], naming `what`.
+pub async fn within<T>(what: impl Display, answer: impl Future<Output = T>) -> T {
+    tokio::time::timeout(ANSWER_BUDGET, answer)
+        .await
+        .unwrap_or_else(|_| panic!("the rig waited {ANSWER_BUDGET:?} for {what}"))
 }
 
-impl Listened {
-    pub(crate) fn at_most(most: usize) -> Self {
-        Self {
-            most,
-            at: RefCell::default(),
-        }
-    }
-
-    /// Notes one listen and gives how many there were.
-    pub(crate) fn note(&self) -> usize {
-        let mut listens = self.at.borrow_mut();
-        listens.push(Instant::now());
-        assert!(
-            listens.len() <= self.most,
-            "listen {} is past the {} the test expects",
-            listens.len(),
-            self.most
-        );
-        listens.len()
-    }
-
-    pub(crate) fn count(&self) -> usize {
-        self.at.borrow().len()
-    }
-}
-
-/// The sender that cancels a loop, held so a scripted step can fire it, and
-/// the future the loop watches.
-pub(crate) fn cancellation() -> (Cell<Option<oneshot::Sender<()>>>, impl Future<Output = ()>) {
-    let (cancel, cancelled) = oneshot::channel();
-    (Cell::new(Some(cancel)), async move {
-        let _ = cancelled.await;
-    })
-}
-
-pub(crate) fn cancel(sender: &Cell<Option<oneshot::Sender<()>>>) {
-    if let Some(sender) = sender.take() {
-        let _ = sender.send(());
-    }
+/// A wire time as nanoseconds of the rig's clock.
+///
+/// # Panics
+///
+/// On a time no stamp holds.
+pub fn ns(time: SystemTime) -> i64 {
+    ns_from_wire(time).expect("a time of the rig's clock")
 }
 
 /// The text logged on this thread while the capture's guard lives. Every
@@ -64,7 +44,7 @@ pub(crate) fn cancel(sender: &Cell<Option<oneshot::Sender<()>>>) {
 /// first reached on a thread with no subscriber can cache itself as never
 /// logged, and a counting test then reads no line.
 #[derive(Clone, Default)]
-pub(crate) struct Logged(Arc<Mutex<Vec<u8>>>);
+pub struct Logged(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Logged {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -78,7 +58,8 @@ impl std::io::Write for Logged {
 }
 
 impl Logged {
-    pub(crate) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+    /// The capture of what is logged on this thread until the guard drops.
+    pub fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
         let logged = Self::default();
         let writer = logged.clone();
         let guard = tracing::subscriber::set_default(
@@ -90,10 +71,50 @@ impl Logged {
         (logged, guard)
     }
 
-    pub(crate) fn lines_holding(&self, text: &str) -> usize {
+    /// How many lines logged so far hold `text`.
+    pub fn lines_holding(&self, text: &str) -> usize {
         String::from_utf8_lossy(&lock_ignoring_poison(&self.0))
             .lines()
             .filter(|line| line.contains(text))
             .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::UNIX_EPOCH;
+
+    use super::*;
+    use crate::node_clock::wire_from_ns;
+
+    /// The granularity of tokio's timer, which rounds each deadline up to it: an answer this
+    /// far inside the budget is due on an earlier tick of the timer than the budget's end.
+    const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_within_the_budget_is_given() {
+        let answer = async {
+            tokio::time::sleep(ANSWER_BUDGET - TIMER_GRANULARITY).await;
+            7
+        };
+        assert_eq!(within("the answer", answer).await, 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "the rig waited 30s for the lift's result")]
+    async fn an_answer_that_never_comes_fails_the_test_naming_it() {
+        within("the lift's result", std::future::pending::<()>()).await;
+    }
+
+    #[test]
+    fn a_wire_time_reads_as_the_nanoseconds_it_was_made_from() {
+        let time_ns = 1_020_000_000;
+        assert_eq!(ns(wire_from_ns(time_ns)), time_ns);
+    }
+
+    #[test]
+    #[should_panic(expected = "a time of the rig's clock")]
+    fn a_time_before_the_clocks_origin_fails_the_test() {
+        ns(UNIX_EPOCH - Duration::from_nanos(1));
     }
 }
