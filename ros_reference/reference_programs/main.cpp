@@ -21,6 +21,7 @@
 #include "chain_collision.hpp"
 #include "chomp_refinement.hpp"
 #include "collision_monitor.hpp"
+#include "controller_server.hpp"
 #include "diff_drive_odometry.hpp"
 #include "forward_kinematics.hpp"
 #include "global_costmap.hpp"
@@ -30,6 +31,8 @@
 #include "obstacle_projection.hpp"
 #include "occupancy.hpp"
 #include "orientation_constraints.hpp"
+#include "passed_poses.hpp"
+#include "path_through_poses.hpp"
 #include "path_timing.hpp"
 #include "planning.hpp"
 #include "planning_scene.hpp"
@@ -52,6 +55,7 @@ const std::map<std::string, Reference> references = {
     {"chain_collision", ros_reference::chain_collision},
     {"chomp_refinement", ros_reference::chomp_refinement},
     {"collision_monitor", ros_reference::collision_monitor},
+    {"controller_server", ros_reference::controller_server},
     {"diff_drive_odometry", ros_reference::diff_drive_odometry},
     {"forward_kinematics", ros_reference::forward_kinematics},
     {"global_costmap", ros_reference::global_costmap},
@@ -61,6 +65,8 @@ const std::map<std::string, Reference> references = {
     {"obstacle_projection", ros_reference::obstacle_projection},
     {"occupancy", ros_reference::occupancy},
     {"orientation_constraints", ros_reference::orientation_constraints},
+    {"passed_poses", ros_reference::passed_poses},
+    {"path_through_poses", ros_reference::path_through_poses},
     {"path_timing", ros_reference::path_timing},
     {"planning", ros_reference::planning},
     {"planning_scene", ros_reference::planning_scene},

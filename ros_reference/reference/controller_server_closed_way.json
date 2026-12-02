@@ -1,0 +1,8 @@
+{
+  "ends": "no_valid_control",
+  "kind": "controller_server",
+  "steps": [
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[30,30],"twist":[0.5,0,0.41717585336273316]},
+    {"goal_reached":false,"outcome":"no_valid_control","progress":true,"pruned":[39,25],"twist":[]}
+  ]
+}

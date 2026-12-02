@@ -1,0 +1,11 @@
+{
+  "ends": "steps",
+  "kind": "controller_server",
+  "steps": [
+    {"goal_reached":false,"outcome":"no_valid_control","progress":true,"pruned":[39,25],"twist":[]},
+    {"goal_reached":false,"outcome":"no_valid_control","progress":true,"pruned":[39,25],"twist":[]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[39,25],"twist":[0,0,-0.16000000000000003]},
+    {"goal_reached":false,"outcome":"no_valid_control","progress":true,"pruned":[39,25],"twist":[]},
+    {"goal_reached":false,"outcome":"no_valid_control","progress":true,"pruned":[39,25],"twist":[]}
+  ]
+}

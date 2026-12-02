@@ -173,16 +173,17 @@ class Grid:
         cost = self.costs[y][x]
         return (cost == UNKNOWN and allow_unknown) or cost < INSCRIBED
 
-    def scenario(self, name, planner_parameters, smoother, plans, blocked=()):
-        """The scenario `name`, whose plans start and end on passable cells but for the
-        points `blocked`."""
-        allow_unknown = planner_parameters["allow_unknown"]
-        for plan in plans:
-            for end in (plan["start"], plan["goal"]):
-                if end[:2] not in blocked and not self.passable(end, allow_unknown):
-                    raise SystemExit(f"{name}: {end} lies on no passable cell")
+    def require_passable(self, name, ends, allow_unknown, blocked=()):
+        """Exits unless each of `ends`, the starts and goals of the scenario `name`, lies on
+        a passable cell, but for the points `blocked`."""
+        for end in ends:
+            if end[:2] not in blocked and not self.passable(end, allow_unknown):
+                raise SystemExit(f"{name}: {end} lies on no passable cell")
+
+    def planned_on(self, planner_parameters, smoother):
+        """What Smac 2D plans on in a scenario: this grid, the footprint, and the planner's
+        and the smoother's parameters."""
         return {
-            "kind": "smac_2d",
             "grid": {
                 "size_x": self.size_x,
                 "size_y": self.size_y,
@@ -193,6 +194,16 @@ class Grid:
             "footprint": FOOTPRINT,
             "planner": planner_parameters,
             "smoother": smoother,
+        }
+
+    def scenario(self, name, planner_parameters, smoother, plans, blocked=()):
+        """The scenario `name`, whose plans start and end on passable cells but for the
+        points `blocked`."""
+        ends = [end for plan in plans for end in (plan["start"], plan["goal"])]
+        self.require_passable(name, ends, planner_parameters["allow_unknown"], blocked)
+        return {
+            "kind": "smac_2d",
+            **self.planned_on(planner_parameters, smoother),
             "plans": plans,
         }
 

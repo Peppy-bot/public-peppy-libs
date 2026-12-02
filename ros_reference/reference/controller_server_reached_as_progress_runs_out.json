@@ -1,0 +1,9 @@
+{
+  "ends": "reached",
+  "kind": "controller_server",
+  "steps": [
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[30,31],"twist":[0.33300530249029325,0,0.5555555555555556]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[55,9],"twist":[0.33333333333333365,0,1.8503717077085955e-15]},
+    {"goal_reached":true,"outcome":"goal_reached","progress":null,"pruned":[62,2],"twist":[]}
+  ]
+}
