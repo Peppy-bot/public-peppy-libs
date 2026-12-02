@@ -22,87 +22,14 @@
 
 mod common;
 
-use std::num::NonZeroU32;
-
-use common::finite::{multiplier, non_negative};
 use common::footprints::padded;
-use common::poses::planar;
-use control_core::planar_pose::PlanarPose;
-use control_core::positive_finite::PositiveFinite;
-use frame_tree::arithmetic::normalize_angle;
-use navigation_core::grid::{Cell, CostGrid, GridGeometry};
-use navigation_core::planner::{
-    PlanError, PlannerParams, SearchParams, SmootherParams, plan, search,
+use common::planners::{
+    HEADING_RAD, SMOOTHED_M, cell_of, grid_of, heading_difference, raw_params, smoothed_params,
 };
+use common::poses::pose_of;
+use navigation_core::grid::CostGrid;
+use navigation_core::planner::{PlanError, plan, search};
 use ros_reference::smac_2d::{Cases, Outcome};
-
-/// How far a smoothed pose may lie from Smac's, in meters: the ticket's bound.
-const SMOOTHED_M: f64 = 1e-9;
-
-/// How far a pose's heading may lie from Smac's, in radians: Smac carries a heading as
-/// its quaternion, which reads back within rounding of the angle that made it.
-const HEADING_RAD: f64 = 1e-9;
-
-fn count(value: u32) -> NonZeroU32 {
-    NonZeroU32::new(value).expect("the scenario's bound is positive")
-}
-
-/// The planner settings of `cases`, with the smoother off.
-fn raw_params(cases: &Cases) -> PlannerParams {
-    let planner = &cases.planner;
-    PlannerParams {
-        search: SearchParams {
-            cost_travel_multiplier: multiplier(planner.cost_travel_multiplier),
-            allow_unknown: planner.allow_unknown,
-            max_iterations: count(planner.max_iterations),
-        },
-        use_final_approach_orientation: planner.use_final_approach_orientation,
-        smoother: None,
-    }
-}
-
-/// The planner settings of `cases`, smoothed at its iteration bound.
-fn smoothed_params(cases: &Cases) -> PlannerParams {
-    let smoother = &cases.smoother;
-    PlannerParams {
-        smoother: Some(SmootherParams {
-            tolerance_m: non_negative(smoother.tolerance),
-            max_iterations: count(smoother.max_iterations),
-            w_data: non_negative(smoother.w_data),
-            w_smooth: non_negative(smoother.w_smooth),
-            refinements: if smoother.do_refinement {
-                smoother.refinement_num
-            } else {
-                0
-            },
-        }),
-        ..raw_params(cases)
-    }
-}
-
-fn grid_of(cases: &Cases) -> CostGrid {
-    let grid = cases.grid;
-    let resolution = PositiveFinite::parse(grid.resolution).expect("a positive resolution");
-    let geometry = GridGeometry::new(grid.size_x, grid.size_y, resolution, grid.origin)
-        .expect("the scenario's grid is one");
-    CostGrid::from_costs(geometry, cases.costs.clone()).expect("a cost a cell")
-}
-
-fn pose_of(pose: [f64; 3]) -> PlanarPose {
-    planar(pose[0], pose[1], pose[2])
-}
-
-/// The cell of `grid` holding the position of `pose`, a scenario's start or goal.
-fn cell_of(grid: &CostGrid, pose: PlanarPose) -> Cell {
-    grid.geometry()
-        .cell_of([pose.x(), pose.y()])
-        .expect("the scenario's start and goal lie in its grid")
-}
-
-/// The difference of two headings, on the circle.
-fn heading_difference(a: f64, b: f64) -> f64 {
-    normalize_angle(a - b).abs()
-}
 
 /// The cell whose corner Smac puts a pose of its unsmoothed path at: the pose less the
 /// grid's origin in single precision, over the resolution, rounded.
@@ -131,9 +58,10 @@ fn the_planner_gives_smac_2ds_paths() {
             "{}: Smac plans with a goal tolerance of 0, as ours does",
             cases.name
         );
-        let grid = grid_of(cases);
+        let grid = grid_of(cases.grid, &cases.costs);
         let footprint = padded(&cases.footprint, 0.0);
-        let (raw, smoothed) = (raw_params(cases), smoothed_params(cases));
+        let raw = raw_params(&cases.planner);
+        let smoothed = smoothed_params(&cases.planner, &cases.smoother);
         for (index, expected) in cases.plans.iter().enumerate() {
             let what = format!("{} plan {index}", cases.name);
             let (start, goal) = (pose_of(expected.start), pose_of(expected.goal));

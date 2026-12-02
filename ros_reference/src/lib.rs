@@ -29,6 +29,7 @@ pub mod cartesian_paths;
 pub mod chain_collision;
 pub mod chomp_refinement;
 pub mod collision_monitor;
+pub mod controller_server;
 pub mod diff_drive_odometry;
 pub mod forward_kinematics;
 pub mod global_costmap;
@@ -39,6 +40,8 @@ pub mod metrics;
 pub mod obstacle_projection;
 pub mod occupancy;
 pub mod orientation_constraints;
+pub mod passed_poses;
+pub mod path_through_poses;
 pub mod path_timing;
 pub mod planning;
 pub mod planning_scene;
@@ -82,6 +85,7 @@ enum Kind {
     ChainCollision,
     ChompRefinement,
     CollisionMonitor,
+    ControllerServer,
     DiffDriveOdometry,
     ForwardKinematics,
     GlobalCostmap,
@@ -91,6 +95,8 @@ enum Kind {
     ObstacleProjection,
     Occupancy,
     OrientationConstraints,
+    PassedPoses,
+    PathThroughPoses,
     PathTiming,
     Planning,
     PlanningScene,

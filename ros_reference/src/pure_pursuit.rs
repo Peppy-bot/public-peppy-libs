@@ -116,7 +116,7 @@ struct Scenario {
 /// and angular z.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StepInput {
+pub(crate) struct StepInput {
     at_ns: i64,
     pose: [f64; 3],
     speed: [f64; 3],
@@ -132,9 +132,10 @@ struct Reference {
     steps: Vec<StepRead>,
 }
 
+/// The record of a step as the reference gives it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StepRead {
+pub(crate) struct StepRead {
     pruned: Vec<usize>,
     outcome: Outcome,
     /// Null when the step ended before the check; each field is required.
@@ -177,23 +178,29 @@ pub struct Step {
     pub twist: Option<[f64; 3]>,
 }
 
-/// A pure pursuit scenario paired with its reference output.
-pub struct Cases {
-    /// The scenario's file name under `scenarios/`, without `.json`.
-    pub name: String,
+/// What the controller server's plugins run on in a pure pursuit scenario: its cost grid,
+/// its footprint and the parameters of each plugin.
+pub struct Scene {
     pub grid: Grid,
     /// Every cell's cost, row by row from the first cell.
     pub costs: Vec<u8>,
     pub track_unknown_space: bool,
     pub footprint: Vec<[f64; 2]>,
-    /// The footprint's radii as Nav2's layered cost map takes them.
-    pub inscribed_radius: f64,
-    pub circumscribed_radius: f64,
     pub controller_frequency: f64,
     pub controller: ControllerParameters,
     pub goal_checker: GoalCheckerParameters,
     pub progress_checker: ProgressCheckerParameters,
     pub path_handler: PathHandlerParameters,
+}
+
+/// A pure pursuit scenario paired with its reference output.
+pub struct Cases {
+    /// The scenario's file name under `scenarios/`, without `.json`.
+    pub name: String,
+    pub scene: Scene,
+    /// The footprint's radii as Nav2's layered cost map takes them.
+    pub inscribed_radius: f64,
+    pub circumscribed_radius: f64,
     pub plan: Vec<[f64; 3]>,
     pub steps: Vec<Step>,
 }
@@ -213,7 +220,8 @@ impl Cases {
     }
 }
 
-fn pair(name: String, scenario: Scenario, reference: Reference) -> Cases {
+/// The scene, the plan and the steps of `scenario`.
+fn scene_of(scenario: Scenario) -> (Scene, Vec<[f64; 3]>, Vec<StepInput>) {
     let Scenario {
         kind: ThisKind::PurePursuit,
         grid,
@@ -228,18 +236,40 @@ fn pair(name: String, scenario: Scenario, reference: Reference) -> Cases {
         plan,
         steps,
     } = scenario;
-    let Reference {
-        kind: ThisKind::PurePursuit,
-        inscribed_radius,
-        circumscribed_radius,
-        steps: steps_read,
-    } = reference;
+    let scene = Scene {
+        grid,
+        costs: costs.into_iter().flatten().collect(),
+        track_unknown_space,
+        footprint,
+        controller_frequency,
+        controller,
+        goal_checker,
+        progress_checker,
+        path_handler,
+    };
+    (scene, plan, steps)
+}
+
+/// The scene and the plan of the pure pursuit scenario `name`, which a controller server
+/// scenario names as the scene of its follow.
+pub(crate) fn read_scene(name: &str) -> (Scene, Vec<[f64; 3]>) {
+    let (scene, plan, _) = scene_of(read_scenario(name));
+    (scene, plan)
+}
+
+/// The steps `steps` of the scenario `name`, each with the record the reference gives it,
+/// `steps_read` in the same order.
+pub(crate) fn paired_steps(
+    name: &str,
+    steps: &[StepInput],
+    steps_read: Vec<StepRead>,
+) -> Vec<Step> {
     assert_eq!(
         steps_read.len(),
         steps.len(),
         "{name}: the reference ran every step"
     );
-    let steps = steps
+    steps
         .iter()
         .zip(steps_read)
         .enumerate()
@@ -271,20 +301,23 @@ fn pair(name: String, scenario: Scenario, reference: Reference) -> Cases {
                 twist,
             }
         })
-        .collect();
-    Cases {
-        name,
-        grid,
-        costs: costs.into_iter().flatten().collect(),
-        track_unknown_space,
-        footprint,
+        .collect()
+}
+
+fn pair(name: String, scenario: Scenario, reference: Reference) -> Cases {
+    let (scene, plan, steps) = scene_of(scenario);
+    let Reference {
+        kind: ThisKind::PurePursuit,
         inscribed_radius,
         circumscribed_radius,
-        controller_frequency,
-        controller,
-        goal_checker,
-        progress_checker,
-        path_handler,
+        steps: steps_read,
+    } = reference;
+    let steps = paired_steps(&name, &steps, steps_read);
+    Cases {
+        name,
+        scene,
+        inscribed_radius,
+        circumscribed_radius,
         plan,
         steps,
     }
@@ -318,8 +351,8 @@ mod tests {
                 cases.name
             );
             assert_eq!(
-                cases.costs.len(),
-                cases.grid.size_x as usize * cases.grid.size_y as usize,
+                cases.scene.costs.len(),
+                cases.scene.grid.size_x as usize * cases.scene.grid.size_y as usize,
                 "{} holds a cost a cell",
                 cases.name
             );

@@ -375,6 +375,15 @@ amd64 build, so it runs with no ROS on the machine.
   parameters, a goal tolerance of 0, the A* path is Smac 2D's with its smoother off, cell
   for cell, its poses Smac's bit for bit, and the smoothed path at the same iteration
   bound lies within 1e-9 m of Smac's. It runs on amd64.
+- `tests/ros_reference_path_through_poses.rs`: on the same cost grid, footprint, start,
+  goals and parameters, the path of `plan_through` is the one the planner server's loop
+  joins of Smac 2D's legs, pose for pose, its positions Smac's bit for bit with the
+  smoother off and within 1e-9 m smoothed; a plan that a leg ends, ends at the same leg
+  with Smac's failure; and goals of no pose are refused where the server refuses them. It
+  runs on amd64.
+- `tests/ros_reference_passed_poses.rs`: for the same goals, radius and base poses,
+  `Goals::remove_passed` leaves after each tick the goals that Nav2's RemovePassedGoals
+  node leaves, the last of the scenario's.
 - `tests/ros_reference_inflation.rs`: for the same costs, footprint, padding and
   parameters, the padded footprint and its inscribed radius are Nav2's, and the inflated
   grid of a radius at least that inscribed radius is that of Nav2's inflation layer, bit
@@ -400,6 +409,11 @@ amd64 build, so it runs with no ROS on the machine.
   the plan in the cost grid's own frame and pruned by the controller server's path
   handler, the command equals Nav2's regulated pure pursuit's within 1e-9, and the goal
   and progress checkers decide as Nav2's.
+- `tests/ros_reference_controller_server.rs`: for the same plan, poses, speeds, times, cost
+  grid and failure tolerance, each cycle of `Follow::step` gives the command of Nav2's
+  controller server within 1e-9, no command where the server sends zero velocity within
+  its failure tolerance, and at the step where the server ends the follow, the same
+  ending: the goal reached, no progress, no valid command, or patience exceeded.
 - `tests/ros_reference_collision_monitor.rs`: for the same points, read as a source's
   newest points on a free grid that holds every pose of the projection, padded footprint,
   velocity and clock, the source's readings stamped at their arrival, the stop slows and
