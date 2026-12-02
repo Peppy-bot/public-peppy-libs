@@ -29,7 +29,7 @@ use control_core::positive_finite::PositiveFinite;
 use control_core::stream_window::fresh_at;
 use control_core::sync::take_newest;
 use tokio::sync::{mpsc, watch};
-use tracing::{error, warn};
+use tracing::error;
 
 use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::path_checks::Verdict;
@@ -284,6 +284,9 @@ impl LiftOutputs for NoLift {
 pub struct LiftTick {
     /// The runtime clock's time (ns), `None` while it gives none.
     pub now_ns: Option<i64>,
+    /// Whether the runtime clock went back on this tick, to before the last
+    /// tick's reading.
+    pub clock_went_back: bool,
     /// The lift's newest measurement, `None` while its sensing is silent.
     pub measured: Option<LiftState>,
     /// The command the loop sent last.
@@ -369,8 +372,6 @@ pub struct Lift<L> {
     /// times ([`Kept::order`]), the newest last, none at a time after the
     /// runtime clock's last reading.
     window: VecDeque<Kept>,
-    /// The runtime clock's reading on the last tick it gave one.
-    clock_ns: Option<i64>,
     /// The command the loop sent last, from the seed on the position the lift
     /// first measured.
     commanded: f64,
@@ -404,7 +405,6 @@ impl<L: LiftOutputs> Lift<L> {
             setpoints: Slot::new(format!("{} joint_setpoints", lift.name)),
             states: Slot::new("lift_states"),
             window: VecDeque::new(),
-            clock_ns: None,
             commanded: 0.0,
         }
     }
@@ -455,7 +455,6 @@ impl<L: LiftOutputs> Lift<L> {
     /// The window keeps it while the clock gives a time and its stamp counts
     /// at one ([`Kept::on_arrival`]).
     pub(crate) fn seed(&mut self, now_ns: Option<i64>) {
-        self.note_clock(now_ns);
         let first = self
             .measured
             .borrow_and_update()
@@ -483,21 +482,13 @@ impl<L: LiftOutputs> Lift<L> {
             .expect("the seed took the lift's first measurement")
     }
 
-    /// Note `now_ns`, the runtime clock's reading on a tick. When the clock
-    /// went back since the last reading it gave, the window lets go of each
-    /// measurement that counts after `now_ns`, so it holds no time after the
-    /// clock's reading; one that counts at or before it stays, and the lift
-    /// reports on it while it is fresh.
-    pub(crate) fn note_clock(&mut self, now_ns: Option<i64>) {
-        let Some(now_ns) = now_ns else {
-            return;
-        };
-        let went_back = self.clock_ns.is_some_and(|last_ns| now_ns < last_ns);
-        self.clock_ns = Some(now_ns);
-        if went_back {
-            warn!("the runtime clock went back to {now_ns} ns: the lift's measurements start over");
-            self.window.retain(|kept| kept.at.ns() <= now_ns);
-        }
+    /// The runtime clock went back to `now_ns`, before the loop's last
+    /// reading of it: the window lets go of each measurement that counts
+    /// after `now_ns`, so it holds no time after the clock's reading; one that
+    /// counts at or before it stays, and the lift reports on it while it is
+    /// fresh.
+    pub(crate) fn clock_went_back(&mut self, now_ns: i64) {
+        self.window.retain(|kept| kept.at.ns() <= now_ns);
     }
 
     /// Read the lift's measurement once at `now_ns` on the runtime clock,

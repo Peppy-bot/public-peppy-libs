@@ -36,7 +36,8 @@
 //! - [`liveness`]: each follower's delivery watchdog and cadence, and each
 //!   limb's readiness for a move.
 //! - [`arm_order`]: the arms a goal names, in its order.
-//! - [`coordinator`]: the coordination loop, and the requests it answers.
+//! - [`coordinator`]: the coordination loop, on the host's time or a node's
+//!   clock, and the requests it answers.
 //! - [`outputs`]: the output port the loop sends through, and the outputs it
 //!   sends on, each by its name, each message stamped and each failed send
 //!   logged once per window.

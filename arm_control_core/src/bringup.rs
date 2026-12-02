@@ -14,8 +14,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use control_core::loop_time::{Instants, LoopTime};
 use control_core::move_slot::MoveSlot;
-use control_core::node_clock::RuntimeClock;
 use robot_description::{Driven, Lift, LiftError, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, BaseFrame, MountError, SrsError};
 use tempfile::TempDir;
@@ -191,13 +191,14 @@ pub fn arm_models(description: &RobotDescription) -> Result<PerArm<Arm, ARMS>, B
     .transpose()
 }
 
-/// Bring the arms of `driven` up on the parameters of `launch`, every result
-/// with no measurement stamped on `clock`, the runtime clock, and every
-/// transform of the arms started at `started`.
+/// Bring the arms of `driven` up on the parameters of `launch`, the
+/// coordination loop and its leaders' activity on `time`, every result with no
+/// measurement stamped on `time`'s runtime clock, and every transform of the
+/// arms started at `started`.
 pub fn bringup(
     driven: &'static Driven<ARM_DOF, ARMS>,
     launch: &ArmLaunch,
-    clock: RuntimeClock,
+    time: LoopTime,
     started: SystemTime,
 ) -> Result<Bringup, BringupError> {
     let description = driven.description();
@@ -274,11 +275,11 @@ pub fn bringup(
         limits,
         start_tolerance_rad: launch.start_tolerance.get(),
         robot_frame: description.root_link(),
-        clock,
+        time: time.clone(),
     };
     let planners =
         models.map(|arm, model| Planner::new(arm, model, &bases[arm], plan_config(limits[arm])));
-    let (ends, channels, requests, governor_config) = wire(launch_config);
+    let (ends, channels, requests, governor_config) = wire(launch_config, time.instants());
     Ok(Bringup {
         governor,
         planners,
@@ -293,9 +294,10 @@ pub fn bringup(
             velocity_filter_cutoff_hz: launch.velocity_filter_cutoff_hz,
             upstream_mode: launch.upstream_mode,
             parts: None,
+            time: time.clone(),
         },
         stamping: Stamping::new(
-            clock,
+            time.clock(),
             JointTransforms::new(description, lift.as_ref(), started),
         ),
         limits,
@@ -324,14 +326,16 @@ fn refuse_other_mount(
 }
 
 /// The channels between the loop and the node, the governor controls
-/// starting at `launch_config`. Listeners fill the watch slots; action
-/// handlers send accepted goals; the coordinator reads all of it and, while a
-/// move runs, clears that arm's command watch. The command streams are held
-/// by the coordinator as their sender (read + clear); the listener keeps a
-/// clone. State streams stay reader-side: the coordinator reads a receiver
-/// subscribed to the listener's sender.
+/// starting at `launch_config` and the leaders' activity read on `instants`.
+/// Listeners fill the watch slots; action handlers send accepted goals; the
+/// coordinator reads all of it and, while a move runs, clears that arm's
+/// command watch. The command streams are held by the coordinator as their
+/// sender (read + clear); the listener keeps a clone. State streams stay
+/// reader-side: the coordinator reads a receiver subscribed to the listener's
+/// sender.
 fn wire(
     launch_config: GovernorConfig,
+    instants: Instants,
 ) -> (
     NodeEnds,
     PerArm<ArmChannels, ARMS>,
@@ -348,8 +352,8 @@ fn wire(
     let readiness = PerArm::from_fn(|_| SharedReadiness::default());
     let gripper_readiness = PerArm::from_fn(|_| SharedReadiness::default());
     let (config_tx, config_rx) = watch::channel(launch_config);
-    let arm_activity = PerArm::from_fn(|_| LeaderActivity::default());
-    let gripper_activity = PerArm::from_fn(|_| LeaderActivity::default());
+    let arm_activity = PerArm::from_fn(|_| LeaderActivity::on(instants));
+    let gripper_activity = PerArm::from_fn(|_| LeaderActivity::on(instants));
     // Each arm's channels, the goals of its arm and of its gripper received
     // there and sent by the action handlers.
     let (goal_txs, channels) = PerArm::from_fn(|arm| {
@@ -408,7 +412,7 @@ mod tests {
             let up = bringup(
                 driven(model),
                 &arm_launch(),
-                || Ok(0),
+                LoopTime::host(|| Ok(0)),
                 SystemTime::UNIX_EPOCH,
             )
             .expect("an OpenArm brings up");

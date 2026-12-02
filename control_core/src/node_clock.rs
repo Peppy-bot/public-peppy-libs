@@ -103,16 +103,19 @@ impl NodeClock {
                 tokio::time::sleep(Duration::from_nanos(left)).await;
             }
             Source::Simulation { ticks, .. } => {
-                if ticks
-                    .clone()
-                    .wait_for(|now| *now >= deadline_ns)
-                    .await
-                    .is_err()
-                {
-                    std::future::pending::<()>().await;
-                }
+                wait_for_tick(ticks, |now| now >= deadline_ns).await;
             }
         }
+    }
+
+    /// Resolves once this clock reads `deadline_ns` or later, as [`NodeClock::until`] does,
+    /// or at the first tick of a simulation clock whose time `ends` holds of. A wait on the
+    /// wall clock sleeps on tokio's timer for the time left to the deadline as it begins.
+    pub(crate) async fn until_or(&self, deadline_ns: u64, mut ends: impl FnMut(u64) -> bool) {
+        let Source::Simulation { ticks, .. } = &self.0 else {
+            return self.until(deadline_ns).await;
+        };
+        wait_for_tick(ticks, |now| now >= deadline_ns || ends(now)).await;
     }
 
     /// The ticks of a simulation clock, which change at each tick and close when its feed
@@ -122,6 +125,14 @@ impl NodeClock {
             Source::Wall => None,
             Source::Simulation { ticks, .. } => Some(ticks.clone()),
         }
+    }
+}
+
+/// Resolves once `ends` holds of the time of a simulation clock's `ticks`, now or at a later
+/// tick; never once the clock's feed is dropped first.
+async fn wait_for_tick(ticks: &watch::Receiver<u64>, mut ends: impl FnMut(u64) -> bool) {
+    if ticks.clone().wait_for(|now| ends(*now)).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 

@@ -198,7 +198,13 @@ impl BaseStatus {
 
 /// An admitted goal: the release of the move slot it holds, which frees the
 /// slot on every end of the goal and when the goal never reaches the control
-/// loop, the time it was admitted at, and the odometry it was placed by.
+/// loop, the time it was admitted at, and the odometry it was placed by. A
+/// goal that starts on a reading of the runtime clock earlier than its
+/// admission's was admitted before a step back of that clock, and fails. On
+/// the host's time three of arm_control_core's four handler macros read no
+/// runtime clock, so the arms keep one rule for every arm and gripper goal:
+/// an arm goal's claim keeps the host's monotonic instant of its admission,
+/// which the arms' loop orders against the instant it read the step back.
 pub struct Admitted {
     _release: SlotRelease,
     admitted_ns: i64,
@@ -206,7 +212,7 @@ pub struct Admitted {
 }
 
 impl Admitted {
-    /// When the admission admitted the goal, on the node's clock (ns).
+    /// When the admission admitted the goal, on the runtime clock (ns).
     pub fn admitted_ns(&self) -> i64 {
         self.admitted_ns
     }

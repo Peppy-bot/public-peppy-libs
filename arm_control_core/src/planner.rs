@@ -33,7 +33,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use control_core::chase::{chase_along, chase_step};
 use control_core::geometry::pose_arrays;
-use control_core::move_slot::{MoveSlot, SlotRelease};
+use control_core::loop_time::LoopTime;
+use control_core::move_slot::{Busy, MoveSlot, SlotRelease};
 use control_core::node_clock::{RuntimeClock, wire_from_ns};
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use control_core::positive_finite::PositiveFinite;
@@ -48,7 +49,7 @@ use srs_model::{Arm, BaseFrame, JointVec, Limit, plan_line};
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
-use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
+use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure, clock_went_back_failure};
 use crate::governor::{HandBasis, PathArms};
 use crate::robot::{ARMS, arm_name};
 use crate::settle::{
@@ -108,9 +109,10 @@ pub struct PlanConfig {
     /// The robot frame, the root link of the robot's URDF: the frame of every
     /// pose the arm model gives, and of each Cartesian result.
     pub robot_frame: &'static str,
-    /// The node's clock: the time of a Cartesian result that reports the
-    /// joints commanded last.
-    pub clock: RuntimeClock,
+    /// The coordination loop's time: its runtime clock gives the time of a
+    /// Cartesian result that reports the joints commanded last, and its
+    /// instants the time a plan took.
+    pub time: LoopTime,
 }
 
 /// Why an arm has no fresh measurement of its joints.
@@ -347,7 +349,7 @@ impl JointReply {
     /// ends.
     async fn finish(
         self,
-        claim: SlotRelease,
+        claim: Admitted,
         planner: &Planner,
         outcome: Outcome,
         measured: Measurement,
@@ -379,7 +381,7 @@ impl JointReply {
 
     /// Fail the move of the arm `arm` with `failure`, which reports no
     /// joints, `claim` freed first.
-    async fn fail(self, claim: SlotRelease, arm: ArmId, failure: Failure) {
+    async fn fail(self, claim: Admitted, arm: ArmId, failure: Failure) {
         drop(claim);
         match self {
             Self::MoveArmJoints { ctx, .. } => {
@@ -429,43 +431,121 @@ pub struct ArmMoveRequest {
 /// The sender of each limb's goals of type `G`, the limbs in place order.
 pub type GoalSenders<G> = PerArm<mpsc::Sender<G>, ARMS>;
 
+/// The claim an admitted goal holds on its limb's move slot: the release
+/// that frees the slot on drop, and when the admission took the claim, on
+/// the host's monotonic clock, which orders the goal against a step back of
+/// the runtime clock that the coordination loop reads ([`StepBack`]). On the
+/// host's time three of the arms' four handler macros read no runtime clock,
+/// so the arms keep this one rule for every arm and gripper goal;
+/// base_control_core keeps its own, a base goal keeping the runtime clock's
+/// reading at its admission.
+#[must_use = "dropping an Admitted frees its move slot"]
+pub struct Admitted {
+    _release: SlotRelease,
+    at: Instant,
+}
+
+impl Admitted {
+    /// Claim `slot` for a goal its admission admits now, or who holds it.
+    pub fn claim(slot: &MoveSlot) -> Result<Self, Busy> {
+        Self::claim_at(slot, Instant::now())
+    }
+
+    /// Claim `slot` for a goal admitted at `at`, or who holds it.
+    pub(crate) fn claim_at(slot: &MoveSlot, at: Instant) -> Result<Self, Busy> {
+        let release = slot.claim()?;
+        Ok(Self {
+            _release: release,
+            at,
+        })
+    }
+}
+
+/// When the coordination loop last read a step back of the runtime clock, on
+/// the host's monotonic clock, the clock an admission takes its claim on
+/// ([`Admitted`]): a goal whose claim came before it was admitted before the
+/// step back. Such a goal fails at its start, and the loop ends such a move
+/// in flight on the tick that reads the step back; a move whose claim came
+/// after it runs on. base_control_core orders its goals by the runtime
+/// clock: a base goal fails at its start when the clock reads earlier than
+/// at its admission.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepBack(Option<Instant>);
+
+impl StepBack {
+    /// The loop reads a step back now.
+    pub(crate) fn read_now(&mut self) {
+        *self = Self::read_at(Instant::now());
+    }
+
+    /// A step back the loop read at `at`.
+    pub(crate) fn read_at(at: Instant) -> Self {
+        Self(Some(at))
+    }
+
+    /// Whether the goal that holds `claim` was admitted before the step back
+    /// the loop read last.
+    pub(crate) fn admitted_before(self, claim: &Admitted) -> bool {
+        self.0.is_some_and(|read_at| claim.at < read_at)
+    }
+}
+
 /// A goal accepted by an action handler and handed to the planner, with the
-/// release of the claim its admission made on the arm's move slot, so
-/// dropping the goal frees the slot.
+/// claim its admission made on the arm's move slot, so dropping the goal
+/// frees the slot.
 pub enum Goal {
     Joint {
         target: JointVec,
         duration: Duration,
         reply: JointReply,
-        move_slot: SlotRelease,
+        move_slot: Admitted,
     },
     Cartesian {
         request: ArmMoveRequest,
         settle: Settle<PoseTolerance>,
         contact: ContactGap,
         ctx: Box<dyn MoveArmContext>,
-        move_slot: SlotRelease,
+        move_slot: Admitted,
     },
 }
 
 impl Goal {
     /// A posture share to `target` over one second, reporting on `done_tx`,
     /// holding `move_slot`: the goal of the unit tests of the planner and the
-    /// coordinator.
+    /// coordinator ([`Goal::posture_share_over`]).
     #[cfg(test)]
     pub(crate) fn posture_share(
         target: JointVec,
         done_tx: mpsc::Sender<Outcome>,
-        move_slot: SlotRelease,
+        move_slot: Admitted,
+    ) -> Self {
+        Self::posture_share_over(target, Duration::from_secs(1), done_tx, move_slot)
+    }
+
+    /// A posture share to `target` over `duration`, reporting on `done_tx`,
+    /// holding `move_slot`.
+    #[cfg(test)]
+    pub(crate) fn posture_share_over(
+        target: JointVec,
+        duration: Duration,
+        done_tx: mpsc::Sender<Outcome>,
+        move_slot: Admitted,
     ) -> Self {
         Goal::Joint {
             target,
-            duration: Duration::from_secs(1),
+            duration,
             reply: JointReply::Posture(PostureShare {
                 done_tx,
                 cancelled: Arc::new(AtomicBool::new(false)),
             }),
             move_slot,
+        }
+    }
+
+    /// The claim the goal holds on its arm's move slot.
+    fn claim(&self) -> &Admitted {
+        match self {
+            Goal::Joint { move_slot, .. } | Goal::Cartesian { move_slot, .. } => move_slot,
         }
     }
 
@@ -521,9 +601,9 @@ enum Mode {
 struct JointMove {
     traj: JointTrajectory<ARM_DOF>,
     reply: JointReply,
-    /// The release of the goal's claim on the arm's move slot, freed before
+    /// The goal's claim on the arm's move slot, freed before
     /// the move's end is built.
-    claim: SlotRelease,
+    claim: Admitted,
 }
 
 struct CartesianMove {
@@ -533,9 +613,9 @@ struct CartesianMove {
     target: Isometry3<f64>,
     settle: Settle<PoseTolerance>,
     contact: ContactGap,
-    /// The release of the goal's claim on the arm's move slot, freed before
+    /// The goal's claim on the arm's move slot, freed before
     /// the move's end is built.
-    claim: SlotRelease,
+    claim: Admitted,
 }
 
 /// Where this tick's joint target came from. Only a streamed target carries a
@@ -821,17 +901,19 @@ impl Planner {
         }
     }
 
-    /// Produce this tick's candidate setpoint: admit the pending goals
-    /// ([`Planner::admit`]), then step the active mode ([`Planner::step`]).
+    /// Produce this tick's candidate setpoint: admit the pending goals under
+    /// the step back `step_back` names ([`Planner::admit`]), then step the
+    /// active mode ([`Planner::step`]).
     pub async fn tick(
         &mut self,
         measured: ArmState,
         command: Option<Upstream>,
         goals: &mut mpsc::Receiver<Goal>,
         move_slot: &MoveSlot,
+        step_back: StepBack,
         now: Instant,
     ) -> Tick {
-        self.admit(measured, goals, move_slot, now).await;
+        self.admit(measured, goals, move_slot, step_back, now).await;
         self.step(measured, command, now).await
     }
 
@@ -840,12 +922,15 @@ impl Planner {
     /// flight fails `precondition_failed`. A pending goal that a stop came
     /// before, after its admission ([`MoveSlot::take_stop`]), does not start:
     /// it ends cancelled for the stop's reason, reporting `measured`, and
-    /// frees its move slot.
+    /// frees its move slot. One admitted before the step back of the runtime
+    /// clock that `step_back` names ([`StepBack`]) fails
+    /// `resource_unavailable` ([`clock_went_back_failure`]).
     async fn admit(
         &mut self,
         measured: ArmState,
         goals: &mut mpsc::Receiver<Goal>,
         move_slot: &MoveSlot,
+        step_back: StepBack,
         now: Instant,
     ) {
         let mut mode = std::mem::replace(&mut self.mode, Mode::Follow);
@@ -853,6 +938,8 @@ impl Planner {
         while let Ok(goal) = goals.try_recv() {
             if let Some(reason) = move_slot.take_stop() {
                 goal.stop(&reason, Ok(measured), self).await;
+            } else if step_back.admitted_before(goal.claim()) {
+                goal.fail(clock_went_back_failure(), self).await;
             } else if matches!(mode, Mode::Follow) {
                 mode = self.start_goal(goal, now).await;
             } else {
@@ -947,15 +1034,31 @@ impl Planner {
         self.hold_where_it_stands(stood);
     }
 
-    /// End the active move for the robot stop: its goal ends cancelled
-    /// for `reason`, which names the stop, reporting `measured`, the joints
-    /// measured when the stop came. The arm holds where it stands, as after
-    /// a cancel ([`Planner::hold_where_it_stands`]); the command of an arm
-    /// with no fresh measurement, and of a share whose path had not started
-    /// to play, stays where it was last governed. The move slot releases
-    /// with the mode, before the end is built. Whether a move was in flight.
-    pub async fn stop_active(&mut self, reason: &str, measured: Measurement, now: Instant) -> bool {
-        let outcome = Outcome::Cancelled(reason.to_string());
+    /// The claim of the move in flight ([`Admitted`]), `None` while the arm
+    /// follows.
+    pub(crate) fn move_claim(&self) -> Option<&Admitted> {
+        match &self.mode {
+            Mode::Follow => None,
+            Mode::JointMove(JointMove { claim, .. })
+            | Mode::CartesianMove(CartesianMove { claim, .. }) => Some(claim),
+            Mode::PathShare(share) => Some(share.claim()),
+        }
+    }
+
+    /// End the active move on `outcome`, as the robot stop ends it, cancelled
+    /// for a reason that names the stop, and as a clock that went back ends
+    /// it, failed: reporting `measured`, the joints measured when it ends. The
+    /// arm holds where it stands, as after a cancel
+    /// ([`Planner::hold_where_it_stands`]); the command of an arm with no fresh
+    /// measurement, and of a share whose path had not started to play, stays
+    /// where it was last governed. The move slot releases with the mode,
+    /// before the end is built. Whether a move was in flight.
+    pub async fn end_active(
+        &mut self,
+        outcome: Outcome,
+        measured: Measurement,
+        now: Instant,
+    ) -> bool {
         let played = match std::mem::replace(&mut self.mode, Mode::Follow) {
             Mode::Follow => return false,
             Mode::JointMove(JointMove { traj, reply, claim }) => {
@@ -1205,7 +1308,7 @@ impl Planner {
     }
 
     /// Start an accepted goal in the mode that executes it, the mode taking
-    /// the release of the goal's claim.
+    /// the goal's claim.
     async fn start_goal(&mut self, goal: Goal, now: Instant) -> Mode {
         self.stream_smoothing.reset();
         match goal {
@@ -1259,10 +1362,11 @@ impl Planner {
         settle: Settle<PoseTolerance>,
         contact: ContactGap,
         ctx: Box<dyn MoveArmContext>,
-        move_slot: SlotRelease,
+        move_slot: Admitted,
         now: Instant,
     ) -> Mode {
-        let planning = Instant::now();
+        let instants = self.cfg.time.instants();
+        let planning = instants.now();
         let target = self.line_goal(&request);
         let Some(walk) = plan_line(&self.model, &self.base, &target, self.setpoint) else {
             let failure = PathFailure::Unreachable(NOT_PLANNED.to_string());
@@ -1271,7 +1375,11 @@ impl Planner {
         };
         // The clock starts once the plan is ready: the time planning took is no part
         // of the motion.
-        let traj = self.line_trajectory(&walk, request.duration, now + planning.elapsed());
+        let traj = self.line_trajectory(
+            &walk,
+            request.duration,
+            now + instants.now().duration_since(planning),
+        );
         if let Err(failure) = path::check_move_time(&traj, "move", SPLIT_INTO_SHORTER_MOVES) {
             self.fail_cartesian(move_slot, &*ctx, failure.into()).await;
             return Mode::Follow;
@@ -1303,7 +1411,7 @@ impl Planner {
             pose_arrays(&self.root_ee_pose(&self.reported_joints(measured)));
         let timestamp = match measured {
             Ok(state) => state.timestamp,
-            Err(_) => clock_now(self.cfg.clock).map_err(|reason| {
+            Err(_) => clock_now(self.cfg.time.clock()).map_err(|reason| {
                 Failure::new(
                     FailureKind::AttemptFailed,
                     format!("the grasp point of the joints commanded last has no time: {reason}"),
@@ -1324,7 +1432,7 @@ impl Planner {
     /// [`Planner::final_pose`] of `measured`, and fails with no result.
     async fn finish_cartesian(
         &self,
-        claim: SlotRelease,
+        claim: Admitted,
         ctx: &dyn MoveArmContext,
         outcome: Outcome,
         measured: Measurement,
@@ -1353,7 +1461,7 @@ impl Planner {
     /// first.
     async fn fail_cartesian(
         &self,
-        claim: SlotRelease,
+        claim: Admitted,
         ctx: &dyn MoveArmContext,
         failure: PathFailure,
     ) {
@@ -1496,7 +1604,7 @@ mod tests {
     fn witnessed_joint_goal(
         target: JointVec,
         slot: &MoveSlot,
-        claim: SlotRelease,
+        claim: Admitted,
         cancel: Option<&str>,
     ) -> (Goal, Witnessed) {
         let (witness, seen) = Witness::of(slot, cancel);
@@ -1522,7 +1630,7 @@ mod tests {
     fn witnessed_cartesian_goal(
         request: ArmMoveRequest,
         slot: &MoveSlot,
-        claim: SlotRelease,
+        claim: Admitted,
     ) -> (Goal, Witnessed) {
         let (witness, seen) = Witness::of(slot, None);
         let goal = Goal::Cartesian {
@@ -1550,7 +1658,14 @@ mod tests {
         let (goal_tx, mut goals) = mpsc::channel(1);
         goal_tx.send(goal).await.expect("queue the goal");
         planner
-            .tick(standing_at(held), None, &mut goals, slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                slot,
+                StepBack::default(),
+                now,
+            )
             .await;
     }
 
@@ -1581,7 +1696,11 @@ mod tests {
         let (goal, stopped) = witnessed_joint_goal([0.5; ARM_DOF], &slot, claim, None);
         tick_taking(&mut planner, goal, held, &slot, start).await;
         planner
-            .stop_active("stopped: operator", Ok(standing_at(held)), start)
+            .end_active(
+                Outcome::Cancelled("stopped: operator".to_string()),
+                Ok(standing_at(held)),
+                start,
+            )
             .await;
         assert_eq!(seen(&stopped), [(Cancelled, false)], "stopped");
 
@@ -1647,7 +1766,11 @@ mod tests {
         let (goal, stopped) = witnessed_cartesian_goal(request_to(here), &slot, claim);
         tick_taking(&mut planner, goal, held, &slot, start).await;
         planner
-            .stop_active("stopped: operator", Ok(standing_at(held)), start)
+            .end_active(
+                Outcome::Cancelled("stopped: operator".to_string()),
+                Ok(standing_at(held)),
+                start,
+            )
             .await;
         assert_eq!(seen(&stopped), [(Cancelled, false)], "stopped");
 
@@ -1678,7 +1801,11 @@ mod tests {
         let goal = Goal::posture_share([0.5; ARM_DOF], done_tx, claim);
         tick_taking(&mut planner, goal, held, &slot, start).await;
         assert!(slot.is_claimed(), "the share runs");
-        let stop = planner.stop_active("stopped: operator", Ok(standing_at(held)), start);
+        let stop = planner.end_active(
+            Outcome::Cancelled("stopped: operator".to_string()),
+            Ok(standing_at(held)),
+            start,
+        );
         assert!(
             frees_before_it_reports(
                 async {
@@ -1709,6 +1836,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                StepBack::default(),
                 now,
             )
             .await;
@@ -1746,7 +1874,14 @@ mod tests {
             .expect("queue the goal");
         let now = Instant::now();
         let tick = planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                StepBack::default(),
+                now,
+            )
             .await;
         let outcome = done_rx.recv().await.expect("the stopped goal reports");
         assert_eq!(outcome, Outcome::Cancelled("stopped: operator".to_string()));
@@ -1769,14 +1904,25 @@ mod tests {
             .expect("queue the goal");
         let start = Instant::now();
         planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, start)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                StepBack::default(),
+                start,
+            )
             .await;
         assert!(move_slot.is_claimed(), "move in flight holds the slot");
 
         let measured_at_stop = [0.1; ARM_DOF];
         let now = start + Duration::from_millis(300);
         let stopped = planner
-            .stop_active("stopped: operator", Ok(standing_at(measured_at_stop)), now)
+            .end_active(
+                Outcome::Cancelled("stopped: operator".to_string()),
+                Ok(standing_at(measured_at_stop)),
+                now,
+            )
             .await;
         assert!(stopped, "a move was in flight");
         let outcome = done_rx.recv().await.expect("the stopped move reports");
@@ -1786,7 +1932,11 @@ mod tests {
         // With nothing active a stop ends nothing and moves no command.
         assert!(
             !planner
-                .stop_active("stopped: again", Ok(standing_at([0.3; ARM_DOF])), now)
+                .end_active(
+                    Outcome::Cancelled("stopped: again".to_string()),
+                    Ok(standing_at([0.3; ARM_DOF])),
+                    now
+                )
                 .await
         );
         let later = now + Duration::from_secs(1);
@@ -1795,15 +1945,20 @@ mod tests {
 
         // The stop does not latch: a goal that arrives after it runs.
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let claim = move_slot
-            .claim()
-            .expect("the next goal's admission claims the slot");
+        let claim = Admitted::claim(&move_slot).expect("the next goal's admission claims the slot");
         goal_tx
             .send(Goal::posture_share([0.2; ARM_DOF], done_tx, claim))
             .await
             .expect("queue the goal");
         planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                StepBack::default(),
+                now,
+            )
             .await;
         assert!(move_slot.is_claimed(), "the later goal runs");
         assert!(
@@ -1844,6 +1999,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                StepBack::default(),
                 Instant::now(),
             )
             .await;
@@ -1882,7 +2038,14 @@ mod tests {
             .expect("queue the goal");
         let now = Instant::now();
         planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                StepBack::default(),
+                now,
+            )
             .await;
         assert!(move_slot.is_claimed(), "the move is in flight");
         let Mode::JointMove(JointMove { traj, .. }) = &planner.mode else {
@@ -1891,7 +2054,14 @@ mod tests {
         let planned_end = planned_end(traj.clock());
         let settling = planned_end + POSTURE_SETTLE.timeout / 2;
         planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, settling)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                StepBack::default(),
+                settling,
+            )
             .await;
         assert!(
             done_rx.try_recv().is_err(),
@@ -1903,6 +2073,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                StepBack::default(),
                 planned_end + POSTURE_SETTLE.timeout,
             )
             .await;
@@ -1920,16 +2091,21 @@ mod tests {
 
         // The governor lets every step through, but the arm stands still.
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let claim = move_slot
-            .claim()
-            .expect("the next goal's admission claims the slot");
+        let claim = Admitted::claim(&move_slot).expect("the next goal's admission claims the slot");
         goal_tx
             .send(Goal::posture_share(target, done_tx, claim))
             .await
             .expect("queue the goal");
         let now = Instant::now();
         let tick = planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                StepBack::default(),
+                now,
+            )
             .await;
         planner.commit(tick.candidate);
         let Mode::JointMove(JointMove { traj, .. }) = &planner.mode else {
@@ -1944,6 +2120,7 @@ mod tests {
                     None,
                     &mut goals,
                     &move_slot,
+                    StepBack::default(),
                     motion_start + Duration::from_millis(100 * step),
                 )
                 .await;
@@ -1957,6 +2134,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                StepBack::default(),
                 now + Duration::from_secs(3600),
             )
             .await;
@@ -1976,7 +2154,7 @@ mod tests {
         target: JointVec,
         cancelled: &Arc<AtomicBool>,
         move_slot: &MoveSlot,
-        claim: SlotRelease,
+        claim: Admitted,
         now: Instant,
     ) -> (mpsc::Receiver<Outcome>, Instant, Instant) {
         let (done_tx, done_rx) = mpsc::channel(1);
@@ -1996,7 +2174,14 @@ mod tests {
             .expect("queue the goal");
         let held = planner.setpoint();
         let tick = planner
-            .tick(standing_at(held), None, &mut goals, move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                move_slot,
+                StepBack::default(),
+                now,
+            )
             .await;
         planner.commit(tick.candidate);
         let Mode::JointMove(JointMove { traj, .. }) = &planner.mode else {
@@ -2033,7 +2218,14 @@ mod tests {
         now: Instant,
     ) -> JointVec {
         let tick = planner
-            .tick(standing_at(measured), None, goals, move_slot, now)
+            .tick(
+                standing_at(measured),
+                None,
+                goals,
+                move_slot,
+                StepBack::default(),
+                now,
+            )
             .await;
         planner.commit(tick.candidate);
         tick.candidate
@@ -2180,6 +2372,7 @@ mod tests {
                     None,
                     &mut goals,
                     &move_slot,
+                    StepBack::default(),
                     at + cycle * k,
                 )
                 .await;
@@ -2229,9 +2422,7 @@ mod tests {
 
         let (mut planner, move_slot, at) = ended_short().await;
         let on_the_way = planner.setpoint();
-        let claim = move_slot
-            .claim()
-            .expect("the next goal's admission claims the slot");
+        let claim = Admitted::claim(&move_slot).expect("the next goal's admission claims the slot");
         let never = Arc::new(AtomicBool::new(false));
         let target = [0.5; ARM_DOF];
         let (mut done_rx, _, planned_end) =
@@ -2265,6 +2456,7 @@ mod tests {
                 Some(joint_cmd(on_the_way)),
                 &mut goals,
                 &move_slot,
+                StepBack::default(),
                 at + cycle,
             )
             .await;
@@ -2371,9 +2563,7 @@ mod tests {
         tick_measuring(&mut planner, stood, &move_slot, at).await;
         assert_ne!(planner.setpoint(), stood, "the command is on its way");
 
-        let claim = move_slot
-            .claim()
-            .expect("the next goal's admission claims the slot");
+        let claim = Admitted::claim(&move_slot).expect("the next goal's admission claims the slot");
         let (done_tx, mut done_rx) = mpsc::channel(1);
         let (goal_tx, mut goals) = mpsc::channel(1);
         let share = PostureShare {
@@ -2412,7 +2602,11 @@ mod tests {
         let commanded = tick_measuring(&mut planner, [0.1; ARM_DOF], &move_slot, halfway).await;
 
         let stopped = planner
-            .stop_active("stopped: operator", Err(Unmeasured::Stale), halfway)
+            .end_active(
+                Outcome::Cancelled("stopped: operator".to_string()),
+                Err(Unmeasured::Stale),
+                halfway,
+            )
             .await;
         assert!(stopped, "a move was in flight");
         assert_eq!(planner.setpoint(), commanded);
@@ -2566,6 +2760,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                StepBack::default(),
                 Instant::now(),
             )
             .await;
@@ -2664,6 +2859,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                StepBack::default(),
                 Instant::now(),
             )
             .await;
@@ -2935,6 +3131,7 @@ mod tests {
                 None,
                 &mut goals,
                 &MoveSlot::default(),
+                StepBack::default(),
                 Instant::now(),
             )
             .await;
@@ -3248,6 +3445,7 @@ mod tests {
                             None,
                             &mut goals,
                             &move_slot,
+                            StepBack::default(),
                             t0 + period * k,
                         )
                         .await;
