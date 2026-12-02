@@ -312,12 +312,13 @@ pub fn claimed(arms: &ArmOrder) -> (PerArm<MoveSlot, ARMS>, Vec<SlotRelease>) {
     (move_slots, claims)
 }
 
-/// The end a goal got, as a [`Witness`] saw it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The end a goal got, as a [`Witness`] saw it: a failure with the failure
+/// the goal ended with.
+#[derive(Clone, Debug, PartialEq)]
 pub enum WitnessedEnd {
     Completed,
     Cancelled,
-    Failed,
+    Failed(PathFailure),
 }
 
 /// Each end a [`Witness`] saw, in order, with whether the goal's slot was
@@ -370,8 +371,8 @@ impl MoveArmJointsContext for Witness {
         self.saw(WitnessedEnd::Cancelled)
     }
 
-    fn fail(&self, _: Failure) -> GoalEnd<'_> {
-        self.saw(WitnessedEnd::Failed)
+    fn fail(&self, failure: Failure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed(failure.into()))
     }
 }
 
@@ -388,8 +389,8 @@ impl MoveArmContext for Witness {
         self.saw(WitnessedEnd::Cancelled)
     }
 
-    fn fail(&self, _: PathFailure) -> GoalEnd<'_> {
-        self.saw(WitnessedEnd::Failed)
+    fn fail(&self, failure: PathFailure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed(failure))
     }
 }
 
@@ -406,8 +407,8 @@ impl MoveGripperContext for Witness {
         self.saw(WitnessedEnd::Cancelled)
     }
 
-    fn fail(&self, _: Failure) -> GoalEnd<'_> {
-        self.saw(WitnessedEnd::Failed)
+    fn fail(&self, failure: Failure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed(failure.into()))
     }
 }
 
@@ -424,8 +425,8 @@ impl LiftContext for Witness {
         self.saw(WitnessedEnd::Cancelled)
     }
 
-    fn fail(&self, _: PathFailure) -> GoalEnd<'_> {
-        self.saw(WitnessedEnd::Failed)
+    fn fail(&self, failure: PathFailure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed(failure))
     }
 }
 
@@ -498,7 +499,7 @@ pub fn test_settle(arms: &ArmOrder) -> Settle<Vec<f64>> {
 
 /// The array in the order of `arms` of each named arm's joints in
 /// `joints`.
-pub fn array_of(arms: &ArmOrder, joints: &PerArm<JointVec, ARMS>) -> Vec<f64> {
+fn array_of(arms: &ArmOrder, joints: &PerArm<JointVec, ARMS>) -> Vec<f64> {
     arms.ids().iter().flat_map(|&arm| joints[arm]).collect()
 }
 

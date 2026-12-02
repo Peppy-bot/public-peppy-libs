@@ -112,7 +112,7 @@ pub struct PlanConfig {
 }
 
 /// Why an arm has no fresh measurement of its joints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unmeasured {
     /// The seed wait is not over: an arm or a gripper has not reported its
     /// first state yet.
@@ -214,7 +214,7 @@ pub trait MoveArmJointsContext: Send + Sync {
 
 /// The final pose of a `move_arm` result: the grasp point in `frame`, the
 /// robot frame, at `timestamp`, a position and an orientation [x, y, z, w].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct FinalPose {
     pub frame: String,
     pub timestamp: SystemTime,
@@ -428,7 +428,7 @@ impl Goal {
     /// holding `move_slot`: the goal of the unit tests of the planner and the
     /// coordinator.
     #[cfg(test)]
-    pub fn posture_share(
+    pub(crate) fn posture_share(
         target: JointVec,
         done_tx: mpsc::Sender<Outcome>,
         move_slot: SlotRelease,
@@ -516,7 +516,7 @@ struct CartesianMove {
 /// Where this tick's joint target came from. Only a streamed target carries a
 /// hand basis out for the governor's EE-speed limiter: the cap covers streams,
 /// and a planned move tracks the schedule the joint limits timed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Origin {
     Streamed,
     PlannedMove,
@@ -796,16 +796,8 @@ impl Planner {
         }
     }
 
-    /// Produce this tick's candidate setpoint: admit a pending goal, advance the
-    /// active mode to a joint target, then chase it under the velocity limits.
-    /// A pending goal that a stop came before, after its admission
-    /// ([`MoveSlot::take_stop`]), does not start: it ends cancelled for the
-    /// stop's reason, reporting `measured`, and frees its move slot.
-    ///
-    /// A streamed tick also carries the end-effector Jacobians of its step: the
-    /// governor's EE-speed limiter caps a streamed hand, and this is the one place
-    /// the arm's kinematic model lives. A planned move
-    /// carries `None`: it runs on the timing it was admitted with.
+    /// Produce this tick's candidate setpoint: admit the pending goals
+    /// ([`Planner::admit`]), then step the active mode ([`Planner::step`]).
     pub async fn tick(
         &mut self,
         measured: ArmState,
@@ -814,6 +806,23 @@ impl Planner {
         move_slot: &MoveSlot,
         now: Instant,
     ) -> Tick {
+        self.admit(measured, goals, move_slot, now).await;
+        self.step(measured, command, now).await
+    }
+
+    /// Answer every goal queued on `goals`: the first that finds the arm
+    /// following starts its move at `now`, and one that finds a move in
+    /// flight fails `precondition_failed`. A pending goal that a stop came
+    /// before, after its admission ([`MoveSlot::take_stop`]), does not start:
+    /// it ends cancelled for the stop's reason, reporting `measured`, and
+    /// frees its move slot.
+    async fn admit(
+        &mut self,
+        measured: ArmState,
+        goals: &mut mpsc::Receiver<Goal>,
+        move_slot: &MoveSlot,
+        now: Instant,
+    ) {
         let mut mode = std::mem::replace(&mut self.mode, Mode::Follow);
         // Drain fully: every queued goal is answered, never left parked.
         while let Ok(goal) = goals.try_recv() {
@@ -826,7 +835,23 @@ impl Planner {
                 goal.fail(failure, self).await;
             }
         }
+        self.mode = mode;
+    }
 
+    /// Step the active mode to a joint target, then chase it under the
+    /// velocity limits: this tick's candidate setpoint. A step takes no goal.
+    ///
+    /// A streamed tick also carries the end-effector Jacobians of its step: the
+    /// governor's EE-speed limiter caps a streamed hand, and this is the one place
+    /// the arm's kinematic model lives. A planned move
+    /// carries `None`: it runs on the timing it was admitted with.
+    pub async fn step(
+        &mut self,
+        measured: ArmState,
+        command: Option<Upstream>,
+        now: Instant,
+    ) -> Tick {
+        let mode = std::mem::replace(&mut self.mode, Mode::Follow);
         let Advance {
             target,
             next_mode,
@@ -1539,7 +1564,11 @@ mod tests {
         let (goal, stale) = witnessed_joint_goal([0.5; ARM_DOF], &slot, claim, None);
         tick_taking(&mut planner, goal, held, &slot, start).await;
         planner.fail_active(crate::failure::stale_failure()).await;
-        assert_eq!(seen(&stale), [(Failed, false)], "stale");
+        assert_eq!(
+            seen(&stale),
+            [(Failed(crate::failure::stale_failure().into()), false)],
+            "stale"
+        );
 
         let (slot, claim) = claimed_move_slot();
         slot.stop_unstarted("stopped: operator");
@@ -1557,7 +1586,12 @@ mod tests {
         let (behind_slot, behind_claim) = claimed_move_slot();
         let (behind, refused) = witnessed_joint_goal(held, &behind_slot, behind_claim, None);
         tick_taking(&mut planner, behind, held, &slot, start).await;
-        assert_eq!(seen(&refused), [(Failed, false)], "behind another move");
+        let busy = Failure::new(FailureKind::PreconditionFailed, ANOTHER_MOVE_IN_FLIGHT);
+        assert_eq!(
+            seen(&refused),
+            [(Failed(busy.into()), false)],
+            "behind another move"
+        );
     }
 
     // Every end of a move_arm goal frees the arm's slot before the end is
@@ -1575,7 +1609,14 @@ mod tests {
         let (slot, claim) = claimed_move_slot();
         let (goal, unreachable) = witnessed_cartesian_goal(request_to(far), &slot, claim);
         tick_taking(&mut planner, goal, held, &slot, start).await;
-        assert_eq!(seen(&unreachable), [(Failed, false)], "unreachable");
+        assert_eq!(
+            seen(&unreachable),
+            [(
+                Failed(PathFailure::Unreachable(NOT_PLANNED.to_string())),
+                false
+            )],
+            "unreachable"
+        );
 
         let (slot, claim) = claimed_move_slot();
         let (goal, stopped) = witnessed_cartesian_goal(request_to(here), &slot, claim);

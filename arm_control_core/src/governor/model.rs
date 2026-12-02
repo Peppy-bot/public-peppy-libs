@@ -7,12 +7,12 @@
 //! model is private, every query takes the whole governed configuration and
 //! the positions of the mount that carries the arms (`&[]` where fixed joints
 //! alone carry them, in [`SelfCollisionModel::mount_joints`]'s order), and the
-//! placement happens inside the call that uses it. A read at the wrong
-//! placement is unrepresentable here, not merely avoided.
+//! placement happens inside the call that uses it, so each read is at the
+//! placement its call names.
 //!
-//! The model still takes `&mut self` (its query scratch is the library's), so
-//! queries are sequential by construction; what this boundary adds is that
-//! their *order* no longer matters.
+//! The model takes `&mut self` (its query scratch is the library's), so its
+//! queries run one at a time, and each answers for the configuration and mount
+//! positions it is given, whatever queries ran before it.
 
 use control_core::footprint::Footprint;
 use control_core::non_negative_finite::NonNegativeFinite;
@@ -142,7 +142,7 @@ impl ConfiguredModel {
 
     /// Every pair of bodies the model checks, by link name.
     #[cfg(test)]
-    pub fn checked_pairs(&self) -> Vec<(&str, &str)> {
+    pub(crate) fn checked_pairs(&self) -> Vec<(&str, &str)> {
         self.inner.checked_pairs()
     }
 

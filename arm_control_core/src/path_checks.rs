@@ -274,13 +274,13 @@ impl PathChecks {
 
     /// Whether a path waits for its judgment.
     #[cfg(test)]
-    pub fn is_judging(&self) -> bool {
+    pub(crate) fn is_judging(&self) -> bool {
         !self.judging.is_empty()
     }
 
     /// The verdict on the first path being judged, once it comes.
     #[cfg(test)]
-    pub async fn first_verdict(&mut self) -> Verdict {
+    pub(crate) async fn first_verdict(&mut self) -> Verdict {
         let judging = self.judging.first_mut().expect("a path being judged");
         judging.state.come().await.clone()
     }
@@ -289,7 +289,11 @@ impl PathChecks {
     /// shares at `now`, each arm measured where it is held, as
     /// [`PathChecks::resume_judged`] does.
     #[cfg(test)]
-    pub async fn resume_once_judged(&mut self, planners: &mut PerArm<Planner, ARMS>, now: Instant) {
+    pub(crate) async fn resume_once_judged(
+        &mut self,
+        planners: &mut PerArm<Planner, ARMS>,
+        now: Instant,
+    ) {
         for judging in &mut self.judging {
             judging.state.come().await;
         }
@@ -302,7 +306,7 @@ impl PathChecks {
     /// judged again against the disabled guard of
     /// [`crate::test_support::test_guard`].
     #[cfg(test)]
-    pub fn resume_judged_by_test_guard(
+    pub(crate) fn resume_judged_by_test_guard(
         &mut self,
         planners: &mut PerArm<Planner, ARMS>,
         measured: &PerArm<Measurement, ARMS>,

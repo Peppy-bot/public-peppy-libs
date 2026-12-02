@@ -360,7 +360,7 @@ pub(super) fn lift_samples(span: f64) -> usize {
 }
 
 /// How a [`vouching_walk`] of a segment ends.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy)]
 pub(super) enum Walk {
     /// Every probe stood at or above the floor.
     Clear,

@@ -240,7 +240,7 @@ const SEGMENT_SAMPLES_MIN: usize = 4;
 /// unrestricted, was scaled down to hold the band, or was denied entirely
 /// (stop floor, measured-state monitor hold, or a fault hold). Ordered by
 /// severity; transitions are logged once, not at the control rate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Guard {
     Clear,
     Throttling,
@@ -1636,8 +1636,9 @@ mod tests {
             claims,
         );
         let measuring = |q: &GovState| PerArm::from_fn(|arm| Ok(standing_at(q.arms[arm])));
-        let judgment =
-            start_path(&mut planners, goal, &measuring(&taken)).expect("the goal is taken");
+        let lift_held = false;
+        let judgment = start_path(&mut planners, goal, &measuring(&taken), lift_held)
+            .expect("the goal is taken");
         let guard = g.guard_at(taken, FIXED_MOUNT);
         let verdict = judge_path(
             &judgment.plan,
@@ -4300,6 +4301,30 @@ max={} us | over budget {over}/{}",
             reached - crossing <= LIFT_PROBE_M,
             "{reached} m stops {} mm short of where the clearance reaches the stop distance",
             (reached - crossing) * 1000.0
+        );
+    }
+
+    /// While the measured-state tripwire holds, a step of the lift in the
+    /// band that closes the gap holds where the command stands, and one that
+    /// opens it passes whole.
+    #[test]
+    fn a_tripped_monitor_holds_a_closing_lift_step() {
+        let mut g = platform_governor(true);
+        let state = reaching_in();
+        let lowest = [platform_lift().lower];
+        assert!(
+            g.distance_at(&concat(&state), &lowest)
+                .expect("finite config")
+                < MONITOR_TRIP_FRACTION * D_STOP,
+            "the arm measured at the lift's lowest lies past the trip floor"
+        );
+        assert!(g.sense_tripwire(&state, &state, &state, &lowest).is_some());
+        let from = reaching_in_at(&mut g, D_STOP + 0.004);
+        let to = from - 0.002;
+        assert_eq!(g.guard_lift_step(&state, from, from, to, DT), from);
+        assert_eq!(
+            g.guard_lift_step(&state, from, from, from + 0.002, DT),
+            from + 0.002
         );
     }
 

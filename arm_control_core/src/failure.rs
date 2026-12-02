@@ -20,7 +20,7 @@
 use control_core::robot_tree::{self, FailureName};
 
 /// A failure kind of the moves and of `check_arm_move`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FailureKind {
     /// A limb name or a value the backbone does not take.
     Rejected,
@@ -78,7 +78,7 @@ const UNREACHABLE: &str = "unreachable";
 /// of `move_arm` and `execute_joint_path`: a failure of the moves, or
 /// `unreachable`, with the message that says why no path it planned or
 /// judged reaches the target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PathFailure {
     Failed(Failure),
     Unreachable(String),

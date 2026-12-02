@@ -108,7 +108,7 @@ fn apart(d: f64) -> String {
 }
 
 /// The words a refusal names the checked move and the part the guard would hold by.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct MoveWords {
     /// The move, such as "the path".
     moving: &'static str,

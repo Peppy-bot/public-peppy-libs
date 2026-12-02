@@ -46,6 +46,7 @@ use super::{
 use crate::arm_order::ArmOrder;
 use crate::failure::{Failure, FailureKind, PathFailure, stale_failure};
 use crate::governor::{GuardAt, PathArms, PathBlocked};
+use crate::lift::lift_silent_refusal;
 use crate::robot::{ARMS, DUAL_DOF, arm_name};
 use crate::settle::{ContactGap, Settle, farthest_outside, joint_shortfall, verdict};
 use crate::streams::ArmState;
@@ -195,7 +196,7 @@ impl PathPlan {
     /// others, under the limits, over `duration` at least: a path the timing
     /// reports judge.
     #[cfg(test)]
-    pub fn through(
+    pub(crate) fn through(
         waypoints: Vec<DualJointVec>,
         max_velocity: DualJointVec,
         max_acceleration: DualJointVec,
@@ -776,9 +777,11 @@ fn settle_outcome(
 
 /// Start `goal` on every arm its path names at once, or fail it before any
 /// arm moves, freeing its arms:
-/// - with `precondition_failed` when an arm runs another move, and with the
-///   stale failure when an arm has no fresh measurement in `measured`, each
-///   as [`PathOrder::failure_of`] gives it;
+/// - with `precondition_failed` when an arm runs another move, with the
+///   stale failure when an arm has no fresh measurement in `measured`, and
+///   with the refusal of the lift's silence ([`lift_silent_refusal`]) while
+///   the loop holds the arms for it (`lift_held`), each as
+///   [`PathOrder::failure_of`] gives it;
 /// - with `precondition_failed` when an arm measures outside the start
 ///   tolerance of its expected start ([`check_start`]).
 ///
@@ -794,6 +797,7 @@ pub fn start_path(
     planners: &mut PerArm<Planner, ARMS>,
     goal: PathGoal,
     measured: &PerArm<Measurement, ARMS>,
+    lift_held: bool,
 ) -> Result<PathJudgment, Failure> {
     let PathGoal {
         path,
@@ -818,6 +822,9 @@ pub fn start_path(
             let measured = measured[arm]
                 .map_err(|_| arms.failure_of(arm, stale_failure()))?
                 .positions;
+            if lift_held {
+                return Err(arms.failure_of(arm, lift_silent_refusal()));
+            }
             if let Some(expected) = expected {
                 let tolerance = planner.cfg.start_tolerance_rad;
                 check_start(arm, StartCheck::Expected, expected, &measured, tolerance)?;
@@ -1201,6 +1208,9 @@ mod tests {
     };
     use control_core::move_slot::{MoveSlot, SlotRelease};
 
+    /// The loop holds no arm for the lift's silence.
+    const NO_LIFT_HOLD: bool = false;
+
     /// Where the path tests take the arms from [`BOTH_HELD`], inside v1's
     /// limits: the left shoulder 0.4 rad out, the right elbow 0.1 rad in.
     const BOTH_TO: PerArm<JointVec, ARMS> = PerArm::new([
@@ -1249,7 +1259,7 @@ mod tests {
     ) -> Result<(), PathFailure> {
         let measured = measured_at_setpoints(planners);
         let guard = test_guard(planners);
-        let judgment = start_path(planners, goal, &measured)?;
+        let judgment = start_path(planners, goal, &measured, NO_LIFT_HOLD)?;
         let verdict = judge_path(&judgment.plan, judgment.arms, &guard, checker, &NO_STOP);
         let resumed = resume_judged_path(planners, &judgment, &verdict, &measured, now);
         assert!(matches!(resumed, Resumed::Done), "the path starts or ends");
@@ -1351,7 +1361,8 @@ mod tests {
         };
         let goal = path_goal_through(&arms, waypoints, Duration::ZERO, settle, reply, claims);
         let measured = PerArm::new([Ok(standing_at(left)), Ok(standing_at(BOTH_HELD[RIGHT]))]);
-        let judgment = start_path(&mut planners, goal, &measured).expect("the path starts");
+        let judgment =
+            start_path(&mut planners, goal, &measured, NO_LIFT_HOLD).expect("the path starts");
         let verdict = judge_path(
             &judgment.plan,
             judgment.arms,
@@ -1387,7 +1398,8 @@ mod tests {
             let mut goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
             goal.expected_starts = vec![expected];
             let measured = left_measuring(lagging);
-            let judgment = start_path(&mut planners, goal, &measured).expect("the path starts");
+            let judgment =
+                start_path(&mut planners, goal, &measured, NO_LIFT_HOLD).expect("the path starts");
             let t0 = Instant::now();
             let start = dual_joints(&PerArm::new([lagging, BOTH_HELD[RIGHT]]));
             assert_eq!(judgment.plan.trajectory(t0).sample(t0), start);
@@ -1516,6 +1528,7 @@ mod tests {
             &mut planners,
             goal,
             &measured.map(|_, q| Ok(standing_at(q))),
+            NO_LIFT_HOLD,
         )
         .expect("the path starts");
         let verdict = judge_path(
@@ -1619,7 +1632,8 @@ mod tests {
             ..path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims)
         };
         let measured = measured_at_setpoints(&planners);
-        let judgment = start_path(&mut planners, goal, &measured).expect("the path starts");
+        let judgment =
+            start_path(&mut planners, goal, &measured, NO_LIFT_HOLD).expect("the path starts");
         let verdict = judge_path(
             &judgment.plan,
             judgment.arms,
@@ -1855,7 +1869,8 @@ mod tests {
             claims,
         );
         let measured = measured_at_setpoints(&planners);
-        let judgment = start_path(&mut planners, goal, &measured).expect("the path starts");
+        let judgment =
+            start_path(&mut planners, goal, &measured, NO_LIFT_HOLD).expect("the path starts");
         let judged_s = judgment.plan.duration().as_secs_f64();
         assert!(
             (58.0..MAX_MOVE_DURATION_S).contains(&judged_s),
@@ -2100,7 +2115,7 @@ mod tests {
                 expected_starts,
                 ..path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims)
             };
-            let started = start_path(&mut planners, goal, &measured).map(|_| ());
+            let started = start_path(&mut planners, goal, &measured, NO_LIFT_HOLD).map(|_| ());
             let moving = PerArm::from_fn(|arm| planners[arm].moving());
             let held = move_slots.map(|_, slot| slot.is_claimed());
             assert!(done_rx.try_recv().is_err(), "no share ends at its start");
@@ -2172,7 +2187,7 @@ mod tests {
         let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
         let goal = path_goal(&both, &BOTH_TO, Duration::ZERO, reply, claims);
         let measured = PerArm::new([Ok(standing_at(BOTH_HELD[LEFT])), Err(Unmeasured::Stale)]);
-        let failed = start_path(&mut planners, goal, &measured).map(|_| ());
+        let failed = start_path(&mut planners, goal, &measured, NO_LIFT_HOLD).map(|_| ());
         assert_eq!(failed, Err(stale_failure().labelled(arm_name(RIGHT))));
         assert!(!planners[LEFT].moving() && !planners[RIGHT].moving());
         assert!(move_slots.iter().all(|slot| !slot.is_claimed()));
@@ -2182,7 +2197,7 @@ mod tests {
         let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
         let goal = path_goal(&left, &BOTH_TO, Duration::ZERO, reply, claims);
         let measured = PerArm::new([Err(Unmeasured::Stale), Ok(standing_at(BOTH_HELD[RIGHT]))]);
-        let failed = start_path(&mut planners, goal, &measured).map(|_| ());
+        let failed = start_path(&mut planners, goal, &measured, NO_LIFT_HOLD).map(|_| ());
         assert_eq!(
             failed,
             Err(stale_failure()),
@@ -2323,7 +2338,8 @@ mod tests {
         let goal = path_goal(&arms, &BOTH_TO, second, reply, claims);
         let t0 = Instant::now();
         let measured = measured_at_setpoints(&planners);
-        let judgment = start_path(&mut planners, goal, &measured).expect("the path starts");
+        let judgment =
+            start_path(&mut planners, goal, &measured, NO_LIFT_HOLD).expect("the path starts");
         for ms in [0, 500, 5000] {
             let ticks = tick_both(&mut planners, t0 + Duration::from_millis(ms)).await;
             assert!(
@@ -2363,7 +2379,8 @@ mod tests {
         let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
         let goal = path_goal(&arms, &BOTH_TO, second, reply, claims);
         let measured = measured_at_setpoints(&planners);
-        let judgment = start_path(&mut planners, goal, &measured).expect("the path starts");
+        let judgment =
+            start_path(&mut planners, goal, &measured, NO_LIFT_HOLD).expect("the path starts");
         for arm in PerArm::<(), ARMS>::ids() {
             assert!(
                 planners[arm]
@@ -2831,7 +2848,8 @@ mod tests {
         let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
         let second = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let measured = measured_at_setpoints(&planners);
-        let judgment = start_path(&mut planners, second, &measured).expect("the path is taken");
+        let judgment =
+            start_path(&mut planners, second, &measured, NO_LIFT_HOLD).expect("the path is taken");
         let waiting = tick_both_measuring(&mut planners, &BOTH_HELD, ended_at + period).await;
         let waiting = waiting.map(|_, tick| tick.candidate);
         commit_both(&mut planners, &waiting);
@@ -3039,7 +3057,7 @@ mod tests {
         let (reply, mut done_rx) = share_reply(&cancelled);
         let goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let at_setpoints = measured_at_setpoints(&planners);
-        start_path(&mut planners, goal, &at_setpoints).expect("the path starts");
+        start_path(&mut planners, goal, &at_setpoints, NO_LIFT_HOLD).expect("the path starts");
         cancelled.store(true, Ordering::Release);
         for k in 1..=3 {
             let ticks = tick_both_measuring(&mut planners, &measured, at + period * k).await;

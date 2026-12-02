@@ -12,9 +12,12 @@
 //! the loop reads its measurement once each tick and stands each planner on
 //! the frame of that position, every governor query of the tick takes it as
 //! the mount's position, the lift's command is judged with the arms where the
-//! tick governed them, and each report stands on the frame of the lift at the
-//! time of the joints it carries. While the lift's sensing is silent with the
-//! lift away from its command, the arms are held where they stand.
+//! tick governed them, and each report, stamped at the time of the joints it
+//! carries, stands on the frame of the lift's newest measurement that counts
+//! at or before that time on the runtime clock ([`crate::lift`]). While the
+//! lift's sensing is silent with the lift away from its command, the arms
+//! are held where they stand and each gripper holds where it was last
+//! governed, silent on its wire.
 //!
 //! An arm whose follower has stopped delivering state is frozen at its held
 //! setpoint and its wire goes silent, and the first delivery after the gap
@@ -46,6 +49,7 @@ use control_core::move_slot::{Busy, MoveSlot};
 use control_core::node_clock::{RuntimeClock, ns_from_wire};
 use control_core::pacer::Pacer;
 use control_core::stop_reason::stop_reason;
+use control_core::sync::take_newest;
 use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 
@@ -57,8 +61,8 @@ use crate::gripper_move::{
     service_gripper_move,
 };
 use crate::lift::{
-    LIFT_SILENT, Lift, LiftCheck, LiftCommand, LiftOutputs, LiftSent, LiftState, LiftTick,
-    lift_silent_failure,
+    CountedAt, Lift, LiftCheck, LiftCommand, LiftOutputs, LiftSent, LiftState, LiftTick,
+    lift_silent_arm_failure, lift_silent_refusal,
 };
 use crate::liveness::{Admission, Cadence, CadenceChange, Liveness, Readiness, SharedReadiness};
 use crate::outputs::{LimbStateSnapshot, Outputs, Publishers};
@@ -101,7 +105,7 @@ pub struct ArmChannels {
     pub gripper_move_slot: MoveSlot,
     /// Whether the arm and the gripper can take a move, written every tick
     /// for the goal handlers, which refuse a goal on a limb whose follower is
-    /// stale or has not reported yet, and on an arm the loop holds for the
+    /// stale or has not reported yet, and on a limb the loop holds for the
     /// lift's silence.
     pub readiness: SharedReadiness,
     pub gripper_readiness: SharedReadiness,
@@ -262,7 +266,7 @@ pub async fn run(
         return;
     };
     if let Some(lift) = lift.as_mut() {
-        lift.seed();
+        lift.seed(publishers.clock()().ok());
     }
     info!("bimanual backbone: both arms reporting; governed streaming begins");
 
@@ -302,10 +306,6 @@ pub async fn run(
     // What each arm's readiness was on the last tick: an arm that turns
     // held for the lift's silence on this one fails its move and holds.
     let mut last_readiness: PerArm<Readiness, ARMS> = PerArm::from_fn(|_| Readiness::Fresh);
-    // On a robot with a lift, the limbs' measurements a readout gathered and
-    // each arm's measurement the pose relay took, held until the runtime clock
-    // reaches their time ([`Waiting`]).
-    let mut waiting = Waiting::default();
     // The proximity readout is for human eyes, so publish it at ~20 Hz rather than
     // the control rate: one extra distance query every `readout_every` ticks.
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
@@ -371,6 +371,7 @@ pub async fn run(
             gripper_moves: &mut gripper_moves,
             path_checks: &mut path_checks,
             lift: lift.as_mut(),
+            lift_held,
         };
         let arm_admission = admit_and_serve(
             tick_state,
@@ -381,12 +382,12 @@ pub async fn run(
         )
         .await;
         let arm_readiness = PerArm::from_fn(|arm| readiness_of(arm_admission[arm], lift_held));
+        let gripper_readiness =
+            PerArm::from_fn(|arm| readiness_of(gripper_admission[arm], lift_held));
         for arm in PerArm::<(), ARMS>::ids() {
             let channel = &channels[arm];
             channel.readiness.set(arm_readiness[arm]);
-            channel
-                .gripper_readiness
-                .set(readiness_of(gripper_admission[arm], false));
+            channel.gripper_readiness.set(gripper_readiness[arm]);
         }
         let held = PerArm::from_fn(|arm| {
             (arm_readiness[arm] == Readiness::LiftHeld)
@@ -401,31 +402,20 @@ pub async fn run(
             .unzip();
         let arm_candidate = chase_together(&planners, arm_candidate);
         let measured_grippers = PerArm::from_fn(|arm| gripper_fraction(&channels[arm].gripper));
-        service_gripper_moves(
+        let targets = step_grippers(
             &mut gripper_moves,
             &mut channels,
-            commanded_grippers,
+            &mut commanded_grippers,
             PerArm::from_fn(|arm| MeasuredOpening {
                 frac: measured_grippers[arm],
                 fresh: gripper_delivered[arm],
             }),
-            gripper_admission,
+            gripper_readiness,
+            lift_held,
+            sent_efforts,
             now,
         )
         .await;
-
-        // Resolve each gripper's target for this tick: an in-flight move owns the
-        // opening; otherwise the latest leader command drives it; otherwise the
-        // gripper idles (never commanded, or unpaired), silent on the wire with the
-        // governed opening re-anchored on the measured grippers.
-        let targets: PerArm<_, ARMS> = PerArm::from_fn(|arm| {
-            gripper_target(&gripper_moves[arm], &channels[arm], sent_efforts[arm])
-        });
-        for arm in PerArm::<(), ARMS>::ids() {
-            if targets[arm].is_none() {
-                commanded_grippers[arm] = CommandedOpening::idle(measured_grippers[arm]);
-            }
-        }
 
         // One governed configuration: the last published setpoints and grippers
         // as `prev`, the rate-limited chases as the candidate. The governor
@@ -511,7 +501,6 @@ pub async fn run(
             &channels,
             &mut planners,
             lift.as_ref(),
-            &mut waiting.poses,
             arm_admission,
             gripper_admission,
             upstream_mode,
@@ -540,21 +529,12 @@ pub async fn run(
             // reader never sees a snapshot the backbone has stopped vouching
             // for; a silent stretch reads as staleness on the consumer's side.
             let gathered = gathered_limbs(&channels, arm_admission, gripper_admission);
-            // Read after the measurements it judges ([`Waiting`]).
+            // Read after the measurements it counts ([`CountedAt`]).
             let readout_ns = publishers.clock()().ok();
-            let due = due(
-                &mut waiting.snapshot,
-                gathered,
-                |gathered| gathered.measured_at,
-                lift.is_some(),
-                readout_ns,
-            );
-            for gathered in due {
-                let Some(snapshot) =
-                    limb_state_snapshot(gathered, &planners, lift.as_ref(), readout_ns)
-                else {
-                    continue;
-                };
+            let snapshot = gathered.and_then(|gathered| {
+                limb_state_snapshot(gathered, &planners, lift.as_ref(), readout_ns)
+            });
+            if let Some(snapshot) = snapshot {
                 publishers.limb_states(&snapshot).await;
                 if let (Some(lift), Some(measured)) = (lift.as_mut(), snapshot.lift) {
                     lift.states(snapshot.measured_at, &measured).await;
@@ -572,7 +552,7 @@ pub async fn run(
 /// The lift's measurement on a tick: the newest, which every read of the
 /// tick stands on, and whether its sensing reports, as lift_state defines
 /// silence.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct LiftReading {
     newest: LiftState,
     reporting: bool,
@@ -583,7 +563,8 @@ struct LiftReading {
 impl LiftReading {
     /// The reading of `lift` this tick, at `now_ns` on the runtime clock.
     fn of(lift: &mut Lift<impl LiftOutputs>, now_ns: Option<i64>) -> Self {
-        let newest = lift.read();
+        lift.note_clock(now_ns);
+        let newest = lift.read(now_ns);
         Self {
             newest,
             reporting: lift.reporting(now_ns).is_some(),
@@ -600,8 +581,8 @@ impl LiftReading {
 }
 
 /// The readiness of a limb its follower's `admission` admits: stale for a
-/// stale follower, held for the lift's silence for an arm while
-/// `lift_held`, and fresh otherwise.
+/// stale follower, held for the lift's silence while `lift_held`, and fresh
+/// otherwise.
 fn readiness_of(admission: Admission, lift_held: bool) -> Readiness {
     match (admission, lift_held) {
         (Admission::Stale, _) => Readiness::Stale,
@@ -614,7 +595,8 @@ fn readiness_of(admission: Admission, lift_held: bool) -> Readiness {
 /// ([`admit_and_serve`]), borrowed for that half: each arm follower's
 /// delivery watchdog and cadence, both arms' channels and planners, the
 /// openings the last tick commanded, the requests queued for the loop, the
-/// gripper moves in flight, the judgments of joint paths, and the lift.
+/// gripper moves in flight, the judgments of joint paths, the lift, and
+/// whether the loop holds the arms for the lift's silence on this tick.
 struct TickState<'a, L> {
     arm_liveness: &'a mut PerArm<Liveness, ARMS>,
     arm_cadence: &'a mut PerArm<Cadence, ARMS>,
@@ -625,6 +607,7 @@ struct TickState<'a, L> {
     gripper_moves: &'a mut PerArm<Option<GripperMove>, ARMS>,
     path_checks: &'a mut PathChecks,
     lift: Option<&'a mut Lift<L>>,
+    lift_held: bool,
 }
 
 /// The first half of a tick at `now`, in its order, ahead of the arms'
@@ -660,6 +643,7 @@ async fn admit_and_serve<L: LiftOutputs>(
         gripper_moves,
         path_checks,
         lift,
+        lift_held,
     } = state;
     let arm_admission = admit_arms(
         arm_liveness,
@@ -676,6 +660,7 @@ async fn admit_and_serve<L: LiftOutputs>(
         planners,
         lift,
         arm_admission,
+        lift_held,
         gripper_moves,
         gripper_fraction,
         now,
@@ -706,6 +691,7 @@ async fn serve_queued<L: LiftOutputs>(
     planners: &mut PerArm<Planner, ARMS>,
     mut lift: Option<&mut Lift<L>>,
     arm_admission: PerArm<Admission, ARMS>,
+    lift_held: bool,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
     now: Instant,
@@ -726,6 +712,7 @@ async fn serve_queued<L: LiftOutputs>(
             planners,
             lift.as_deref_mut(),
             arm_admission,
+            lift_held,
             gripper_moves,
             gripper_fraction,
             now,
@@ -755,9 +742,10 @@ async fn serve_queued<L: LiftOutputs>(
 /// - A check asks the named arm's planner and moves nothing.
 /// - A grasp request answers the grasp pose of each arm.
 /// - The path of an execute_joint_path goal starts on every arm it moves, or
-///   fails before any arm moves ([`start_path`]): the path's judgment is what
-///   this gives, for the loop to judge. A path whose action no longer waits
-///   for it starts nowhere, and its arms are freed.
+///   fails before any arm moves ([`start_path`]), as a path does on arms the
+///   loop holds for the lift's silence (`lift_held`): the path's judgment is
+///   what this gives, for the loop to judge. A path whose action no longer
+///   waits for it starts nowhere, and its arms are freed.
 ///
 /// The results, the grasp poses and the measurement a path starts from come
 /// from each arm's [`seeded_measurement`] under `arm_admission`.
@@ -771,6 +759,7 @@ async fn serve_request<L: LiftOutputs>(
     planners: &mut PerArm<Planner, ARMS>,
     lift: Option<&mut Lift<L>>,
     arm_admission: PerArm<Admission, ARMS>,
+    lift_held: bool,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
     now: Instant,
@@ -845,7 +834,7 @@ async fn serve_request<L: LiftOutputs>(
             let path_arms = goal.path.arms.ids().to_vec();
             let measured =
                 PerArm::from_fn(|arm| seeded_measurement(&channels[arm], arm_admission[arm]));
-            match start_path(planners, goal, &measured) {
+            match start_path(planners, goal, &measured, lift_held) {
                 Ok(judgment) => {
                     if started.send(Ok(())).is_ok() {
                         return Some(judgment);
@@ -1153,24 +1142,22 @@ fn report_cadence(arm: ArmId, limb: &str, change: Option<CadenceChange>) {
 }
 
 /// Whether the arm follower of `measured` delivered a state since the tick
-/// that last judged it, and the mark that this tick has judged it.
+/// that last judged it, and the mark that this tick has judged it
+/// ([`take_newest`]).
 fn take_arm_delivery(measured: &mut watch::Receiver<Option<ArmState>>) -> bool {
-    let delivered = measured.has_changed().unwrap_or(false);
-    let _ = measured.borrow_and_update();
+    let (_, delivered) = take_newest(measured);
     delivered
 }
 
 /// Whether each gripper follower delivered an opening since the last tick.
 fn take_gripper_deliveries(channels: &mut PerArm<ArmChannels, ARMS>) -> PerArm<bool, ARMS> {
-    // Read the flag, then mark the watch seen, so the next tick asks about that
-    // tick's delivery rather than every delivery since the loop began. Nothing
-    // else updates this watch; the other readers only borrow.
-    let take = |gripper: &mut watch::Receiver<Option<GripperState>>| {
-        let delivered = gripper.has_changed().unwrap_or(false);
-        let _ = gripper.borrow_and_update();
+    // One borrow reads the flag and marks the watch seen ([`take_newest`]),
+    // so the next tick asks about that tick's delivery. Nothing else updates
+    // this watch; the other readers only borrow.
+    PerArm::from_fn(|arm| {
+        let (_, delivered) = take_newest(&mut channels[arm].gripper);
         delivered
-    };
-    PerArm::from_fn(|arm| take(&mut channels[arm].gripper))
+    })
 }
 
 /// Judge each gripper follower's delivery, the opening analog of
@@ -1209,11 +1196,11 @@ fn paths_of(on_path: PerArm<Option<PathArms>, ARMS>) -> Vec<PathArms> {
 }
 
 /// Advance both planners to this tick's candidate setpoints and hand bases.
-/// The share of a path of an arm whose follower is stale, or that turns held
-/// for the lift's silence on this tick (`lift_held`, `Some` for an arm held,
-/// true on the tick it turns held), fails before either arm advances, so it
-/// ends the other arm's share of a path of both arms on the same tick; any
-/// other move of such an arm fails as its arm ticks ([`tick_arm`]).
+/// The share of a path of an arm whose follower is stale, or that the loop
+/// holds for the lift's silence (`lift_held`, `Some` for an arm held, true
+/// on the tick it turns held), fails before either arm advances, so it ends
+/// the other arm's share of a path of both arms on the same tick; any other
+/// move of such an arm fails as its arm ticks ([`tick_arm`]).
 async fn advance_arms(
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
@@ -1224,8 +1211,8 @@ async fn advance_arms(
     for arm in PerArm::<(), ARMS>::ids() {
         if admission[arm] == Admission::Stale {
             planners[arm].fail_path_share(stale_failure());
-        } else if lift_held[arm] == Some(true) {
-            planners[arm].fail_path_share(lift_silent_failure());
+        } else if lift_held[arm].is_some() {
+            planners[arm].fail_path_share(lift_silent_arm_failure());
         }
     }
     let mut ticks = PerArm::from_fn(|_| None);
@@ -1242,9 +1229,45 @@ async fn advance_arms(
     ticks.transpose().expect("every arm ticked")
 }
 
+/// The grippers' step of a tick: serve their moves under each gripper's
+/// `readiness` ([`service_gripper_moves`]), and resolve each gripper's
+/// target ([`gripper_target`]), which this gives. A gripper with none is
+/// silent on its wire, so its follower keeps its last setpoint. While the
+/// loop holds the limbs for the lift's silence (`lift_held`), each gripper
+/// has none, whatever its follower's readiness, and keeps in `commanded` the
+/// governed opening the last tick left it; any other gripper with none idles
+/// (never commanded, or unpaired), its governed opening re-anchored on the
+/// opening it measures.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of the loop the grippers' step reads, borrowed from the tick"
+)]
+async fn step_grippers(
+    moves: &mut PerArm<Option<GripperMove>, ARMS>,
+    channels: &mut PerArm<ArmChannels, ARMS>,
+    commanded: &mut PerArm<CommandedOpening, ARMS>,
+    measured: PerArm<MeasuredOpening, ARMS>,
+    readiness: PerArm<Readiness, ARMS>,
+    lift_held: bool,
+    sent_efforts: PerArm<Option<f64>, ARMS>,
+    now: Instant,
+) -> PerArm<Option<GripperTarget>, ARMS> {
+    service_gripper_moves(moves, channels, *commanded, measured, readiness, now).await;
+    let targets = PerArm::from_fn(|arm| {
+        gripper_target(&moves[arm], &channels[arm], lift_held, sent_efforts[arm])
+    });
+    for arm in PerArm::<(), ARMS>::ids() {
+        if targets[arm].is_none() && !lift_held {
+            commanded[arm] = CommandedOpening::idle(measured[arm].frac);
+        }
+    }
+    targets
+}
+
 /// Service both arms' backbone-executed gripper moves: admit a queued goal
 /// into a free arm, and end an in-flight move once its jaws stand still or
-/// its settle timeout passes, on cancellation, or on a follower gone stale.
+/// its settle timeout passes, on cancellation, on a follower gone stale, or
+/// on a gripper the loop holds for the lift's silence (`readiness`).
 /// `commanded` is the opening the governor published last tick and whether
 /// the guard held it: what a move reads its commanded travel from.
 async fn service_gripper_moves(
@@ -1252,7 +1275,7 @@ async fn service_gripper_moves(
     channels: &mut PerArm<ArmChannels, ARMS>,
     commanded: PerArm<CommandedOpening, ARMS>,
     measured: PerArm<MeasuredOpening, ARMS>,
-    admission: PerArm<Admission, ARMS>,
+    readiness: PerArm<Readiness, ARMS>,
     now: Instant,
 ) {
     for arm in PerArm::<(), ARMS>::ids() {
@@ -1263,7 +1286,7 @@ async fn service_gripper_moves(
             &channel.gripper_move_slot,
             commanded[arm],
             measured[arm],
-            admission[arm],
+            readiness[arm],
             now,
         )
         .await;
@@ -1343,10 +1366,12 @@ fn measured_grasps(
 }
 
 /// The lift's measurement a report of the time `at` carries, on a robot
-/// with `lift`: the newest stamped at or before `at`, while the lift's
-/// sensing reports at `now_ns` and the runtime clock has reached `at`; `None`
-/// otherwise, and the report waits. `Some(None)` on a robot with no lift,
-/// whose reports carry none.
+/// with `lift`, taken by the loop at `now_ns` on the runtime clock: the
+/// newest that counts at or before the time `at` counts at ([`CountedAt`]),
+/// while the lift's sensing reports at `now_ns`; `None` otherwise, while the
+/// clock gives no time, and for an `at` that counts at no time, and the
+/// report is not sent. `Some(None)` on a robot with no lift, whose reports
+/// carry none whatever the clock reads.
 fn lift_for(
     lift: Option<&Lift<impl LiftOutputs>>,
     now_ns: Option<i64>,
@@ -1355,16 +1380,9 @@ fn lift_for(
     let Some(lift) = lift else {
         return Some(None);
     };
-    lift.reporting(now_ns)?;
-    reached(now_ns, at)
-        .then(|| lift.at_or_before(at))
-        .flatten()
-        .map(Some)
-}
-
-/// Whether the runtime clock's reading `now_ns` has reached the time `at`.
-fn reached(now_ns: Option<i64>, at: SystemTime) -> bool {
-    now_ns.is_some_and(|now| ns_from_wire(at).is_some_and(|at_ns| at_ns <= now))
+    let now_ns = now_ns?;
+    lift.reporting(Some(now_ns))?;
+    lift.at_or_before(CountedAt::of(at, now_ns)?).map(Some)
 }
 
 /// The limbs' live measurements a readout gathered, at the newest of the arms'
@@ -1374,53 +1392,6 @@ struct Gathered {
     arms: PerArm<ArmState, ARMS>,
     grippers: PerArm<GripperState, ARMS>,
     measured_at: SystemTime,
-}
-
-/// What the loop holds until the runtime clock reaches its time, on a robot
-/// with a lift ([`due`]): a snapshot with a lift goes out once the runtime
-/// clock reads its time (lift_state), and its follower's newest measurement can
-/// stand ahead of the loop's reading of a clock that another node publishes.
-struct Waiting {
-    /// The readout's newest gathered limbs.
-    snapshot: Option<Gathered>,
-    /// Each arm's newest measurement the pose relay took.
-    poses: PerArm<Option<ArmState>, ARMS>,
-}
-
-impl Default for Waiting {
-    fn default() -> Self {
-        Self {
-            snapshot: None,
-            poses: PerArm::from_fn(|_| None),
-        }
-    }
-}
-
-/// What goes out now of the item `waiting` holds and the `newest`, in time
-/// order, each at its `time`: on a robot with a lift (`with_lift`), each that
-/// the runtime clock's reading `now_ns` has reached, the newest that it has not
-/// reached waiting in `waiting` for a later tick, taking the place of an older
-/// one; on a robot with none, the newest at once. The newest goes out or waits
-/// only when it is newer than the one waiting.
-fn due<T: Copy>(
-    waiting: &mut Option<T>,
-    newest: Option<T>,
-    time: impl Fn(&T) -> SystemTime,
-    with_lift: bool,
-    now_ns: Option<i64>,
-) -> Vec<T> {
-    let held = waiting.take();
-    let newer = newest.filter(|new| held.is_none_or(|held| time(new) > time(&held)));
-    held.into_iter()
-        .chain(newer)
-        .filter(|item| {
-            let goes = !with_lift || reached(now_ns, time(item));
-            if !goes {
-                *waiting = Some(*item);
-            }
-            goes
-        })
-        .collect()
 }
 
 /// Every limb's live measurement as one gathering, or none while a limb is
@@ -1440,10 +1411,10 @@ fn gathered_limbs(
 }
 
 /// The whole-robot snapshot for the limb_state readout of the limbs
-/// `gathered`: the lift's measurement at their time on a robot with `lift`
-/// ([`lift_for`]), and the arms' grasp-point poses FK'd from their joints on
-/// the frame of that lift. None while there is no lift's measurement to
-/// place it.
+/// `gathered`, taken by the loop at `now_ns` on the runtime clock: the
+/// lift's measurement at their time on a robot with `lift` ([`lift_for`]),
+/// and the arms' grasp-point poses FK'd from their joints on the frame of
+/// that lift. None while there is no lift's measurement to place it.
 fn limb_state_snapshot(
     gathered: Gathered,
     planners: &PerArm<Planner, ARMS>,
@@ -1476,22 +1447,17 @@ fn limb_state_snapshot(
 /// the leading node a live-looking limb the backbone has stopped vouching
 /// for. Each watch is read out before its send, so no borrow guard is held
 /// across an await.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the parts of the loop the relay reads, borrowed from the tick"
-)]
 async fn relay_upstream(
     publishers: &mut Publishers<impl Outputs>,
     channels: &PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     lift: Option<&Lift<impl LiftOutputs>>,
-    waiting_poses: &mut PerArm<Option<ArmState>, ARMS>,
     arm_admission: PerArm<Admission, ARMS>,
     gripper_admission: PerArm<Admission, ARMS>,
     upstream_mode: UpstreamMode,
 ) {
     let (arms, grippers) = live_limbs(channels, arm_admission, gripper_admission);
-    // Read after the measurements it judges ([`Waiting`]).
+    // Read after the measurements it counts ([`CountedAt`]).
     let now_ns = publishers.clock()().ok();
     // In pose mode the arm back-channel also carries the same measurement as
     // the end-effector pose, FK'd here on the frame of the lift at the arm's
@@ -1505,21 +1471,13 @@ async fn relay_upstream(
         if upstream_mode != UpstreamMode::Pose {
             continue;
         }
-        let due = due(
-            &mut waiting_poses[arm],
-            Some(m),
-            |state| state.timestamp,
-            lift.is_some(),
-            now_ns,
-        );
-        for taken in due {
-            if let Some(at_lift) = lift_for(lift, now_ns, taken.timestamp) {
-                let mount = at_lift.map(|lift| lift.position);
-                let base = planners[arm].base_frame_at(mount.as_slice());
-                let pose = planners[arm].root_ee_pose_on(&base, &taken.positions);
-                publishers.arm_pose(arm, taken.timestamp, &pose).await;
-            }
-        }
+        let Some(at_lift) = lift_for(lift, now_ns, m.timestamp) else {
+            continue;
+        };
+        let mount = at_lift.map(|lift| lift.position);
+        let base = planners[arm].base_frame_at(mount.as_slice());
+        let pose = planners[arm].root_ee_pose_on(&base, &m.positions);
+        publishers.arm_pose(arm, m.timestamp, &pose).await;
     }
     for arm in PerArm::<(), ARMS>::ids() {
         if let Some(g) = grippers[arm] {
@@ -1590,7 +1548,10 @@ fn unreported<'a>(
 /// released, so a silent arm cannot strand another arm's goals, and a goal of
 /// the lift fails with `attempt_failed`, naming every part that has not
 /// reported ([`lift_seed_failure`]). A stop marks the lift's slot when a goal
-/// holds it ([`MoveSlot::stop_unstarted`]) and names the lift then. Warns
+/// holds it ([`MoveSlot::stop_unstarted`]) and names the lift then; a goal of
+/// the lift that a stop came before ends cancelled for the stop's reason
+/// ([`MoveSlot::take_stop`]), the lift measured where it stands, once the
+/// lift has reported. Warns
 /// periodically while a stream stays silent; `Err(Shutdown)` if a channel
 /// closes first.
 async fn seed_all(
@@ -1624,6 +1585,12 @@ async fn seed_all(
                     None => std::future::pending().await,
                 }
             } => {
+                let stop = lift.as_deref().and_then(|lift| lift.slot().take_stop());
+                let measured = lift_measured.as_ref().and_then(|measured| *measured.borrow());
+                if let (Some(reason), Some(measured)) = (stop, measured) {
+                    goal.stop(&reason, measured.position).await;
+                    continue;
+                }
                 let lift_reported = lift_name.as_deref().zip(lift_measured.as_ref());
                 goal.fail(lift_seed_failure(&unreported(&first, &second, lift_reported))).await;
             }
@@ -1706,8 +1673,11 @@ async fn wait_for_first<T>(
 /// An arm the loop holds for the lift's silence (`lift_held`, `Some` while
 /// it holds, true on the tick it turns held) follows no leader and takes no
 /// goal: on the tick it turns held its move fails and its command sets out
-/// for the joints it measures ([`Planner::hold_failing`]), and each queued
-/// goal is refused as an admission would refuse it.
+/// for the joints it measures ([`Planner::hold_failing`]), each queued goal
+/// is refused with the refusal its admission gives a held limb
+/// ([`lift_silent_refusal`]), and its planner steps with no goal queue
+/// ([`Planner::step`]). Only an arm the lift does not hold
+/// reaches the admission of its goals ([`Planner::tick`]).
 async fn tick_arm(
     channels: &mut ArmChannels,
     planner: &mut Planner,
@@ -1744,22 +1714,13 @@ async fn tick_arm(
     if let Some(turned) = lift_held {
         if turned {
             planner
-                .hold_failing(lift_silent_failure(), measured.positions)
+                .hold_failing(lift_silent_arm_failure(), measured.positions)
                 .await;
         }
         while let Ok(goal) = channels.goals.try_recv() {
-            let refusal = Failure::new(FailureKind::ResourceUnavailable, LIFT_SILENT);
-            goal.fail(refusal, planner).await;
+            goal.fail(lift_silent_refusal(), planner).await;
         }
-        return planner
-            .tick(
-                measured,
-                None,
-                &mut channels.goals,
-                &channels.move_slot,
-                now,
-            )
-            .await;
+        return planner.step(measured, None, now).await;
     }
     // Read out so no watch borrow guard is held across the await below. A
     // leader that has stopped streaming leaves nothing to follow: its last
@@ -1789,17 +1750,24 @@ struct GripperTarget {
     max_effort: Option<f64>,
 }
 
-/// The arm's target for this tick: an in-flight backbone-executed
-/// move owns it, through its chase and its settle alike, so a settling gripper
-/// keeps being commanded to the move's target; otherwise the leading node's
-/// streamed command drives it; otherwise `None` (idle: before any command, or
-/// on an unpaired gripper). `sent_effort` is the effort cap of the last setpoint
-/// the gripper got, which a move that keeps the effort of its gripper relays.
+/// The arm's target for this tick: `None` for a gripper the loop holds for
+/// the lift's silence (`lift_held`), which holds where it was last governed,
+/// as a stop holds it, its leader's stream unfollowed; otherwise an
+/// in-flight backbone-executed move owns it, through its chase and its
+/// settle alike, so a settling gripper keeps being commanded to the move's
+/// target; otherwise the leading node's streamed command drives it;
+/// otherwise `None` (idle: before any command, or on an unpaired gripper).
+/// `sent_effort` is the effort cap of the last setpoint the gripper got,
+/// which a move that keeps the effort of its gripper relays.
 fn gripper_target(
     mv: &Option<GripperMove>,
     channels: &ArmChannels,
+    lift_held: bool,
     sent_effort: Option<f64>,
 ) -> Option<GripperTarget> {
+    if lift_held {
+        return None;
+    }
     if let Some(m) = mv {
         return Some(GripperTarget {
             frac: m.target_frac(),
@@ -1857,6 +1825,7 @@ fn published_velocity<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bringup::{Bringup, NodeEnds, bringup};
     use crate::lift::{LIFT_GOAL_RUNS, LiftControl, LiftGoal, LiftStep, NoLift};
     use crate::planner::{GoalEnd, Outcome, PlanConfig};
     use crate::settle::{ContactGap, Settle};
@@ -1867,14 +1836,17 @@ mod tests {
     };
     use crate::test_support::{LEFT, RIGHT};
     use crate::test_support::{
-        PLATFORM, Witness, WitnessedEnd, arm_launch, bundled_arm, claimed_move_slot, description,
-        lift_at, lift_goal, plan_config, platform_lift, platform_meshes, postures, seen,
+        PLATFORM, Witness, WitnessedEnd, arm_launch, arm_params, bundled_arm, claimed_move_slot,
+        description, driven, lift_at, lift_goal, plan_config, platform_lift, platform_meshes,
+        postures, seen,
     };
     use control_core::port::PortError;
+    use control_core::stream_window::SILENT_AFTER_NS;
     use robot_description::states;
     use srs_model::JointVec;
 
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use control_core::move_slot::SlotRelease;
@@ -2170,6 +2142,37 @@ mod tests {
         assert!(!take_arm_delivery(&mut channels.measured), "once only");
     }
 
+    /// The state an arm's or a gripper's follower sent last before its
+    /// channel closed is a delivery, counted on one tick.
+    #[test]
+    fn a_followers_last_state_before_its_channel_closes_counts_once() {
+        let (mut arm, measured_tx, _goal_tx) = arm_channels();
+        measured_tx.send_replace(Some(standing_at([0.0; ARM_DOF])));
+        drop(measured_tx);
+        assert!(take_arm_delivery(&mut arm.measured), "the arm's last state");
+        assert!(!take_arm_delivery(&mut arm.measured), "once only");
+
+        let mut channels = PerArm::from_fn(|_| arm_channels().0);
+        let (gripper_tx, gripper) = watch::channel(None);
+        channels[LEFT].gripper = gripper;
+        gripper_tx.send_replace(Some(GripperState {
+            fraction: 0.5,
+            effort: 0.0,
+            max_effort: 0.0,
+        }));
+        drop(gripper_tx);
+        assert_eq!(
+            take_gripper_deliveries(&mut channels),
+            PerArm::new([true, false]),
+            "the left gripper's last state"
+        );
+        assert_eq!(
+            take_gripper_deliveries(&mut channels),
+            PerArm::new([false, false]),
+            "once only"
+        );
+    }
+
     /// A posture share in flight when its follower goes stale fails at the
     /// first stale tick and frees its arm.
     #[tokio::test]
@@ -2274,6 +2277,7 @@ mod tests {
             &mut planners,
             None::<&mut Lift<NoLift>>,
             PerArm::new([Admission::Stale, Admission::Reanchor]),
+            false,
             &mut PerArm::new([None, None]),
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
             late,
@@ -2336,6 +2340,7 @@ mod tests {
             &mut planners,
             None::<&mut Lift<NoLift>>,
             PerArm::new([Admission::Live, Admission::Live]),
+            false,
             &mut PerArm::new([None, None]),
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
             start,
@@ -2490,12 +2495,14 @@ mod tests {
     }
 
     /// Serve every request queued on `requests` at `now`, the arms admitted
-    /// as `admission`: the judgments of the paths that start.
+    /// as `admission` and held for the lift's silence when `lift_held`: the
+    /// judgments of the paths that start.
     async fn serve_all(
         requests: &mut mpsc::Receiver<CoordinatorRequest>,
         channels: &mut PerArm<ArmChannels, ARMS>,
         planners: &mut PerArm<Planner, ARMS>,
         admission: PerArm<Admission, ARMS>,
+        lift_held: bool,
         now: Instant,
     ) -> Vec<PathJudgment> {
         serve_queued(
@@ -2504,6 +2511,7 @@ mod tests {
             planners,
             None::<&mut Lift<NoLift>>,
             admission,
+            lift_held,
             &mut PerArm::new([None, None]),
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
             now,
@@ -2525,7 +2533,8 @@ mod tests {
         requests_tx
             .try_send(CoordinatorRequest::StartPath { goal, started })
             .expect("queue the start");
-        let mut judgments = serve_all(&mut requests, channels, planners, admission, now).await;
+        let mut judgments =
+            serve_all(&mut requests, channels, planners, admission, false, now).await;
         (answer.await.expect("the loop answers"), judgments.pop())
     }
 
@@ -2544,7 +2553,7 @@ mod tests {
                 reply,
             })
             .expect("queue the stop");
-        serve_all(&mut requests, channels, planners, LIVE, now).await;
+        serve_all(&mut requests, channels, planners, LIVE, false, now).await;
         stopped.await.expect("the loop answers the stop")
     }
 
@@ -2658,6 +2667,37 @@ mod tests {
         assert!(channels.iter().all(|arm| arm.move_slot.is_claimed()));
     }
 
+    /// A path on arms the loop holds for the lift's silence fails before any
+    /// arm moves, labelled with its first arm, in the lift's words, and frees
+    /// the arms it claimed.
+    #[tokio::test]
+    async fn a_path_on_arms_the_lift_holds_fails_before_any_arm_moves() {
+        let (mut channels, mut planners) = both_arms();
+        let (goal, mut done_rx) = path_goal(&channels, &["left_arm", "right_arm"]);
+        let (requests_tx, mut requests) = mpsc::channel(1);
+        let (started, answer) = oneshot::channel();
+        requests_tx
+            .try_send(CoordinatorRequest::StartPath { goal, started })
+            .expect("queue the start");
+        let lift_held = true;
+        let judgments = serve_all(
+            &mut requests,
+            &mut channels,
+            &mut planners,
+            LIVE,
+            lift_held,
+            Instant::now(),
+        )
+        .await;
+        assert!(judgments.is_empty());
+        assert_eq!(
+            answer.await.expect("the loop answers"),
+            Err(lift_silent_refusal().labelled(arm_name(LEFT)))
+        );
+        assert!(done_rx.try_recv().is_err(), "no share started");
+        assert!(channels.iter().all(|arm| !arm.move_slot.is_claimed()));
+    }
+
     /// A path whose action no longer waits for it starts on no arm, and its
     /// arms are freed.
     #[tokio::test]
@@ -2675,6 +2715,7 @@ mod tests {
             &mut channels,
             &mut planners,
             LIVE,
+            false,
             Instant::now(),
         )
         .await;
@@ -2707,7 +2748,15 @@ mod tests {
             .try_send(CoordinatorRequest::StartPath { goal, started })
             .expect("queue the start");
         let now = Instant::now();
-        let judgments = serve_all(&mut requests, &mut channels, &mut planners, LIVE, now).await;
+        let judgments = serve_all(
+            &mut requests,
+            &mut channels,
+            &mut planners,
+            LIVE,
+            false,
+            now,
+        )
+        .await;
         assert!(judgments.is_empty(), "no path starts");
         assert_eq!(
             stopped.await.expect("the loop answers the stop"),
@@ -2786,6 +2835,51 @@ mod tests {
             assert_eq!(second.arm, live);
             assert!(matches!(second.outcome, Outcome::Failed(_)), "{second:?}");
         }
+    }
+
+    /// A share of a path on an arm the loop holds for the lift's silence
+    /// fails on each tick the loop holds the arm, a tick after the one it
+    /// turned held included: both shares of a path of both arms end on that
+    /// tick, the first arm's with the failure of the lift's silence, and
+    /// neither arm steps along the path.
+    #[tokio::test]
+    async fn the_share_of_an_arm_the_lift_holds_fails_on_each_held_tick() {
+        let (mut channels, mut planners) = both_arms();
+        let (goal, mut done_rx) = path_goal(&channels, &["left_arm", "right_arm"]);
+        let start = Instant::now();
+        let (started, judgment) =
+            start_path_of(goal, &mut channels, &mut planners, LIVE, start).await;
+        assert_eq!(started, Ok(()));
+        let judgment = judgment.expect("the path waits for its judgment");
+        let mut checks = PathChecks::new(Arc::new(Mutex::new(OpenGuard)));
+        checks.judge(
+            judgment,
+            GuardAt::disabled(GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0]))),
+        );
+        checks.resume_once_judged(&mut planners, start).await;
+
+        let stays_held = PerArm::new([Some(false), Some(false)]);
+        let ticks = advance_arms(
+            &mut channels,
+            &mut planners,
+            LIVE,
+            stays_held,
+            start + Duration::from_millis(20),
+        )
+        .await;
+        let first = done_rx.try_recv().expect("both shares end on this tick");
+        assert_eq!(first.arm, LEFT);
+        assert_eq!(
+            first.outcome,
+            Outcome::Failed(PathFailure::Failed(Failure::new(
+                FailureKind::AttemptFailed,
+                "left_arm: the lift's position sensing fell silent with the lift away from its command: the arm holds where it stands",
+            )))
+        );
+        let second = done_rx.try_recv().expect("both shares end on this tick");
+        assert_eq!(second.arm, RIGHT);
+        assert!(matches!(second.outcome, Outcome::Failed(_)), "{second:?}");
+        assert!(ticks.iter().all(|tick| tick.on_path.is_none()));
     }
 
     /// What the test hands a check of [`Gated`] at each of its probes.
@@ -2991,7 +3085,15 @@ mod tests {
                 reply,
             })
             .expect("queue the stop");
-        serve_all(&mut requests, &mut channels, &mut planners, LIVE, now).await;
+        serve_all(
+            &mut requests,
+            &mut channels,
+            &mut planners,
+            LIVE,
+            false,
+            now,
+        )
+        .await;
         stopped.await.expect("the loop answers the stop");
         let report = done_rx.try_recv().expect("the stop ends the path's share");
         assert_eq!(
@@ -3055,7 +3157,15 @@ mod tests {
             })
             .expect("queue the stop");
         let now = Instant::now();
-        let judgments = serve_all(&mut requests, &mut channels, &mut planners, LIVE, now).await;
+        let judgments = serve_all(
+            &mut requests,
+            &mut channels,
+            &mut planners,
+            LIVE,
+            false,
+            now,
+        )
+        .await;
         assert!(judgments.is_empty(), "no path waits for a judgment");
         assert_eq!(answer.await.expect("the loop takes the path"), Ok(()));
         stopped.await.expect("the loop answers the stop");
@@ -3299,6 +3409,7 @@ mod tests {
             gripper_moves: &mut PerArm::new([None, None]),
             path_checks,
             lift: None::<&mut Lift<NoLift>>,
+            lift_held: false,
         };
         let admission = admit_and_serve(
             state,
@@ -3372,7 +3483,15 @@ mod tests {
                 .try_send(CoordinatorRequest::CheckArmMove { request, reply })
                 .expect("queue the check");
             let live = PerArm::from_fn(|_| Admission::Live);
-            serve_all(&mut requests, channels, planners, live, Instant::now()).await;
+            serve_all(
+                &mut requests,
+                channels,
+                planners,
+                live,
+                false,
+                Instant::now(),
+            )
+            .await;
             answer.await.expect("the loop answers")
         };
         let held = channels[RIGHT]
@@ -3693,6 +3812,15 @@ mod tests {
         measured: watch::Receiver<Option<LiftState>>,
         running: bool,
     ) -> (Lift<Unsent>, mpsc::Sender<LiftGoal>, MoveSlot) {
+        test_lift_on(measured, running, Unsent)
+    }
+
+    /// [`test_lift`], its sends on `outputs`.
+    fn test_lift_on<L: LiftOutputs>(
+        measured: watch::Receiver<Option<LiftState>>,
+        running: bool,
+        outputs: L,
+    ) -> (Lift<L>, mpsc::Sender<LiftGoal>, MoveSlot) {
         let (goals_tx, goals) = mpsc::channel(1);
         let slot = MoveSlot::default();
         let lift = Lift::new(
@@ -3701,7 +3829,7 @@ mod tests {
             goals,
             slot.clone(),
             Box::new(Idle { running }),
-            Unsent,
+            outputs,
         );
         (lift, goals_tx, slot)
     }
@@ -3711,8 +3839,8 @@ mod tests {
         ns_from_wire(at).expect("a time after the epoch")
     }
 
-    /// A limb is stale for a stale follower, held for the lift's silence for
-    /// an arm while the lift holds the arms, and fresh otherwise.
+    /// A limb is stale for a stale follower, held for the lift's silence
+    /// while the lift holds the limbs, and fresh otherwise.
     #[test]
     fn a_limbs_readiness_is_its_followers_then_the_lifts() {
         for admission in [Admission::Live, Admission::Reanchor] {
@@ -3723,21 +3851,429 @@ mod tests {
         assert_eq!(readiness_of(Admission::Stale, false), Readiness::Stale);
     }
 
+    /// While the loop holds the limbs for the lift's silence, each gripper
+    /// its leader streams has no target, its follower stale or not, and
+    /// keeps the governed opening the last tick left it.
+    #[tokio::test]
+    async fn each_gripper_the_lift_holds_is_silent_on_its_wire_stale_or_not() {
+        const GOVERNED: f64 = 0.6;
+        let mut channels = PerArm::from_fn(|_| {
+            let (mut channels, _, _) = arm_channels();
+            channels.gripper_leader = LeaderActivity::streaming_always();
+            channels.gripper_command.send_replace(cmd(0.0));
+            channels
+        });
+        let mut commanded = PerArm::from_fn(|_| CommandedOpening::idle(GOVERNED));
+        let targets = step_grippers(
+            &mut PerArm::from_fn(|_| None),
+            &mut channels,
+            &mut commanded,
+            PerArm::from_fn(|_| MeasuredOpening {
+                frac: 0.4,
+                fresh: false,
+            }),
+            PerArm::new([Readiness::Stale, Readiness::LiftHeld]),
+            true,
+            PerArm::from_fn(|_| None),
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(targets, PerArm::from_fn(|_| None));
+        assert_eq!(
+            commanded.map(|_, opening| opening.frac),
+            PerArm::from_fn(|_| GOVERNED)
+        );
+    }
+
     /// The lift holds the arms while it is silent with its last measurement
     /// the stop distance or farther from its last command, and never while it
-    /// reports.
+    /// reports. The command and the stop distance are binary fractions, so a
+    /// measurement the stop distance off the command lies exactly that far.
     #[test]
     fn a_silent_lift_away_from_its_command_holds_the_arms() {
+        let commanded = 0.25;
         let reading = |reporting, position| LiftReading {
             newest: lift_at(position, measured_at()),
             reporting,
-            commanded: 0.2,
+            commanded,
         };
-        let d_stop = 0.005;
-        assert!(reading(false, 0.2 + d_stop).holds_arms(d_stop));
-        assert!(reading(false, 0.2 - 0.01).holds_arms(d_stop));
-        assert!(!reading(false, 0.2 + 0.004).holds_arms(d_stop));
-        assert!(!reading(true, 0.3).holds_arms(d_stop));
+        let d_stop = 1.0 / 128.0;
+        assert_eq!((commanded + d_stop) - commanded, d_stop);
+        assert!(reading(false, commanded + d_stop).holds_arms(d_stop));
+        assert!(reading(false, commanded - d_stop).holds_arms(d_stop));
+        assert!(!reading(false, commanded + 0.5 * d_stop).holds_arms(d_stop));
+        assert!(!reading(true, commanded + 0.1).holds_arms(d_stop));
+    }
+
+    /// A step back of the runtime clock: the tick that sees it lets go of
+    /// each sample that counts after the clock's reading. One that counts at
+    /// or before it stays, and the lift reports on it while it is fresh;
+    /// with none, the lift reads silent until a sample arrives, which it then
+    /// reports and which a report of that time carries.
+    #[test]
+    fn a_step_back_of_the_clock_lets_go_of_the_samples_after_it() {
+        let before = measured_at();
+        let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, before)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed(Some(ns_of(before)));
+        let later = before + Duration::from_millis(100);
+        measured_tx.send_replace(Some(lift_at(0.11, later)));
+        assert!(LiftReading::of(&mut lift, Some(ns_of(later))).reporting);
+
+        let a_little_back = before + Duration::from_millis(50);
+        let reading = LiftReading::of(&mut lift, Some(ns_of(a_little_back)));
+        assert!(reading.reporting, "the sample at {before:?} stays");
+        assert_eq!(lift.kept_ns(), [ns_of(before)]);
+        let reading = LiftReading::of(&mut lift, Some(ns_of(before)));
+        assert!(
+            reading.reporting,
+            "the sample that counts at the reading stays"
+        );
+        assert_eq!(lift.kept_ns(), [ns_of(before)]);
+
+        let back = before - Duration::from_secs(60);
+        let reading = LiftReading::of(&mut lift, Some(ns_of(back)));
+        assert!(
+            !reading.reporting,
+            "no sample counts at or before the reading"
+        );
+        measured_tx.send_replace(Some(lift_at(0.12, back)));
+        let reading = LiftReading::of(&mut lift, Some(ns_of(back)));
+        assert!(reading.reporting, "the first sample after the step");
+        assert_eq!(reading.newest, lift_at(0.12, back));
+        assert_eq!(
+            lift_for(Some(&lift), Some(ns_of(back)), back),
+            Some(Some(lift_at(0.12, back)))
+        );
+    }
+
+    /// lift_state's silence.
+    fn lift_silence() -> Duration {
+        Duration::from_nanos(SILENT_AFTER_NS.unsigned_abs())
+    }
+
+    /// A sample stamped ahead of the runtime clock counts at its arrival: the
+    /// window holds no time after the clock's reading, a report of that
+    /// reading carries the sample, and the lift falls silent lift_state's
+    /// silence after its arrival.
+    #[test]
+    fn a_sample_stamped_ahead_of_the_clock_counts_at_its_arrival() {
+        let at = measured_at();
+        let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed(Some(ns_of(at)));
+        let arrival = at + Duration::from_millis(1);
+        let ahead = arrival + Duration::from_millis(5);
+        measured_tx.send_replace(Some(lift_at(0.11, ahead)));
+        assert!(LiftReading::of(&mut lift, Some(ns_of(arrival))).reporting);
+        let kept = lift.kept_ns();
+        assert!(
+            kept.iter().all(|&kept_ns| kept_ns <= ns_of(arrival)),
+            "kept {kept:?}, read at {}",
+            ns_of(arrival)
+        );
+        assert_eq!(
+            lift_for(Some(&lift), Some(ns_of(arrival)), arrival),
+            Some(Some(lift_at(0.11, ahead))),
+            "a report of the clock's reading carries the sample as stamped"
+        );
+        let after = arrival + lift_silence() + Duration::from_nanos(1);
+        assert!(!LiftReading::of(&mut lift, Some(ns_of(after))).reporting);
+    }
+
+    /// The time `ns` nanoseconds from the Unix epoch, before it for `ns`
+    /// below 0.
+    fn time_of_ns(ns: i64) -> SystemTime {
+        let from_epoch = Duration::from_nanos(ns.unsigned_abs());
+        if ns < 0 {
+            SystemTime::UNIX_EPOCH - from_epoch
+        } else {
+            SystemTime::UNIX_EPOCH + from_epoch
+        }
+    }
+
+    /// A sample whose stamp no time of the runtime clock's nanoseconds holds,
+    /// 100 ms before the clock's origin or past the last of them, counts at
+    /// no time, on a simulation clock that starts at 0: the window keeps
+    /// neither the seed nor a sample so stamped that arrives at 300 ms, the
+    /// lift is silent, and a report of the stamp or of the arrival carries
+    /// nothing.
+    #[test]
+    fn a_sample_whose_stamp_the_clock_does_not_hold_is_not_kept() {
+        let before_the_origin = time_of_ns(-100_000_000);
+        let past_the_last = time_of_ns(i64::MAX) + Duration::from_secs(1);
+        for stamp in [before_the_origin, past_the_last] {
+            let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, stamp)));
+            let (mut lift, _goals, _slot) = test_lift(measured, false);
+            lift.seed(Some(0));
+            measured_tx.send_replace(Some(lift_at(0.11, stamp)));
+            let arrival_ns = 300_000_000;
+            let reading = LiftReading::of(&mut lift, Some(arrival_ns));
+            assert!(!reading.reporting, "stamped {stamp:?}");
+            assert!(lift.kept_ns().is_empty(), "stamped {stamp:?}");
+            for report in [stamp, time_of_ns(arrival_ns)] {
+                assert_eq!(
+                    lift_for(Some(&lift), Some(arrival_ns), report),
+                    None,
+                    "stamped {stamp:?}, a report of {report:?}"
+                );
+            }
+        }
+    }
+
+    /// Two samples stamped ahead of a clock that moves in steps, each read
+    /// while the clock reads X: both count at X, the later stamped is kept,
+    /// and the lift and a report of X carry it.
+    #[test]
+    fn of_two_samples_that_count_at_one_reading_the_later_stamped_is_carried() {
+        let before = measured_at();
+        let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, before)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed(Some(ns_of(before)));
+        let x = before + Duration::from_millis(20);
+        let earlier = lift_at(0.11, x + Duration::from_millis(3));
+        let later = lift_at(0.12, x + Duration::from_millis(6));
+        for sample in [earlier, later] {
+            measured_tx.send_replace(Some(sample));
+            LiftReading::of(&mut lift, Some(ns_of(x)));
+        }
+        assert_eq!(lift.kept_ns().last(), Some(&ns_of(x)));
+        assert_eq!(lift.reporting(Some(ns_of(x))), Some(later));
+        assert_eq!(
+            lift_for(Some(&lift), Some(ns_of(x)), later.timestamp),
+            Some(Some(later))
+        );
+    }
+
+    /// A tick reads the lift at T, its sample of T + 5 ms arrives, the
+    /// runtime clock steps back 60 s, and the next tick reads that sample. It
+    /// counts at its arrival, so the lift reports, the first sample stamped
+    /// after that arrival replaces it, a report of the new times carries that
+    /// sample, and the lift falls silent lift_state's silence after it.
+    #[test]
+    fn a_late_sample_from_before_a_step_back_counts_at_its_arrival() {
+        let t = measured_at();
+        let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, t)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed(Some(ns_of(t)));
+        assert!(LiftReading::of(&mut lift, Some(ns_of(t))).reporting);
+        measured_tx.send_replace(Some(lift_at(0.11, t + Duration::from_millis(5))));
+        let back = t - Duration::from_secs(60);
+        assert!(LiftReading::of(&mut lift, Some(ns_of(back))).reporting);
+        let kept = lift.kept_ns();
+        assert!(
+            kept.iter().all(|&kept_ns| kept_ns <= ns_of(back)),
+            "kept {kept:?}, read at {}",
+            ns_of(back)
+        );
+        let next = back + Duration::from_millis(10);
+        measured_tx.send_replace(Some(lift_at(0.12, next)));
+        assert!(LiftReading::of(&mut lift, Some(ns_of(next))).reporting);
+        assert_eq!(
+            lift_for(Some(&lift), Some(ns_of(next)), next),
+            Some(Some(lift_at(0.12, next)))
+        );
+        let silent = next + lift_silence() + Duration::from_nanos(1);
+        assert!(!LiftReading::of(&mut lift, Some(ns_of(silent))).reporting);
+    }
+
+    /// The sample the lift's follower sent last before its sender closed is
+    /// kept like any other: the tick that reads it reports it.
+    #[test]
+    fn the_last_sample_before_the_lifts_measurements_close_is_kept() {
+        let at = measured_at();
+        let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed(Some(ns_of(at)));
+        let last = lift_at(0.11, at + Duration::from_millis(10));
+        measured_tx.send_replace(Some(last));
+        drop(measured_tx);
+        let now = Some(ns_of(last.timestamp));
+        assert_eq!(LiftReading::of(&mut lift, now).newest, last);
+        assert_eq!(lift.reporting(now), Some(last));
+    }
+
+    /// The lift's window as its rule states it, over every sample the loop
+    /// took on a tick the runtime clock gave a reading: a sample stamped
+    /// before the clock's origin counts at no time, and the rule takes
+    /// nothing from it; each other counts at the earlier of its stamp and its
+    /// arrival, and orders by that time, then by its stamp. A sample that
+    /// orders after every sample kept is kept, and lets go of each kept that
+    /// counts at its time or more than lift_state's silence before it; a tick
+    /// whose reading comes before the last reading the clock gave lets go of
+    /// each kept that counts after its reading.
+    #[derive(Default)]
+    struct WindowModel {
+        taken: Vec<Taken>,
+        clock_ns: Option<i64>,
+    }
+
+    /// A sample the loop took, its stamp and the time it counts at (ns), and
+    /// whether the rule keeps it.
+    struct Taken {
+        measured: LiftState,
+        stamp_ns: i64,
+        counted_ns: i64,
+        kept: bool,
+    }
+
+    impl Taken {
+        fn order(&self) -> (i64, i64) {
+            (self.counted_ns, self.stamp_ns)
+        }
+    }
+
+    impl WindowModel {
+        /// A tick at `now_ns` that takes `arrived`, a sample and its stamp
+        /// (ns), when one arrived.
+        fn tick(&mut self, now_ns: Option<i64>, arrived: Option<(LiftState, i64)>) {
+            let Some(now_ns) = now_ns else {
+                return;
+            };
+            if self.clock_ns.is_some_and(|last_ns| now_ns < last_ns) {
+                self.let_go(|taken| taken.counted_ns > now_ns);
+            }
+            self.clock_ns = Some(now_ns);
+            let Some((measured, stamp_ns)) = arrived.filter(|&(_, stamp_ns)| stamp_ns >= 0) else {
+                return;
+            };
+            let counted_ns = stamp_ns.min(now_ns);
+            let kept = self
+                .newest()
+                .is_none_or(|newest| newest.order() < (counted_ns, stamp_ns));
+            if kept {
+                self.let_go(|taken| {
+                    taken.counted_ns == counted_ns
+                        || counted_ns - taken.counted_ns > SILENT_AFTER_NS
+                });
+            }
+            self.taken.push(Taken {
+                measured,
+                stamp_ns,
+                counted_ns,
+                kept,
+            });
+        }
+
+        fn let_go(&mut self, goes: impl Fn(&Taken) -> bool) {
+            self.taken
+                .iter_mut()
+                .filter(|taken| goes(taken))
+                .for_each(|taken| taken.kept = false);
+        }
+
+        fn kept(&self) -> impl Iterator<Item = &Taken> {
+            self.taken.iter().filter(|taken| taken.kept)
+        }
+
+        fn newest(&self) -> Option<&Taken> {
+            self.kept().max_by_key(|taken| taken.order())
+        }
+
+        /// The newest kept while it is at most lift_state's silence old at
+        /// `now_ns`, and none while the clock gives no time.
+        fn reporting(&self, now_ns: Option<i64>) -> Option<LiftState> {
+            let now_ns = now_ns?;
+            self.newest()
+                .filter(|newest| now_ns - newest.counted_ns <= SILENT_AFTER_NS)
+                .map(|newest| newest.measured)
+        }
+
+        /// The newest kept that counts at or before `at_ns`.
+        fn at_or_before(&self, at_ns: i64) -> Option<LiftState> {
+            self.kept()
+                .filter(|taken| taken.counted_ns <= at_ns)
+                .max_by_key(|taken| taken.order())
+                .map(|taken| taken.measured)
+        }
+
+        /// The time each sample taken counts at.
+        fn counted_times(&self) -> Vec<i64> {
+            self.taken.iter().map(|taken| taken.counted_ns).collect()
+        }
+    }
+
+    /// Over any run of the runtime clock's readings, forward, repeated, back,
+    /// onto the time a sample taken counts at, and none, from a simulation
+    /// clock's start near 0 or from [`measured_at`], a fixed time of its own,
+    /// and samples of the lift stamped behind, at and ahead of the clock,
+    /// before its origin among them, each taken on the loop's next tick: the
+    /// lift reports what its rule keeps ([`WindowModel`]), and a report of
+    /// any time carries the sample the rule carries.
+    #[hegel::test]
+    fn the_lift_reports_and_carries_what_its_rule_keeps(tc: hegel::TestCase) {
+        use hegel::generators::{self as gs, Generator};
+        let tick_ns =
+            i64::try_from(arm_launch().cycle_period.as_nanos()).expect("a period within i64");
+        let start_ns: i64 = tc.draw(hegel::one_of!(
+            gs::integers().min_value(0).max_value(2 * SILENT_AFTER_NS),
+            gs::just(ns_of(measured_at())),
+        ));
+        let first = lift_at(0.0, time_of_ns(start_ns));
+        let (measured_tx, measured) = watch::channel(Some(first));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed(Some(start_ns));
+        let mut model = WindowModel::default();
+        model.tick(Some(start_ns), Some((first, start_ns)));
+        let mut last_ns = start_ns;
+        let ticks: u32 = tc.draw(gs::integers().min_value(1).max_value(40));
+        for tick in 1..=ticks {
+            let now_ns: Option<i64> = tc.draw(hegel::one_of!(
+                gs::integers()
+                    .min_value(1)
+                    .max_value(2 * tick_ns)
+                    .map(move |ahead| Some(last_ns + ahead)),
+                gs::just(Some(last_ns)),
+                gs::integers()
+                    .min_value(1)
+                    .max_value(2 * SILENT_AFTER_NS)
+                    .map(move |back| Some((last_ns - back).max(0))),
+                gs::sampled_from(model.counted_times()).map(Some),
+                gs::just(None),
+            ));
+            let offset: Option<i64> = tc.draw(gs::optional(hegel::one_of!(
+                gs::integers().min_value(-2 * SILENT_AFTER_NS).max_value(-1),
+                gs::just(0),
+                gs::integers().min_value(1).max_value(2 * SILENT_AFTER_NS),
+            )));
+            let arrived = offset.map(|offset| {
+                let stamp_ns = now_ns.unwrap_or(last_ns) + offset;
+                (lift_at(f64::from(tick), time_of_ns(stamp_ns)), stamp_ns)
+            });
+            if let Some((sample, _)) = arrived {
+                measured_tx.send_replace(Some(sample));
+            }
+            LiftReading::of(&mut lift, now_ns);
+            model.tick(now_ns, arrived);
+            assert_eq!(
+                lift.reporting(now_ns),
+                model.reporting(now_ns),
+                "read at {now_ns:?}"
+            );
+            let Some(now_ns) = now_ns else {
+                continue;
+            };
+            last_ns = now_ns;
+            let reports: Vec<i64> = tc.draw(
+                gs::vecs(hegel::one_of!(
+                    gs::integers()
+                        .min_value(-2 * SILENT_AFTER_NS)
+                        .max_value(2 * SILENT_AFTER_NS)
+                        .map(move |offset| now_ns + offset),
+                    gs::sampled_from(model.counted_times()),
+                ))
+                .min_size(1)
+                .max_size(3),
+            );
+            for report_ns in reports {
+                assert_eq!(
+                    CountedAt::of(time_of_ns(report_ns), now_ns)
+                        .and_then(|at| lift.at_or_before(at)),
+                    model.at_or_before(report_ns.min(now_ns)),
+                    "a report of {report_ns} read at {now_ns}"
+                );
+            }
+        }
     }
 
     /// On the tick an arm turns held for the lift's silence its running move
@@ -3786,7 +4322,13 @@ mod tests {
             start + Duration::from_millis(10),
         )
         .await;
-        assert_eq!(seen(&ends), [(WitnessedEnd::Failed, false)]);
+        assert_eq!(
+            seen(&ends),
+            [(
+                WitnessedEnd::Failed(lift_silent_arm_failure().into()),
+                false
+            )]
+        );
         assert!(!channels.move_slot.is_claimed());
         assert!(turned.holds, "the command steps as a hold");
         let toward = |q: &JointVec| distance_to_segment(q, &measured, &measured);
@@ -3813,10 +4355,7 @@ mod tests {
         .await;
         assert_eq!(
             done_rx.try_recv().expect("the queued goal ends"),
-            Outcome::Failed(
-                Failure::new(FailureKind::ResourceUnavailable, LIFT_SILENT)
-                    .labelled(arm_name(LEFT))
-            )
+            Outcome::Failed(lift_silent_refusal().labelled(arm_name(LEFT)))
         );
         assert!(!queued_slot.is_claimed());
         assert!(
@@ -3831,6 +4370,39 @@ mod tests {
         );
     }
 
+    /// A goal of the lift that a stop came before during the seed, after its
+    /// admission, ends cancelled for the stop's reason when the seed takes it,
+    /// the lift measured where it stands, its slot freed before its end is
+    /// built.
+    #[tokio::test]
+    async fn a_lift_goal_a_stop_came_before_during_the_seed_ends_cancelled() {
+        let held = [0.0, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0];
+        let (left, _left_measured, _left_goals) = arm_channels();
+        let (right, _right_measured, _right_goals) = arm_channels();
+        let channels = PerArm::new([left, right]);
+        let mut planners = PerArm::new([planner_holding(LEFT, held), planner_holding(RIGHT, held)]);
+        let (_requests_tx, mut requests) = mpsc::channel(1);
+        let (_measured_tx, measured) = watch::channel(Some(lift_at(0.1, measured_at())));
+        let (mut lift, goals, slot) = test_lift(measured, false);
+        let (witness, ends) = Witness::of(&slot, None);
+        let claim = slot.claim().expect("a free lift");
+        assert!(slot.stop_unstarted("stopped: the operator asked"));
+        goals
+            .try_send(lift_goal(0.2, witness, vec![claim]))
+            .unwrap_or_else(|_| panic!("room for the goal"));
+        tokio::select! {
+            _ = seed_all(channels, &mut planners, &mut requests, Some(&mut lift)) => {
+                panic!("the seed ended while the arms are silent");
+            }
+            () = async {
+                while seen(&ends).is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert_eq!(seen(&ends), [(WitnessedEnd::Cancelled, false)]);
+    }
+
     /// A goal of the lift that a stop came before, after its admission, ends
     /// cancelled for the stop's reason when the loop takes it, its slot freed
     /// before its end is built; one with no stop before it goes to the run.
@@ -3838,7 +4410,7 @@ mod tests {
     async fn a_stop_before_the_tick_that_takes_a_lift_goal_ends_the_goal() {
         let (_measured_tx, measured) = watch::channel(Some(lift_at(0.1, measured_at())));
         let (mut lift, goals, slot) = test_lift(measured, false);
-        lift.seed();
+        lift.seed(Some(ns_of(measured_at())));
         let (witness, ends) = Witness::of(&slot, None);
         let claim = slot.claim().expect("a free lift");
         goals
@@ -3869,7 +4441,7 @@ mod tests {
     async fn a_stop_names_the_lift_for_each_goal_it_ends() {
         let (_measured_tx, measured) = watch::channel(Some(lift_at(0.1, measured_at())));
         let (mut lift, goals, slot) = test_lift(measured.clone(), false);
-        lift.seed();
+        lift.seed(Some(ns_of(measured_at())));
         assert!(!stop_lift(&mut lift, "stopped").await, "no goal");
 
         let (witness, ends) = Witness::of(&slot, None);
@@ -3885,7 +4457,7 @@ mod tests {
         drop(held);
 
         let (mut running, _goals, _slot) = test_lift(measured, true);
-        running.seed();
+        running.seed(Some(ns_of(measured_at())));
         assert!(
             stop_lift(&mut running, "stopped").await,
             "the run ends its goal"
@@ -3924,7 +4496,11 @@ mod tests {
                 }
             } => {}
         }
-        assert_eq!(seen(&ends), [(WitnessedEnd::Failed, false)]);
+        let silent = ["left_gripper", "right_arm", "right_gripper", "lift"];
+        assert_eq!(
+            seen(&ends),
+            [(WitnessedEnd::Failed(lift_seed_failure(&silent)), false)]
+        );
         let (left, left_measured, _) = arm_channels();
         let (right, _, _) = arm_channels();
         left_measured.send_replace(Some(standing_at(held)));
@@ -3943,19 +4519,20 @@ mod tests {
         );
     }
 
-    /// A report carries the lift's newest measurement at or before its time,
-    /// once the runtime clock has reached that time and while the lift
-    /// reports; none while the lift is silent; and a robot with no lift
-    /// reports none.
+    /// A report carries the lift's newest measurement that counts at or
+    /// before its time while the lift reports, a report stamped ahead of the
+    /// clock counting at the clock's reading; none while the lift is silent
+    /// and while the clock gives no time; and a robot with no lift reports
+    /// none, whatever the clock reads.
     #[test]
     fn a_report_carries_the_lifts_measurement_at_its_time() {
         let at = measured_at();
         let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
-        lift.seed();
+        lift.seed(Some(ns_of(at)));
         let later = at + Duration::from_millis(20);
         measured_tx.send_replace(Some(lift_at(0.11, later)));
-        lift.read();
+        lift.read(Some(ns_of(later)));
         let now = Some(ns_of(later));
         assert_eq!(lift_for(Some(&lift), now, at), Some(Some(lift_at(0.1, at))));
         assert_eq!(
@@ -3963,57 +4540,66 @@ mod tests {
             Some(Some(lift_at(0.11, later)))
         );
         assert_eq!(
-            lift_for(Some(&lift), Some(ns_of(at)), later),
-            None,
-            "not reached"
+            lift_for(Some(&lift), now, later + Duration::from_millis(5)),
+            Some(Some(lift_at(0.11, later))),
+            "a report ahead of the clock counts at its reading"
         );
-        let silent = Some(ns_of(later + Duration::from_millis(501)));
+        let silent = Some(ns_of(later + lift_silence() + Duration::from_nanos(1)));
         assert_eq!(
             lift_for(Some(&lift), silent, later),
             None,
             "the lift is silent"
         );
+        assert_eq!(lift_for(Some(&lift), None, later), None, "no clock");
         assert_eq!(lift_for(None::<&Lift<Unsent>>, None, at), Some(None));
     }
 
-    /// On a robot with a lift, an item the clock has not reached waits and goes
-    /// out on the first reading that reaches it, a newer unreached one takes its
-    /// place, and one reached goes out before a newer that still waits; with no
-    /// lift the newest goes at once; one no newer than the item waiting adds
-    /// nothing.
+    /// The lift's window keeps a measurement only when it is newer than the
+    /// newest kept: one that arrives out of order adds nothing, and the lift
+    /// reports the newest, which a report of its time carries.
     #[test]
-    fn an_item_the_clock_has_not_reached_waits_for_it() {
-        let at = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(1_000 + ms);
-        let time = |item: &SystemTime| *item;
-        let now = |ms: u64| Some(ns_of(at(ms)));
-        let mut waiting = None;
-        assert_eq!(due(&mut waiting, Some(at(10)), time, true, now(5)), []);
-        assert_eq!(waiting, Some(at(10)), "unreached, it waits");
+    fn a_measurement_older_than_the_newest_kept_adds_nothing() {
+        let at = measured_at();
+        let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed(Some(ns_of(at)));
+        let newer = at + Duration::from_millis(20);
+        let between = at + Duration::from_millis(10);
+        let now = ns_of(newer);
+        measured_tx.send_replace(Some(lift_at(0.12, newer)));
+        lift.read(Some(now));
+        measured_tx.send_replace(Some(lift_at(0.11, between)));
+        lift.read(Some(now));
+        assert_eq!(lift.reporting(Some(now)), Some(lift_at(0.12, newer)));
         assert_eq!(
-            due(&mut waiting, Some(at(10)), time, true, now(10)),
-            [at(10)]
+            lift_for(Some(&lift), Some(now), newer),
+            Some(Some(lift_at(0.12, newer)))
         );
-        assert_eq!(waiting, None);
-        assert_eq!(due(&mut waiting, Some(at(20)), time, true, now(15)), []);
-        assert_eq!(due(&mut waiting, Some(at(30)), time, true, now(15)), []);
-        assert_eq!(waiting, Some(at(30)), "a newer unreached takes its place");
         assert_eq!(
-            due(&mut waiting, Some(at(40)), time, true, now(35)),
-            [at(30)]
+            lift_for(Some(&lift), Some(now), between),
+            Some(Some(lift_at(0.1, at))),
+            "the measurement out of order is not kept"
         );
-        assert_eq!(waiting, Some(at(40)), "the newer still waits");
-        assert_eq!(due(&mut waiting, None, time, true, None), []);
-        assert_eq!(
-            waiting,
-            Some(at(40)),
-            "a clock with no time reaches nothing"
-        );
-        let mut none_waiting = None;
-        assert_eq!(
-            due(&mut none_waiting, Some(at(50)), time, false, None),
-            [at(50)]
-        );
-        assert_eq!(none_waiting, None, "with no lift the newest goes at once");
+    }
+
+    /// The lift's window lets go of each measurement that counts more than
+    /// lift_state's silence before the newest, and keeps one that counts that
+    /// long before it.
+    #[test]
+    fn the_window_lets_go_of_a_measurement_older_than_the_silence() {
+        let at = measured_at();
+        let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
+        let (mut lift, _goals, _slot) = test_lift(measured, false);
+        lift.seed(Some(ns_of(at)));
+        let seeded = CountedAt::of(at, ns_of(at)).expect("a stamp after the epoch");
+        let silent_after = at + lift_silence();
+        measured_tx.send_replace(Some(lift_at(0.11, silent_after)));
+        lift.read(Some(ns_of(silent_after)));
+        assert_eq!(lift.at_or_before(seeded), Some(lift_at(0.1, at)));
+        let past = silent_after + Duration::from_nanos(1);
+        measured_tx.send_replace(Some(lift_at(0.12, past)));
+        lift.read(Some(ns_of(past)));
+        assert_eq!(lift.at_or_before(seeded), None);
     }
 
     /// The snapshot of the platform's arms stands on the frame of its own
@@ -4056,7 +4642,7 @@ mod tests {
         }
         let (_measured_tx, measured) = watch::channel(Some(lift_at(0.2, at)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
-        lift.seed();
+        lift.seed(Some(ns_of(at)));
         let live = PerArm::new([Admission::Live, Admission::Live]);
         let gathered = gathered_limbs(&channels, live, live).expect("every limb live");
         let snapshot = limb_state_snapshot(gathered, &planners, Some(&lift), Some(ns_of(at)))
@@ -4263,7 +4849,7 @@ mod tests {
         right_measured.send_replace(Some(standing_at(home[RIGHT])));
         let (_measured_tx, measured) = watch::channel(Some(lift_at(0.2, at)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
-        lift.seed();
+        lift.seed(Some(ns_of(at)));
         let tree = control_core::robot_tree::RobotTree::new(
             Duration::from_secs(10),
             control_core::node_clock::NodeClock::wall(),
@@ -4291,8 +4877,8 @@ mod tests {
             },
         );
         let live = PerArm::new([Admission::Live, Admission::Live]);
-        let mut waiting_poses = PerArm::from_fn(|_| None);
-        for (now, poses) in [(at, true), (at + Duration::from_millis(501), false)] {
+        let silent = at + lift_silence() + Duration::from_nanos(1);
+        for (now, poses) in [(at, true), (silent, false)] {
             NOW_NS.store(ns_of(now), Ordering::Relaxed);
             publishers.port().relayed.lock().expect("no panic").clear();
             relay_upstream(
@@ -4300,7 +4886,6 @@ mod tests {
                 &channels,
                 &mut planners,
                 Some(&lift),
-                &mut waiting_poses,
                 live,
                 live,
                 UpstreamMode::Pose,
@@ -4314,5 +4899,573 @@ mod tests {
             }
             assert_eq!(relayed, expected, "poses relayed: {poses}");
         }
+    }
+
+    // --- the loop's run ----------------------------------------------------
+
+    thread_local! {
+        /// The runtime clock of a run of the loop (ns), which its port steps
+        /// ([`Scripted`]). A test's run drives the loop on the test's own
+        /// thread, so each test reads its own clock.
+        static RUN_NOW_NS: Cell<i64> = const { Cell::new(0) };
+    }
+
+    /// The runtime clock of a run of the loop ([`RUN_NOW_NS`]).
+    fn run_clock() -> Result<i64, String> {
+        Ok(RUN_NOW_NS.with(Cell::get))
+    }
+
+    /// The silence the loop allows the followers of a run: the loop judges
+    /// it on the host's clock, and a run's followers deliver once, at the
+    /// seed, so no run of the tests reaches it.
+    const NEVER_STALE: Duration = Duration::from_secs(3600);
+
+    /// Where the lift of a run stands and is commanded at the seed (m).
+    const LIFT_AT: f64 = 0.2;
+
+    /// Where the lift of a run measures once something moved it (m): the
+    /// governor's stop distance and farther from its command.
+    const LIFT_MOVED_TO: f64 = 0.25;
+
+    /// The opening the left gripper of a run measures: its jaws stand on an
+    /// item, short of the closed setpoint its leader streams.
+    const ON_THE_ITEM: f64 = 0.3;
+
+    /// What the scenario of a run of the loop drives: the node's ends of the
+    /// loop's channels, the sender of the lift's measurements, and the
+    /// loop's period.
+    struct Scene {
+        ends: NodeEnds,
+        lift: watch::Sender<Option<LiftState>>,
+        period: Duration,
+    }
+
+    /// `by` as nanoseconds of the runtime clock.
+    fn ns_in(by: Duration) -> i64 {
+        i64::try_from(by.as_nanos()).expect("a span within i64 nanoseconds")
+    }
+
+    /// The runtime clock's time of a run, on the wire.
+    fn run_now() -> SystemTime {
+        control_core::node_clock::wire_from_ns(RUN_NOW_NS.with(Cell::get))
+    }
+
+    impl Scene {
+        /// Step the runtime clock on by `by`.
+        fn step_clock(&self, by: Duration) {
+            RUN_NOW_NS.with(|now| now.set(now.get() + ns_in(by)));
+        }
+
+        /// Step the runtime clock back by `by`.
+        fn step_clock_back(&self, by: Duration) {
+            RUN_NOW_NS.with(|now| now.set(now.get() - ns_in(by)));
+        }
+
+        /// The lift measures `position`, stamped at the runtime clock's time.
+        fn lift_measures(&self, position: f64) {
+            self.lift.send_replace(Some(lift_at(position, run_now())));
+        }
+
+        /// Both arms measure themselves standing at home, stamped `at`.
+        fn arms_measure(&self, at: SystemTime) {
+            let home = postures(PLATFORM, states::HOME);
+            for arm in PerArm::<(), ARMS>::ids() {
+                self.ends.measured[arm].send_replace(Some(ArmState {
+                    timestamp: at,
+                    ..standing_at(home[arm])
+                }));
+            }
+        }
+
+        /// The lift's sensing falls silent: the clock steps past lift_state's
+        /// silence from the lift's last measurement.
+        fn silence_lift(&self) {
+            self.step_clock(lift_silence());
+        }
+
+        /// The left gripper's leader streams `opening`, `None` once its
+        /// stream leaves the gripper.
+        fn left_leader_streams(&self, opening: Option<f64>) {
+            self.ends.gripper_commands[LEFT].send_replace(opening.and_then(cmd));
+        }
+    }
+
+    /// What a run of the loop sent, each under the number of its tick: the
+    /// setpoints of the left gripper, and the time of each limb_states and
+    /// of each lift_states.
+    #[derive(Clone, Default)]
+    struct Recorded {
+        left_gripper: Vec<(u32, f64)>,
+        limb_states: Vec<(u32, SystemTime)>,
+        lift_states: Vec<(u32, SystemTime)>,
+    }
+
+    /// The record of a run of the loop as it runs: the number of the tick it
+    /// runs, and what it sent so far ([`Recorded`]), which the loop's port
+    /// ([`Scripted`]) and the lift's ([`ScriptedLift`]) write.
+    #[derive(Default)]
+    struct Recorder {
+        ticks: AtomicU32,
+        recorded: Mutex<Recorded>,
+    }
+
+    impl Recorder {
+        /// Record what `sent` adds, under the number of this tick.
+        fn record(&self, sent: impl FnOnce(&mut Recorded, u32)) {
+            let tick = self.ticks.load(Ordering::Relaxed);
+            sent(
+                &mut self.recorded.lock().expect("no panic while recording"),
+                tick,
+            );
+        }
+    }
+
+    /// The scenario of a run of the loop: what it changes on each tick, by
+    /// the tick's number.
+    type Scenario = Box<dyn FnMut(u32, &Scene) + Send>;
+
+    /// A port that plays the scenario of a run of the loop: once each tick,
+    /// as the loop sends the left arm's setpoint, the runtime clock steps one
+    /// period and the scenario runs on the tick's number, from 1, so what it
+    /// changes reaches the loop on the next tick. It records what the loop
+    /// sends ([`Recorder`]), and stops the loop once the tick `last` has run.
+    struct Scripted {
+        scene: Scene,
+        scenario: Mutex<Scenario>,
+        last: u32,
+        stop: Mutex<Option<oneshot::Sender<()>>>,
+        recorder: Arc<Recorder>,
+    }
+
+    /// The lift's port of a run of the loop: it records the time of each
+    /// lift_states on the run's [`Recorder`], and sends nothing.
+    struct ScriptedLift(Arc<Recorder>);
+
+    impl LiftOutputs for ScriptedLift {
+        async fn send_lift_setpoint(&self, _: SystemTime, _: f64, _: f64) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_lift_states(
+            &self,
+            timestamp: SystemTime,
+            _: f64,
+            _: f64,
+        ) -> Result<(), PortError> {
+            self.0
+                .record(|recorded, tick| recorded.lift_states.push((tick, timestamp)));
+            Ok(())
+        }
+    }
+
+    impl Outputs for Scripted {
+        async fn send_arm_setpoint(
+            &self,
+            arm: ArmId,
+            _: SystemTime,
+            _: &JointVec,
+            _: &JointVec,
+        ) -> Result<(), PortError> {
+            if arm != LEFT {
+                return Ok(());
+            }
+            let tick = self.recorder.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+            self.scene.step_clock(self.scene.period);
+            (self.scenario.lock().expect("no panic while playing"))(tick, &self.scene);
+            if tick == self.last
+                && let Some(stop) = self.stop.lock().expect("no panic while stopping").take()
+            {
+                let _ = stop.send(());
+            }
+            Ok(())
+        }
+
+        async fn send_gripper_setpoint(
+            &self,
+            arm: ArmId,
+            _: SystemTime,
+            opening: f64,
+            _: Option<f64>,
+        ) -> Result<(), PortError> {
+            if arm == LEFT {
+                self.recorder
+                    .record(|recorded, tick| recorded.left_gripper.push((tick, opening)));
+            }
+            Ok(())
+        }
+
+        async fn relay_arm_state(
+            &self,
+            _: ArmId,
+            _: SystemTime,
+            _: &JointVec,
+            _: &JointVec,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn relay_arm_pose(
+            &self,
+            _: ArmId,
+            _: &str,
+            _: SystemTime,
+            _: &Isometry3<f64>,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn relay_gripper_state(
+            &self,
+            _: ArmId,
+            _: SystemTime,
+            _: &GripperState,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_status(
+            &self,
+            _: SystemTime,
+            _: f64,
+            _: String,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_limb_states(
+            &self,
+            _: &str,
+            snapshot: &LimbStateSnapshot,
+        ) -> Result<(), PortError> {
+            self.recorder
+                .record(|recorded, tick| recorded.limb_states.push((tick, snapshot.measured_at)));
+            Ok(())
+        }
+
+        async fn send_transforms(&self, _: frame_tree::MovingMessage) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    /// Run the loop of the platform through the tick `last`, playing
+    /// `scenario` ([`Scripted`]) on time that runs only as the loop waits.
+    /// Both arms stand at home, and the lift at [`LIFT_AT`], each measured at
+    /// the runtime clock's first reading; the left gripper measures
+    /// [`ON_THE_ITEM`] while its leader streams the closed opening, and the
+    /// right gripper measures open with no leader. What the loop sent.
+    async fn run_scripted(
+        last: u32,
+        scenario: impl FnMut(u32, &Scene) + Send + 'static,
+    ) -> Recorded {
+        let start = measured_at();
+        RUN_NOW_NS.with(|now| now.set(ns_of(start)));
+        let Bringup {
+            governor,
+            planners,
+            mut channels,
+            requests,
+            path_checks,
+            governor_config,
+            mut run_config,
+            stamping,
+            meshes: _meshes,
+            ends,
+            ..
+        } = bringup(
+            driven(PLATFORM),
+            &arm_launch(),
+            run_clock,
+            SystemTime::UNIX_EPOCH,
+        )
+        .expect("the platform brings up");
+        run_config.stale_limit = NEVER_STALE;
+        channels[LEFT].gripper_leader = LeaderActivity::streaming_always();
+        let home = postures(PLATFORM, states::HOME);
+        let opening = |fraction| {
+            Some(GripperState {
+                fraction,
+                effort: 0.0,
+                max_effort: 0.0,
+            })
+        };
+        for arm in PerArm::<(), ARMS>::ids() {
+            ends.measured[arm].send_replace(Some(standing_at(home[arm])));
+        }
+        ends.gripper_states[LEFT].send_replace(opening(ON_THE_ITEM));
+        ends.gripper_states[RIGHT].send_replace(opening(1.0));
+        ends.gripper_commands[LEFT].send_replace(cmd(0.0));
+        let (lift_tx, lift_measured) = watch::channel(Some(lift_at(LIFT_AT, start)));
+        let recorder = Arc::new(Recorder::default());
+        let (lift, _lift_goals, _lift_slot) =
+            test_lift_on(lift_measured, false, ScriptedLift(recorder.clone()));
+        let (stop, stopped) = oneshot::channel();
+        let port = Scripted {
+            scene: Scene {
+                ends,
+                lift: lift_tx,
+                period: run_config.cycle_period,
+            },
+            scenario: Mutex::new(Box::new(scenario)),
+            last,
+            stop: Mutex::new(Some(stop)),
+            recorder: recorder.clone(),
+        };
+        let tree = control_core::robot_tree::RobotTree::new(
+            Duration::from_secs(10),
+            control_core::node_clock::NodeClock::wall(),
+        )
+        .expect("a window");
+        let publishers = Publishers::new(
+            port,
+            stamping,
+            Arc::new(tree),
+            frame_tree::Publisher {
+                core_node: "core".to_string(),
+                instance_id: "backbone_inst".to_string(),
+            },
+        );
+        run(
+            publishers,
+            governor,
+            planners,
+            channels,
+            Some(lift),
+            requests,
+            path_checks,
+            governor_config,
+            run_config,
+            async {
+                let _ = stopped.await;
+            },
+        )
+        .await;
+        let recorded = recorder.recorded.lock().expect("no panic while recording");
+        recorded.clone()
+    }
+
+    /// The step of the left gripper's opening on each tick of a run: the
+    /// opening rate of the tests' launch over one period of its loop.
+    fn gripper_step() -> f64 {
+        let params = arm_params();
+        params.max_gripper_rate_frac_s / f64::from(params.control_rate_hz)
+    }
+
+    /// Whether the setpoints of the left gripper a run recorded are
+    /// `expected`, tick for tick, each opening within float dust.
+    fn assert_setpoints(recorded: &[(u32, f64)], expected: &[(u32, f64)]) {
+        let matches = recorded.len() == expected.len()
+            && recorded
+                .iter()
+                .zip(expected)
+                .all(|((tick, opening), (want_tick, want))| {
+                    tick == want_tick && (opening - want).abs() < 1e-9
+                });
+        assert!(matches, "recorded {recorded:?}, expected {expected:?}");
+    }
+
+    /// A gripper whose jaws squeeze an item, its last setpoint closed and
+    /// its measured opening on the item, keeps its closed setpoint through a
+    /// hold of the lift's silence and after it: the loop sends it nothing
+    /// once its leader's stream leaves it, while the lift holds it and once
+    /// the lift reports again.
+    #[tokio::test(start_paused = true)]
+    async fn a_gripper_squeezing_an_item_keeps_its_setpoint_through_a_lift_hold() {
+        let recorded = run_scripted(8, |tick, scene| match tick {
+            3 => scene.left_leader_streams(None),
+            4 => scene.lift_measures(LIFT_MOVED_TO),
+            5 => scene.silence_lift(),
+            7 => scene.lift_measures(LIFT_MOVED_TO),
+            _ => {}
+        })
+        .await;
+        let step = gripper_step();
+        assert_setpoints(
+            &recorded.left_gripper,
+            &[
+                (1, ON_THE_ITEM - step),
+                (2, ON_THE_ITEM - 2.0 * step),
+                (3, 0.0),
+            ],
+        );
+    }
+
+    /// A gripper its leader streams holds its last setpoint while the lift's
+    /// silence holds it, chased neither to the opening it measures nor to a
+    /// new opening its leader streams, and once the lift reports again it
+    /// follows its leader from that setpoint.
+    #[tokio::test(start_paused = true)]
+    async fn a_streamed_gripper_the_lift_holds_resumes_from_its_last_setpoint() {
+        let recorded = run_scripted(8, |tick, scene| match tick {
+            3 => scene.lift_measures(LIFT_MOVED_TO),
+            4 => scene.silence_lift(),
+            5 => scene.left_leader_streams(Some(1.0)),
+            6 => scene.lift_measures(LIFT_MOVED_TO),
+            _ => {}
+        })
+        .await;
+        let step = gripper_step();
+        assert_setpoints(
+            &recorded.left_gripper,
+            &[
+                (1, ON_THE_ITEM - step),
+                (2, ON_THE_ITEM - 2.0 * step),
+                (3, 0.0),
+                (4, 0.0),
+                (7, step),
+                (8, 2.0 * step),
+            ],
+        );
+    }
+
+    /// The path of an execute_joint_path goal that reaches the loop while
+    /// the lift's silence holds the arms fails before any arm moves, in the
+    /// lift's words.
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_refuses_a_path_while_the_lift_holds_the_arms() {
+        let (started, mut answer) = oneshot::channel();
+        let mut started = Some(started);
+        run_scripted(4, move |tick, scene| match tick {
+            1 => scene.lift_measures(LIFT_MOVED_TO),
+            2 => scene.silence_lift(),
+            3 => {
+                let arms = ArmOrder::parse(&["left_arm"]).expect("the arms of this robot");
+                let home = postures(PLATFORM, states::HOME);
+                let to = home.map(|_, mut q| {
+                    q[0] += 0.3;
+                    q
+                });
+                let claim = scene.ends.move_slots[LEFT]
+                    .claim()
+                    .expect("the arm is free");
+                let (reply, _done) = share_reply(&Arc::new(AtomicBool::new(false)));
+                let goal = path_goal_through(
+                    &arms,
+                    &[to],
+                    Duration::from_secs(1),
+                    test_settle(&arms),
+                    reply,
+                    vec![claim],
+                );
+                let started = started.take().expect("one path");
+                scene
+                    .ends
+                    .requests
+                    .try_send(CoordinatorRequest::StartPath { goal, started })
+                    .expect("queue the start");
+            }
+            _ => {}
+        })
+        .await;
+        assert_eq!(answer.try_recv(), Ok(Err(lift_silent_refusal())));
+    }
+
+    /// A goal queued for an arm the lift's silence holds is refused in the
+    /// lift's words, labelled with its arm.
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_refuses_a_goal_for_an_arm_the_lift_holds() {
+        let (done_tx, mut done) = mpsc::channel(1);
+        let mut done_tx = Some(done_tx);
+        run_scripted(4, move |tick, scene| match tick {
+            1 => scene.lift_measures(LIFT_MOVED_TO),
+            2 => scene.silence_lift(),
+            3 => {
+                let mut to = postures(PLATFORM, states::HOME)[LEFT];
+                to[0] += 0.3;
+                let claim = scene.ends.move_slots[LEFT]
+                    .claim()
+                    .expect("the arm is free");
+                let done_tx = done_tx.take().expect("one goal");
+                scene.ends.goals[LEFT]
+                    .try_send(Goal::posture_share(to, done_tx, claim))
+                    .unwrap_or_else(|_| panic!("room for the goal"));
+            }
+            _ => {}
+        })
+        .await;
+        assert_eq!(
+            done.try_recv(),
+            Ok(Outcome::Failed(
+                lift_silent_refusal().labelled(arm_name(LEFT))
+            ))
+        );
+    }
+
+    /// A limb readout whose arms are stamped ahead of the runtime clock goes
+    /// out with that stamp, on each readout while the arms report it.
+    #[tokio::test(start_paused = true)]
+    async fn a_limb_readout_stamped_ahead_of_the_clock_goes_out_with_its_stamp() {
+        const AHEAD: Duration = Duration::from_millis(50);
+        let recorded = run_scripted(7, |tick, scene| {
+            if tick == 2 {
+                scene.arms_measure(run_now() + AHEAD);
+            }
+        })
+        .await;
+        let stamp = measured_at() + arm_launch().cycle_period * 2 + AHEAD;
+        let after_the_stamp: Vec<_> = recorded
+            .limb_states
+            .into_iter()
+            .filter(|&(tick, _)| tick > 2)
+            .collect();
+        assert_eq!(after_the_stamp, [(4, stamp), (7, stamp)]);
+    }
+
+    /// Arms and a lift whose every sample is stamped ahead of each reading
+    /// of the runtime clock the loop takes, as a follower's newest stamp
+    /// stands ahead of a reading taken before its state came: every readout
+    /// of a run twice lift_state's silence long sends limb_states at the
+    /// stamp of the arms it gathers, and lift_states at that stamp beside it.
+    #[tokio::test(start_paused = true)]
+    async fn snapshots_stamped_ahead_of_the_loops_reading_go_out_on_every_readout_of_the_run() {
+        const AHEAD: Duration = Duration::from_millis(5);
+        // The ticks from one readout of the loop to the next on the tests'
+        // launch.
+        const READOUT_EVERY: usize = 3;
+        let period = arm_launch().cycle_period;
+        let last = u32::try_from(2 * lift_silence().as_nanos() / period.as_nanos())
+            .expect("a run of a few ticks");
+        let recorded = run_scripted(last, |_, scene| {
+            let ahead = run_now() + AHEAD;
+            scene.arms_measure(ahead);
+            scene.lift.send_replace(Some(lift_at(LIFT_AT, ahead)));
+        })
+        .await;
+        let readouts: Vec<_> = (1..=last)
+            .step_by(READOUT_EVERY)
+            .map(|tick| (tick, measured_at() + period * tick + AHEAD))
+            .collect();
+        assert_eq!(recorded.limb_states, readouts);
+        assert_eq!(recorded.lift_states, recorded.limb_states);
+    }
+
+    /// The race of the readout's gathering: the arms' samples of T + 5 ms
+    /// arrive, the runtime clock steps back 60 s, and the readout after the
+    /// step gathers those samples. Once the arms and the lift report at the
+    /// new times, the next readout sends limb_states at the arms' time.
+    #[tokio::test(start_paused = true)]
+    async fn limb_states_go_on_after_a_late_sample_from_before_a_step_back() {
+        const STEP_BACK: Duration = Duration::from_secs(60);
+        let recorded = run_scripted(10, |tick, scene| match tick {
+            5 => {
+                scene.arms_measure(run_now() + Duration::from_millis(5));
+                scene.step_clock_back(STEP_BACK);
+            }
+            8 => {
+                scene.arms_measure(run_now());
+                scene.lift_measures(LIFT_AT);
+            }
+            _ => {}
+        })
+        .await;
+        let new_times = measured_at() + arm_launch().cycle_period * 8 - STEP_BACK;
+        let after_the_step: Vec<_> = recorded
+            .limb_states
+            .into_iter()
+            .filter(|&(tick, _)| tick > 5)
+            .collect();
+        assert_eq!(after_the_step, [(10, new_times)]);
     }
 }
