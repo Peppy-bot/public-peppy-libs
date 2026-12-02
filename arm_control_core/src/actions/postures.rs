@@ -542,14 +542,9 @@ macro_rules! posture_handlers {
                     frame,
                     poses.timestamp,
                     poses.arm_names,
-                    poses
-                        .grasp_points
-                        .into_iter()
-                        .map(|(position, orientation)| $action::$grasp_point {
-                            position,
-                            orientation,
-                        })
-                        .collect(),
+                    $crate::__grasp_points!(
+                        poses.grasp_points => $action::$grasp_point
+                    ),
                 ))
             }
 
@@ -564,14 +559,9 @@ macro_rules! posture_handlers {
                     frame,
                     poses.timestamp,
                     poses.arm_names,
-                    poses
-                        .grasp_points
-                        .into_iter()
-                        .map(|(position, orientation)| $action::$grasp_point {
-                            position,
-                            orientation,
-                        })
-                        .collect(),
+                    $crate::__grasp_points!(
+                        poses.grasp_points => $action::$grasp_point
+                    ),
                 ))
             }
 

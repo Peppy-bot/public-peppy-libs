@@ -396,15 +396,9 @@ macro_rules! arm_port {
                             wire.arm_names,
                             wire.joints_per_arm,
                             wire.joints,
-                            wire.grasp_points
-                                .into_iter()
-                                .map(|(position, orientation)| {
-                                    $limb_states::MessageGraspPointsItem {
-                                        position,
-                                        orientation,
-                                    }
-                                })
-                                .collect(),
+                            $crate::__grasp_points!(
+                                wire.grasp_points => $limb_states::MessageGraspPointsItem
+                            ),
                             wire.gripper_names,
                             wire.openings,
                         )
