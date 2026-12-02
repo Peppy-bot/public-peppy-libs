@@ -4,7 +4,8 @@
 //! back-channels), a leader's joint, pose or gripper command (the upstream
 //! pairings' command direction), the runtime governor controls, and when a
 //! leader last streamed a limb. The listen of a stream, which subscribes its
-//! slots and follows it ([`listen_pair`], [`listen_one`]), the follower of
+//! slots and follows it ([`listen_pair`], control_core's
+//! [`listen_one`](control_core::receiving::listen_one)), the follower of
 //! each stream, which parses each message and keeps the latest well-formed
 //! one per arm ([`follow_joint_commands`], [`follow_pose_commands`],
 //! [`follow_gripper_commands`], [`follow_joint_states`],
@@ -329,18 +330,6 @@ async fn subscribe_pair<L, R, E: Debug>(
     }
 }
 
-/// Subscribe one stream, naming it `what` if it fails. `None` ends the
-/// listener.
-async fn subscribe_one<S, E: Display>(
-    what: &str,
-    subscribing: impl Future<Output = Result<S, E>>,
-) -> Option<S> {
-    subscribing
-        .await
-        .inspect_err(|e| error!("{what} subscribe: {e}"))
-        .ok()
-}
-
 /// Subscribe both of a pairing's slots, then follow the stream with the two
 /// subscriptions by `follow`. A failed subscribe, logged naming the stream
 /// `what` once both slots have answered, ends the listener.
@@ -354,20 +343,6 @@ pub async fn listen_pair<L, R, E: Debug>(
         return;
     };
     follow(left, right).await;
-}
-
-/// Subscribe one stream, then follow it with the subscription by `follow`. A
-/// failed subscribe, logged naming the stream `what`, ends the listener at
-/// once.
-pub async fn listen_one<S, E: Display>(
-    what: &str,
-    subscribing: impl Future<Output = Result<S, E>>,
-    follow: impl AsyncFnOnce(S),
-) {
-    let Some(subscription) = subscribe_one(what, subscribing).await else {
-        return;
-    };
-    follow(subscription).await;
 }
 
 /// Follow a pairing's two slots as [`follow_pair`] follows a stream:
@@ -574,7 +549,8 @@ pub async fn follow_governor_controls<E: Display>(
 /// setpoints first), `run_joint_state_listener` and
 /// `run_gripper_state_listener` (the [`Latest`] states) and
 /// `run_governor_config_listener` (the watch of the [`GovernorConfig`]). Each
-/// subscribes ([`listen_pair`], [`listen_one`]), a failed subscribe logged
+/// subscribes ([`listen_pair`],
+/// [`listen_one`](control_core::receiving::listen_one)), a failed subscribe logged
 /// naming the stream and ending the listener, then follows the stream
 /// until the node stops or a slot closes ([`follow_joint_commands`] and its
 /// siblings), each message handed over field for field.
@@ -819,7 +795,7 @@ macro_rules! arm_listeners {
             config: $crate::__private::tokio::sync::watch::Sender<$crate::streams::GovernorConfig>,
         ) {
             let stopped = runner.cancellation_token().clone();
-            $crate::streams::listen_one(
+            $crate::__private::control_core::receiving::listen_one(
                 $crate::streams::GOVERNOR_CONTROLS,
                 $governor::subscribe(&runner),
                 async move |mut subscription| {
@@ -1214,8 +1190,7 @@ mod tests {
     }
 
     // A pair is followed when both its slots subscribe, and its listener
-    // ends without following when either fails; one stream is followed when
-    // its slot subscribes.
+    // ends without following when either fails.
     #[tokio::test]
     async fn a_pair_is_followed_only_when_both_its_slots_subscribe() {
         let subscribed = |id: u8| ready(Ok::<_, String>(id));
@@ -1234,10 +1209,6 @@ mod tests {
         })
         .await;
         assert_eq!(followed, [(1, 2)]);
-        let mut followed = Vec::new();
-        listen_one(GOVERNOR_CONTROLS, subscribed(3), async |s| followed.push(s)).await;
-        listen_one(GOVERNOR_CONTROLS, refused(), async |s| followed.push(s)).await;
-        assert_eq!(followed, [3]);
     }
 
     // Each slot's command reaches the arm the slot serves and marks its

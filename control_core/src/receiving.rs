@@ -1,10 +1,13 @@
 //! The loop that receives one subscription for the life of a node, and the
-//! pause after a receive error.
+//! pause after a receive error; and a listener's subscribe of one stream and
+//! its follow ([`listen_one`]).
 
 use std::fmt::Display;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::time::Duration;
+
+use tracing::error;
 
 use crate::latched_log::LatchedLog;
 use crate::time::sleep_unless_cancelled;
@@ -57,6 +60,23 @@ pub async fn receive<M, E: Display>(
             return;
         }
     }
+}
+
+/// Subscribe one stream, then follow it with the subscription by `follow`. A
+/// failed subscribe, logged naming the stream `what`, ends the listener at
+/// once.
+pub async fn listen_one<S, E: Display>(
+    what: &str,
+    subscribing: impl Future<Output = Result<S, E>>,
+    follow: impl AsyncFnOnce(S),
+) {
+    let Ok(subscription) = subscribing
+        .await
+        .inspect_err(|e| error!("{what} subscribe: {e}"))
+    else {
+        return;
+    };
+    follow(subscription).await;
 }
 
 /// A receive error from one of the subscriptions a loop selects over, with
@@ -300,5 +320,34 @@ mod tests {
             },
         ));
         receiving.await.expect("the loop ends at the cancel");
+    }
+
+    // One stream is followed when its slot subscribes; a failed subscribe is
+    // logged naming the stream, and its listener ends without following.
+    #[tokio::test]
+    async fn a_stream_is_followed_only_when_its_slot_subscribes() {
+        let (logged, _guard) = Logged::capture();
+        let mut followed = Vec::new();
+        listen_one(
+            "governor_control",
+            std::future::ready(Ok::<_, String>(3)),
+            async |s| {
+                followed.push(s);
+            },
+        )
+        .await;
+        listen_one(
+            "governor_control",
+            std::future::ready(Err::<u8, _>("no session".to_string())),
+            async |s| followed.push(s),
+        )
+        .await;
+        assert_eq!(followed, [3]);
+        assert_eq!(
+            logged.lines_holding(
+                "ERROR control_core::receiving: governor_control subscribe: no session"
+            ),
+            1
+        );
     }
 }
