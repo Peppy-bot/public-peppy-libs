@@ -1,11 +1,13 @@
 //! The lift that carries the arms, as the coordination loop runs it beside
 //! them ([`Lift`]): its measurements, which the loop keeps over lift_state's
-//! silence and stands each arm's base on, the goals of lift_motion that a
-//! node's handler admits ([`LiftGoal`]), the lift's move slot, the run of each
-//! goal, which the node implements ([`LiftControl`]), and the lift's sends
-//! through the output port the node implements over its publishers
-//! ([`LiftOutputs`]), each with the throttled log of its failures. A node
-//! whose robot has no lift passes none, of the type [`NoLift`] names.
+//! silence and stands each arm's base on, whether its sensing reports, which
+//! the loop writes each tick and a node's handler admits a goal on
+//! ([`LiftStatus`]), the goals of lift_motion that a node's handler admits
+//! ([`LiftGoal`]), the lift's move slot, the run of each goal, which the node
+//! implements ([`LiftControl`]), and the lift's sends through the output port
+//! the node implements over its publishers ([`LiftOutputs`]), each with the
+//! throttled log of its failures. A node whose robot has no lift passes none,
+//! of the type [`NoLift`] names.
 //!
 //! Each tick the loop reads the lift's measurement once, hands the run its
 //! tick ([`LiftTick`]), judges the command the run wants with the guard
@@ -16,6 +18,8 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use control_core::move_slot::{MoveSlot, SlotRelease};
@@ -135,6 +139,28 @@ impl Kept {
     /// clock that moves in steps the later stamped is the newer.
     fn order(&self) -> (CountedAt, SystemTime) {
         (self.at, self.measured.timestamp)
+    }
+}
+
+/// Whether the lift's position sensing reports, as the goal handlers read
+/// it: the coordination loop writes it each tick from the reading the tick
+/// acts on, which judges lift_state's silence by the time the newest
+/// measurement kept counts at ([`Lift::reporting`]). It does not report
+/// before the loop's first tick, and while the runtime clock gives no time.
+/// Clones share it.
+#[derive(Clone, Debug, Default)]
+pub struct LiftStatus(Arc<AtomicBool>);
+
+impl LiftStatus {
+    /// Whether the lift reports, as of the coordination loop's last tick:
+    /// lift_state's position sensing is not silent.
+    pub fn reports(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Whether the lift reports, as this tick's reading judged it.
+    pub(crate) fn set_reports(&self, reports: bool) {
+        self.0.store(reports, Ordering::Release);
     }
 }
 
@@ -325,13 +351,15 @@ pub trait LiftControl: Send + Sync {
 
 /// The lift the loop runs beside the arms: its part name, the spacing of the
 /// probes of a move's judgment, its measurements, the goals the node's
-/// handler admits on its slot, the run of each goal, and its sends.
+/// handler admits on its slot, whether its sensing reports, as that handler
+/// reads it, the run of each goal, and its sends.
 pub struct Lift<L> {
     name: String,
     check_spacing: PositiveFinite,
     measured: watch::Receiver<Option<LiftState>>,
     goals: mpsc::Receiver<LiftGoal>,
     slot: MoveSlot,
+    status: LiftStatus,
     control: Box<dyn LiftControl>,
     outputs: L,
     setpoints: Slot,
@@ -350,13 +378,14 @@ pub struct Lift<L> {
 
 impl<L: LiftOutputs> Lift<L> {
     /// The lift `lift` describes, measured on `measured`, its goals received
-    /// on `goals` and admitted on `slot`, each run by `control`, its sends
-    /// through `outputs`.
+    /// on `goals` and admitted on `slot`, whether it reports written to
+    /// `status`, each run by `control`, its sends through `outputs`.
     pub fn new(
         lift: &robot_description::Lift,
         measured: watch::Receiver<Option<LiftState>>,
         goals: mpsc::Receiver<LiftGoal>,
         slot: MoveSlot,
+        status: LiftStatus,
         control: Box<dyn LiftControl>,
         outputs: L,
     ) -> Self {
@@ -369,6 +398,7 @@ impl<L: LiftOutputs> Lift<L> {
             measured,
             goals,
             slot,
+            status,
             control,
             outputs,
             setpoints: Slot::new(format!("{} joint_setpoints", lift.name)),
@@ -408,6 +438,11 @@ impl<L: LiftOutputs> Lift<L> {
     /// The lift's slot.
     pub(crate) fn slot(&self) -> &MoveSlot {
         &self.slot
+    }
+
+    /// Whether the lift reports, as the goal handlers read it.
+    pub(crate) fn status(&self) -> &LiftStatus {
+        &self.status
     }
 
     /// The run of the lift's goals.
