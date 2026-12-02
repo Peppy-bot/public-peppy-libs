@@ -10,7 +10,9 @@
 //! given the kind of the same name through its own parse, a kind of the node's by its
 //! [`FailureName`] and a kind of a placement, every one of which [`PlaceKind::ALL`] lists, by
 //! [`PlaceKind::of_member`]; and the [`Placer`] of a node's commands in its robot frame or
-//! another.
+//! another. A node expands its followers of a link of transforms with
+//! [`follow_tree!`](crate::follow_tree), and the payload of a message of transforms as its
+//! emitted transforms topic carries it with [`transforms_payload!`](crate::transforms_payload).
 //!
 //! Each message and each lookup looks at the node's clock first, so a clock that went back
 //! since the look before drops every moving stamp before the tree changes or answers, as
@@ -639,6 +641,157 @@ async fn follow<M, E: Display>(
         ControlFlow::Continue(())
     })
     .await;
+}
+
+/// Declares a node's followers of a link of transforms, which fill its robot's
+/// tree.
+///
+/// Input: the node's generated module of the link, as in
+/// `use peppygen::consumed_topics::other_transforms;` then
+/// `control_core::follow_tree!(other_transforms);`.
+///
+/// Emits `pub(crate) async fn follow_tree(runner: &Arc<NodeRunner>, tree:
+/// Arc<RobotTree>) -> peppygen::Result<()>`, which subscribes to both topics of
+/// the link, then takes each message into `tree` on a task of its own until the
+/// node stops or the topic's subscription gives no message more (its `next`
+/// gives `None`), by [`follow_moving`] and [`follow_static`], under the
+/// publisher that sent it: its producer's core node and instance id. A
+/// subscription that fails is the node's startup error.
+///
+/// Needs: in the link's module, the generated topics `transforms` and
+/// `static_transforms`, each with its `subscribe` and its `Message`, whose
+/// transforms each carry `frame`, `child_frame`, `position` and `orientation`;
+/// the node's dependency `peppygen` under that name, as the path `::peppygen`
+/// names it where the macro expands.
+#[macro_export]
+macro_rules! follow_tree {
+    ($link:ident) => {
+        #[doc = concat!(
+            "Subscribes to both topics of the ",
+            stringify!($link),
+            " link, then takes each message into `tree` on a task of its own until the node \
+             stops or the topic's subscription gives no message more. A subscription that \
+             fails is the node's startup error."
+        )]
+        pub(crate) async fn follow_tree(
+            runner: &::std::sync::Arc<::peppygen::NodeRunner>,
+            tree: ::std::sync::Arc<$crate::robot_tree::RobotTree>,
+        ) -> ::peppygen::Result<()> {
+            use $crate::__private::frame_tree::{
+                MovingMessage, Publisher, StaticMessage, TransformRecord,
+            };
+
+            /// The publisher of a message: its producer's core node and instance id.
+            fn publisher_of(producer: ::peppygen::ProducerRef) -> Publisher {
+                Publisher {
+                    core_node: producer.core_node,
+                    instance_id: producer.instance_id,
+                }
+            }
+
+            /// A message of transforms as the tree takes it, field for field.
+            fn moving_message(message: $link::transforms::Message) -> MovingMessage {
+                MovingMessage {
+                    timestamp: message.timestamp,
+                    transforms: $crate::__transform_records!(message.transforms => TransformRecord),
+                    start_timestamp: message.start_timestamp,
+                }
+            }
+
+            /// A message of static_transforms as the tree takes it, field for field.
+            fn static_message(message: $link::static_transforms::Message) -> StaticMessage {
+                StaticMessage {
+                    transforms: $crate::__transform_records!(message.transforms => TransformRecord),
+                }
+            }
+
+            let mut moving = $link::transforms::subscribe(runner).await?;
+            let mut fixed = $link::static_transforms::subscribe(runner).await?;
+            let moving_stopped = runner.cancellation_token().clone();
+            let fixed_stopped = moving_stopped.clone();
+            $crate::__private::tokio::spawn($crate::robot_tree::follow_moving(
+                tree.clone(),
+                async move { moving_stopped.cancelled().await },
+                async move || {
+                    let received = moving.next().await?;
+                    Ok::<_, ::peppygen::Error>(
+                        received.map(|(producer, message)| {
+                            (publisher_of(producer), moving_message(message))
+                        }),
+                    )
+                },
+            ));
+            $crate::__private::tokio::spawn($crate::robot_tree::follow_static(
+                tree,
+                async move { fixed_stopped.cancelled().await },
+                async move || {
+                    let received = fixed.next().await?;
+                    Ok::<_, ::peppygen::Error>(
+                        received.map(|(producer, message)| {
+                            (publisher_of(producer), static_message(message))
+                        }),
+                    )
+                },
+            ));
+            Ok(())
+        }
+    };
+}
+
+/// Declares the payload of a message of transforms as a node's emitted
+/// transforms topic carries it.
+///
+/// Input: the node's generated module of the topic, as in
+/// `use peppygen::emitted_topics::transforms::transforms;` then
+/// `control_core::transforms_payload!(transforms);`.
+///
+/// Emits `pub fn payload(message: MovingMessage) ->
+/// peppygen::Result<peppylib::Payload>`, the message's records field for field
+/// as the topic's items, built by the topic's `build_message`.
+///
+/// Needs: in the topic's module, the generated `MessageTransformsItem` and
+/// `build_message`; the node's dependencies `peppygen` and `peppylib` under
+/// those names, as the paths `::peppygen` and `::peppylib` name them where the
+/// macro expands.
+#[macro_export]
+macro_rules! transforms_payload {
+    ($topic:ident) => {
+        /// `message` as the transforms topic carries it.
+        pub fn payload(
+            message: $crate::__private::frame_tree::MovingMessage,
+        ) -> ::peppygen::Result<::peppylib::Payload> {
+            let $crate::__private::frame_tree::MovingMessage {
+                timestamp,
+                transforms: records,
+                start_timestamp,
+            } = message;
+            $topic::build_message(
+                timestamp,
+                $crate::__transform_records!(records => $topic::MessageTransformsItem),
+                start_timestamp,
+            )
+        }
+    };
+}
+
+/// The records of `$records` as `$item`s, field for field: frame_tree's
+/// [`TransformRecord`](frame_tree::TransformRecord) and each generated topic's
+/// item of transforms hold the same four fields, and each topic generates an
+/// item type of its own.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __transform_records {
+    ($records:expr => $($item:ident)::+) => {
+        $records
+            .into_iter()
+            .map(|t| $($item)::+ {
+                frame: t.frame,
+                child_frame: t.child_frame,
+                position: t.position,
+                orientation: t.orientation,
+            })
+            .collect()
+    };
 }
 
 #[cfg(test)]
