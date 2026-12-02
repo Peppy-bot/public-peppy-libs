@@ -17,8 +17,8 @@ servo whose target moves toward the setpoint's position, held within the
 lift's travel, by at most the lift's top speed times the length of each
 physics step, as the lift's drive limits its speed, from where the step
 before left it, or from the slide's measured position on the step an engine
-starts the servo on (`lift_command`); the setpoint's velocity rides as the
-servo's velocity feedforward.
+starts the servo on (`lift_command`); the setpoint's velocity, held within
+the lift's top speed, rides as the servo's velocity feedforward.
 
 `Setpoints` takes each setpoint a pair carries for a part the robot's model
 has, keeps the latest of each part, and drops one the parse refuses, the log
@@ -155,7 +155,8 @@ class GripperSetpoint:
 @dataclass(frozen=True)
 class LiftCommand:
     """What the servo of a lift's slide runs on one physics step: its target
-    (m) and the velocity its setpoint feeds forward (m/s)."""
+    (m) and the velocity it feeds forward, its setpoint's held within the
+    lift's top speed (m/s)."""
 
     target: float
     velocity: float
@@ -173,16 +174,18 @@ def lift_command(
     by at most the distance the lift's top speed covers in the step, from
     `last`'s target, the command of the step before, or from `measured_m`,
     the slide's measured position, on the first step (`last` None); and the
-    setpoint's velocity, 0 for one that carries none. A step that is not a
-    finite time of 0 s or more raises ValueError."""
+    setpoint's velocity held within the lift's top speed either way, 0 for
+    one that carries none. A step that is not a finite time of 0 s or more
+    raises ValueError."""
     if not step_s >= 0.0 or math.isinf(step_s):
         raise ValueError(f"a physics step lasts a finite time of 0 s or more, not {step_s!r} s")
     aim = min(max(setpoint.positions[0], lift.lower), lift.upper)
     start = measured_m if last is None else last.target
     reach = lift.max_velocity * step_s
+    velocity = setpoint.velocities[0] if setpoint.velocities else 0.0
     return LiftCommand(
         target=start + min(max(aim - start, -reach), reach),
-        velocity=setpoint.velocities[0] if setpoint.velocities else 0.0,
+        velocity=min(max(velocity, -lift.max_velocity), lift.max_velocity),
     )
 
 
