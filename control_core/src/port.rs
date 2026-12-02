@@ -1,8 +1,9 @@
 //! What a library's loop learns of each message it sends through its node's
 //! port: the message went out, or why not ([`PortError`]); the log of one
-//! output's failures, throttled ([`Slot`]); and the messaging a node's port
+//! output's failures, throttled ([`Slot`]); the messaging a node's port
 //! sends through ([`Messaging`]), the node's own declared by
-//! [`messaging!`](crate::messaging).
+//! [`messaging!`](crate::messaging); and one outbound slot of a port, its
+//! publisher declared ([`declared`]) with the slot's build ([`Outbound`]).
 
 use std::fmt::Display;
 use std::future::Future;
@@ -25,7 +26,7 @@ pub enum PortError {
 /// [`messaging!`](crate::messaging).
 pub trait Messaging: Send + Sync + 'static {
     /// One declared publisher of a topic.
-    type Publisher: Sync;
+    type Publisher: Send + Sync;
     /// A message built for a publisher.
     type Payload: Send;
     /// Why a message was not built or not published.
@@ -41,7 +42,7 @@ pub trait Messaging: Send + Sync + 'static {
     /// published.
     fn send(
         publisher: &Self::Publisher,
-        built: Result<Self::Payload, Self::Error>,
+        built: Built<Self>,
     ) -> impl Future<Output = Result<(), PortError>> + Send {
         async move {
             let payload = built.map_err(|e| PortError::Build(e.to_string()))?;
@@ -50,6 +51,54 @@ pub trait Messaging: Send + Sync + 'static {
                 .map_err(|e| PortError::Publish(e.to_string()))
         }
     }
+}
+
+/// A message built for one of `M`'s publishers, or why it was not built.
+pub type Built<M> = Result<<M as Messaging>::Payload, <M as Messaging>::Error>;
+
+/// One outbound slot of a node's port: its declared publisher and the slot's
+/// build, the function that builds each of its messages.
+pub struct Outbound<M: Messaging, B> {
+    publisher: M::Publisher,
+    build: B,
+}
+
+impl<M: Messaging, B> Outbound<M, B> {
+    /// The slot of `publisher`, each message built by `build`.
+    pub fn new(publisher: M::Publisher, build: B) -> Self {
+        Self { publisher, build }
+    }
+
+    /// The slot named `what`, its publisher [`declared`] by `declaring`, each
+    /// message built by `build`.
+    pub async fn declare(
+        what: &str,
+        declaring: impl Future<Output = Result<M::Publisher, M::Error>>,
+        build: B,
+    ) -> Result<Self, M::Error> {
+        Ok(Self::new(declared(what, declaring).await?, build))
+    }
+
+    /// The slot's build.
+    pub fn build(&self) -> &B {
+        &self.build
+    }
+
+    /// Publish `built` on the slot's publisher, or say why it was not built or
+    /// not published.
+    pub async fn send(&self, built: Built<M>) -> Result<(), PortError> {
+        M::send(&self.publisher, built).await
+    }
+}
+
+/// The publisher `declaring` declares, or its failure, logged naming `what`.
+pub async fn declared<P, E: Display>(
+    what: &str,
+    declaring: impl Future<Output = Result<P, E>>,
+) -> Result<P, E> {
+    declaring
+        .await
+        .inspect_err(|e| error!("declare {what} publisher: {e}"))
 }
 
 /// Declares a node's [`Messaging`] over peppylib's publishers, each message
@@ -189,6 +238,35 @@ mod tests {
             lock_ignoring_poison(&publisher.published).push(payload);
             Ok(())
         }
+    }
+
+    // A publisher that is declared logs nothing; one that is not is the
+    // slot's failure, logged naming the slot.
+    #[tokio::test]
+    async fn a_slot_whose_publisher_is_not_declared_logs_its_name_and_why() {
+        let (logged, _guard) = Logged::capture();
+        let declared = Outbound::<Recording, ()>::declare(
+            "limb_states",
+            async { Ok(RecordingPublisher::default()) },
+            (),
+        )
+        .await;
+        assert!(declared.is_ok());
+        assert_eq!(logged.lines_holding("limb_states"), 0);
+        let refused = Outbound::<Recording, ()>::declare(
+            "upstream left_arm joint_states",
+            async { Err("no session") },
+            (),
+        )
+        .await;
+        assert!(matches!(refused, Err("no session")));
+        assert_eq!(
+            logged.lines_holding(
+                "ERROR control_core::port: declare upstream left_arm joint_states publisher: \
+                 no session"
+            ),
+            1
+        );
     }
 
     // A built message goes out on its publisher.

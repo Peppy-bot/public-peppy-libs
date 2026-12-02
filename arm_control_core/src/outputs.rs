@@ -5,14 +5,15 @@
 //! whole-robot state snapshot and the transforms of the joints it measures.
 //! The loop stamps each message on the runtime clock, or at the measurement it
 //! carries, takes its own transforms into the robot's tree, and logs a send
-//! that did not go out once per window per output ([`Publishers`]); the node
-//! builds each message from its generated types and publishes it, and the next
-//! tick sends again.
+//! that did not go out once per window per output ([`Publishers`]), each
+//! output by its name ([`Output`]); the node builds each message from its
+//! generated types and publishes it, and the next tick sends again.
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use control_core::geometry::pose_arrays;
 use control_core::node_clock::RuntimeClock;
 use control_core::port::{PortError, Slot};
 use control_core::robot_tree::RobotTree;
@@ -27,6 +28,7 @@ use crate::planner::clock_now;
 use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::streams::GripperState;
 use crate::transforms::JointTransforms;
+use crate::types::limb_names;
 
 /// One whole-robot state snapshot, gathered by the coordinator at the readout
 /// cadence: every limb's measured joints, grasp-point pose, and gripper
@@ -39,6 +41,64 @@ pub struct LimbStateSnapshot {
     pub openings: PerArm<f64, ARMS>,
     pub lift: Option<LiftState>,
     pub measured_at: SystemTime,
+}
+
+impl LimbStateSnapshot {
+    /// The snapshot as limb_states carries it: the name tables labelling every
+    /// index, the joint vectors concatenated in arm order, one grasp point per
+    /// arm and each gripper's opening.
+    pub fn wire(&self) -> LimbStatesWire {
+        let names = limb_names();
+        LimbStatesWire {
+            arm_names: names.arm_names,
+            joints_per_arm: names.joints_per_arm,
+            joints: self.joints.into_array().concat(),
+            grasp_points: self.poses.iter().map(pose_arrays).collect(),
+            gripper_names: names.gripper_names,
+            openings: self.openings.into_array().to_vec(),
+        }
+    }
+}
+
+/// A snapshot's fields as limb_states carries them, each grasp point its
+/// position and its orientation [x, y, z, w].
+pub struct LimbStatesWire {
+    pub arm_names: Vec<String>,
+    pub joints_per_arm: Vec<u32>,
+    pub joints: Vec<f64>,
+    pub grasp_points: Vec<([f64; 3], [f64; 4])>,
+    pub gripper_names: Vec<String>,
+    pub openings: Vec<f64>,
+}
+
+/// An output the loop sends on: one of each arm's, or one of the robot's.
+pub enum Output {
+    ArmSetpoints(ArmId),
+    GripperSetpoints(ArmId),
+    ArmStates(ArmId),
+    GripperStates(ArmId),
+    ArmPoses(ArmId),
+    Status,
+    LimbStates,
+    Transforms,
+}
+
+impl Output {
+    /// The name its declaration and its failure log give the output: its
+    /// pairing slot and topic, the slots up a leader marked upstream, or its
+    /// topic.
+    pub fn name(self) -> String {
+        match self {
+            Self::ArmSetpoints(arm) => format!("{} joint_setpoints", arm_name(arm)),
+            Self::GripperSetpoints(arm) => format!("{} gripper_setpoints", gripper_name(arm)),
+            Self::ArmStates(arm) => format!("upstream {} joint_states", arm_name(arm)),
+            Self::GripperStates(arm) => format!("upstream {} gripper_states", gripper_name(arm)),
+            Self::ArmPoses(arm) => format!("upstream {} pose_states", arm_name(arm)),
+            Self::Status => "collision_status".to_string(),
+            Self::LimbStates => "limb_states".to_string(),
+            Self::Transforms => "transforms".to_string(),
+        }
+    }
 }
 
 /// Where the coordination loop sends what it governs and measures: a node
@@ -178,23 +238,19 @@ impl<O: Outputs> Publishers<O> {
             clock,
             joint_transforms,
         } = stamping;
-        let arm = |arm| arm_name(arm);
-        let gripper = |arm| gripper_name(arm);
+        let slots =
+            |output: fn(ArmId) -> Output| PerArm::from_fn(|arm| Slot::new(output(arm).name()));
         Self {
             port,
             clock,
-            arm_setpoints: PerArm::from_fn(|a| Slot::new(format!("{} joint_setpoints", arm(a)))),
-            gripper_setpoints: PerArm::from_fn(|a| {
-                Slot::new(format!("{} gripper_setpoints", gripper(a)))
-            }),
-            arm_states: PerArm::from_fn(|a| Slot::new(format!("upstream {} joint_states", arm(a)))),
-            gripper_states: PerArm::from_fn(|a| {
-                Slot::new(format!("upstream {} gripper_states", gripper(a)))
-            }),
-            arm_poses: PerArm::from_fn(|a| Slot::new(format!("upstream {} pose_states", arm(a)))),
-            status: Slot::new("collision_status"),
-            limb_states: Slot::new("limb_states"),
-            transforms: Slot::new("transforms"),
+            arm_setpoints: slots(Output::ArmSetpoints),
+            gripper_setpoints: slots(Output::GripperSetpoints),
+            arm_states: slots(Output::ArmStates),
+            gripper_states: slots(Output::GripperStates),
+            arm_poses: slots(Output::ArmPoses),
+            status: Slot::new(Output::Status.name()),
+            limb_states: Slot::new(Output::LimbStates.name()),
+            transforms: Slot::new(Output::Transforms.name()),
             joint_transforms,
             tree,
             measured_by,
