@@ -30,10 +30,11 @@ pub fn arm(side: &str) -> &'static Arm {
     }
 }
 
-/// The frame of `arm`'s base, which fixed joints alone carry on the fixture's arms.
+/// The frame of `arm`'s base, which fixed joints alone carry on every arm the suites
+/// build: the fixture's and OpenArm v2's.
 pub fn fixed_base(arm: &Arm) -> BaseFrame {
     arm.base_frame_at(&[])
-        .expect("the fixture's arms stand on fixed joints")
+        .expect("the suites' arms stand on fixed joints")
 }
 
 /// Asserts `solution` is inside the arm's limits and reaches the pose FK

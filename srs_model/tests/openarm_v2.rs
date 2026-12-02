@@ -6,19 +6,16 @@
 
 use robot_description::RobotDescription;
 use srs_model::nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
-use srs_model::{ARM_DOF, Arm, ArmAnglePolicy, BaseFrame, ELBOW};
+use srs_model::{ARM_DOF, Arm, ArmAnglePolicy, ELBOW};
+
+mod common;
+use common::fixed_base;
 
 /// The description robot_description bundles as `id`.
 fn description(id: &str) -> RobotDescription {
     robot_description::model(id)
         .expect("robot_description bundles the model")
         .description()
-}
-
-/// The frame of `arm`'s base, which fixed joints alone carry on OpenArm v2.
-fn fixed_base(arm: &Arm) -> BaseFrame {
-    arm.base_frame_at(&[])
-        .expect("OpenArm v2's arms stand on fixed joints")
 }
 
 /// OpenArm v2's first arm, its chain from its base link with its tool at its grasp point,
