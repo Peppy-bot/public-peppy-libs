@@ -1,9 +1,11 @@
 //! The loop that serves one service for the life of a node, and the pause
-//! after a runtime error; and the goal an action's decider accepts, kept
-//! until its handler takes it ([`Accepted`]).
+//! after a runtime error; the goal an action's decider accepts, kept until
+//! its handler takes it ([`Accepted`]); and the loop that serves an action's
+//! goals one at a time ([`serve_goals`]).
 
 use std::fmt::Display;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -101,9 +103,158 @@ impl<T> Accepted<T> {
     }
 }
 
+/// Serve an action's goals one at a time until the goal stream closes or
+/// `start` breaks: `next_goal` waits for the next goal and decides it, keeping
+/// an accepted goal in the [`Accepted`] it is given, and gives the goal's
+/// context, or `None` once the stream closes; `start` starts the kept goal
+/// with its context, and the next goal is read once `start` has ended.
+/// `next_goal` answers each goal it refuses itself and gives the context of
+/// an accepted goal alone. The stream's error ends serving and is returned.
+///
+/// # Panics
+///
+/// When `next_goal` gives a context and kept no goal ([`Accepted::take`]).
+pub async fn serve_goals<T, C, E>(
+    mut next_goal: impl AsyncFnMut(&Accepted<T>) -> Result<Option<C>, E>,
+    mut start: impl AsyncFnMut(T, C) -> ControlFlow<()>,
+) -> Result<(), E> {
+    loop {
+        let accepted = Accepted::default();
+        let Some(ctx) = next_goal(&accepted).await? else {
+            return Ok(());
+        };
+        if start(accepted.take(), ctx).await.is_break() {
+            return Ok(());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::cell::Cell;
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    use tokio::sync::oneshot;
+
+    /// A goal stream that gives each of `goals` in order, keeping it as its
+    /// decider accepts it with the context named after it, then closes. A
+    /// read after the close panics.
+    fn stream(
+        goals: Vec<u32>,
+    ) -> impl AsyncFnMut(&Accepted<u32>) -> Result<Option<String>, &'static str> {
+        let mut goals = goals.into_iter();
+        let mut closed = false;
+        async move |accepted| {
+            assert!(!closed, "the stream is read after it closed");
+            let next = goals.next();
+            closed = next.is_none();
+            Ok(next.map(|goal| {
+                accepted.keep(goal);
+                format!("context {goal}")
+            }))
+        }
+    }
+
+    // A stream that closes ends serving, and starts nothing.
+    #[tokio::test]
+    async fn a_goal_stream_that_closes_ends_serving() {
+        let mut started = Vec::new();
+        let served = serve_goals(stream(Vec::new()), async |goal, ctx| {
+            started.push((goal, ctx));
+            ControlFlow::Continue(())
+        })
+        .await;
+        assert_eq!(served, Ok(()));
+        assert!(started.is_empty());
+    }
+
+    // Each goal is started in the order the stream gives it, with its
+    // context.
+    #[tokio::test]
+    async fn goals_are_started_in_order_each_with_its_context() {
+        let mut started = Vec::new();
+        let served = serve_goals(stream(vec![1, 2, 3]), async |goal, ctx| {
+            started.push((goal, ctx));
+            ControlFlow::Continue(())
+        })
+        .await;
+        assert_eq!(served, Ok(()));
+        assert_eq!(
+            started,
+            [
+                (1, "context 1".to_string()),
+                (2, "context 2".to_string()),
+                (3, "context 3".to_string())
+            ]
+        );
+    }
+
+    // A start that breaks ends serving: the goals after it are not started.
+    #[tokio::test]
+    async fn a_start_that_breaks_ends_serving() {
+        let mut started = Vec::new();
+        let served = serve_goals(stream(vec![1, 2]), async |goal, _| {
+            started.push(goal);
+            ControlFlow::Break(())
+        })
+        .await;
+        assert_eq!(served, Ok(()));
+        assert_eq!(started, [1]);
+    }
+
+    // The stream's error ends serving and is returned: the stream is read
+    // once.
+    #[tokio::test]
+    async fn the_goal_streams_error_is_returned() {
+        let reads = Cell::new(0);
+        let served = serve_goals(
+            async |_: &Accepted<u32>| {
+                reads.set(reads.get() + 1);
+                Err::<Option<String>, _>("the handle is gone")
+            },
+            async |_, _| ControlFlow::Continue(()),
+        )
+        .await;
+        assert_eq!(served, Err("the handle is gone"));
+        assert_eq!(reads.get(), 1);
+    }
+
+    // The next goal is read once the start of the goal before it has ended:
+    // while the first goal's start waits, the stream is read once.
+    #[tokio::test]
+    async fn a_goal_is_read_once_the_start_before_it_has_ended() {
+        let reads = Cell::new(0);
+        let (release, held) = oneshot::channel::<()>();
+        let mut held = Some(held);
+        let serving = serve_goals(
+            async |accepted: &Accepted<u32>| {
+                reads.set(reads.get() + 1);
+                assert!(reads.get() <= 2, "the stream is read after it closed");
+                Ok::<_, &'static str>((reads.get() == 1).then(|| {
+                    accepted.keep(1);
+                    "context 1".to_string()
+                }))
+            },
+            async |_, _: String| {
+                if let Some(held) = held.take() {
+                    held.await.expect("the test releases the start");
+                }
+                ControlFlow::Continue(())
+            },
+        );
+        tokio::pin!(serving);
+
+        let polled = poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "the first goal's start waits");
+        assert_eq!(reads.get(), 1);
+
+        release.send(()).expect("the start still waits");
+        assert_eq!(serving.await, Ok(()));
+        assert_eq!(reads.get(), 2);
+    }
 
     /// A decision as a decider answers it: accepted, or refused with a kind
     /// and a message.

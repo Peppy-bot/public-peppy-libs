@@ -497,45 +497,45 @@ macro_rules! arm_move_handlers {
             limits: $crate::robot::JointLimits,
         ) -> ::peppygen::Result<()> {
             let mut handle = $joints::ActionHandle::expose(&runner).await?;
-            loop {
-                let accepted_goal = $crate::__private::control_core::serving::Accepted::default();
-                let accepted = handle
-                    .handle_goal_next_request(|req| {
-                        let d = &req.data;
-                        let fields = $crate::actions::arm::JointMoveFields {
-                            arm_name: &d.arm_name,
-                            joint_positions: d.joint_positions,
-                            duration_s: d.duration_s,
-                            settle_tolerances_rad: d.settle_tolerances_rad,
-                            settle_timeout_s: d.settle_timeout_s,
-                            contact_gap_m: d.contact_gap_m,
-                        };
-                        let admitted = $crate::actions::arm::admit_joint_move(
-                            &fields,
-                            &limits,
-                            &readiness,
-                            &activity,
-                            &move_slots,
-                        )
-                        .map_err(|f| f.for_member($joints::FailureKind::parse));
-                        Ok(accepted_goal.decide(
-                            admitted,
-                            $joints::GoalDecision::accept,
-                            $joints::GoalDecision::refuse,
-                        ))
-                    })
-                    .await?;
-                let Some(ctx) = accepted else { return Ok(()) };
-                let started = $crate::actions::arm::start_joint_move(
-                    &goal_txs,
-                    accepted_goal.take(),
-                    ::std::boxed::Box::new($context(ctx)),
-                )
-                .await;
-                if started.is_break() {
-                    return Ok(());
-                }
-            }
+            $crate::__private::control_core::serving::serve_goals(
+                async move |accepted_goal| {
+                    handle
+                        .handle_goal_next_request(|req| {
+                            let d = &req.data;
+                            let fields = $crate::actions::arm::JointMoveFields {
+                                arm_name: &d.arm_name,
+                                joint_positions: d.joint_positions,
+                                duration_s: d.duration_s,
+                                settle_tolerances_rad: d.settle_tolerances_rad,
+                                settle_timeout_s: d.settle_timeout_s,
+                                contact_gap_m: d.contact_gap_m,
+                            };
+                            let admitted = $crate::actions::arm::admit_joint_move(
+                                &fields,
+                                &limits,
+                                &readiness,
+                                &activity,
+                                &move_slots,
+                            )
+                            .map_err(|f| f.for_member($joints::FailureKind::parse));
+                            Ok(accepted_goal.decide(
+                                admitted,
+                                $joints::GoalDecision::accept,
+                                $joints::GoalDecision::refuse,
+                            ))
+                        })
+                        .await
+                },
+                async move |goal, ctx| {
+                    $crate::actions::arm::start_joint_move(
+                        &goal_txs,
+                        goal,
+                        ::std::boxed::Box::new($context(ctx)),
+                    )
+                    .await
+                },
+            )
+            .await
         }
 
         /// Expose `move_arm` (Cartesian): validate, place its target + claim,
@@ -552,51 +552,52 @@ macro_rules! arm_move_handlers {
             activity: $crate::streams::Activity,
         ) -> ::peppygen::Result<()> {
             let mut handle = $cartesian::ActionHandle::expose(&runner).await?;
-            loop {
-                let accepted_goal = $crate::__private::control_core::serving::Accepted::default();
-                let accepted = handle
-                    .handle_goal_next_request(|req| {
-                        let d = &req.data;
-                        let fields = $crate::actions::arm::MoveArmFields {
-                            arm_name: &d.arm_name,
-                            target: $crate::actions::arm::TargetFields {
-                                frame: placer.frame_of(d.target.frame.as_deref()),
-                                timestamp: d.target.timestamp,
-                                position: d.target.position,
-                                orientation: d.target.orientation,
-                            },
-                            duration_s: d.duration_s,
-                            settle_position_tolerance_m: d.settle_position_tolerance_m,
-                            settle_orientation_tolerance_rad: d.settle_orientation_tolerance_rad,
-                            settle_timeout_s: d.settle_timeout_s,
-                            contact_gap_m: d.contact_gap_m,
-                        };
-                        let admitted = $crate::actions::arm::admit_move_arm(
-                            &placer,
-                            fields,
-                            &readiness,
-                            &activity,
-                            &move_slots,
-                        )
-                        .map_err(|f| f.for_member($cartesian::FailureKind::parse));
-                        Ok(accepted_goal.decide(
-                            admitted,
-                            $cartesian::GoalDecision::accept,
-                            $cartesian::GoalDecision::refuse,
-                        ))
-                    })
-                    .await?;
-                let Some(ctx) = accepted else { return Ok(()) };
-                let started = $crate::actions::arm::start_move_arm(
-                    &goal_txs,
-                    accepted_goal.take(),
-                    ::std::boxed::Box::new($context(ctx)),
-                )
-                .await;
-                if started.is_break() {
-                    return Ok(());
-                }
-            }
+            $crate::__private::control_core::serving::serve_goals(
+                async move |accepted_goal| {
+                    handle
+                        .handle_goal_next_request(|req| {
+                            let d = &req.data;
+                            let fields = $crate::actions::arm::MoveArmFields {
+                                arm_name: &d.arm_name,
+                                target: $crate::actions::arm::TargetFields {
+                                    frame: placer.frame_of(d.target.frame.as_deref()),
+                                    timestamp: d.target.timestamp,
+                                    position: d.target.position,
+                                    orientation: d.target.orientation,
+                                },
+                                duration_s: d.duration_s,
+                                settle_position_tolerance_m: d.settle_position_tolerance_m,
+                                settle_orientation_tolerance_rad: d
+                                    .settle_orientation_tolerance_rad,
+                                settle_timeout_s: d.settle_timeout_s,
+                                contact_gap_m: d.contact_gap_m,
+                            };
+                            let admitted = $crate::actions::arm::admit_move_arm(
+                                &placer,
+                                fields,
+                                &readiness,
+                                &activity,
+                                &move_slots,
+                            )
+                            .map_err(|f| f.for_member($cartesian::FailureKind::parse));
+                            Ok(accepted_goal.decide(
+                                admitted,
+                                $cartesian::GoalDecision::accept,
+                                $cartesian::GoalDecision::refuse,
+                            ))
+                        })
+                        .await
+                },
+                async move |goal, ctx| {
+                    $crate::actions::arm::start_move_arm(
+                        &goal_txs,
+                        goal,
+                        ::std::boxed::Box::new($context(ctx)),
+                    )
+                    .await
+                },
+            )
+            .await
         }
 
         /// Expose `check_arm_move`: validate its fields as `move_arm` does,
