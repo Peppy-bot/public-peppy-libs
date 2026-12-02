@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::arm_order::ArmOrder;
-use crate::robot::{ARMS, arm_name};
+use crate::robot::{JointLimits, arm_name};
 use control_core::move_seconds::MoveSeconds;
-use control_core::move_slot::{MoveSlot, SlotRelease};
-use robot_description::{ArmId, PerArm};
+use control_core::move_slot::SlotRelease;
+use robot_description::ArmId;
 use srs_model::ARM_DOF;
 use srs_model::{JointVec, Limit, take_targets};
 use tokio::sync::{mpsc, oneshot};
@@ -30,16 +30,16 @@ use tracing::error;
 
 use crate::actions::arm::joint_tolerances_from_wire;
 use crate::actions::{
-    ARM_WORDS, check_limb_free, claim_slots, collect_ends, contact_gap_from_wire,
+    ARM_WORDS, MoveSlots, check_limb_free, claim_slots, collect_ends, contact_gap_from_wire,
 };
 use crate::coordinator::CoordinatorRequest;
 use crate::failure::{Failure, FailureKind, PathFailure};
-use crate::liveness::SharedReadiness;
+use crate::liveness::ArmReadiness;
 use crate::planner::{
     GoalEnd, JointPath, Outcome, PathGoal, PathOrder, ShareReply, ShareReport, cancelled_reason,
 };
 use crate::settle::{ContactGap, Settle};
-use crate::streams::LeaderActivity;
+use crate::streams::Activity;
 
 /// The fields of an `execute_joint_path` goal, field for field: its arms, in
 /// the goal's order, and the fields every arm shares.
@@ -77,7 +77,7 @@ pub struct ExecuteJointPathGoal {
 /// positive; the duration, and the settle timeout.
 pub fn execute_joint_path_goal(
     d: &PathGoalFields<'_>,
-    limits: &PerArm<[Limit; ARM_DOF], ARMS>,
+    limits: &JointLimits,
 ) -> std::result::Result<ExecuteJointPathGoal, String> {
     let names: Vec<&str> = d.arms.iter().map(|arm| arm.arm_name).collect();
     let order = ArmOrder::parse(&names)?;
@@ -168,9 +168,9 @@ fn expected_start(arm: ArmId, joints: &[f64]) -> std::result::Result<Option<Join
 /// refusal names the arm ([`PathOrder::failure_of`]).
 pub fn admit_arms(
     arms: &ArmOrder,
-    readiness: &PerArm<SharedReadiness, ARMS>,
-    activity: &PerArm<LeaderActivity, ARMS>,
-    move_slots: &PerArm<MoveSlot, ARMS>,
+    readiness: &ArmReadiness,
+    activity: &Activity,
+    move_slots: &MoveSlots,
 ) -> std::result::Result<Vec<SlotRelease>, Failure> {
     for &arm in arms.ids() {
         check_limb_free(readiness[arm].get(), activity[arm].streaming(), &ARM_WORDS)
@@ -366,10 +366,10 @@ pub trait JointPathContext: Send + Sync {
 /// goal and the release of each claim in the goal's order.
 pub fn admit_joint_path(
     fields: &PathGoalFields<'_>,
-    limits: &PerArm<[Limit; ARM_DOF], ARMS>,
-    readiness: &PerArm<SharedReadiness, ARMS>,
-    activity: &PerArm<LeaderActivity, ARMS>,
-    move_slots: &PerArm<MoveSlot, ARMS>,
+    limits: &JointLimits,
+    readiness: &ArmReadiness,
+    activity: &Activity,
+    move_slots: &MoveSlots,
 ) -> std::result::Result<(ExecuteJointPathGoal, Vec<SlotRelease>), Failure> {
     let goal = execute_joint_path_goal(fields, limits)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
@@ -496,19 +496,10 @@ macro_rules! joint_path_handler {
         /// runs, and goals on different arms run side by side.
         pub async fn run_execute_joint_path(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
-            move_slots: $crate::__private::robot_description::PerArm<
-                $crate::__private::control_core::move_slot::MoveSlot,
-                { $crate::robot::ARMS },
-            >,
-            readiness: $crate::__private::robot_description::PerArm<
-                $crate::liveness::SharedReadiness,
-                { $crate::robot::ARMS },
-            >,
+            move_slots: $crate::actions::MoveSlots,
+            readiness: $crate::liveness::ArmReadiness,
             activity: $crate::streams::Activity,
-            limits: $crate::__private::robot_description::PerArm<
-                [$crate::__private::srs_model::Limit; $crate::__private::srs_model::ARM_DOF],
-                { $crate::robot::ARMS },
-            >,
+            limits: $crate::robot::JointLimits,
             requests: $crate::__private::tokio::sync::mpsc::Sender<
                 $crate::coordinator::CoordinatorRequest,
             >,
@@ -573,6 +564,7 @@ mod tests {
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::liveness::Readiness;
     use crate::test_support::{LEFT, RIGHT, shared};
+    use control_core::move_slot::MoveSlot;
 
     use control_core::positive_finite::PositiveFinite;
 
@@ -580,8 +572,10 @@ mod tests {
     use crate::planner::OTHER_SHARE_FAILED;
     use srs_model::TARGET_SLACK;
 
-    use crate::robot::arm_in;
+    use crate::robot::{ARMS, arm_in};
+    use crate::streams::LeaderActivity;
     use crate::test_support::{V1, bundled_arm, standing_at};
+    use robot_description::PerArm;
 
     /// Both arms' joints, the left arm's `left` in every joint and the right
     /// arm's `right`. From 0.05 to 0.17 rad, every joint of [`V1`] lies within
@@ -591,7 +585,7 @@ mod tests {
     }
 
     /// v1's joint limits of both arms.
-    fn limits() -> PerArm<[Limit; ARM_DOF], ARMS> {
+    fn limits() -> JointLimits {
         PerArm::from_fn(|arm| bundled_arm(V1, arm).limits())
     }
 
