@@ -518,6 +518,75 @@ mod tests {
         );
     }
 
+    /// Two wheels on continuous joints off the root link `base_link`, 0.4 m apart on one axle
+    /// through its origin, each link one cylinder about its joint's axis.
+    const WHEELS: &str = r#"<link name="left_wheel"><collision><origin rpy="1.5707963267948966 0 0"/>
+        <geometry><cylinder length="0.04" radius="0.05"/></geometry></collision></link>
+      <joint name="left_wheel_joint" type="continuous"><origin xyz="0 0.2 0.05"/>
+        <parent link="base_link"/><child link="left_wheel"/><axis xyz="0 1 0"/></joint>
+      <link name="right_wheel"><collision><origin rpy="1.5707963267948966 0 0"/>
+        <geometry><cylinder length="0.04" radius="0.05"/></geometry></collision></link>
+      <joint name="right_wheel_joint" type="continuous"><origin xyz="0 -0.2 0.05"/>
+        <parent link="base_link"/><child link="right_wheel"/><axis xyz="0 1 0"/></joint>"#;
+
+    /// A continuous joint off the root link of no group: one wheel, which no differential
+    /// base runs on.
+    const ONE_WHEEL: &str = r#"<link name="wheel"/>
+      <joint name="wheel_joint" type="continuous">
+        <parent link="base_link"/><child link="wheel"/><axis xyz="0 1 0"/></joint>"#;
+
+    /// A carriage on the prismatic joint `lift_joint` off the root link, along `axis`.
+    fn lift_along(axis: &str) -> String {
+        format!(
+            r#"<link name="carriage"/>
+               <joint name="lift_joint" type="prismatic"><origin xyz="0 0 0.5"/>
+                 <parent link="base_link"/><child link="carriage"/><axis xyz="{axis}"/>
+                 <limit lower="0" upper="0.35" effort="800" velocity="0.018"/></joint>"#
+        )
+    }
+
+    /// The SRDF group that makes `lift_joint` the lift.
+    const LIFT_GROUP: &str = r#"<group name="lift"><joint name="lift_joint"/></group>"#;
+
+    /// The body of the robot of the URDF parts `parts` on its root link `base_link`, its
+    /// SRDF the groups `groups`.
+    fn body_of(parts: &str, groups: &str) -> Option<Body> {
+        RobotDescription::parse(
+            &format!(r#"<robot name="body"><link name="base_link"/>{parts}</robot>"#),
+            &format!(r#"<robot name="body">{groups}</robot>"#),
+        )
+        .unwrap_or_else(|error| panic!("{error}: {parts}"))
+        .body()
+    }
+
+    // A robot of no lift and no wheels stands on a fixed body and one of a lift and two
+    // wheels on a lift on a differential base; a lift with no wheels, wheels with no lift,
+    // wheels the description refuses and a lift it refuses stand on no body a node runs.
+    #[test]
+    fn a_body_is_a_fixed_one_or_a_lift_on_wheels_the_description_gives() {
+        let lift = lift_along("0 0 1");
+        let sideways = lift_along("0 1 0");
+        assert_eq!(body_of("", ""), Some(Body::Fixed));
+        assert_eq!(
+            body_of(&format!("{WHEELS}{lift}"), LIFT_GROUP),
+            Some(Body::LiftOnDifferentialBase)
+        );
+        assert_eq!(body_of(&lift, LIFT_GROUP), None, "a lift with no wheels");
+        assert_eq!(body_of(WHEELS, ""), None, "wheels with no lift");
+        assert_eq!(body_of(ONE_WHEEL, ""), None, "one wheel");
+        assert_eq!(
+            body_of(&format!("{ONE_WHEEL}{lift}"), LIFT_GROUP),
+            None,
+            "a lift on one wheel"
+        );
+        assert_eq!(body_of(&sideways, LIFT_GROUP), None, "a lift along y");
+        assert_eq!(
+            body_of(&format!("{WHEELS}{sideways}"), LIFT_GROUP),
+            None,
+            "a lift along y on two wheels"
+        );
+    }
+
     // A node runs the models of its arms on its bodies alone: one of the OpenArm's arms on a
     // fixed body refuses the platform, naming its body and the models it runs, as one on the
     // platform's body refuses the OpenArm; a node that runs both bodies runs the three.

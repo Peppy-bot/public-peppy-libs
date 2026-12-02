@@ -9,7 +9,8 @@ use urdf_rs::{Joint, JointType, Robot};
 
 use crate::collision_meshes::{collision_mesh_paths, mesh_name};
 use crate::error::{
-    DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownLink, UnknownState,
+    DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownJointOrLink, UnknownLink,
+    UnknownState,
 };
 use crate::gazebo::{self, DepthSensor, LidarSensor};
 use crate::lift::LiftGroup;
@@ -546,16 +547,15 @@ impl RobotDescription {
 
     /// Whether the joint `joint` carries the link `link`: whether it stands on the path
     /// from the root link down to the link, as a lift's joint carries every link that
-    /// rides it. A link the URDF lacks is refused ([`UnknownLink`]).
-    pub fn carries(&self, joint: &str, link: &str) -> Result<bool, UnknownLink> {
-        let index = self.tree.link_index(link).ok_or_else(|| UnknownLink {
+    /// rides it. A joint or a link the URDF lacks is refused ([`UnknownJointOrLink`]).
+    pub fn carries(&self, joint: &str, link: &str) -> Result<bool, UnknownJointOrLink> {
+        let joint = self.tree.joint_index(joint).ok_or_else(|| UnknownJoint {
+            joint: joint.to_string(),
+        })?;
+        let link = self.tree.link_index(link).ok_or_else(|| UnknownLink {
             link: link.to_string(),
         })?;
-        Ok(self
-            .tree
-            .path_to(index)
-            .into_iter()
-            .any(|above| self.tree.joint(above).name == joint))
+        Ok(self.tree.path_to(link).contains(&joint))
     }
 }
 
@@ -2175,7 +2175,7 @@ mod tests {
     }
 
     // A joint carries every link below it, and neither the link above it nor a link
-    // beside it; a link the URDF lacks is refused.
+    // beside it; a joint or a link the URDF lacks is refused, naming it.
     #[test]
     fn a_joint_carries_the_links_below_it_alone() {
         let description = RobotDescription::parse(URDF, SRDF).expect("the description");
@@ -2187,9 +2187,22 @@ mod tests {
         assert_eq!(description.carries("lift", "base"), Ok(false));
         assert_eq!(
             description.carries("turn", "nowhere"),
-            Err(UnknownLink {
+            Err(UnknownJointOrLink::Link(UnknownLink {
                 link: "nowhere".to_string()
+            }))
+        );
+        let misspelled = description
+            .carries("nowhere", "hand")
+            .expect_err("a joint the URDF lacks");
+        assert_eq!(
+            misspelled,
+            UnknownJointOrLink::Joint(UnknownJoint {
+                joint: "nowhere".to_string()
             })
+        );
+        assert_eq!(
+            misspelled.to_string(),
+            "the URDF has no joint named \"nowhere\""
         );
     }
 
