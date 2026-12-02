@@ -31,6 +31,8 @@
 //! goal that fails gives no result. A node's handlers, which
 //! [`posture_handlers!`](crate::posture_handlers) declares, run each goal and
 //! end it through its [`PostureContext`] ([`run_posture_goal`]).
+//!
+//! [`MoveSlot::stop_unstarted`]: control_core::move_slot::MoveSlot::stop_unstarted
 
 use std::future::Future;
 use std::sync::Arc;
@@ -40,7 +42,7 @@ use std::time::{Duration, SystemTime};
 use control_core::asking::ask_loop;
 use control_core::geometry::pose_arrays;
 use control_core::move_seconds::MoveSeconds;
-use control_core::move_slot::{MoveSlot, SlotRelease};
+use control_core::move_slot::SlotRelease;
 use control_core::node_clock::RuntimeClock;
 use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
@@ -48,25 +50,27 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, warn};
 
 use crate::actions::{
-    ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, GRIPPER_WORDS, LimbWords, check_limb_free,
-    claim_slots, collect_ends,
+    ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, GRIPPER_WORDS, LimbWords, MoveSlots,
+    check_limb_free, claim_slots, collect_ends,
 };
 use crate::coordinator::{CoordinatorRequest, GraspMeasurement, MeasuredGrasp, newest_of};
 use crate::failure::{Failure, FailureKind};
 use crate::gripper_move::GripperGoal;
-use crate::liveness::{Readiness, SharedReadiness};
-use crate::planner::{Goal, GoalEnd, JointReply, Outcome, PostureShare, Unmeasured, clock_now};
+use crate::liveness::{ArmReadiness, Readiness, SharedReadiness};
+use crate::planner::{
+    Goal, GoalEnd, GoalSenders, JointReply, Outcome, PostureShare, Unmeasured, clock_now,
+};
 use crate::robot::{ARMS, arm_name};
-use crate::streams::LeaderActivity;
+use crate::streams::{Activity, LeaderActivity};
 use crate::types::limb_names;
 
 /// What a posture action needs of one kind of limb, the arms or the
 /// grippers, by arm: the queue that takes its goals, its move slots, and
 /// its leaders.
 pub struct Limbs<G> {
-    pub goal_txs: PerArm<mpsc::Sender<G>, ARMS>,
-    pub move_slots: PerArm<MoveSlot, ARMS>,
-    pub activity: PerArm<LeaderActivity, ARMS>,
+    pub goal_txs: GoalSenders<G>,
+    pub move_slots: MoveSlots,
+    pub activity: Activity,
 }
 
 // Written by hand: a derive would ask for goals that clone, and each field
@@ -135,7 +139,7 @@ impl PostureClaims<'_> {
 pub fn admit_posture<'g>(
     duration_s: f64,
     arms: &Limbs<Goal>,
-    arms_readiness: &PerArm<SharedReadiness, ARMS>,
+    arms_readiness: &ArmReadiness,
     grippers: Option<&'g Limbs<GripperGoal>>,
 ) -> std::result::Result<PostureClaims<'g>, Failure> {
     let duration = MoveSeconds::from_wire("duration_s", duration_s)
@@ -594,10 +598,7 @@ macro_rules! posture_handlers {
                 $crate::__private::srs_model::JointVec,
                 { $crate::robot::ARMS },
             >,
-            arms_readiness: $crate::__private::robot_description::PerArm<
-                $crate::liveness::SharedReadiness,
-                { $crate::robot::ARMS },
-            >,
+            arms_readiness: $crate::liveness::ArmReadiness,
             grippers: Option<$crate::actions::postures::Limbs<$crate::gripper_move::GripperGoal>>,
             requests: $crate::__private::tokio::sync::mpsc::Sender<
                 $crate::coordinator::CoordinatorRequest,
@@ -666,6 +667,7 @@ macro_rules! posture_handlers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use control_core::move_slot::MoveSlot;
 
     use robot_description::states;
     use srs_model::nalgebra::{Isometry3, Vector3};
@@ -688,7 +690,7 @@ mod tests {
     }
 
     /// The followers of both arms, each delivering fresh state.
-    fn fresh_arms() -> PerArm<SharedReadiness, ARMS> {
+    fn fresh_arms() -> ArmReadiness {
         PerArm::from_fn(|_| shared(Readiness::Fresh))
     }
 

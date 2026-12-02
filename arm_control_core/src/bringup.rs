@@ -17,21 +17,24 @@ use std::time::SystemTime;
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::RuntimeClock;
 use robot_description::{Driven, Lift, LiftError, PerArm, RobotDescription};
-use srs_model::{ARM_DOF, Arm, BaseFrame, Limit, MountError, SrsError};
+use srs_model::{ARM_DOF, Arm, BaseFrame, MountError, SrsError};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
+use crate::actions::MoveSlots;
 use crate::config::ArmLaunch;
 use crate::coordinator::{ArmChannels, CoordinatorRequest, RunConfig};
 use crate::governor::{Governor, GovernorError};
 use crate::gripper_move::GripperGoal;
-use crate::liveness::SharedReadiness;
+use crate::liveness::{ArmReadiness, SharedReadiness};
 use crate::outputs::Stamping;
 use crate::path_checks::PathChecks;
-use crate::planner::{Goal, PathGuard, PlanConfig, Planner};
-use crate::robot::{ARMS, arm_name};
-use crate::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, LeaderActivity};
+use crate::planner::{Goal, GoalSenders, PathGuard, PlanConfig, Planner};
+use crate::robot::{ARMS, JointLimits, arm_name};
+use crate::streams::{
+    Activity, ArmState, GovernorConfig, GripperCommand, GripperState, LeaderActivity,
+};
 use crate::transforms::JointTransforms;
 use crate::upstream::Upstream;
 
@@ -129,16 +132,16 @@ pub struct NodeEnds {
     pub measured: PerArm<watch::Sender<Option<ArmState>>, ARMS>,
     pub gripper_states: PerArm<watch::Sender<Option<GripperState>>, ARMS>,
     /// When a leader last streamed each limb.
-    pub arm_activity: PerArm<LeaderActivity, ARMS>,
-    pub gripper_activity: PerArm<LeaderActivity, ARMS>,
+    pub arm_activity: Activity,
+    pub gripper_activity: Activity,
     pub governor_config: watch::Sender<GovernorConfig>,
-    pub goals: PerArm<mpsc::Sender<Goal>, ARMS>,
-    pub gripper_goals: PerArm<mpsc::Sender<GripperGoal>, ARMS>,
-    pub move_slots: PerArm<MoveSlot, ARMS>,
-    pub gripper_move_slots: PerArm<MoveSlot, ARMS>,
+    pub goals: GoalSenders<Goal>,
+    pub gripper_goals: GoalSenders<GripperGoal>,
+    pub move_slots: MoveSlots,
+    pub gripper_move_slots: MoveSlots,
     /// Whether each limb can take a move, which the loop writes every tick.
-    pub readiness: PerArm<SharedReadiness, ARMS>,
-    pub gripper_readiness: PerArm<SharedReadiness, ARMS>,
+    pub readiness: ArmReadiness,
+    pub gripper_readiness: ArmReadiness,
     /// The requests of the limb_motion services, the posture moves and
     /// execute_joint_path, which the loop answers on the tick after each is
     /// queued.
@@ -161,7 +164,7 @@ pub struct Bringup {
     /// every one started when the arms were brought up.
     pub stamping: Stamping,
     /// Each arm's joint limits, which the goal handlers hold each target to.
-    pub limits: PerArm<[Limit; ARM_DOF], ARMS>,
+    pub limits: JointLimits,
     /// Where each arm's base stands, at the lift's lower limit on a robot
     /// with a lift.
     pub bases: PerArm<BaseFrame, ARMS>,

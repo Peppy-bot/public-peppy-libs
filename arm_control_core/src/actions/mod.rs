@@ -130,7 +130,7 @@ pub(crate) fn busy_refusal(busy: Busy, words: &LimbWords) -> Failure {
 /// so it never leaves a slot held.
 pub(crate) fn claim_slots(
     arms: &[ArmId],
-    move_slots: &PerArm<MoveSlot, ARMS>,
+    move_slots: &MoveSlots,
     words: &LimbWords,
 ) -> Result<Vec<SlotRelease>, (ArmId, Failure)> {
     arms.iter()
@@ -141,6 +141,9 @@ pub(crate) fn claim_slots(
         })
         .collect()
 }
+
+/// Each limb's move slot, the limbs in place order.
+pub type MoveSlots = PerArm<MoveSlot, ARMS>;
 
 /// Admit a move on one limb: [`check_limb_free`], then claim the limb's
 /// move slot, or its refusal while another move or a holder holds it

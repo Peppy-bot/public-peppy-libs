@@ -18,29 +18,28 @@
 use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime};
 
-use crate::robot::{ARMS, arm_in};
+use crate::robot::{JointLimits, arm_in};
 use control_core::asking::ask_loop;
 use control_core::geometry::{PoseTarget, Stamped};
 use control_core::move_seconds::MoveSeconds;
-use control_core::move_slot::{MoveSlot, SlotRelease};
+use control_core::move_slot::SlotRelease;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, Unplaced};
 use control_core::sync::wait_for;
-use robot_description::{ArmId, PerArm};
-use srs_model::ARM_DOF;
-use srs_model::{JointVec, Limit, take_targets};
+use robot_description::ArmId;
+use srs_model::{JointVec, take_targets};
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
 use crate::actions::{
-    ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, admit_limb, check_limb_free,
+    ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, MoveSlots, admit_limb, check_limb_free,
     contact_gap_from_wire,
 };
 use crate::coordinator::CoordinatorRequest;
 use crate::failure::{Failure, FailureKind, TargetFailure};
-use crate::liveness::SharedReadiness;
+use crate::liveness::ArmReadiness;
 use crate::planner::{
-    ArmMoveRequest, Goal, JointReply, MoveArmContext, MoveArmJointsContext, PlanCheck,
+    ArmMoveRequest, Goal, GoalSenders, JointReply, MoveArmContext, MoveArmJointsContext, PlanCheck,
 };
 use crate::settle::{ContactGap, PoseTolerance, Settle};
 use crate::streams::Activity;
@@ -204,7 +203,7 @@ pub struct JointMoveRequest {
 
 pub fn joint_move_request(
     d: &JointMoveFields<'_>,
-    limits: &PerArm<[Limit; ARM_DOF], ARMS>,
+    limits: &JointLimits,
 ) -> std::result::Result<JointMoveRequest, String> {
     let arm = arm_in("arm_name", d.arm_name)?;
     if !d.joint_positions.iter().all(|v| v.is_finite()) {
@@ -232,10 +231,10 @@ pub fn joint_move_request(
 /// its claim.
 pub fn admit_joint_move(
     fields: &JointMoveFields<'_>,
-    limits: &PerArm<[Limit; ARM_DOF], ARMS>,
-    readiness: &PerArm<SharedReadiness, ARMS>,
+    limits: &JointLimits,
+    readiness: &ArmReadiness,
     activity: &Activity,
-    move_slots: &PerArm<MoveSlot, ARMS>,
+    move_slots: &MoveSlots,
 ) -> std::result::Result<(JointMoveRequest, SlotRelease), Failure> {
     let request = joint_move_request(fields, limits)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
@@ -253,7 +252,7 @@ pub fn admit_joint_move(
 /// `goal_txs`, with `ctx`, the goal's context, which the planner ends: `Break`
 /// once the coordinator's channel is closed, which the handler's loop ends on.
 pub async fn start_joint_move(
-    goal_txs: &PerArm<mpsc::Sender<Goal>, ARMS>,
+    goal_txs: &GoalSenders<Goal>,
     (request, move_slot): (JointMoveRequest, SlotRelease),
     ctx: Box<dyn MoveArmJointsContext>,
 ) -> ControlFlow<()> {
@@ -280,9 +279,9 @@ pub async fn start_joint_move(
 pub fn admit_move_arm(
     placer: &Placer,
     fields: MoveArmFields<'_>,
-    readiness: &PerArm<SharedReadiness, ARMS>,
+    readiness: &ArmReadiness,
     activity: &Activity,
-    move_slots: &PerArm<MoveSlot, ARMS>,
+    move_slots: &MoveSlots,
 ) -> std::result::Result<(MoveArmGoal, SlotRelease), TargetFailure> {
     let goal = move_arm_goal(placer, fields)?;
     let arm = goal.request.arm;
@@ -300,7 +299,7 @@ pub fn admit_move_arm(
 /// ends: `Break` once the coordinator's channel is closed, as
 /// [`start_joint_move`].
 pub async fn start_move_arm(
-    goal_txs: &PerArm<mpsc::Sender<Goal>, ARMS>,
+    goal_txs: &GoalSenders<Goal>,
     (goal, move_slot): (MoveArmGoal, SlotRelease),
     ctx: Box<dyn MoveArmContext>,
 ) -> ControlFlow<()> {
@@ -331,7 +330,7 @@ pub async fn start_move_arm(
 pub fn check_arm_move(
     placer: &Placer,
     requests: &mpsc::Sender<CoordinatorRequest>,
-    readiness: &PerArm<SharedReadiness, ARMS>,
+    readiness: &ArmReadiness,
     activity: &Activity,
     arm_name: &str,
     target: TargetFields<'_>,
@@ -491,23 +490,11 @@ macro_rules! arm_move_handlers {
         /// releases the move slot when the move ends.
         pub async fn run_move_arm_joints(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
-            goal_txs: $crate::__private::robot_description::PerArm<
-                $crate::__private::tokio::sync::mpsc::Sender<$crate::planner::Goal>,
-                { $crate::robot::ARMS },
-            >,
-            move_slots: $crate::__private::robot_description::PerArm<
-                $crate::__private::control_core::move_slot::MoveSlot,
-                { $crate::robot::ARMS },
-            >,
-            readiness: $crate::__private::robot_description::PerArm<
-                $crate::liveness::SharedReadiness,
-                { $crate::robot::ARMS },
-            >,
+            goal_txs: $crate::planner::GoalSenders<$crate::planner::Goal>,
+            move_slots: $crate::actions::MoveSlots,
+            readiness: $crate::liveness::ArmReadiness,
             activity: $crate::streams::Activity,
-            limits: $crate::__private::robot_description::PerArm<
-                [$crate::__private::srs_model::Limit; $crate::__private::srs_model::ARM_DOF],
-                { $crate::robot::ARMS },
-            >,
+            limits: $crate::robot::JointLimits,
         ) -> ::peppygen::Result<()> {
             let mut handle = $joints::ActionHandle::expose(&runner).await?;
             loop {
@@ -559,18 +546,9 @@ macro_rules! arm_move_handlers {
         pub async fn run_move_arm(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
-            goal_txs: $crate::__private::robot_description::PerArm<
-                $crate::__private::tokio::sync::mpsc::Sender<$crate::planner::Goal>,
-                { $crate::robot::ARMS },
-            >,
-            move_slots: $crate::__private::robot_description::PerArm<
-                $crate::__private::control_core::move_slot::MoveSlot,
-                { $crate::robot::ARMS },
-            >,
-            readiness: $crate::__private::robot_description::PerArm<
-                $crate::liveness::SharedReadiness,
-                { $crate::robot::ARMS },
-            >,
+            goal_txs: $crate::planner::GoalSenders<$crate::planner::Goal>,
+            move_slots: $crate::actions::MoveSlots,
+            readiness: $crate::liveness::ArmReadiness,
             activity: $crate::streams::Activity,
         ) -> ::peppygen::Result<()> {
             let mut handle = $cartesian::ActionHandle::expose(&runner).await?;
@@ -637,10 +615,7 @@ macro_rules! arm_move_handlers {
             requests: $crate::__private::tokio::sync::mpsc::Sender<
                 $crate::coordinator::CoordinatorRequest,
             >,
-            readiness: $crate::__private::robot_description::PerArm<
-                $crate::liveness::SharedReadiness,
-                { $crate::robot::ARMS },
-            >,
+            readiness: $crate::liveness::ArmReadiness,
             activity: $crate::streams::Activity,
         ) {
             $crate::__private::control_core::serving::serve(
@@ -684,7 +659,10 @@ macro_rules! arm_move_handlers {
 mod tests {
     use super::*;
     use control_core::geometry::GeometryError;
+    use control_core::move_slot::MoveSlot;
+    use robot_description::PerArm;
     use robot_description::states;
+    use srs_model::ARM_DOF;
     use srs_model::TARGET_SLACK;
 
     use crate::robot::arm_name;
@@ -848,9 +826,9 @@ mod tests {
     /// Both arms ready to move: fresh, no leader streaming, their move slots
     /// free.
     struct Admission {
-        readiness: PerArm<SharedReadiness, ARMS>,
+        readiness: ArmReadiness,
         activity: Activity,
-        move_slots: PerArm<MoveSlot, ARMS>,
+        move_slots: MoveSlots,
     }
 
     impl Admission {
@@ -865,7 +843,7 @@ mod tests {
         }
     }
 
-    fn limits() -> PerArm<[Limit; ARM_DOF], ARMS> {
+    fn limits() -> JointLimits {
         PerArm::from_fn(|arm| crate::test_support::bundled_arm(V2, arm).limits())
     }
 

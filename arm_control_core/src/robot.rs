@@ -6,10 +6,13 @@
 
 use control_core::requested_arms::{place_of_arm, place_of_gripper};
 use robot_description::{ArmId, Driven, PerArm, UndrivenModel};
-use srs_model::{ARM_DOF, JointVec};
+use srs_model::{ARM_DOF, JointVec, Limit};
 
 /// The arms a backbone on this crate drives.
 pub const ARMS: usize = 2;
+
+/// Each arm's joint limits, in joint order, the arms in place order.
+pub type JointLimits = PerArm<[Limit; ARM_DOF], ARMS>;
 
 /// Every arm's joints, in place order.
 pub const DUAL_DOF: usize = ARMS * ARM_DOF;
