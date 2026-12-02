@@ -7,8 +7,8 @@
 //!   [`robot::LIMB_NAMES`]), the limb a request names, and each arm's posture
 //!   of a state.
 //! - [`types`]: every arm's joints in one vector, and the limb name tables.
-//! - [`config`]: the arms' parameters as the launcher gives them, parsed once
-//!   at setup.
+//! - [`config`]: the arms' parameters as the launcher gives them, taken from
+//!   a node's generated parameters by [`arm_params!`], parsed once at setup.
 //! - [`bringup`]: the arms' control built from the robot's description once
 //!   its initializer names the model: the models, the governor, the planners
 //!   and the channels between the loop and the node.
@@ -48,6 +48,12 @@
 //! every pose a result gives and a leader's pose stream steps toward passes
 //! through; a reported pose stands on the frame of the lift at the time of
 //! its joints.
+//!
+//! The macro a node expands over its generated crate, documented with its
+//! input, what it gives and the generated members it needs:
+//!
+//! - [`arm_params!`]: the arms' parameters of the node's generated
+//!   parameters, field for field.
 
 #![forbid(unsafe_code)]
 
