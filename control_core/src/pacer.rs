@@ -202,27 +202,17 @@ where
 mod tests {
     use super::*;
 
-    use std::cell::Cell;
     use std::pin::pin;
     use std::task::{Context, Waker};
 
     use crate::loop_time::RUNTIME_CLOCK_POLL;
     use crate::node_clock::{NodeClock, TickFeed};
+    use crate::test_support::loops::{RUNTIME_NS, runtime_clock};
 
     const PERIOD: Duration = Duration::from_millis(10);
 
     /// The runtime clock's reading at 1 s.
     const ONE_SECOND_NS: i64 = 1_000_000_000;
-
-    thread_local! {
-        /// The runtime clock of a test (ns), which each test sets on its own thread.
-        static RUNTIME_NS: Cell<i64> = const { Cell::new(0) };
-    }
-
-    /// The runtime clock of a test ([`RUNTIME_NS`]).
-    fn runtime_clock() -> Result<i64, String> {
-        Ok(RUNTIME_NS.get())
-    }
 
     /// The node's clock and the runtime clock of a simulated domain, both at `start_ns`,
     /// the loop's time on them, and the feed of the node's clock.
