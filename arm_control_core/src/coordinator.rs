@@ -25,6 +25,17 @@
 //! re-anchors that setpoint on the measured pose, so a follower that restarts
 //! is never handed a target that drifted while nobody could see the arm.
 //!
+//! A tick whose reading of the runtime clock lies before the last tick's, a
+//! clock that stepped back ([`LastTick`]), on the host's time as on the
+//! node's clock (a simulation that starts over, a wall clock set back),
+//! answers the requests queued for it first, a robot stop that came ending
+//! each move cancelled for its reason, then ends every move in flight on the
+//! arms and the grippers whose goal was admitted before the step back, failed
+//! with `resource_unavailable`, and holds each part as a robot stop holds it.
+//! A goal admitted before the step back fails at its start
+//! ([`StepBack`](crate::planner::StepBack)). The lift's window and its run
+//! read the same step back.
+//!
 //! At the start of a tick, the loop also answers the requests of the
 //! actions and services ([`CoordinatorRequest`]):
 //! - a stop ends every move in flight on both arms;
@@ -46,6 +57,7 @@ use tracing::{error, info, warn};
 use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
 use control_core::footprint::{Footprint, StampedFlags};
+use control_core::loop_time::{LastTick, LoopTime, TickTime};
 use control_core::move_slot::{Busy, MoveSlot};
 use control_core::node_clock::{RuntimeClock, ns_from_wire};
 use control_core::pacer::Pacer;
@@ -55,7 +67,7 @@ use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 
 use crate::actions::{ARM_WORDS, busy_refusal};
-use crate::failure::{Failure, FailureKind, PathFailure, stale_failure};
+use crate::failure::{Failure, FailureKind, PathFailure, clock_went_back_failure, stale_failure};
 use crate::governor::{GovState, Governor, Guard, GuardAt, PathArms};
 use crate::gripper_move::{
     CommandedOpening, GripperGoal, GripperMove, GripperTerminal, MeasuredOpening, end_gripper_move,
@@ -69,8 +81,8 @@ use crate::liveness::{Admission, Cadence, CadenceChange, Liveness, Readiness, Sh
 use crate::outputs::{LimbStateSnapshot, Outputs, Publishers};
 use crate::path_checks::PathChecks;
 use crate::planner::{
-    self, ArmMoveRequest, Goal, Measurement, PathGoal, PathJudgment, PlanCheck, Planner,
-    Unmeasured, chase_together, clock_now, commit_both, start_path,
+    self, Admitted, ArmMoveRequest, Goal, Measurement, Outcome, PathGoal, PathJudgment, PlanCheck,
+    Planner, StepBack, Unmeasured, chase_together, clock_now, commit_both, start_path,
 };
 use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, LeaderActivity};
@@ -135,6 +147,9 @@ pub struct RunConfig {
     /// On a robot with a base, the readout of base_state's
     /// parts_within_footprint; none on a robot that stands where it is put.
     pub parts: Option<PartsReadout>,
+    /// The time the loop runs on: what paces it, and what times its moves,
+    /// settles, stale limits and leader windows.
+    pub time: LoopTime,
 }
 
 /// The readout of base_state's parts_within_footprint the loop records: the
@@ -256,6 +271,7 @@ pub async fn run(
         velocity_filter_cutoff_hz,
         upstream_mode,
         parts,
+        time,
     } = config;
     let mut stopped = std::pin::pin!(stopped);
 
@@ -266,9 +282,12 @@ pub async fn run(
     else {
         return;
     };
+    let seeded_ns = publishers.clock()().ok();
     if let Some(lift) = lift.as_mut() {
-        lift.seed(publishers.clock()().ok());
+        lift.seed(seeded_ns);
     }
+    let mut runtime_ticks = runtime_ticks_from(seeded_ns);
+    let mut step_back = StepBack::default();
     info!("bimanual backbone: both arms reporting; governed streaming begins");
 
     // A gripper's latest measured gripper fraction. `seed_all` gated on each
@@ -299,7 +318,7 @@ pub async fn run(
     // One low-pass per joint per arm, smoothing the published desired velocity. `node`
     // validates `0 < cutoff < Nyquist` at bringup, a strict superset of what `from_cutoff`
     // rejects, so construction cannot fail: build one filter and copy it per joint (the
-    // same bringup-invariant pattern as `Pacer::new(...).expect(...)`).
+    // same bringup-invariant pattern as `Pacer::on(...).expect(...)`).
     let filter = LowPassFilter::from_cutoff(velocity_filter_cutoff_hz, dt)
         .expect("velocity_filter_cutoff_hz is bringup-validated in (0, Nyquist)");
     let mut dq_filters: PerArm<_, ARMS> = PerArm::from_fn(|_| [filter; ARM_DOF]);
@@ -311,11 +330,12 @@ pub async fn run(
     // the control rate: one extra distance query every `readout_every` ticks.
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
     let mut tick: u64 = 0;
-    let mut pacer = Pacer::new(cycle_period).expect("control_rate_hz is asserted > 0 at startup");
+    let mut pacer =
+        Pacer::on(cycle_period, &time).expect("control_rate_hz is asserted > 0 at startup");
     // Both arms are seeded from their first measurement above, which is the
     // anchor a recovery would re-establish, so they start live.
     let (mut arm_liveness, mut gripper_liveness, mut arm_cadence, mut gripper_cadence) = {
-        let seeded = Instant::now();
+        let seeded = time.instants().now();
         let cadence = || Cadence::new(follower_state_rate_hz, seeded);
         (
             PerArm::from_fn(|_| Liveness::seeded(seeded)),
@@ -341,11 +361,16 @@ pub async fn run(
         // Re-read every tick: the operator retunes this live, and the chase and
         // the governor's own clamp agree on it within the tick.
         let gripper_rate = governor.max_gripper_rate_frac_s();
-        let now = Instant::now();
-        let now_ns = publishers.clock()().ok();
+        let TickTime { now, now_ns } = time.tick_time();
+        let clock_went_back_to = runtime_ticks.went_back_to(now_ns);
+        if clock_went_back_to.is_some() {
+            step_back.read_now();
+        }
         // The lift's measurement, read once: every read of the tick, each
         // planner's frame and each governor query, stands on it.
-        let lift_tick = lift.as_mut().map(|lift| LiftReading::of(lift, now_ns));
+        let lift_tick = lift
+            .as_mut()
+            .map(|lift| LiftReading::of(lift, now_ns, clock_went_back_to));
         let lift_at = lift_tick.map(|reading| reading.newest.position);
         let mount = lift_at.as_slice();
         for arm in PerArm::<(), ARMS>::ids() {
@@ -373,6 +398,8 @@ pub async fn run(
             path_checks: &mut path_checks,
             lift: lift.as_mut(),
             lift_held,
+            clock_went_back_to,
+            step_back,
         };
         let arm_admission = admit_and_serve(
             tick_state,
@@ -395,7 +422,15 @@ pub async fn run(
                 .then_some(last_readiness[arm] != Readiness::LiftHeld)
         });
         last_readiness = arm_readiness;
-        let arm_ticks = advance_arms(&mut channels, &mut planners, arm_admission, held, now).await;
+        let arm_ticks = advance_arms(
+            &mut channels,
+            &mut planners,
+            arm_admission,
+            held,
+            step_back,
+            now,
+        )
+        .await;
         let paths = paths_of(PerArm::from_fn(|arm| arm_ticks[arm].on_path));
         let holding: PerArm<_, ARMS> = PerArm::from_fn(|arm| arm_ticks[arm].holds);
         let (arm_candidate, hands) = arm_ticks
@@ -414,6 +449,7 @@ pub async fn run(
             gripper_readiness,
             lift_held,
             sent_efforts,
+            step_back,
             now,
         )
         .await;
@@ -478,6 +514,8 @@ pub async fn run(
                 governed: &governed,
                 measured_arms: &measured,
                 reading,
+                now_ns,
+                clock_went_back: clock_went_back_to.is_some(),
                 clock: publishers.clock(),
                 dt,
             };
@@ -562,12 +600,20 @@ struct LiftReading {
 }
 
 impl LiftReading {
-    /// The reading of `lift` this tick, at `now_ns` on the runtime clock.
-    /// The lift's status takes whether it reports
+    /// The reading of `lift` this tick, at `now_ns` on the runtime clock,
+    /// which went back to `went_back_to` when it lies before the last tick's
+    /// reading ([`LastTick::went_back_to`]): the lift's measurements after it go
+    /// ([`Lift::clock_went_back`]). The lift's status takes whether it reports
     /// ([`LiftStatus`](crate::lift::LiftStatus)), so a goal's admission reads
     /// what the tick acts on.
-    fn of(lift: &mut Lift<impl LiftOutputs>, now_ns: Option<i64>) -> Self {
-        lift.note_clock(now_ns);
+    fn of(
+        lift: &mut Lift<impl LiftOutputs>,
+        now_ns: Option<i64>,
+        went_back_to: Option<i64>,
+    ) -> Self {
+        if let Some(back_ns) = went_back_to {
+            lift.clock_went_back(back_ns);
+        }
         let newest = lift.read(now_ns);
         let reporting = lift.reporting(now_ns).is_some();
         lift.status().set_reports(reporting);
@@ -601,8 +647,10 @@ fn readiness_of(admission: Admission, lift_held: bool) -> Readiness {
 /// ([`admit_and_serve`]), borrowed for that half: each arm follower's
 /// delivery watchdog and cadence, both arms' channels and planners, the
 /// openings the last tick commanded, the requests queued for the loop, the
-/// gripper moves in flight, the judgments of joint paths, the lift, and
-/// whether the loop holds the arms for the lift's silence on this tick.
+/// gripper moves in flight, the judgments of joint paths, the lift, whether
+/// the loop holds the arms for the lift's silence on this tick, the runtime
+/// clock's reading (ns) when the clock went back to it on this tick, and the
+/// step back the loop read last ([`StepBack`]).
 struct TickState<'a, L> {
     arm_liveness: &'a mut PerArm<Liveness, ARMS>,
     arm_cadence: &'a mut PerArm<Cadence, ARMS>,
@@ -614,6 +662,8 @@ struct TickState<'a, L> {
     path_checks: &'a mut PathChecks,
     lift: Option<&'a mut Lift<L>>,
     lift_held: bool,
+    clock_went_back_to: Option<i64>,
+    step_back: StepBack,
 }
 
 /// The first half of a tick at `now`, in its order, ahead of the arms'
@@ -624,6 +674,11 @@ struct TickState<'a, L> {
 ///   stop ends every move before the planners step it once more, and a plan
 ///   check or a path that starts plans from where a recovered arm stands, as
 ///   a move_arm goal its planner takes this tick does;
+/// - on a clock that went back, end every move in flight that was admitted
+///   before the step back and hold each part
+///   ([`end_moves_of_a_clock_gone_back`]), so the moves the arms' planners
+///   take from this tick on play from `now`, and keep the judgments of the
+///   paths whose shares still wait for them;
 /// - judge each path that starts against the guard `guard_at` gives for the
 ///   limbs where the last tick governed them, a recovered arm re-anchored
 ///   ([`PathChecks::judge`]);
@@ -650,6 +705,8 @@ async fn admit_and_serve<L: LiftOutputs>(
         path_checks,
         lift,
         lift_held,
+        clock_went_back_to,
+        step_back,
     } = state;
     let arm_admission = admit_arms(
         arm_liveness,
@@ -660,7 +717,7 @@ async fn admit_and_serve<L: LiftOutputs>(
         stale_limit,
     );
     let held = last_governed(planners, commanded_grippers);
-    let judgments = serve_queued(
+    let mut judgments = serve_queued(
         requests,
         channels,
         planners,
@@ -669,9 +726,16 @@ async fn admit_and_serve<L: LiftOutputs>(
         lift_held,
         gripper_moves,
         gripper_fraction,
+        step_back,
         now,
     )
     .await;
+    if let Some(now_ns) = clock_went_back_to {
+        let measured = limbs_measured(channels, arm_admission, gripper_fraction);
+        end_moves_of_a_clock_gone_back(planners, gripper_moves, measured, now_ns, step_back, now)
+            .await;
+        judgments.retain(|judgment| judgment.is_awaited(planners));
+    }
     for judgment in judgments {
         path_checks.judge(judgment, guard_at(held));
     }
@@ -700,6 +764,7 @@ async fn serve_queued<L: LiftOutputs>(
     lift_held: bool,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
+    step_back: StepBack,
     now: Instant,
 ) -> Vec<PathJudgment> {
     let mut judgments = Vec::new();
@@ -721,6 +786,7 @@ async fn serve_queued<L: LiftOutputs>(
             lift_held,
             gripper_moves,
             gripper_fraction,
+            step_back,
             now,
         )
         .await;
@@ -768,6 +834,7 @@ async fn serve_request<L: LiftOutputs>(
     lift_held: bool,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
+    step_back: StepBack,
     now: Instant,
 ) -> Option<PathJudgment> {
     match request {
@@ -775,27 +842,29 @@ async fn serve_request<L: LiftOutputs>(
             let reason = stop_reason(&reason);
             info!("stop requested: {reason}");
             let mut stopped = Vec::new();
+            let limbs = limbs_measured(channels, arm_admission, gripper_fraction);
             for arm in PerArm::<(), ARMS>::ids() {
                 let channel = &mut channels[arm];
                 let planner = &mut planners[arm];
-                let measured = seeded_measurement(channel, arm_admission[arm]);
-                if planner.stop_active(&reason, measured, now).await {
-                    stopped.push(arm_name(arm).to_string());
-                }
+                let (measured, measured_frac) = limbs[arm];
+                let ends = InFlightEnds {
+                    arm: Outcome::Cancelled(reason.clone()),
+                    gripper: GripperTerminal::Cancelled(reason.clone()),
+                };
+                let ended = end_moves_in_flight(
+                    arm,
+                    planner,
+                    &mut gripper_moves[arm],
+                    limbs[arm],
+                    ends,
+                    |_| true,
+                    now,
+                )
+                .await;
+                stopped.extend(ended.map(str::to_string));
                 while let Ok(goal) = channel.goals.try_recv() {
                     goal.stop(&reason, measured, planner).await;
                     stopped.push(arm_name(arm).to_string());
-                }
-                let measured_frac = gripper_fraction(&channel.gripper);
-                if let Some(m) = gripper_moves[arm].take() {
-                    end_gripper_move(
-                        m,
-                        GripperTerminal::Cancelled(reason.clone()),
-                        measured_frac,
-                        now,
-                    )
-                    .await;
-                    stopped.push(gripper_name(arm).to_string());
                 }
                 while let Ok(goal) = channel.gripper_goals.try_recv() {
                     goal.stop(&reason, measured_frac).await;
@@ -840,7 +909,7 @@ async fn serve_request<L: LiftOutputs>(
             let path_arms = goal.path.arms.ids().to_vec();
             let measured =
                 PerArm::from_fn(|arm| seeded_measurement(&channels[arm], arm_admission[arm]));
-            match start_path(planners, goal, &measured, lift_held) {
+            match start_path(planners, goal, &measured, lift_held, step_back) {
                 Ok(judgment) => {
                     if started.send(Ok(())).is_ok() {
                         return Some(judgment);
@@ -857,6 +926,124 @@ async fn serve_request<L: LiftOutputs>(
             }
         }
     }
+}
+
+/// How the loop ends the moves in flight on an arm and its gripper: the
+/// arm's move on `arm`, the gripper's on `gripper`.
+struct InFlightEnds {
+    arm: Outcome,
+    gripper: GripperTerminal,
+}
+
+/// End the moves in flight on the limbs of `arm` by `ends`, each move whose
+/// claim `ending` takes ([`Admitted`]), reporting where each limb measures,
+/// `measured` the arm's joints and `measured_frac` the gripper's opening:
+/// the arm's move ([`Planner::end_active`]), the arm holding where it
+/// stands once its move played, and the gripper's move
+/// ([`end_gripper_move`]), the gripper idle once it ends, its governed
+/// opening re-anchored on the opening it measures ([`step_grippers`]). The
+/// names of the limbs whose move ended.
+async fn end_moves_in_flight(
+    arm: ArmId,
+    planner: &mut Planner,
+    gripper_move: &mut Option<GripperMove>,
+    (measured, measured_frac): (Measurement, f64),
+    ends: InFlightEnds,
+    ending: impl Fn(&Admitted) -> bool,
+    now: Instant,
+) -> impl Iterator<Item = &'static str> {
+    let arm_ended = match planner.move_claim().is_some_and(&ending) {
+        true => planner.end_active(ends.arm, measured, now).await,
+        false => false,
+    };
+    let gripper_ended = match gripper_move.take_if(|m| ending(m.claim())) {
+        Some(m) => {
+            end_gripper_move(m, ends.gripper, measured_frac, now).await;
+            true
+        }
+        None => false,
+    };
+    [
+        arm_ended.then_some(arm_name(arm)),
+        gripper_ended.then_some(gripper_name(arm)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// The runtime clock went back to `now_ns`, before the last tick's reading
+/// ([`LastTick::went_back_to`]), and the tick answered the requests queued
+/// for it: every move in flight on the arms and the grippers whose goal was
+/// admitted before the step back `step_back` names ends, failed with
+/// `resource_unavailable` ([`clock_went_back_failure`]), each part held as
+/// the robot stop holds it ([`end_moves_in_flight`]), each limb measuring
+/// `measured` ([`limbs_measured`]). A path admitted after the step back,
+/// which the tick started, runs on. The loop warns once, naming the limbs
+/// whose move, admitted before the step back, ended. The lift's window let
+/// go of its measurements after `now_ns` as the tick read the lift
+/// ([`LiftReading::of`]), and its run reads the step back on its tick
+/// ([`LiftTick::clock_went_back`]). A goal admitted before the step back
+/// fails at its start ([`StepBack`]).
+async fn end_moves_of_a_clock_gone_back(
+    planners: &mut PerArm<Planner, ARMS>,
+    gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
+    measured: PerArm<(Measurement, f64), ARMS>,
+    now_ns: i64,
+    step_back: StepBack,
+    now: Instant,
+) {
+    let mut ended = Vec::new();
+    for arm in PerArm::<(), ARMS>::ids() {
+        let ends = InFlightEnds {
+            arm: Outcome::Failed(clock_went_back_failure()),
+            gripper: GripperTerminal::ClockWentBack,
+        };
+        ended.extend(
+            end_moves_in_flight(
+                arm,
+                &mut planners[arm],
+                &mut gripper_moves[arm],
+                measured[arm],
+                ends,
+                |claim| step_back.admitted_before(claim),
+                now,
+            )
+            .await,
+        );
+    }
+    let ended = if ended.is_empty() {
+        "no move admitted before it was in flight".to_string()
+    } else {
+        format!("the moves of {}, admitted before it, end", ended.join(", "))
+    };
+    warn!("the runtime clock went back to {now_ns} ns: {ended}");
+}
+
+/// The loop's last tick on the runtime clock, from `now_ns`, its reading at
+/// the seed.
+fn runtime_ticks_from(now_ns: Option<i64>) -> LastTick<i64> {
+    let mut runtime_ticks = LastTick::none();
+    if let Some(now_ns) = now_ns {
+        runtime_ticks.tick(now_ns);
+    }
+    runtime_ticks
+}
+
+/// Each limb's measurement under `arm_admission`, the arm's joints
+/// ([`seeded_measurement`]) and the gripper's opening (`gripper_fraction`),
+/// as an end of the moves in flight reports them ([`end_moves_in_flight`]).
+fn limbs_measured(
+    channels: &PerArm<ArmChannels, ARMS>,
+    arm_admission: PerArm<Admission, ARMS>,
+    gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
+) -> PerArm<(Measurement, f64), ARMS> {
+    PerArm::from_fn(|arm| {
+        let channel = &channels[arm];
+        (
+            seeded_measurement(channel, arm_admission[arm]),
+            gripper_fraction(&channel.gripper),
+        )
+    })
 }
 
 /// The reason of the stop that came after the admission of the
@@ -930,12 +1117,15 @@ async fn stop_lift(lift: &mut Lift<impl LiftOutputs>, reason: &str) -> bool {
 }
 
 /// What the lift's step of a tick reads: where the tick governed the arms
-/// and grippers and where they measure, the lift's reading, the runtime clock
+/// and grippers and where they measure, the lift's reading, the tick's
+/// reading of the runtime clock and whether it went back, the runtime clock
 /// the lift's command is stamped on, and the loop's period (s).
 struct LiftInputs<'a> {
     governed: &'a GovState,
     measured_arms: &'a GovState,
     reading: LiftReading,
+    now_ns: Option<i64>,
+    clock_went_back: bool,
     clock: RuntimeClock,
     dt: f64,
 }
@@ -962,14 +1152,16 @@ async fn step_lift<L: LiftOutputs>(
         governed,
         measured_arms,
         reading,
+        now_ns,
+        clock_went_back,
         clock,
         dt,
     } = inputs;
     let measured = reading.newest.position;
     let arrived = take_lift_goal(lift, measured).await;
-    let now_ns = clock().ok();
     let step = lift.control().tick(LiftTick {
         now_ns,
+        clock_went_back,
         measured: reading.reporting.then_some(reading.newest),
         commanded: reading.commanded,
         arrived,
@@ -1206,12 +1398,14 @@ fn paths_of(on_path: PerArm<Option<PathArms>, ARMS>) -> Vec<PathArms> {
 /// holds for the lift's silence (`lift_held`, `Some` for an arm held, true
 /// on the tick it turns held), fails before either arm advances, so it ends
 /// the other arm's share of a path of both arms on the same tick; any other
-/// move of such an arm fails as its arm ticks ([`tick_arm`]).
+/// move of such an arm fails as its arm ticks ([`tick_arm`]), which admits
+/// each arm's goals under the step back `step_back` names.
 async fn advance_arms(
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     admission: PerArm<Admission, ARMS>,
     lift_held: PerArm<Option<bool>, ARMS>,
+    step_back: StepBack,
     now: Instant,
 ) -> PerArm<planner::Tick, ARMS> {
     for arm in PerArm::<(), ARMS>::ids() {
@@ -1228,6 +1422,7 @@ async fn advance_arms(
             &mut planners[arm],
             admission[arm],
             lift_held[arm],
+            step_back,
             now,
         );
         ticks[arm] = Some(tick.await);
@@ -1236,7 +1431,8 @@ async fn advance_arms(
 }
 
 /// The grippers' step of a tick: serve their moves under each gripper's
-/// `readiness` ([`service_gripper_moves`]), and resolve each gripper's
+/// `readiness` and the step back of the runtime clock `step_back` names
+/// ([`service_gripper_moves`]), and resolve each gripper's
 /// target ([`gripper_target`]), which this gives. A gripper with none is
 /// silent on its wire, so its follower keeps its last setpoint. While the
 /// loop holds the limbs for the lift's silence (`lift_held`), each gripper
@@ -1256,9 +1452,13 @@ async fn step_grippers(
     readiness: PerArm<Readiness, ARMS>,
     lift_held: bool,
     sent_efforts: PerArm<Option<f64>, ARMS>,
+    step_back: StepBack,
     now: Instant,
 ) -> PerArm<Option<GripperTarget>, ARMS> {
-    service_gripper_moves(moves, channels, *commanded, measured, readiness, now).await;
+    service_gripper_moves(
+        moves, channels, *commanded, measured, readiness, step_back, now,
+    )
+    .await;
     let targets = PerArm::from_fn(|arm| {
         gripper_target(&moves[arm], &channels[arm], lift_held, sent_efforts[arm])
     });
@@ -1273,7 +1473,8 @@ async fn step_grippers(
 /// Service both arms' backbone-executed gripper moves: admit a queued goal
 /// into a free arm, and end an in-flight move once its jaws stand still or
 /// its settle timeout passes, on cancellation, on a follower gone stale, or
-/// on a gripper the loop holds for the lift's silence (`readiness`).
+/// on a gripper the loop holds for the lift's silence (`readiness`); a
+/// queued goal admitted before the step back `step_back` names fails.
 /// `commanded` is the opening the governor published last tick and whether
 /// the guard held it: what a move reads its commanded travel from.
 async fn service_gripper_moves(
@@ -1282,6 +1483,7 @@ async fn service_gripper_moves(
     commanded: PerArm<CommandedOpening, ARMS>,
     measured: PerArm<MeasuredOpening, ARMS>,
     readiness: PerArm<Readiness, ARMS>,
+    step_back: StepBack,
     now: Instant,
 ) {
     for arm in PerArm::<(), ARMS>::ids() {
@@ -1293,6 +1495,7 @@ async fn service_gripper_moves(
             commanded[arm],
             measured[arm],
             readiness[arm],
+            step_back,
             now,
         )
         .await;
@@ -1683,12 +1886,14 @@ async fn wait_for_first<T>(
 /// is refused with the refusal its admission gives a held limb
 /// ([`lift_silent_refusal`]), and its planner steps with no goal queue
 /// ([`Planner::step`]). Only an arm the lift does not hold
-/// reaches the admission of its goals ([`Planner::tick`]).
+/// reaches the admission of its goals, under the step back `step_back`
+/// names ([`Planner::tick`]).
 async fn tick_arm(
     channels: &mut ArmChannels,
     planner: &mut Planner,
     admission: Admission,
     lift_held: Option<bool>,
+    step_back: StepBack,
     now: Instant,
 ) -> planner::Tick {
     // A stale limb holds exactly where it was last governed. Advancing the
@@ -1742,6 +1947,7 @@ async fn tick_arm(
             command,
             &mut channels.goals,
             &channels.move_slot,
+            step_back,
             now,
         )
         .await
@@ -1842,10 +2048,13 @@ mod tests {
     };
     use crate::test_support::{LEFT, RIGHT};
     use crate::test_support::{
-        PLATFORM, Witness, WitnessedEnd, arm_launch, arm_params, bundled_arm, claimed_move_slot,
-        description, driven, lift_at, lift_goal, plan_config, platform_lift, platform_meshes,
-        postures, seen,
+        PLATFORM, Witness, Witnessed, WitnessedEnd, arm_launch, arm_params, bundled_arm,
+        claimed_move_slot, description, driven, lift_at, lift_goal, plan_config, platform_lift,
+        platform_meshes, postures, seen,
     };
+    use control_core::loop_time::Instants;
+    use control_core::move_seconds::MAX_MOVE_DURATION_S;
+    use control_core::node_clock::{NodeClock, TickFeed};
     use control_core::port::PortError;
     use control_core::stream_window::SILENT_AFTER_NS;
     use robot_description::states;
@@ -1855,7 +2064,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use control_core::move_slot::SlotRelease;
     use control_core::path_timing::RoundedPath;
 
     use crate::arm_order::ArmOrder;
@@ -2022,8 +2230,8 @@ mod tests {
         let channels = ArmChannels {
             command,
             gripper_command,
-            leader: LeaderActivity::default(),
-            gripper_leader: LeaderActivity::default(),
+            leader: LeaderActivity::on(Instants::Host),
+            gripper_leader: LeaderActivity::on(Instants::Host),
             measured,
             gripper,
             goals,
@@ -2037,16 +2245,16 @@ mod tests {
     }
 
     /// One arm's channels as [`arm_channels`] gives them, with its move slot
-    /// claimed as at a goal's accept, and the release of the claim, which the
+    /// claimed as at a goal's accept, and the claim, which the
     /// goal carries.
     fn claimed_arm_channels() -> (
         ArmChannels,
         watch::Sender<Option<ArmState>>,
         mpsc::Sender<Goal>,
-        SlotRelease,
+        Admitted,
     ) {
         let (channels, measured_tx, goal_tx) = arm_channels();
-        let claim = channels.move_slot.claim().expect("a new slot is free");
+        let claim = Admitted::claim(&channels.move_slot).expect("a new slot is free");
         (channels, measured_tx, goal_tx, claim)
     }
 
@@ -2066,6 +2274,7 @@ mod tests {
             &mut planner,
             Admission::Stale,
             None,
+            StepBack::default(),
             Instant::now(),
         )
         .await;
@@ -2101,6 +2310,7 @@ mod tests {
             &mut planner,
             Admission::Live,
             None,
+            StepBack::default(),
             Instant::now(),
         )
         .await;
@@ -2112,6 +2322,7 @@ mod tests {
             &mut planner,
             Admission::Live,
             None,
+            StepBack::default(),
             Instant::now(),
         )
         .await;
@@ -2138,6 +2349,7 @@ mod tests {
             &mut planner,
             Admission::Live,
             None,
+            StepBack::default(),
             Instant::now(),
         )
         .await;
@@ -2194,7 +2406,15 @@ mod tests {
             .expect("queue the goal");
 
         let start = Instant::now();
-        tick_arm(&mut channels, &mut planner, Admission::Live, None, start).await;
+        tick_arm(
+            &mut channels,
+            &mut planner,
+            Admission::Live,
+            None,
+            StepBack::default(),
+            start,
+        )
+        .await;
         assert!(done_rx.try_recv().is_err(), "the share is in flight");
         assert!(channels.move_slot.is_claimed());
 
@@ -2203,6 +2423,7 @@ mod tests {
             &mut planner,
             Admission::Stale,
             None,
+            StepBack::default(),
             start + Duration::from_millis(100),
         )
         .await;
@@ -2245,7 +2466,15 @@ mod tests {
         let start = Instant::now();
         for arm in PerArm::<(), ARMS>::ids() {
             let (arm, planner) = (&mut channels[arm], &mut planners[arm]);
-            tick_arm(arm, planner, Admission::Live, None, start).await;
+            tick_arm(
+                arm,
+                planner,
+                Admission::Live,
+                None,
+                StepBack::default(),
+                start,
+            )
+            .await;
         }
         assert!(done_rx.try_recv().is_err(), "both shares are in flight");
         left_measured.send_replace(Some(standing_at([0.3; ARM_DOF])));
@@ -2255,6 +2484,7 @@ mod tests {
             &mut planners[LEFT],
             Admission::Live,
             None,
+            StepBack::default(),
             late,
         )
         .await;
@@ -2263,6 +2493,7 @@ mod tests {
             &mut planners[RIGHT],
             Admission::Stale,
             None,
+            StepBack::default(),
             late,
         )
         .await;
@@ -2286,6 +2517,7 @@ mod tests {
             false,
             &mut PerArm::new([None, None]),
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
+            StepBack::default(),
             late,
         )
         .await;
@@ -2326,6 +2558,7 @@ mod tests {
             &mut planners[LEFT],
             Admission::Live,
             None,
+            StepBack::default(),
             start,
         )
         .await;
@@ -2349,6 +2582,7 @@ mod tests {
             false,
             &mut PerArm::new([None, None]),
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
+            StepBack::default(),
             start,
         )
         .await;
@@ -2478,6 +2712,15 @@ mod tests {
         channels: &PerArm<ArmChannels, ARMS>,
         arm_names: &[&str],
     ) -> (PathGoal, mpsc::Receiver<ShareReport>) {
+        path_goal_admitted_at(channels, arm_names, Instant::now())
+    }
+
+    /// The goal of a path as [`path_goal`] gives it, admitted at `at`.
+    fn path_goal_admitted_at(
+        channels: &PerArm<ArmChannels, ARMS>,
+        arm_names: &[&str],
+        at: Instant,
+    ) -> (PathGoal, mpsc::Receiver<ShareReport>) {
         let arms = ArmOrder::parse(arm_names).expect("the arms of this robot");
         let to = BOTH_HELD.map(|_, mut q| {
             q[0] += 0.3;
@@ -2486,7 +2729,7 @@ mod tests {
         let claims = arms
             .ids()
             .iter()
-            .map(|&arm| channels[arm].move_slot.claim().expect("the arm is free"))
+            .map(|&arm| Admitted::claim_at(&channels[arm].move_slot, at).expect("the arm is free"))
             .collect();
         let (reply, done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
         let goal = path_goal_through(
@@ -2520,6 +2763,7 @@ mod tests {
             lift_held,
             &mut PerArm::new([None, None]),
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
+            StepBack::default(),
             now,
         )
         .await
@@ -2594,7 +2838,7 @@ mod tests {
     #[tokio::test]
     async fn a_stop_before_the_tick_that_takes_an_arm_goal_ends_the_goal() {
         let (mut channels, mut planners) = both_arms();
-        let claim = channels[LEFT].move_slot.claim().expect("the arm is free");
+        let claim = Admitted::claim(&channels[LEFT].move_slot).expect("the arm is free");
         let now = Instant::now();
         stop_alone(&mut channels, &mut planners, now).await;
 
@@ -2609,6 +2853,7 @@ mod tests {
             &mut planners[LEFT],
             Admission::Live,
             None,
+            StepBack::default(),
             now + Duration::from_millis(10),
         )
         .await;
@@ -2788,6 +3033,62 @@ mod tests {
         assert!(judgment.is_some(), "a later path starts");
     }
 
+    /// On the tick that reads a step back of the runtime clock, a move in
+    /// flight whose goal was admitted before the step back ends, failed with
+    /// resource_unavailable, and a path admitted after it, which the tick
+    /// started, runs on: the left arm's path, claimed before the loop read
+    /// the step back, ends, and the right arm's, claimed after it, holds its
+    /// arm and reports nothing. The claims and the read of the step back
+    /// stand on instants one millisecond apart.
+    #[tokio::test]
+    async fn a_step_back_ends_the_moves_admitted_before_it_and_leaves_a_path_admitted_after_it() {
+        let (mut channels, mut planners) = both_arms();
+        let now = Instant::now();
+        let read_at = now + Duration::from_millis(1);
+        let step_back = StepBack::read_at(read_at);
+        let (before, mut before_done) = path_goal_admitted_at(&channels, &["left_arm"], now);
+        let (started, _) = start_path_of(before, &mut channels, &mut planners, LIVE, now).await;
+        assert_eq!(started, Ok(()));
+        let (after, mut after_done) = path_goal_admitted_at(
+            &channels,
+            &["right_arm"],
+            read_at + Duration::from_millis(1),
+        );
+        let (started, _) = start_path_of(after, &mut channels, &mut planners, LIVE, now).await;
+        assert_eq!(started, Ok(()));
+
+        let measured = limbs_measured(&channels, LIVE, &|_: &watch::Receiver<
+            Option<GripperState>,
+        >| 0.0);
+        let mut gripper_moves = PerArm::new([None, None]);
+        end_moves_of_a_clock_gone_back(
+            &mut planners,
+            &mut gripper_moves,
+            measured,
+            0,
+            step_back,
+            now,
+        )
+        .await;
+        let report = before_done
+            .try_recv()
+            .expect("the path admitted before ends");
+        assert_eq!(
+            report.outcome,
+            Outcome::Failed(PathFailure::Failed(clock_went_back_failure()))
+        );
+        assert!(!channels[LEFT].move_slot.is_claimed());
+        assert_eq!(
+            after_done.try_recv().err(),
+            Some(mpsc::error::TryRecvError::Empty)
+        );
+        assert!(
+            planners[RIGHT].move_claim().is_some(),
+            "the right arm's path runs on"
+        );
+        assert!(channels[RIGHT].move_slot.is_claimed());
+    }
+
     /// When the follower of one arm of a path of both arms goes stale, the
     /// shares of both arms end on that tick, the stale arm's first with the
     /// stale failure, and the live arm holds where it stands, whichever arm
@@ -2808,7 +3109,15 @@ mod tests {
                 GuardAt::disabled(GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0]))),
             );
             checks.resume_once_judged(&mut planners, start).await;
-            let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, start).await;
+            let ticks = advance_arms(
+                &mut channels,
+                &mut planners,
+                LIVE,
+                NOT_HELD,
+                StepBack::default(),
+                start,
+            )
+            .await;
             commit_both(&mut planners, &ticks.map(|_, tick| tick.candidate));
             assert!(done_rx.try_recv().is_err(), "both shares are in flight");
 
@@ -2826,6 +3135,7 @@ mod tests {
                 &mut planners,
                 admission,
                 NOT_HELD,
+                StepBack::default(),
                 start + Duration::from_millis(20),
             )
             .await;
@@ -2870,6 +3180,7 @@ mod tests {
             &mut planners,
             LIVE,
             stays_held,
+            StepBack::default(),
             start + Duration::from_millis(20),
         )
         .await;
@@ -3025,7 +3336,15 @@ mod tests {
             channels[RIGHT].leader.note();
             let held = measured_at_setpoints(&planners);
             path_checks.resume_judged_by_test_guard(&mut planners, &held, now);
-            let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, now).await;
+            let ticks = advance_arms(
+                &mut channels,
+                &mut planners,
+                LIVE,
+                NOT_HELD,
+                StepBack::default(),
+                now,
+            )
+            .await;
             assert_eq!(
                 ticks[LEFT].candidate, BOTH_HELD[LEFT],
                 "the path's arm holds"
@@ -3047,7 +3366,15 @@ mod tests {
             .expect("the checker waits at the gate");
         path_checks.resume_once_judged(&mut planners, now).await;
         assert_eq!(probes.try_recv(), Ok(Probed::Opened));
-        let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, now + period).await;
+        let ticks = advance_arms(
+            &mut channels,
+            &mut planners,
+            LIVE,
+            NOT_HELD,
+            StepBack::default(),
+            now + period,
+        )
+        .await;
         assert_eq!(ticks[LEFT].on_path, Some(PathArms::One(LEFT)));
         assert_ne!(
             ticks[LEFT].candidate, BOTH_HELD[LEFT],
@@ -3137,6 +3464,7 @@ mod tests {
             &mut planners,
             LIVE,
             NOT_HELD,
+            StepBack::default(),
             now + Duration::from_millis(10),
         )
         .await;
@@ -3233,7 +3561,15 @@ mod tests {
         let mut now = start;
         for _ in 0..10 {
             path_checks.resume_judged_by_test_guard(&mut planners, &measured, now);
-            let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, now).await;
+            let ticks = advance_arms(
+                &mut channels,
+                &mut planners,
+                LIVE,
+                NOT_HELD,
+                StepBack::default(),
+                now,
+            )
+            .await;
             assert_eq!(
                 ticks[LEFT].candidate, lagging,
                 "the command holds while the path is judged"
@@ -3256,7 +3592,15 @@ mod tests {
             BOTH_HELD[LEFT],
             "the command moves onto the path's run start"
         );
-        let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, now + period).await;
+        let ticks = advance_arms(
+            &mut channels,
+            &mut planners,
+            LIVE,
+            NOT_HELD,
+            StepBack::default(),
+            now + period,
+        )
+        .await;
         assert_eq!(ticks[LEFT].on_path, Some(PathArms::One(LEFT)));
         let mut to = BOTH_HELD[LEFT];
         to[0] += 0.3;
@@ -3293,7 +3637,15 @@ mod tests {
         assert_eq!(report.outcome, Outcome::Failed(refused));
         assert!(!channels[LEFT].move_slot.is_claimed(), "the arm is freed");
         assert!(!path_checks.is_judging(), "no path waits for a judgment");
-        let ticks = advance_arms(&mut channels, &mut planners, LIVE, NOT_HELD, start).await;
+        let ticks = advance_arms(
+            &mut channels,
+            &mut planners,
+            LIVE,
+            NOT_HELD,
+            StepBack::default(),
+            start,
+        )
+        .await;
         assert_eq!(
             ticks[LEFT].candidate, lagging,
             "the command holds where it held"
@@ -3416,6 +3768,8 @@ mod tests {
             path_checks,
             lift: None::<&mut Lift<NoLift>>,
             lift_held: false,
+            clock_went_back_to: None,
+            step_back: StepBack::default(),
         };
         let admission = admit_and_serve(
             state,
@@ -3745,8 +4099,15 @@ mod tests {
         let mut tick_admission = admission;
         for k in 0..10 {
             let at = now + period * k;
-            let ticks =
-                advance_arms(&mut channels, &mut planners, tick_admission, NOT_HELD, at).await;
+            let ticks = advance_arms(
+                &mut channels,
+                &mut planners,
+                tick_admission,
+                NOT_HELD,
+                StepBack::default(),
+                at,
+            )
+            .await;
             tick_admission = LIVE;
             let candidates = chase_together(&planners, ticks.map(|_, tick| tick.candidate));
             commit_both(&mut planners, &candidates);
@@ -3818,13 +4179,13 @@ mod tests {
         measured: watch::Receiver<Option<LiftState>>,
         running: bool,
     ) -> (Lift<Unsent>, mpsc::Sender<LiftGoal>, MoveSlot) {
-        test_lift_on(measured, running, Unsent)
+        test_lift_on(measured, Box::new(Idle { running }), Unsent)
     }
 
-    /// [`test_lift`], its sends on `outputs`.
+    /// [`test_lift`], its goals run by `control`, its sends on `outputs`.
     fn test_lift_on<L: LiftOutputs>(
         measured: watch::Receiver<Option<LiftState>>,
-        running: bool,
+        control: Box<dyn LiftControl>,
         outputs: L,
     ) -> (Lift<L>, mpsc::Sender<LiftGoal>, MoveSlot) {
         let (goals_tx, goals) = mpsc::channel(1);
@@ -3835,7 +4196,7 @@ mod tests {
             goals,
             slot.clone(),
             LiftStatus::default(),
-            Box::new(Idle { running }),
+            control,
             outputs,
         );
         (lift, goals_tx, slot)
@@ -3844,6 +4205,36 @@ mod tests {
     /// `at` as nanoseconds on the runtime clock.
     fn ns_of(at: SystemTime) -> i64 {
         ns_from_wire(at).expect("a time after the epoch")
+    }
+
+    /// Seed `lift` at `now_ns` on the runtime clock, as the loop seeds it,
+    /// and the loop's runtime ticks from there ([`runtime_ticks_from`]).
+    fn seed(lift: &mut Lift<impl LiftOutputs>, now_ns: Option<i64>) -> LastTick<i64> {
+        lift.seed(now_ns);
+        runtime_ticks_from(now_ns)
+    }
+
+    // The loop's runtime ticks start at the seed's reading: a first tick that reads before it
+    // is a step back, and with no reading at the seed there is none to go back from.
+    #[test]
+    fn the_loops_runtime_ticks_start_at_the_seeds_reading() {
+        assert_eq!(
+            runtime_ticks_from(Some(1_000)).went_back_to(Some(900)),
+            Some(900)
+        );
+        assert_eq!(runtime_ticks_from(None).went_back_to(Some(0)), None);
+    }
+
+    /// The loop's reading of `lift` on a tick at `now_ns`, the step back of
+    /// the runtime clock read against `ticks`, the loop's runtime ticks
+    /// ([`LastTick::went_back_to`]).
+    fn reading_of(
+        lift: &mut Lift<impl LiftOutputs>,
+        ticks: &mut LastTick<i64>,
+        now_ns: Option<i64>,
+    ) -> LiftReading {
+        let went_back_to = ticks.went_back_to(now_ns);
+        LiftReading::of(lift, now_ns, went_back_to)
     }
 
     /// A limb is stale for a stale follower, held for the lift's silence
@@ -3882,6 +4273,7 @@ mod tests {
             PerArm::new([Readiness::Stale, Readiness::LiftHeld]),
             true,
             PerArm::from_fn(|_| None),
+            StepBack::default(),
             Instant::now(),
         )
         .await;
@@ -3922,16 +4314,16 @@ mod tests {
         let before = measured_at();
         let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, before)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
-        lift.seed(Some(ns_of(before)));
+        let mut ticks = seed(&mut lift, Some(ns_of(before)));
         let later = before + Duration::from_millis(100);
         measured_tx.send_replace(Some(lift_at(0.11, later)));
-        assert!(LiftReading::of(&mut lift, Some(ns_of(later))).reporting);
+        assert!(reading_of(&mut lift, &mut ticks, Some(ns_of(later))).reporting);
 
         let a_little_back = before + Duration::from_millis(50);
-        let reading = LiftReading::of(&mut lift, Some(ns_of(a_little_back)));
+        let reading = reading_of(&mut lift, &mut ticks, Some(ns_of(a_little_back)));
         assert!(reading.reporting, "the sample at {before:?} stays");
         assert_eq!(lift.kept_ns(), [ns_of(before)]);
-        let reading = LiftReading::of(&mut lift, Some(ns_of(before)));
+        let reading = reading_of(&mut lift, &mut ticks, Some(ns_of(before)));
         assert!(
             reading.reporting,
             "the sample that counts at the reading stays"
@@ -3939,13 +4331,13 @@ mod tests {
         assert_eq!(lift.kept_ns(), [ns_of(before)]);
 
         let back = before - Duration::from_secs(60);
-        let reading = LiftReading::of(&mut lift, Some(ns_of(back)));
+        let reading = reading_of(&mut lift, &mut ticks, Some(ns_of(back)));
         assert!(
             !reading.reporting,
             "no sample counts at or before the reading"
         );
         measured_tx.send_replace(Some(lift_at(0.12, back)));
-        let reading = LiftReading::of(&mut lift, Some(ns_of(back)));
+        let reading = reading_of(&mut lift, &mut ticks, Some(ns_of(back)));
         assert!(reading.reporting, "the first sample after the step");
         assert_eq!(reading.newest, lift_at(0.12, back));
         assert_eq!(
@@ -3968,11 +4360,11 @@ mod tests {
         let at = measured_at();
         let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
-        lift.seed(Some(ns_of(at)));
+        let mut ticks = seed(&mut lift, Some(ns_of(at)));
         let arrival = at + Duration::from_millis(1);
         let ahead = arrival + Duration::from_millis(5);
         measured_tx.send_replace(Some(lift_at(0.11, ahead)));
-        assert!(LiftReading::of(&mut lift, Some(ns_of(arrival))).reporting);
+        assert!(reading_of(&mut lift, &mut ticks, Some(ns_of(arrival))).reporting);
         let kept = lift.kept_ns();
         assert!(
             kept.iter().all(|&kept_ns| kept_ns <= ns_of(arrival)),
@@ -3985,7 +4377,7 @@ mod tests {
             "a report of the clock's reading carries the sample as stamped"
         );
         let after = arrival + lift_silence() + Duration::from_nanos(1);
-        assert!(!LiftReading::of(&mut lift, Some(ns_of(after))).reporting);
+        assert!(!reading_of(&mut lift, &mut ticks, Some(ns_of(after))).reporting);
     }
 
     /// The lift's status follows each tick's reading: it does not report
@@ -3997,11 +4389,11 @@ mod tests {
         let (_measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
         let status = lift.status().clone();
-        lift.seed(Some(ns_of(at)));
+        let mut ticks = seed(&mut lift, Some(ns_of(at)));
         assert!(!status.reports(), "before the first tick");
-        assert!(LiftReading::of(&mut lift, Some(ns_of(at))).reporting);
+        assert!(reading_of(&mut lift, &mut ticks, Some(ns_of(at))).reporting);
         assert!(status.reports(), "a tick that reads a fresh sample");
-        assert!(!LiftReading::of(&mut lift, None).reporting);
+        assert!(!reading_of(&mut lift, &mut ticks, None).reporting);
         assert!(!status.reports(), "a tick the clock gives no time");
     }
 
@@ -4015,14 +4407,14 @@ mod tests {
         let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
         let status = lift.status().clone();
-        lift.seed(Some(ns_of(at)));
+        let mut ticks = seed(&mut lift, Some(ns_of(at)));
         let arrival = at + Duration::from_millis(10);
         let ahead = arrival + Duration::from_secs(10);
         measured_tx.send_replace(Some(lift_at(0.11, ahead)));
-        LiftReading::of(&mut lift, Some(ns_of(arrival)));
+        reading_of(&mut lift, &mut ticks, Some(ns_of(arrival)));
         assert!(status.reports(), "the tick that takes the sample");
         let a_second_later = arrival + Duration::from_secs(1);
-        let reading = LiftReading::of(&mut lift, Some(ns_of(a_second_later)));
+        let reading = reading_of(&mut lift, &mut ticks, Some(ns_of(a_second_later)));
         assert_eq!(reading.newest, lift_at(0.11, ahead));
         assert!(!status.reports(), "1 s after the sample's arrival");
     }
@@ -4051,10 +4443,10 @@ mod tests {
         for stamp in [before_the_origin, past_the_last] {
             let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, stamp)));
             let (mut lift, _goals, _slot) = test_lift(measured, false);
-            lift.seed(Some(0));
+            let mut ticks = seed(&mut lift, Some(0));
             measured_tx.send_replace(Some(lift_at(0.11, stamp)));
             let arrival_ns = 300_000_000;
-            let reading = LiftReading::of(&mut lift, Some(arrival_ns));
+            let reading = reading_of(&mut lift, &mut ticks, Some(arrival_ns));
             assert!(!reading.reporting, "stamped {stamp:?}");
             assert!(lift.kept_ns().is_empty(), "stamped {stamp:?}");
             for report in [stamp, time_of_ns(arrival_ns)] {
@@ -4075,13 +4467,13 @@ mod tests {
         let before = measured_at();
         let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, before)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
-        lift.seed(Some(ns_of(before)));
+        let mut ticks = seed(&mut lift, Some(ns_of(before)));
         let x = before + Duration::from_millis(20);
         let earlier = lift_at(0.11, x + Duration::from_millis(3));
         let later = lift_at(0.12, x + Duration::from_millis(6));
         for sample in [earlier, later] {
             measured_tx.send_replace(Some(sample));
-            LiftReading::of(&mut lift, Some(ns_of(x)));
+            reading_of(&mut lift, &mut ticks, Some(ns_of(x)));
         }
         assert_eq!(lift.kept_ns().last(), Some(&ns_of(x)));
         assert_eq!(lift.reporting(Some(ns_of(x))), Some(later));
@@ -4101,11 +4493,11 @@ mod tests {
         let t = measured_at();
         let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, t)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
-        lift.seed(Some(ns_of(t)));
-        assert!(LiftReading::of(&mut lift, Some(ns_of(t))).reporting);
+        let mut ticks = seed(&mut lift, Some(ns_of(t)));
+        assert!(reading_of(&mut lift, &mut ticks, Some(ns_of(t))).reporting);
         measured_tx.send_replace(Some(lift_at(0.11, t + Duration::from_millis(5))));
         let back = t - Duration::from_secs(60);
-        assert!(LiftReading::of(&mut lift, Some(ns_of(back))).reporting);
+        assert!(reading_of(&mut lift, &mut ticks, Some(ns_of(back))).reporting);
         let kept = lift.kept_ns();
         assert!(
             kept.iter().all(|&kept_ns| kept_ns <= ns_of(back)),
@@ -4114,13 +4506,13 @@ mod tests {
         );
         let next = back + Duration::from_millis(10);
         measured_tx.send_replace(Some(lift_at(0.12, next)));
-        assert!(LiftReading::of(&mut lift, Some(ns_of(next))).reporting);
+        assert!(reading_of(&mut lift, &mut ticks, Some(ns_of(next))).reporting);
         assert_eq!(
             lift_for(Some(&lift), Some(ns_of(next)), next),
             Some(Some(lift_at(0.12, next)))
         );
         let silent = next + lift_silence() + Duration::from_nanos(1);
-        assert!(!LiftReading::of(&mut lift, Some(ns_of(silent))).reporting);
+        assert!(!reading_of(&mut lift, &mut ticks, Some(ns_of(silent))).reporting);
     }
 
     /// The sample the lift's follower sent last before its sender closed is
@@ -4130,12 +4522,12 @@ mod tests {
         let at = measured_at();
         let (measured_tx, measured) = watch::channel(Some(lift_at(0.1, at)));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
-        lift.seed(Some(ns_of(at)));
+        let mut ticks = seed(&mut lift, Some(ns_of(at)));
         let last = lift_at(0.11, at + Duration::from_millis(10));
         measured_tx.send_replace(Some(last));
         drop(measured_tx);
         let now = Some(ns_of(last.timestamp));
-        assert_eq!(LiftReading::of(&mut lift, now).newest, last);
+        assert_eq!(reading_of(&mut lift, &mut ticks, now).newest, last);
         assert_eq!(lift.reporting(now), Some(last));
     }
 
@@ -4258,7 +4650,7 @@ mod tests {
         let first = lift_at(0.0, time_of_ns(start_ns));
         let (measured_tx, measured) = watch::channel(Some(first));
         let (mut lift, _goals, _slot) = test_lift(measured, false);
-        lift.seed(Some(start_ns));
+        let mut runtime_ticks = seed(&mut lift, Some(start_ns));
         let mut model = WindowModel::default();
         model.tick(Some(start_ns), Some((first, start_ns)));
         let mut last_ns = start_ns;
@@ -4289,7 +4681,7 @@ mod tests {
             if let Some((sample, _)) = arrived {
                 measured_tx.send_replace(Some(sample));
             }
-            LiftReading::of(&mut lift, now_ns);
+            reading_of(&mut lift, &mut runtime_ticks, now_ns);
             model.tick(now_ns, arrived);
             assert_eq!(
                 lift.reporting(now_ns),
@@ -4352,7 +4744,15 @@ mod tests {
             .await
             .expect("queue the goal");
         let start = Instant::now();
-        tick_arm(&mut channels, &mut planner, Admission::Live, None, start).await;
+        tick_arm(
+            &mut channels,
+            &mut planner,
+            Admission::Live,
+            None,
+            StepBack::default(),
+            start,
+        )
+        .await;
         assert!(seen(&ends).is_empty(), "the move runs");
 
         measured_tx.send_replace(Some(standing_at(measured)));
@@ -4365,6 +4765,7 @@ mod tests {
             &mut planner,
             Admission::Live,
             Some(true),
+            StepBack::default(),
             start + Duration::from_millis(10),
         )
         .await;
@@ -4396,6 +4797,7 @@ mod tests {
             &mut planner,
             Admission::Live,
             Some(false),
+            StepBack::default(),
             start + Duration::from_millis(20),
         )
         .await;
@@ -4961,10 +5363,19 @@ mod tests {
         Ok(RUN_NOW_NS.with(Cell::get))
     }
 
-    /// The silence the loop allows the followers of a run: the loop judges
-    /// it on the host's clock, and a run's followers deliver once, at the
-    /// seed, so no run of the tests reaches it.
+    /// The silence the loop allows the followers of a run that sets no limit
+    /// of its own: a run's followers deliver once, at the seed, and no run of
+    /// the tests reaches it on either time.
     const NEVER_STALE: Duration = Duration::from_secs(3600);
+
+    /// The time a run of the loop runs on: the host's, paced by tokio's
+    /// timer, which the tests pause, or the node's clock, which the run's port
+    /// ticks with the runtime clock.
+    #[derive(Clone, Copy, Debug)]
+    enum RunTime {
+        Host,
+        NodeClock,
+    }
 
     /// Where the lift of a run stands and is commanded at the seed (m).
     const LIFT_AT: f64 = 0.2;
@@ -4978,17 +5389,27 @@ mod tests {
     const ON_THE_ITEM: f64 = 0.3;
 
     /// What the scenario of a run of the loop drives: the node's ends of the
-    /// loop's channels, the sender of the lift's measurements, and the
-    /// loop's period.
+    /// loop's channels, the sender of the lift's measurements, the loop's
+    /// period, and the feed of the node's clock on a run on it.
     struct Scene {
         ends: NodeEnds,
         lift: watch::Sender<Option<LiftState>>,
         period: Duration,
+        ticks: Option<Arc<TickFeed>>,
     }
 
     /// `by` as nanoseconds of the runtime clock.
     fn ns_in(by: Duration) -> i64 {
         i64::try_from(by.as_nanos()).expect("a span within i64 nanoseconds")
+    }
+
+    /// Set the runtime clock of a run to `now_ns`, then the node's clock
+    /// `ticks` on a run on it.
+    fn set_run_clock(ticks: Option<&TickFeed>, now_ns: i64) {
+        RUN_NOW_NS.with(|now| now.set(now_ns));
+        if let Some(ticks) = ticks {
+            ticks.tick(u64::try_from(now_ns).expect("a time after the epoch"));
+        }
     }
 
     /// The runtime clock's time of a run, on the wire.
@@ -4997,14 +5418,35 @@ mod tests {
     }
 
     impl Scene {
-        /// Step the runtime clock on by `by`.
+        /// Step the runtime clock on by `by`, then the node's clock to the same
+        /// time on a run on it.
         fn step_clock(&self, by: Duration) {
-            RUN_NOW_NS.with(|now| now.set(now.get() + ns_in(by)));
+            self.set_clock(RUN_NOW_NS.with(Cell::get) + ns_in(by));
         }
 
-        /// Step the runtime clock back by `by`.
+        /// Step the runtime clock back by `by`, then the node's clock to the
+        /// same time on a run on it.
         fn step_clock_back(&self, by: Duration) {
-            RUN_NOW_NS.with(|now| now.set(now.get() - ns_in(by)));
+            self.set_clock(RUN_NOW_NS.with(Cell::get) - ns_in(by));
+        }
+
+        /// Set the runtime clock to `now_ns`, then the node's clock on a run on
+        /// it.
+        fn set_clock(&self, now_ns: i64) {
+            set_run_clock(self.ticks.as_deref(), now_ns);
+        }
+
+        /// Step both clocks of a run on the node's clock one period on once the
+        /// loop waits on them, as a domain whose clock runs on its own ticks:
+        /// one period of tokio's timer, which passes only while every task
+        /// waits.
+        fn tick_once_the_loop_waits(&self) {
+            let feed = self.ticks.clone().expect("a run on the node's clock");
+            let period = self.period;
+            tokio::spawn(async move {
+                tokio::time::sleep(period).await;
+                set_run_clock(Some(&feed), RUN_NOW_NS.with(Cell::get) + ns_in(period));
+            });
         }
 
         /// The lift measures `position`, stamped at the runtime clock's time.
@@ -5037,13 +5479,17 @@ mod tests {
     }
 
     /// What a run of the loop sent, each under the number of its tick: the
-    /// setpoints of the left gripper, and the time of each limb_states and
-    /// of each lift_states.
+    /// first joint of each setpoint of the left arm, the setpoints of the left
+    /// gripper, the time of each limb_states and of each lift_states, and
+    /// whether each tick of the lift's run read a step back of the runtime
+    /// clock ([`LiftTick::clock_went_back`]).
     #[derive(Clone, Default)]
     struct Recorded {
+        left_arm: Vec<(u32, f64)>,
         left_gripper: Vec<(u32, f64)>,
         limb_states: Vec<(u32, SystemTime)>,
         lift_states: Vec<(u32, SystemTime)>,
+        lift_clock_went_back: Vec<(u32, bool)>,
     }
 
     /// The record of a run of the loop as it runs: the number of the tick it
@@ -5087,6 +5533,33 @@ mod tests {
     /// lift_states on the run's [`Recorder`], and sends nothing.
     struct ScriptedLift(Arc<Recorder>);
 
+    /// The lift's run of a run of the loop: it runs no goal, names the lift
+    /// for no stop, and records on the run's [`Recorder`] whether each of its
+    /// ticks read a step back of the runtime clock.
+    struct ScriptedRun(Arc<Recorder>);
+
+    impl LiftControl for ScriptedRun {
+        fn tick(&mut self, tick: LiftTick) -> LiftStep {
+            self.0.record(|recorded, n| {
+                recorded
+                    .lift_clock_went_back
+                    .push((n, tick.clock_went_back));
+            });
+            LiftStep {
+                command: None,
+                check: None,
+            }
+        }
+
+        fn sent(&mut self, _: Option<LiftSent>) -> Option<GoalEnd<'_>> {
+            None
+        }
+
+        fn stop(&mut self, _: &str) -> bool {
+            false
+        }
+    }
+
     impl LiftOutputs for ScriptedLift {
         async fn send_lift_setpoint(&self, _: SystemTime, _: f64, _: f64) -> Result<(), PortError> {
             Ok(())
@@ -5109,13 +5582,15 @@ mod tests {
             &self,
             arm: ArmId,
             _: SystemTime,
-            _: &JointVec,
+            positions: &JointVec,
             _: &JointVec,
         ) -> Result<(), PortError> {
             if arm != LEFT {
                 return Ok(());
             }
             let tick = self.recorder.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+            self.recorder
+                .record(|recorded, tick| recorded.left_arm.push((tick, positions[0])));
             self.scene.step_clock(self.scene.period);
             (self.scenario.lock().expect("no panic while playing"))(tick, &self.scene);
             if tick == self.last
@@ -5196,18 +5671,40 @@ mod tests {
         }
     }
 
-    /// Run the loop of the platform through the tick `last`, playing
-    /// `scenario` ([`Scripted`]) on time that runs only as the loop waits.
+    /// Run the loop of the platform on the host's time through the tick
+    /// `last`, playing `scenario` ([`Scripted`]) on time that runs only as the
+    /// loop waits, and allowing its followers [`NEVER_STALE`]
+    /// ([`run_scripted_on`]).
+    async fn run_scripted(
+        last: u32,
+        scenario: impl FnMut(u32, &Scene) + Send + 'static,
+    ) -> Recorded {
+        run_scripted_on(RunTime::Host, NEVER_STALE, last, scenario).await
+    }
+
+    /// Run the loop of the platform on `time` through the tick `last`,
+    /// playing `scenario` ([`Scripted`]), its followers allowed `stale_limit`.
     /// Both arms stand at home, and the lift at [`LIFT_AT`], each measured at
-    /// the runtime clock's first reading; the left gripper measures
+    /// the runtime clock's first reading, the lift's goals run by a
+    /// [`ScriptedRun`]; the left gripper measures
     /// [`ON_THE_ITEM`] while its leader streams the closed opening, and the
     /// right gripper measures open with no leader. What the loop sent.
-    async fn run_scripted(
+    async fn run_scripted_on(
+        time: RunTime,
+        stale_limit: Duration,
         last: u32,
         scenario: impl FnMut(u32, &Scene) + Send + 'static,
     ) -> Recorded {
         let start = measured_at();
         RUN_NOW_NS.with(|now| now.set(ns_of(start)));
+        let (loop_time, ticks) = match time {
+            RunTime::Host => (LoopTime::host(run_clock), None),
+            RunTime::NodeClock => {
+                let (clock, feed) = NodeClock::simulation();
+                feed.tick(u64::try_from(ns_of(start)).expect("a time after the epoch"));
+                (LoopTime::node(run_clock, clock), Some(Arc::new(feed)))
+            }
+        };
         let Bringup {
             governor,
             planners,
@@ -5223,11 +5720,11 @@ mod tests {
         } = bringup(
             driven(PLATFORM),
             &arm_launch(),
-            run_clock,
+            loop_time,
             SystemTime::UNIX_EPOCH,
         )
         .expect("the platform brings up");
-        run_config.stale_limit = NEVER_STALE;
+        run_config.stale_limit = stale_limit;
         channels[LEFT].gripper_leader = LeaderActivity::streaming_always();
         let home = postures(PLATFORM, states::HOME);
         let opening = |fraction| {
@@ -5245,14 +5742,18 @@ mod tests {
         ends.gripper_commands[LEFT].send_replace(cmd(0.0));
         let (lift_tx, lift_measured) = watch::channel(Some(lift_at(LIFT_AT, start)));
         let recorder = Arc::new(Recorder::default());
-        let (lift, _lift_goals, _lift_slot) =
-            test_lift_on(lift_measured, false, ScriptedLift(recorder.clone()));
+        let (lift, _lift_goals, _lift_slot) = test_lift_on(
+            lift_measured,
+            Box::new(ScriptedRun(recorder.clone())),
+            ScriptedLift(recorder.clone()),
+        );
         let (stop, stopped) = oneshot::channel();
         let port = Scripted {
             scene: Scene {
                 ends,
                 lift: lift_tx,
                 period: run_config.cycle_period,
+                ticks,
             },
             scenario: Mutex::new(Box::new(scenario)),
             last,
@@ -5383,9 +5884,7 @@ mod tests {
                     q[0] += 0.3;
                     q
                 });
-                let claim = scene.ends.move_slots[LEFT]
-                    .claim()
-                    .expect("the arm is free");
+                let claim = Admitted::claim(&scene.ends.move_slots[LEFT]).expect("the arm is free");
                 let (reply, _done) = share_reply(&Arc::new(AtomicBool::new(false)));
                 let goal = path_goal_through(
                     &arms,
@@ -5420,9 +5919,7 @@ mod tests {
             3 => {
                 let mut to = postures(PLATFORM, states::HOME)[LEFT];
                 to[0] += 0.3;
-                let claim = scene.ends.move_slots[LEFT]
-                    .claim()
-                    .expect("the arm is free");
+                let claim = Admitted::claim(&scene.ends.move_slots[LEFT]).expect("the arm is free");
                 let done_tx = done_tx.take().expect("one goal");
                 scene.ends.goals[LEFT]
                     .try_send(Goal::posture_share(to, done_tx, claim))
@@ -5513,5 +6010,534 @@ mod tests {
             .filter(|&(tick, _)| tick > 5)
             .collect();
         assert_eq!(after_the_step, [(10, new_times)]);
+    }
+
+    /// How long the joint move of a run on the node's clock asks to take.
+    const MOVE_TIME: Duration = Duration::from_millis(200);
+
+    /// The ends a goal's witness saw by each tick of a run.
+    type EndsByTick = Vec<(u32, Vec<(WitnessedEnd, bool)>)>;
+
+    // On the node's clock a joint move runs on the clock's time alone: the run's port steps
+    // the clock one period a tick, and no time of tokio's timer passes. The move, sent on tick
+    // 1, starts on tick 2, asks for 200 ms (ten periods) to step the left arm's first joint
+    // 0.01 rad from home, and ends completed on tick 12, the first whose time is 200 ms past
+    // its start: the arm, measured at home, stands within its settle tolerance.
+    #[tokio::test(start_paused = true)]
+    async fn on_the_node_clock_a_joint_move_runs_to_its_end_on_the_clocks_time() {
+        let started = tokio::time::Instant::now();
+        let ends: Arc<Mutex<EndsByTick>> = Arc::default();
+        let recorded = ends.clone();
+        let mut witnessed = None;
+        let home = postures(PLATFORM, states::HOME);
+        let mut target = home[LEFT];
+        target[0] += 0.01;
+        run_scripted_on(RunTime::NodeClock, NEVER_STALE, 16, move |tick, scene| {
+            if tick == 1 {
+                let slot = &scene.ends.move_slots[LEFT];
+                let claim = Admitted::claim(slot).expect("a free slot");
+                let (witness, seen) = Witness::of(slot, None);
+                let goal = Goal::Joint {
+                    target,
+                    duration: MOVE_TIME,
+                    reply: planner::JointReply::MoveArmJoints {
+                        ctx: Box::new(witness),
+                        settle: Settle {
+                            tolerance: [0.05; ARM_DOF],
+                            timeout: Duration::from_secs(1),
+                        },
+                        contact: ContactGap::NONE,
+                    },
+                    move_slot: claim,
+                };
+                scene.ends.goals[LEFT]
+                    .try_send(goal)
+                    .unwrap_or_else(|_| panic!("room for the goal"));
+                witnessed = Some(seen);
+            }
+            let ended = witnessed.as_ref().map(seen).unwrap_or_default();
+            recorded
+                .lock()
+                .expect("no panic while recording")
+                .push((tick, ended));
+        })
+        .await;
+        let ends = ends.lock().expect("no panic while recording");
+        let first_end = ends.iter().find(|(_, ended)| !ended.is_empty());
+        assert_eq!(
+            first_end,
+            Some(&(12, vec![(WitnessedEnd::Completed, false)])),
+            "{ends:?}"
+        );
+        assert_eq!(
+            tokio::time::Instant::now(),
+            started,
+            "no time of tokio's timer passed"
+        );
+    }
+
+    // On the node's clock a follower's stale limit runs on the clock's time: the right arm,
+    // measured once at the seed, stays fresh while 100 ms of the clock have run since, through
+    // tick 6, and is stale from tick 7, 120 ms past the seed, the left arm measured on each
+    // tick; no time of tokio's timer passes. The run's pace is ready at once on each tick, so
+    // the loop can run ticks past the last before it takes its stop: the first 8 are judged.
+    #[tokio::test(start_paused = true)]
+    async fn on_the_node_clock_a_follower_goes_stale_on_the_clocks_time() {
+        const STALE_LIMIT: Duration = Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+        let readiness: Arc<Mutex<Vec<(u32, Readiness)>>> = Arc::default();
+        let recorded = readiness.clone();
+        let home = postures(PLATFORM, states::HOME);
+        run_scripted_on(RunTime::NodeClock, STALE_LIMIT, 8, move |tick, scene| {
+            scene.ends.measured[LEFT].send_replace(Some(ArmState {
+                timestamp: run_now(),
+                ..standing_at(home[LEFT])
+            }));
+            recorded
+                .lock()
+                .expect("no panic while recording")
+                .push((tick, scene.ends.readiness[RIGHT].get()));
+        })
+        .await;
+        let expected: Vec<(u32, Readiness)> = (1..=8)
+            .map(|tick| {
+                let readiness = if tick <= 6 {
+                    Readiness::Fresh
+                } else {
+                    Readiness::Stale
+                };
+                (tick, readiness)
+            })
+            .collect();
+        let readiness = readiness.lock().expect("no panic while recording");
+        assert_eq!(readiness.get(..expected.len()), Some(expected.as_slice()));
+        assert_eq!(
+            tokio::time::Instant::now(),
+            started,
+            "no time of tokio's timer passed"
+        );
+    }
+
+    /// How far out from home each arm's move of a run through a step back
+    /// takes its first joint (rad).
+    const MOVE_OUT: f64 = 0.3;
+
+    /// How far ahead of home the left arm of a run measures its first joint
+    /// once the clock steps back (rad): past its move's target, [`MOVE_OUT`]
+    /// from home, so every command of the move stays short of it, on the
+    /// host's time and on the node's clock alike.
+    const MEASURED_AHEAD: f64 = 0.35;
+    const _: () = assert!(MEASURED_AHEAD > MOVE_OUT);
+
+    /// How long the moves of a run through a step back ask to take and to
+    /// settle: the longest a move may take ([`MAX_MOVE_DURATION_S`]), which
+    /// no run of the tests reaches on either time, so each move is in flight
+    /// when the clock steps back.
+    const LONGEST_MOVE: Duration = Duration::from_secs(MAX_MOVE_DURATION_S as u64);
+
+    /// The tick of a run on whose scenario the clock steps back: the loop
+    /// reads the step back on the tick after it.
+    const STEP_BACK_TICK: u32 = 5;
+
+    /// Step the runtime clock of a run on `time` back `by`: on the node's
+    /// clock, the node's clock steps back with it, then takes its next tick
+    /// on its own once the loop waits ([`Scene::tick_once_the_loop_waits`]);
+    /// on the host's time, tokio's timer paces the loop on.
+    fn step_back(time: RunTime, scene: &Scene, by: Duration) {
+        scene.step_clock_back(by);
+        if let RunTime::NodeClock = time {
+            scene.tick_once_the_loop_waits();
+        }
+    }
+
+    /// How a run's moves ended through a step back of its clock: what the left
+    /// arm's joint move and the right gripper's move saw, how the right arm's
+    /// posture share ended, the robot stop's answer, the first joint of each
+    /// setpoint of the left arm from the step back on, and the time of tokio's
+    /// timer the run took.
+    struct ThroughAStepBack {
+        arm: Vec<(WitnessedEnd, bool)>,
+        gripper: Vec<(WitnessedEnd, bool)>,
+        share: Result<Outcome, mpsc::error::TryRecvError>,
+        stopped: Result<Vec<String>, oneshot::error::TryRecvError>,
+        commanded: Vec<f64>,
+        timer: Duration,
+    }
+
+    /// A run on `time` of three moves, each sent on tick 1 and lasting
+    /// [`LONGEST_MOVE`]: the left arm's joint move, the right arm's posture
+    /// share and the right gripper's move, each arm [`MOVE_OUT`] out on its
+    /// first joint. On [`STEP_BACK_TICK`] the left arm measures
+    /// [`MEASURED_AHEAD`] past home on its first joint, and the runtime clock
+    /// steps back 1 s ([`step_back`]). The robot stop "the operator asked" is
+    /// sent on `stop_tick`.
+    async fn moves_through_a_step_back(time: RunTime, stop_tick: u32) -> ThroughAStepBack {
+        const STEP_BACK: Duration = Duration::from_secs(1);
+        let home = postures(PLATFORM, states::HOME);
+        let [target, share_target] = [LEFT, RIGHT].map(|arm| {
+            let mut target = home[arm];
+            target[0] += MOVE_OUT;
+            target
+        });
+        let (share_tx, mut share) = mpsc::channel(1);
+        let (stop_tx, mut stop_answer) = oneshot::channel();
+        let (mut share_tx, mut stop_tx) = (Some(share_tx), Some(stop_tx));
+        let witnessed: Arc<Mutex<Option<(Witnessed, Witnessed)>>> = Arc::default();
+        let seen_by_moves = witnessed.clone();
+        let run = run_scripted_on(time, NEVER_STALE, 12, move |tick, scene| {
+            let ends = &scene.ends;
+            if tick == 1 {
+                let slot = &ends.move_slots[LEFT];
+                let (witness, arm_seen) = Witness::of(slot, None);
+                let goal = Goal::Joint {
+                    target,
+                    duration: LONGEST_MOVE,
+                    reply: planner::JointReply::MoveArmJoints {
+                        ctx: Box::new(witness),
+                        settle: Settle {
+                            tolerance: [0.05; ARM_DOF],
+                            timeout: LONGEST_MOVE,
+                        },
+                        contact: ContactGap::NONE,
+                    },
+                    move_slot: Admitted::claim(slot).expect("a free slot"),
+                };
+                ends.goals[LEFT]
+                    .try_send(goal)
+                    .unwrap_or_else(|_| panic!("room for the goal"));
+                let share = Goal::posture_share_over(
+                    share_target,
+                    LONGEST_MOVE,
+                    share_tx.take().expect("one share"),
+                    Admitted::claim(&ends.move_slots[RIGHT]).expect("a free slot"),
+                );
+                ends.goals[RIGHT]
+                    .try_send(share)
+                    .unwrap_or_else(|_| panic!("room for the share"));
+                let slot = &ends.gripper_move_slots[RIGHT];
+                let (witness, gripper_seen) = Witness::of(slot, None);
+                let goal = GripperGoal {
+                    opening: 0.0,
+                    effort: crate::gripper_move::EffortCap::Named(None),
+                    settle_timeout: LONGEST_MOVE,
+                    travel_timeout: None,
+                    reply: crate::gripper_move::GripperReply::MoveGripper(Box::new(witness)),
+                    move_slot: Admitted::claim(slot).expect("a free slot"),
+                };
+                ends.gripper_goals[RIGHT]
+                    .try_send(goal)
+                    .unwrap_or_else(|_| panic!("room for the gripper goal"));
+                *seen_by_moves.lock().expect("no panic while noting") =
+                    Some((arm_seen, gripper_seen));
+            }
+            if tick == STEP_BACK_TICK {
+                let mut ahead = home[LEFT];
+                ahead[0] += MEASURED_AHEAD;
+                ends.measured[LEFT].send_replace(Some(ArmState {
+                    timestamp: run_now(),
+                    ..standing_at(ahead)
+                }));
+                step_back(time, scene, STEP_BACK);
+            }
+            if tick == stop_tick {
+                let reply = stop_tx.take().expect("one stop");
+                ends.requests
+                    .try_send(CoordinatorRequest::Stop {
+                        reason: "the operator asked".to_string(),
+                        reply,
+                    })
+                    .unwrap_or_else(|_| panic!("room for the stop"));
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let recorded = tokio::time::timeout(NEVER_STALE, run)
+            .await
+            .expect("the loop ticks on past the step back");
+        let (arm_seen, gripper_seen) = witnessed
+            .lock()
+            .expect("no panic while noting")
+            .take()
+            .expect("the moves were sent");
+        ThroughAStepBack {
+            arm: seen(&arm_seen),
+            gripper: seen(&gripper_seen),
+            share: share.try_recv(),
+            stopped: stop_answer.try_recv(),
+            commanded: recorded
+                .left_arm
+                .iter()
+                .filter(|&&(tick, _)| tick >= STEP_BACK_TICK)
+                .map(|&(_, first_joint)| first_joint)
+                .collect(),
+            timer: tokio::time::Instant::now() - started,
+        }
+    }
+
+    /// Whether the left arm of a run held where it measures from the step back
+    /// on: its command never goes back toward the start of its move, and ends
+    /// on the joints it measures.
+    fn assert_held_where_measured(commanded: &[f64]) {
+        let measured = postures(PLATFORM, states::HOME)[LEFT][0] + MEASURED_AHEAD;
+        assert!(
+            commanded.windows(2).all(|step| step[0] <= step[1]),
+            "the command never goes back toward the start: {commanded:?}"
+        );
+        assert_eq!(commanded.last(), Some(&measured), "{commanded:?}");
+    }
+
+    /// Whether every move of `run` ended on the tick that read the step back,
+    /// failed with resource_unavailable, the robot stop sent on that tick
+    /// answered with no move left to end, and the left arm, measured
+    /// [`MEASURED_AHEAD`] past home on the first joint, held where it measures
+    /// ([`assert_held_where_measured`]).
+    fn assert_every_move_ended_and_held(run: &ThroughAStepBack) {
+        let failed = [(
+            WitnessedEnd::Failed(clock_went_back_failure().into()),
+            false,
+        )];
+        assert_eq!(run.arm, failed);
+        assert_eq!(run.gripper, failed);
+        assert_eq!(
+            run.share,
+            Ok(Outcome::Failed(
+                clock_went_back_failure().labelled(arm_name(RIGHT))
+            ))
+        );
+        assert_eq!(run.stopped, Ok(Vec::new()));
+        assert_held_where_measured(&run.commanded);
+    }
+
+    // On the node's clock, a clock that steps back 1 s during the moves of a run ends each
+    // move in flight on the tick that reads it, and the left arm holds where it measures
+    // ([`assert_every_move_ended_and_held`]): from the step back on its command steps onto
+    // those joints and stays there, never back toward the start of its move. The loop ticks
+    // on: its next tick is due one period past the step back, and the clock takes that tick on
+    // its own while the loop waits, one period of tokio's timer, the only time of it the run
+    // takes.
+    #[tokio::test(start_paused = true)]
+    async fn on_the_node_clock_a_step_back_ends_every_move_and_holds_each_part_where_it_measures() {
+        let run = moves_through_a_step_back(RunTime::NodeClock, STEP_BACK_TICK + 1).await;
+        assert_every_move_ended_and_held(&run);
+        assert_eq!(run.timer, arm_launch().cycle_period);
+    }
+
+    // On the host's time, a runtime clock that steps back 1 s during the moves of a run, as a
+    // simulation that starts over or a wall clock set back does, ends each move in flight on
+    // the tick that reads it, and the left arm holds where it measures, as on the node's clock
+    // ([`assert_every_move_ended_and_held`]), while tokio's timer paces the loop on.
+    #[tokio::test(start_paused = true)]
+    async fn on_the_hosts_time_a_step_back_ends_every_move_and_holds_each_part_where_it_measures() {
+        let run = moves_through_a_step_back(RunTime::Host, STEP_BACK_TICK + 1).await;
+        assert_every_move_ended_and_held(&run);
+    }
+
+    // The loop hands the step back of the runtime clock to the lift's run on the tick that
+    // reads it alone, on either time: of the run's ticks, the one after the scenario's step
+    // back carries it, and no other.
+    #[tokio::test(start_paused = true)]
+    async fn the_lifts_run_reads_the_step_back_on_the_tick_that_reads_it() {
+        const LAST: u32 = STEP_BACK_TICK + 3;
+        for time in [RunTime::NodeClock, RunTime::Host] {
+            let recorded = run_scripted_on(time, NEVER_STALE, LAST, move |tick, scene| {
+                if tick == STEP_BACK_TICK {
+                    step_back(time, scene, Duration::from_secs(1));
+                }
+            })
+            .await;
+            let expected: Vec<(u32, bool)> = (1..=LAST)
+                .map(|tick| (tick, tick == STEP_BACK_TICK + 1))
+                .collect();
+            let ticks = &recorded.lift_clock_went_back;
+            assert!(
+                ticks.starts_with(&expected)
+                    && ticks[expected.len()..].iter().all(|&(_, back)| !back),
+                "{time:?}: {ticks:?}"
+            );
+        }
+    }
+
+    // A robot stop that comes on the tick that reads a step back of the clock is answered
+    // before the step back is handled: each move ends cancelled for the stop's reason and the
+    // stop names each limb whose move it ended, and the left arm holds where it measures, as
+    // the stop holds it; the step back then finds no move in flight.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_on_the_tick_of_a_step_back_ends_each_move_cancelled_before_the_step_back() {
+        let run = moves_through_a_step_back(RunTime::NodeClock, STEP_BACK_TICK).await;
+        assert_eq!(run.arm, [(WitnessedEnd::Cancelled, false)]);
+        assert_eq!(run.gripper, [(WitnessedEnd::Cancelled, false)]);
+        assert_eq!(
+            run.share,
+            Ok(Outcome::Cancelled(
+                "stopped: the operator asked".to_string()
+            ))
+        );
+        assert_eq!(
+            run.stopped,
+            Ok(["left_arm", "right_arm", "right_gripper"]
+                .map(str::to_string)
+                .to_vec())
+        );
+        assert_held_where_measured(&run.commanded);
+    }
+
+    // On the node's clock, a goal admitted before a step back of the runtime clock and taken by
+    // the loop after it fails at its start ([`goals_admitted_around_a_step_back`]).
+    #[tokio::test(start_paused = true)]
+    async fn on_the_node_clock_a_goal_admitted_before_a_step_back_fails_at_its_start() {
+        goals_admitted_around_a_step_back(RunTime::NodeClock).await;
+    }
+
+    // On the host's time, a goal admitted before a step back of the runtime clock and taken by
+    // the loop after it fails at its start ([`goals_admitted_around_a_step_back`]).
+    #[tokio::test(start_paused = true)]
+    async fn on_the_hosts_time_a_goal_admitted_before_a_step_back_fails_at_its_start() {
+        goals_admitted_around_a_step_back(RunTime::Host).await;
+    }
+
+    /// A run on `time` whose goals were admitted around a step back of the
+    /// runtime clock. A goal admitted before the step back and taken by the
+    /// loop after it fails at its start, resource_unavailable: the left arm's
+    /// posture share, the right gripper's move and a joint path of the right
+    /// arm, each claimed on tick 4 and sent once the loop read the step back.
+    /// The failed share moves nothing. A goal admitted after the step back,
+    /// once the failed share freed the arm, starts: the left arm's next
+    /// posture share, lasting [`LONGEST_MOVE`], moves the arm's command off
+    /// home and runs on to the end of the run, with no end reported.
+    async fn goals_admitted_around_a_step_back(time: RunTime) {
+        const ADMITTED_TICK: u32 = STEP_BACK_TICK - 1;
+        const SENT_TICK: u32 = STEP_BACK_TICK + 1;
+        const READMITTED_TICK: u32 = SENT_TICK + 2;
+        let targets = postures(PLATFORM, states::HOME).map(|_, mut target| {
+            target[0] += MOVE_OUT;
+            target
+        });
+        let left_target = targets[LEFT];
+        let (before_tx, mut before) = mpsc::channel(1);
+        let (after_tx, mut after) = mpsc::channel(1);
+        let (started_tx, mut started) = oneshot::channel();
+        let (mut before_tx, mut after_tx, mut started_tx) =
+            (Some(before_tx), Some(after_tx), Some(started_tx));
+        let mut admitted = None;
+        let gripper_seen: Arc<Mutex<Option<Witnessed>>> = Arc::default();
+        let seen_by_gripper = gripper_seen.clone();
+        let run = run_scripted_on(time, NEVER_STALE, 10, move |tick, scene| {
+            let ends = &scene.ends;
+            if tick == ADMITTED_TICK {
+                let claim = Admitted::claim(&ends.move_slots[LEFT]).expect("a free slot");
+                let share =
+                    Goal::posture_share(left_target, before_tx.take().expect("one share"), claim);
+                let slot = &ends.gripper_move_slots[RIGHT];
+                let (witness, seen) = Witness::of(slot, None);
+                *seen_by_gripper.lock().expect("no panic while noting") = Some(seen);
+                let gripper = GripperGoal {
+                    opening: 0.0,
+                    effort: crate::gripper_move::EffortCap::Named(None),
+                    settle_timeout: Duration::from_secs(1),
+                    travel_timeout: None,
+                    reply: crate::gripper_move::GripperReply::MoveGripper(Box::new(witness)),
+                    move_slot: Admitted::claim(slot).expect("a free slot"),
+                };
+                let arms = ArmOrder::parse(&["right_arm"]).expect("the arms of this robot");
+                let claim = Admitted::claim(&ends.move_slots[RIGHT]).expect("a free slot");
+                let (reply, _done) = share_reply(&Arc::new(AtomicBool::new(false)));
+                let path = path_goal_through(
+                    &arms,
+                    &[targets],
+                    Duration::from_secs(1),
+                    test_settle(&arms),
+                    reply,
+                    vec![claim],
+                );
+                admitted = Some((share, gripper, path));
+            }
+            if tick == STEP_BACK_TICK {
+                step_back(time, scene, Duration::from_secs(1));
+            }
+            if tick == SENT_TICK {
+                let (share, gripper, path) = admitted.take().expect("the goals were admitted");
+                ends.goals[LEFT]
+                    .try_send(share)
+                    .unwrap_or_else(|_| panic!("room for the share"));
+                ends.gripper_goals[RIGHT]
+                    .try_send(gripper)
+                    .unwrap_or_else(|_| panic!("room for the gripper goal"));
+                let started = started_tx.take().expect("one path");
+                ends.requests
+                    .try_send(CoordinatorRequest::StartPath {
+                        goal: path,
+                        started,
+                    })
+                    .unwrap_or_else(|_| panic!("room for the path"));
+            }
+            if tick == READMITTED_TICK {
+                let claim =
+                    Admitted::claim(&ends.move_slots[LEFT]).expect("the failed share freed it");
+                ends.goals[LEFT]
+                    .try_send(Goal::posture_share_over(
+                        left_target,
+                        LONGEST_MOVE,
+                        after_tx.take().expect("one share"),
+                        claim,
+                    ))
+                    .unwrap_or_else(|_| panic!("room for the share"));
+            }
+        });
+        let recorded = tokio::time::timeout(NEVER_STALE, run)
+            .await
+            .expect("the loop ticks on past the step back");
+        let home = postures(PLATFORM, states::HOME)[LEFT][0];
+        let moved = |&(_, first_joint): &(u32, f64)| first_joint > home;
+        let until_readmitted: Vec<(u32, bool)> = recorded
+            .left_arm
+            .iter()
+            .filter(|(tick, _)| (SENT_TICK..=READMITTED_TICK).contains(tick))
+            .map(|record| (record.0, moved(record)))
+            .collect();
+        assert_eq!(
+            until_readmitted,
+            [
+                (SENT_TICK, false),
+                (SENT_TICK + 1, false),
+                (READMITTED_TICK, false)
+            ],
+            "the failed share moved nothing"
+        );
+        assert!(
+            recorded.left_arm.last().is_some_and(moved),
+            "the share admitted after it runs"
+        );
+        assert_eq!(
+            before.try_recv(),
+            Ok(Outcome::Failed(
+                clock_went_back_failure().labelled(arm_name(LEFT))
+            ))
+        );
+        let gripper_seen = gripper_seen
+            .lock()
+            .expect("no panic while noting")
+            .take()
+            .expect("the gripper goal was admitted");
+        assert_eq!(
+            seen(&gripper_seen),
+            [(
+                WitnessedEnd::Failed(clock_went_back_failure().into()),
+                false
+            )]
+        );
+        let failure = started
+            .try_recv()
+            .expect("the loop answers the path")
+            .expect_err("the path fails at its start");
+        assert_eq!(failure.kind, FailureKind::ResourceUnavailable);
+        assert!(
+            failure
+                .message
+                .ends_with(&clock_went_back_failure().message),
+            "{failure:?}"
+        );
+        assert_eq!(
+            after.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
     }
 }

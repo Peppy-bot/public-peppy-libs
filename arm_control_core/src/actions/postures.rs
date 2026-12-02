@@ -42,7 +42,6 @@ use std::time::{Duration, SystemTime};
 use control_core::asking::ask_loop;
 use control_core::geometry::pose_arrays;
 use control_core::move_seconds::MoveSeconds;
-use control_core::move_slot::SlotRelease;
 use control_core::node_clock::RuntimeClock;
 use robot_description::{ArmId, PerArm};
 use tokio::sync::{mpsc, oneshot};
@@ -57,7 +56,7 @@ use crate::failure::{Failure, FailureKind};
 use crate::gripper_move::GripperGoal;
 use crate::liveness::{ArmReadiness, Readiness, SharedReadiness};
 use crate::planner::{
-    Goal, GoalEnd, GoalSenders, JointReply, Outcome, PostureShare, Unmeasured, clock_now,
+    Admitted, Goal, GoalEnd, GoalSenders, JointReply, Outcome, PostureShare, Unmeasured, clock_now,
 };
 use crate::robot::{ARMS, Posture, arm_name};
 use crate::streams::{Activity, LeaderActivity};
@@ -90,25 +89,25 @@ impl<G> Limbs<G> {
         self.activity.iter().any(LeaderActivity::streaming)
     }
 
-    /// Claim the move slots of both limbs, giving the release of each in the
-    /// order of the arms, or the refusal of [`claim_slots`], labelled with
-    /// the busy limb's name in `words`. A failure on the second claim drops
-    /// the release of the first, so a refusal never leaves a slot held.
-    fn claim_both(&self, words: &LimbWords) -> std::result::Result<Vec<SlotRelease>, Failure> {
+    /// Claim the move slots of both limbs, giving each claim in the order of
+    /// the arms, or the refusal of [`claim_slots`], labelled with the busy
+    /// limb's name in `words`. A failure on the second claim drops the first,
+    /// so a refusal never leaves a slot held.
+    fn claim_both(&self, words: &LimbWords) -> std::result::Result<Vec<Admitted>, Failure> {
         let arms: Vec<ArmId> = PerArm::<(), ARMS>::ids().collect();
         claim_slots(&arms, &self.move_slots, words)
             .map_err(|(arm, refusal)| refusal.labelled((words.limb)(arm)))
     }
 }
 
-/// The claims of an admitted posture goal: the release of each arm's move
+/// The claims of an admitted posture goal: the claim on each arm's move
 /// slot, and for a goal that closes the grippers, the grippers it closes with
-/// the release of each gripper's, each in the order of the arms; and the
+/// the claim on each gripper's, each in the order of the arms; and the
 /// duration the goal asks for. The goal's shares carry the claims, and
 /// dropping one frees its limb.
 pub struct PostureClaims {
-    arms: Vec<SlotRelease>,
-    closes: Option<(Limbs<GripperGoal>, Vec<SlotRelease>)>,
+    arms: Vec<Admitted>,
+    closes: Option<(Limbs<GripperGoal>, Vec<Admitted>)>,
     duration: Duration,
 }
 
@@ -266,7 +265,7 @@ pub trait PostureContext {
 }
 
 /// Give each limb of `limbs` its share of the goal `ctx` of `action`, with
-/// the release of its claim in `claims`, in the order of the arms, `goal_of`
+/// its claim in `claims`, in the order of the arms, `goal_of`
 /// making the goal that carries both, and wait until both shares reported how
 /// they ended ([`collect_ends`]). The cancel of the goal raises `cancelled`,
 /// which the shares poll. A limb whose queue is closed gets no share, and the
@@ -275,8 +274,8 @@ async fn run_shares<G>(
     action: &str,
     ctx: &impl PostureContext,
     limbs: &Limbs<G>,
-    claims: Vec<SlotRelease>,
-    goal_of: impl Fn(ArmId, PostureShare, SlotRelease) -> G,
+    claims: Vec<Admitted>,
+    goal_of: impl Fn(ArmId, PostureShare, Admitted) -> G,
     cancelled: &Arc<AtomicBool>,
 ) -> Shares {
     let (done_tx, mut done_rx) = mpsc::channel::<Outcome>(2);
@@ -659,6 +658,7 @@ macro_rules! posture_handlers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use control_core::loop_time::Instants;
     use control_core::move_slot::MoveSlot;
     use srs_model::JointVec;
 
@@ -677,7 +677,7 @@ mod tests {
         let limbs = Limbs {
             goal_txs,
             move_slots: PerArm::from_fn(|_| MoveSlot::default()),
-            activity: PerArm::from_fn(|_| LeaderActivity::default()),
+            activity: PerArm::from_fn(|_| LeaderActivity::on(Instants::Host)),
         };
         (limbs, queues)
     }
@@ -739,8 +739,8 @@ mod tests {
             claims
                 .closes
                 .as_ref()
-                .is_some_and(|(closed, releases)| held(closed) == BOTH_HELD && releases.len() == 2),
-            "the claims carry the grippers the goal closes, their slots shared, with their releases"
+                .is_some_and(|(closed, claims)| held(closed) == BOTH_HELD && claims.len() == 2),
+            "the claims carry the grippers the goal closes, their slots shared, with their claims"
         );
         drop(claims);
         assert_eq!(held(&grippers), NONE_HELD, "the claims free the grippers");

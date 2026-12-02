@@ -32,7 +32,8 @@ pub enum FailureKind {
     /// judgment.
     PreconditionFailed,
     /// The follower of a limb delivers no fresh state: before its first
-    /// state, or after it stopped reporting.
+    /// state, or after it stopped reporting; or the coordination loop's
+    /// clock went back.
     ResourceUnavailable,
     /// The move cannot go on, and no other kind says why.
     AttemptFailed,
@@ -117,6 +118,15 @@ pub fn stale_failure() -> Failure {
     Failure::new(
         FailureKind::ResourceUnavailable,
         "the follower stopped reporting",
+    )
+}
+
+/// The failure of each move the coordination loop runs when its clock reads
+/// earlier than at its last tick, as a node's clock does when it steps back.
+pub(crate) fn clock_went_back_failure() -> Failure {
+    Failure::new(
+        FailureKind::ResourceUnavailable,
+        "the arms' clock went back",
     )
 }
 

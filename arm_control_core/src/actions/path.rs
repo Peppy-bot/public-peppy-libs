@@ -21,7 +21,6 @@ use std::sync::atomic::AtomicBool;
 use crate::arm_order::ArmOrder;
 use crate::robot::{JointLimits, arm_name};
 use control_core::move_seconds::MoveSeconds;
-use control_core::move_slot::SlotRelease;
 use robot_description::ArmId;
 use srs_model::ARM_DOF;
 use srs_model::{JointVec, Limit, take_targets};
@@ -36,7 +35,8 @@ use crate::coordinator::CoordinatorRequest;
 use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::liveness::ArmReadiness;
 use crate::planner::{
-    GoalEnd, JointPath, Outcome, PathGoal, PathOrder, ShareReply, ShareReport, cancelled_reason,
+    Admitted, GoalEnd, JointPath, Outcome, PathGoal, PathOrder, ShareReply, ShareReport,
+    cancelled_reason,
 };
 use crate::settle::{ContactGap, Settle};
 use crate::streams::Activity;
@@ -163,7 +163,7 @@ fn expected_start(arm: ArmId, joints: &[f64]) -> std::result::Result<Option<Join
 
 /// Admit a goal on the arms `arms` names: each free in the goal's order
 /// ([`check_limb_free`]), then each claimed ([`claim_slots`]), giving the
-/// release of each claim in the goal's order, or refused with
+/// each claim in the goal's order, or refused with
 /// `precondition_failed` for the first busy arm. On a goal of both arms a
 /// refusal names the arm ([`PathOrder::failure_of`]).
 pub fn admit_arms(
@@ -171,7 +171,7 @@ pub fn admit_arms(
     readiness: &ArmReadiness,
     activity: &Activity,
     move_slots: &MoveSlots,
-) -> std::result::Result<Vec<SlotRelease>, Failure> {
+) -> std::result::Result<Vec<Admitted>, Failure> {
     for &arm in arms.ids() {
         check_limb_free(readiness[arm].get(), activity[arm].streaming(), &ARM_WORDS)
             .map_err(|refusal| arms.failure_of(arm, refusal))?;
@@ -280,7 +280,7 @@ pub fn path_cancel_reason(reason: String, reports: &[ShareReport]) -> String {
     }
 }
 
-/// Hand `goal`, with `move_slots`, the releases of the claims its admission
+/// Hand `goal`, with `move_slots`, the claims its admission
 /// made on its arms in the order of its arms, to the coordinator, waiting for
 /// it however long the coordinator takes, and give how the goal ends: the
 /// coordinator's failure when it does not start the path, else as
@@ -289,7 +289,7 @@ pub fn path_cancel_reason(reason: String, reports: &[ShareReport]) -> String {
 pub async fn run_path(
     requests: &mpsc::Sender<CoordinatorRequest>,
     goal: ExecuteJointPathGoal,
-    move_slots: Vec<SlotRelease>,
+    move_slots: Vec<Admitted>,
     cancel_signal: impl Future<Output = ()>,
     cancel_reason: impl FnOnce() -> Option<String>,
 ) -> PathEnd {
@@ -363,14 +363,14 @@ pub trait JointPathContext: Send + Sync {
 /// Admit an `execute_joint_path` goal of `fields`: parsed against `limits`
 /// ([`execute_joint_path_goal`]), a value it does not take refused with
 /// `rejected`, then its arms free and claimed ([`admit_arms`]), giving the
-/// goal and the release of each claim in the goal's order.
+/// goal and each claim in the goal's order.
 pub fn admit_joint_path(
     fields: &PathGoalFields<'_>,
     limits: &JointLimits,
     readiness: &ArmReadiness,
     activity: &Activity,
     move_slots: &MoveSlots,
-) -> std::result::Result<(ExecuteJointPathGoal, Vec<SlotRelease>), Failure> {
+) -> std::result::Result<(ExecuteJointPathGoal, Vec<Admitted>), Failure> {
     let goal = execute_joint_path_goal(fields, limits)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
     let claims = admit_arms(&goal.path.arms, readiness, activity, move_slots)?;
@@ -383,7 +383,7 @@ pub fn admit_joint_path(
 /// path started, or failed. An end that does not reach the caller is logged.
 pub async fn run_joint_path_goal(
     requests: &mpsc::Sender<CoordinatorRequest>,
-    (goal, claims): (ExecuteJointPathGoal, Vec<SlotRelease>),
+    (goal, claims): (ExecuteJointPathGoal, Vec<Admitted>),
     ctx: impl JointPathContext,
 ) {
     let ending = run_path(requests, goal, claims, ctx.cancel_signal(), || {
@@ -567,6 +567,7 @@ mod tests {
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::liveness::Readiness;
     use crate::test_support::{LEFT, RIGHT, shared};
+    use control_core::loop_time::Instants;
     use control_core::move_slot::MoveSlot;
 
     use control_core::positive_finite::PositiveFinite;
@@ -790,7 +791,7 @@ mod tests {
         let right = ArmOrder::parse(&["right_arm"]).expect("the right arm");
         let move_slots = PerArm::from_fn(|_| MoveSlot::default());
         let fresh = PerArm::from_fn(|_| shared(Readiness::Fresh));
-        let idle = PerArm::from_fn(|_| LeaderActivity::default());
+        let idle = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
 
         let right_stale = PerArm::new([shared(Readiness::Fresh), shared(Readiness::Stale)]);
         let stale = Failure::new(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state);
@@ -803,7 +804,7 @@ mod tests {
             Some(stale)
         );
 
-        let left_streamed = PerArm::from_fn(|_| LeaderActivity::default());
+        let left_streamed = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
         left_streamed[LEFT].note();
         assert_eq!(
             admit_arms(&both, &fresh, &left_streamed, &move_slots).err(),
@@ -1094,7 +1095,7 @@ mod tests {
     #[test]
     fn a_goal_of_a_value_the_backbone_does_not_take_is_refused_before_any_claim() {
         let readiness = PerArm::from_fn(|_| shared(Readiness::Fresh));
-        let activity = PerArm::from_fn(|_| LeaderActivity::default());
+        let activity = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
         let move_slots = PerArm::from_fn(|_| MoveSlot::default());
         let refused = refusal(admit_joint_path(
             &goal(&["no_arm"], &[joints(0.10, 0.12)], None),

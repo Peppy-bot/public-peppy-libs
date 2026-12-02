@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use control_core::geometry::{Pose, Stamped};
+use control_core::loop_time::Instants;
 use control_core::receiving::{Tagged, receive, tagged};
 use control_core::robot_tree::Placer;
 use control_core::stream_window::StreamWindow;
@@ -81,40 +82,60 @@ pub struct GripperState {
 /// 4 Hz or faster.
 const LEADER_STREAMING_WINDOW: Duration = Duration::from_millis(250);
 
-/// A leader's stream of one limb, on the monotonic clock: live within
+/// A leader's stream of one limb, on the loop's instants: live within
 /// [`LEADER_STREAMING_WINDOW`] of its newest command.
 const LEADER_STREAM: StreamWindow<Duration> = StreamWindow::new(LEADER_STREAMING_WINDOW);
 
-/// When a leader last streamed a well-formed command for one limb. Written by
-/// the limb's listener, read by the goal handlers, which refuse a goal on a
-/// limb a leader is streaming, and by the coordinator, which follows a command
-/// only while its leader is streaming.
-#[derive(Clone, Default)]
+/// When a leader last streamed a well-formed command for one limb, on the
+/// instants of the coordination loop's time. Written by the limb's listener,
+/// read by the goal handlers, which refuse a goal on a limb a leader is
+/// streaming, and by the coordinator, which follows a command only while its
+/// leader is streaming.
+#[derive(Clone)]
 pub struct LeaderActivity {
     last: Arc<Mutex<Option<Instant>>>,
+    instants: Instants,
 }
 
 impl LeaderActivity {
-    /// A leader that streams however long a test takes: its last command is
-    /// stamped an hour ahead, so no test host is slow enough to end the
-    /// stream.
+    /// A limb's leader activity, each command's arrival and each look at the
+    /// stream read on `instants`.
+    pub fn on(instants: Instants) -> Self {
+        Self {
+            last: Arc::default(),
+            instants,
+        }
+    }
+
+    /// A leader that streams however long a test takes: its command and each
+    /// look at the stream read a runtime clock that never moves.
     #[cfg(test)]
     pub(crate) fn streaming_always() -> Self {
-        let ahead = Instant::now() + Duration::from_secs(3600);
-        Self {
-            last: Arc::new(Mutex::new(Some(ahead))),
+        fn still() -> Result<i64, String> {
+            Ok(0)
         }
+        let time = control_core::loop_time::LoopTime::node(
+            still,
+            control_core::node_clock::NodeClock::simulation().0,
+        );
+        let activity = Self::on(time.instants());
+        activity.note();
+        activity
     }
 
     /// A leader command arrived now.
     pub(crate) fn note(&self) {
-        *self.last.lock().expect("stamp lock poisoned") = Some(Instant::now());
+        *self.last.lock().expect("stamp lock poisoned") = Some(self.instants.now());
     }
 
-    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`].
+    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`]. A
+    /// command that arrived after now, on a clock that went back, counts as
+    /// arrived now, so the window starts over at the step back.
     pub fn streaming(&self) -> bool {
-        let last = *self.last.lock().expect("stamp lock poisoned");
-        LEADER_STREAM.streams(last, Instant::now())
+        let now = self.instants.now();
+        let mut last = self.last.lock().expect("stamp lock poisoned");
+        *last = last.map(|arrived| arrived.min(now));
+        LEADER_STREAM.streams(*last, now)
     }
 }
 
@@ -826,11 +847,13 @@ mod tests {
     use super::*;
 
     use control_core::geometry::pose_arrays;
+    use control_core::loop_time::LoopTime;
     use control_core::node_clock::NodeClock;
     use control_core::robot_tree::RobotTree;
     use frame_tree::{FrameName, MovingMessage, Publisher, TransformRecord};
     use srs_model::nalgebra::{Isometry3, Vector3};
 
+    use std::cell::Cell;
     use std::collections::VecDeque;
 
     use crate::test_support::{LEFT, RIGHT, measured_at, placer_waiting, pose_setpoint};
@@ -864,7 +887,7 @@ mod tests {
     }
 
     fn activity() -> Activity {
-        PerArm::from_fn(|_| LeaderActivity::default())
+        PerArm::from_fn(|_| LeaderActivity::on(Instants::Host))
     }
 
     /// A placer whose tree holds the frame `mount` fixed 1 m above the robot
@@ -1178,13 +1201,53 @@ mod tests {
         );
     }
 
+    thread_local! {
+        /// The runtime clock of a test (ns), which each test sets on its own
+        /// thread.
+        static RUNTIME_NS: Cell<i64> = const { Cell::new(0) };
+    }
+
+    /// The runtime clock of a test ([`RUNTIME_NS`]).
+    fn runtime_clock() -> Result<i64, String> {
+        Ok(RUNTIME_NS.get())
+    }
+
+    /// A leader's activity on the instants of a node's runtime clock, [`runtime_clock`].
+    fn on_the_runtime_clock() -> LeaderActivity {
+        let time = LoopTime::node(runtime_clock, NodeClock::simulation().0);
+        LeaderActivity::on(time.instants())
+    }
+
+    // A leader streams a limb, on the loop's instants of a node's clock, through
+    // the 250 ms of the clock after its last command, and stops past them.
     #[test]
     fn a_leader_streams_a_limb_for_the_window_after_its_last_command() {
-        let activity = LeaderActivity::default();
+        let activity = on_the_runtime_clock();
+        let window_ns = i64::try_from(LEADER_STREAMING_WINDOW.as_nanos()).expect("250 ms");
+        RUNTIME_NS.set(1_000_000_000);
         assert!(!activity.streaming());
         activity.note();
         assert!(activity.streaming());
-        std::thread::sleep(LEADER_STREAMING_WINDOW + Duration::from_millis(20));
+        RUNTIME_NS.set(1_000_000_000 + window_ns);
+        assert!(activity.streaming());
+        RUNTIME_NS.set(1_000_000_000 + window_ns + 1);
+        assert!(!activity.streaming());
+    }
+
+    // On a clock that went back, a leader's last command counts as arrived at the step back:
+    // its window starts over there, and a leader silent since stops streaming once it passes.
+    #[test]
+    fn a_step_back_of_the_clock_starts_a_leaders_window_over() {
+        let activity = on_the_runtime_clock();
+        let window_ns = i64::try_from(LEADER_STREAMING_WINDOW.as_nanos()).expect("250 ms");
+        RUNTIME_NS.set(10_000_000_000);
+        activity.note();
+        let back_ns = 1_000_000_000;
+        RUNTIME_NS.set(back_ns);
+        assert!(activity.streaming());
+        RUNTIME_NS.set(back_ns + window_ns);
+        assert!(activity.streaming());
+        RUNTIME_NS.set(back_ns + window_ns + 1);
         assert!(!activity.streaming());
     }
 
