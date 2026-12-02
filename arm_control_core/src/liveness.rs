@@ -133,8 +133,12 @@ impl Cadence {
     /// Count this tick's delivery; at the end of each window, report whether
     /// the follower crossed the cadence threshold. A delivery is observed at
     /// most once per tick, so a follower faster than the control loop is
-    /// judged against the ticks instead.
+    /// judged against the ticks instead. A window that starts after `now`, on
+    /// a clock that went back, starts over at `now`, with no tick counted.
     pub fn observe(&mut self, delivered: bool, now: Instant) -> Option<CadenceChange> {
+        if now < self.window_start {
+            self.restart(self.degraded, now);
+        }
         self.ticks += 1;
         self.delivered += u32::from(delivered);
         if now.saturating_duration_since(self.window_start) < CADENCE_WINDOW {
@@ -239,24 +243,23 @@ impl Liveness {
         }
     }
 
-    /// Judge the limb, given whether it delivered since the last tick.
+    /// Judge the limb, given whether it delivered since the last tick. A
+    /// last delivery after `now`, on a clock that went back, counts at `now`,
+    /// so the limit starts over at the step back; a stale limb turns live on
+    /// a delivery alone.
     pub fn admit(&mut self, delivered: bool, now: Instant, limit: Duration) -> Admission {
-        if delivered {
-            self.last_delivery = now;
-        }
-        // Saturating: a `now` behind `last_delivery` cannot happen on a
-        // monotonic clock, and reading it as infinitely stale would be a
-        // spurious freeze.
-        match (
-            now.saturating_duration_since(self.last_delivery) <= limit,
-            self.live,
-        ) {
-            (true, true) => Admission::Live,
-            (true, false) => {
+        self.last_delivery = match delivered {
+            true => now,
+            false => self.last_delivery.min(now),
+        };
+        match (now - self.last_delivery <= limit, self.live, delivered) {
+            (true, true, _) => Admission::Live,
+            (true, false, true) => {
                 self.live = true;
                 Admission::Reanchor
             }
-            (false, _) => {
+            (true, false, false) => Admission::Stale,
+            (false, _, _) => {
                 self.live = false;
                 Admission::Stale
             }
@@ -399,6 +402,58 @@ mod tests {
             })
         );
         assert_eq!(window(&mut cadence, start + PERIOD * 300, 60), None);
+    }
+
+    // On a clock that went back, a live limb's last delivery counts at the step back: the
+    // limit starts over there, and a limb silent since goes stale once it passes.
+    #[test]
+    fn a_step_back_of_the_clock_starts_a_live_limbs_limit_over() {
+        let start = Instant::now() + PERIOD * 1_000;
+        let mut l = Liveness::seeded(start);
+        let back = start - PERIOD * 500;
+        assert_eq!(l.admit(false, back, limit()), Admission::Live);
+        assert_eq!(l.admit(false, back + PERIOD * 4, limit()), Admission::Live);
+        assert_eq!(l.admit(false, back + PERIOD * 5, limit()), Admission::Stale);
+    }
+
+    // A step back of the clock leaves a stale limb stale: it turns live on a delivery alone,
+    // which re-anchors it.
+    #[test]
+    fn a_step_back_of_the_clock_leaves_a_stale_limb_stale_until_it_delivers() {
+        let start = Instant::now() + PERIOD * 1_000;
+        let mut l = Liveness::seeded(start);
+        assert_eq!(
+            l.admit(false, start + PERIOD * 5, limit()),
+            Admission::Stale
+        );
+        let back = start - PERIOD * 500;
+        assert_eq!(l.admit(false, back, limit()), Admission::Stale);
+        assert_eq!(l.admit(false, back + PERIOD, limit()), Admission::Stale);
+        assert_eq!(
+            l.admit(true, back + PERIOD * 2, limit()),
+            Admission::Reanchor
+        );
+    }
+
+    // On a clock that went back, a cadence window that started after the step back starts over
+    // at it, the ticks and deliveries counted before the step back gone, and is judged a window
+    // after it.
+    #[test]
+    fn a_step_back_of_the_clock_starts_the_cadence_window_over() {
+        let start = Instant::now() + PERIOD * 1_000;
+        let mut cadence = Cadence::new(60, start);
+        for tick in 1..=50 {
+            assert_eq!(cadence.observe(true, start + PERIOD * tick), None);
+        }
+        let back = start - PERIOD * 500;
+        assert_eq!(cadence.observe(false, back), None);
+        assert_eq!(
+            window(&mut cadence, back, 40),
+            Some(CadenceChange::Degraded {
+                delivered: 40,
+                expected: 60
+            })
+        );
     }
 
     #[test]

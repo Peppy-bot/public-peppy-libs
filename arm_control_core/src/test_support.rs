@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
+use control_core::loop_time::LoopTime;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::node_clock::NodeClock;
 use control_core::path_timing::RoundedPath;
@@ -37,8 +38,8 @@ use crate::gripper_move::MoveGripperContext;
 use crate::lift::{LiftContext, LiftGoal, LiftRequest, LiftState, LiftStatus};
 use crate::liveness::{Readiness, SharedReadiness};
 use crate::planner::{
-    FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext, PathGoal,
-    PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
+    Admitted, FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext,
+    PathGoal, PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
 };
 use crate::robot::{self, ARMS, Posture};
 use crate::settle::{ContactGap, Settle};
@@ -167,8 +168,8 @@ pub fn arm_launch() -> ArmLaunch {
 
 /// The planner config of the tests: a 10 ms period, 10 rad/s on every
 /// joint, [`A_MAX`], a 1 m/s stream cap, joint limits of +-10 rad, a start
-/// tolerance of 0.01 rad, and a node clock that gives no time, as the tests
-/// bind none.
+/// tolerance of 0.01 rad, and the host's time with a runtime clock that
+/// gives no time, as the tests bind none.
 pub fn plan_config() -> PlanConfig {
     PlanConfig {
         cycle_period: TEST_PERIOD,
@@ -181,7 +182,7 @@ pub fn plan_config() -> PlanConfig {
         }; ARM_DOF],
         start_tolerance_rad: 0.01,
         robot_frame: description(V1).root_link(),
-        clock: || Err("clock not ready: the tests bind no clock".to_string()),
+        time: LoopTime::host(|| Err("clock not ready: the tests bind no clock".to_string())),
     }
 }
 
@@ -293,22 +294,22 @@ pub fn pose_setpoint(
 }
 
 /// A move slot claimed as an action handler claims it when it admits a goal,
-/// and the release of the claim, which the goal carries.
-pub fn claimed_move_slot() -> (MoveSlot, SlotRelease) {
+/// and the claim, which the goal carries.
+pub fn claimed_move_slot() -> (MoveSlot, Admitted) {
     let move_slot = MoveSlot::default();
-    let release = move_slot.claim().expect("a new slot is free");
-    (move_slot, release)
+    let claim = Admitted::claim(&move_slot).expect("a new slot is free");
+    (move_slot, claim)
 }
 
 /// The move slots of both arms, those of `arms` claimed as the action's
-/// admission claims them, and the releases of the claims in the order of
+/// admission claims them, and the claims in the order of
 /// `arms`.
-pub fn claimed(arms: &ArmOrder) -> (MoveSlots, Vec<SlotRelease>) {
+pub fn claimed(arms: &ArmOrder) -> (MoveSlots, Vec<Admitted>) {
     let move_slots = PerArm::from_fn(|_| MoveSlot::default());
     let claims = arms
         .ids()
         .iter()
-        .map(|&arm| move_slots[arm].claim().expect("a new slot is free"))
+        .map(|&arm| Admitted::claim(&move_slots[arm]).expect("a new slot is free"))
         .collect();
     (move_slots, claims)
 }
@@ -506,7 +507,7 @@ fn array_of(arms: &ArmOrder, joints: &PerArm<JointVec, ARMS>) -> Vec<f64> {
 
 /// A goal of a path of `arms` through `waypoints` over `duration` at least,
 /// with no expected start and no contact check, settling under `settle`,
-/// reporting on `reply`, holding `claims`, the releases of the claims on its
+/// reporting on `reply`, holding `claims`, the claims on its
 /// arms in the order of `arms`.
 pub fn path_goal_through(
     arms: &ArmOrder,
@@ -514,7 +515,7 @@ pub fn path_goal_through(
     duration: Duration,
     settle: Settle<Vec<f64>>,
     reply: ShareReply,
-    claims: Vec<SlotRelease>,
+    claims: Vec<Admitted>,
 ) -> PathGoal {
     PathGoal {
         path: JointPath {

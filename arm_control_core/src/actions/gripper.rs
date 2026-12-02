@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use crate::robot::gripper_in;
 use control_core::move_seconds::MoveSeconds;
-use control_core::move_slot::SlotRelease;
 use control_core::serving::hand_over;
 use robot_description::ArmId;
 
@@ -23,7 +22,7 @@ use crate::actions::{GRIPPER_WORDS, MoveSlots, admit_limb};
 use crate::failure::{Failure, FailureKind};
 use crate::gripper_move::{EffortCap, GripperGoal, GripperReply, MoveGripperContext};
 use crate::liveness::ArmReadiness;
-use crate::planner::GoalSenders;
+use crate::planner::{Admitted, GoalSenders};
 use crate::streams::Activity;
 
 /// The fields of a `move_gripper` goal, field for field.
@@ -72,14 +71,13 @@ pub fn gripper_goal_request(
 
 /// Admit a `move_gripper` goal of `fields`: its values parsed, a value it
 /// does not take refused with `rejected`, then its gripper free and its arm's
-/// move slot claimed ([`admit_limb`]), giving the request and the release of
-/// its claim.
+/// move slot claimed ([`admit_limb`]), giving the request and its claim.
 pub fn admit_gripper_move(
     fields: &GripperGoalFields<'_>,
     readiness: &ArmReadiness,
     activity: &Activity,
     move_slots: &MoveSlots,
-) -> std::result::Result<(GripperGoalRequest, SlotRelease), Failure> {
+) -> std::result::Result<(GripperGoalRequest, Admitted), Failure> {
     let request = gripper_goal_request(fields)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
     let arm = request.arm;
@@ -97,7 +95,7 @@ pub fn admit_gripper_move(
 /// the coordinator's channel is closed, which the handler's loop ends on.
 pub async fn start_gripper_move(
     goal_txs: &GoalSenders<GripperGoal>,
-    (request, move_slot): (GripperGoalRequest, SlotRelease),
+    (request, move_slot): (GripperGoalRequest, Admitted),
     ctx: Box<dyn MoveGripperContext>,
 ) -> ControlFlow<()> {
     let GripperGoalRequest {
@@ -188,7 +186,7 @@ macro_rules! gripper_move_handler {
         }
 
         /// Expose `move_gripper`: validate + claim, then hand the goal to the
-        /// coordinator with the release of its claim. The coordinator releases
+        /// coordinator with its claim. The coordinator releases
         /// the move slot when the move ends.
         pub async fn run_move_gripper(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
@@ -241,6 +239,7 @@ macro_rules! gripper_move_handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use control_core::loop_time::Instants;
     use control_core::move_slot::MoveSlot;
     use robot_description::PerArm;
     use tokio::sync::mpsc;
@@ -274,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn a_gripper_move_is_admitted_and_started_on_its_arm() {
         let readiness = PerArm::from_fn(|_| shared(Readiness::Fresh));
-        let activity = PerArm::from_fn(|_| LeaderActivity::default());
+        let activity = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
         let move_slots = PerArm::from_fn(|_| MoveSlot::default());
         let refused = refusal(admit_gripper_move(
             &fields(gripper_name(LEFT), f64::NAN),

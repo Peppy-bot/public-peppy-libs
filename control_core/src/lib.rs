@@ -16,7 +16,12 @@
 //! the glue a robot node expands over its generated crate: its messaging, its
 //! followers of a link of transforms and the payload of its transforms.
 //!
-//! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
+//! - [`pacer`]: fixed-rate pacing for a control loop, on the host's time or a
+//!   node's clock, with overrun accounting.
+//! - [`loop_time`]: the time a node's control loop runs on, the host's or the
+//!   node's clock, each tick's time one reading of it, the instants of the
+//!   readers beside the loop, and a loop's last tick on a clock that can step
+//!   back ([`LastTick`](loop_time::LastTick)).
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
 //!   ([`chase_step`](chase::chase_step)), and the chase along the line to a
 //!   target ([`chase_along`](chase::chase_along)).
@@ -162,6 +167,7 @@ pub mod footprint;
 pub mod geometry;
 pub mod latched_log;
 pub mod limiter;
+pub mod loop_time;
 pub mod minimum_jerk;
 pub mod motor_health;
 pub mod move_seconds;

@@ -22,7 +22,6 @@ use crate::robot::{JointLimits, arm_in};
 use control_core::asking::ask_loop;
 use control_core::geometry::{PoseTarget, Stamped};
 use control_core::move_seconds::MoveSeconds;
-use control_core::move_slot::SlotRelease;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, Unplaced};
 use control_core::serving::hand_over;
@@ -40,7 +39,8 @@ use crate::coordinator::CoordinatorRequest;
 use crate::failure::{Failure, FailureKind, TargetFailure};
 use crate::liveness::ArmReadiness;
 use crate::planner::{
-    ArmMoveRequest, Goal, GoalSenders, JointReply, MoveArmContext, MoveArmJointsContext, PlanCheck,
+    Admitted, ArmMoveRequest, Goal, GoalSenders, JointReply, MoveArmContext, MoveArmJointsContext,
+    PlanCheck,
 };
 use crate::settle::{ContactGap, PoseTolerance, Settle};
 use crate::streams::Activity;
@@ -228,15 +228,14 @@ pub fn joint_move_request(
 
 /// Admit a `move_arm_joints` goal of `fields`: its values parsed against
 /// `limits`, a value it does not take refused with `rejected`, then its arm
-/// free and claimed ([`admit_limb`]), giving the request and the release of
-/// its claim.
+/// free and claimed ([`admit_limb`]), giving the request and its claim.
 pub fn admit_joint_move(
     fields: &JointMoveFields<'_>,
     limits: &JointLimits,
     readiness: &ArmReadiness,
     activity: &Activity,
     move_slots: &MoveSlots,
-) -> std::result::Result<(JointMoveRequest, SlotRelease), Failure> {
+) -> std::result::Result<(JointMoveRequest, Admitted), Failure> {
     let request = joint_move_request(fields, limits)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
     let arm = request.arm;
@@ -254,7 +253,7 @@ pub fn admit_joint_move(
 /// once the coordinator's channel is closed, which the handler's loop ends on.
 pub async fn start_joint_move(
     goal_txs: &GoalSenders<Goal>,
-    (request, move_slot): (JointMoveRequest, SlotRelease),
+    (request, move_slot): (JointMoveRequest, Admitted),
     ctx: Box<dyn MoveArmJointsContext>,
 ) -> ControlFlow<()> {
     let goal = Goal::Joint {
@@ -277,14 +276,14 @@ pub async fn start_joint_move(
 
 /// Admit a `move_arm` goal of `fields`: parsed and its target placed by
 /// `placer` ([`move_arm_goal`]), then its arm free and claimed
-/// ([`admit_limb`]), giving the goal and the release of its claim.
+/// ([`admit_limb`]), giving the goal and its claim.
 pub fn admit_move_arm(
     placer: &Placer,
     fields: MoveArmFields<'_>,
     readiness: &ArmReadiness,
     activity: &Activity,
     move_slots: &MoveSlots,
-) -> std::result::Result<(MoveArmGoal, SlotRelease), TargetFailure> {
+) -> std::result::Result<(MoveArmGoal, Admitted), TargetFailure> {
     let goal = move_arm_goal(placer, fields)?;
     let arm = goal.request.arm;
     let move_slot = admit_limb(
@@ -302,7 +301,7 @@ pub fn admit_move_arm(
 /// [`start_joint_move`].
 pub async fn start_move_arm(
     goal_txs: &GoalSenders<Goal>,
-    (goal, move_slot): (MoveArmGoal, SlotRelease),
+    (goal, move_slot): (MoveArmGoal, Admitted),
     ctx: Box<dyn MoveArmContext>,
 ) -> ControlFlow<()> {
     let MoveArmGoal {
@@ -489,7 +488,7 @@ macro_rules! arm_move_handlers {
         }
 
         /// Expose `move_arm_joints`: validate + claim, then hand the goal to
-        /// the arm's planner with the release of its claim. The planner
+        /// the arm's planner with its claim. The planner
         /// releases the move slot when the move ends.
         pub async fn run_move_arm_joints(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
@@ -545,7 +544,7 @@ macro_rules! arm_move_handlers {
         /// then hand the goal to the arm's planner, which plans IK along the
         /// path and runs it governed. The goal carries its target as the
         /// decider placed it, the tree placing a target once, when the
-        /// backbone accepts its goal, and the release of its claim.
+        /// backbone accepts its goal, and its claim.
         pub async fn run_move_arm(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
@@ -841,7 +840,9 @@ mod tests {
                 readiness: PerArm::from_fn(|_| {
                     crate::test_support::shared(crate::liveness::Readiness::Fresh)
                 }),
-                activity: PerArm::from_fn(|_| crate::streams::LeaderActivity::default()),
+                activity: PerArm::from_fn(|_| {
+                    crate::streams::LeaderActivity::on(control_core::loop_time::Instants::Host)
+                }),
                 move_slots: PerArm::from_fn(|_| MoveSlot::default()),
             }
         }

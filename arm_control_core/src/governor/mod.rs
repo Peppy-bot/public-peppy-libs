@@ -1602,7 +1602,9 @@ mod tests {
 
         use crate::arm_order::ArmOrder;
         use crate::failure::PathFailure;
-        use crate::planner::{Outcome, Resumed, judge_path, resume_judged_path, start_path};
+        use crate::planner::{
+            Outcome, Resumed, StepBack, judge_path, resume_judged_path, start_path,
+        };
         use crate::settle::Settle;
         use crate::test_support::{claimed, path_goal_through, planner_holding, share_reply};
 
@@ -1637,8 +1639,14 @@ mod tests {
         );
         let measuring = |q: &GovState| PerArm::from_fn(|arm| Ok(standing_at(q.arms[arm])));
         let lift_held = false;
-        let judgment = start_path(&mut planners, goal, &measuring(&taken), lift_held)
-            .expect("the goal is taken");
+        let judgment = start_path(
+            &mut planners,
+            goal,
+            &measuring(&taken),
+            lift_held,
+            StepBack::default(),
+        )
+        .expect("the goal is taken");
         let guard = g.guard_at(taken, FIXED_MOUNT);
         let verdict = judge_path(
             &judgment.plan,
@@ -3942,7 +3950,7 @@ max={} us | over budget {over}/{}",
     // sized.
     #[hegel::test(test_cases = 12, seed = Some(2))]
     fn a_stream_holds_the_linear_cap_and_the_velocity_limits(tc: hegel::TestCase) {
-        use crate::planner::{PlanConfig, Planner};
+        use crate::planner::{PlanConfig, Planner, StepBack};
         use crate::test_support::{claimed_move_slot, plan_config};
         use crate::upstream::Upstream;
         use srs_model::JointVec;
@@ -3995,6 +4003,7 @@ max={} us | over budget {over}/{}",
                 Some(command),
                 &mut goals,
                 &move_slot,
+                StepBack::default(),
                 t0 + period * k,
             ));
             let mut candidate = held;
@@ -4035,7 +4044,7 @@ max={} us | over budget {over}/{}",
     // velocity limit takes in a control period.
     #[test]
     fn a_teleop_stream_through_the_straight_arm_steps_within_the_velocity_limits() {
-        use crate::planner::{PlanConfig, Planner};
+        use crate::planner::{PlanConfig, Planner, StepBack};
         use crate::test_support::{claimed_move_slot, plan_config};
         use crate::upstream::Upstream;
         use srs_model::chain_kinematics::{PRECISION_M, pose_miss};
@@ -4094,6 +4103,7 @@ max={} us | over budget {over}/{}",
                         Some(command),
                         &mut goals,
                         &move_slot,
+                        StepBack::default(),
                         now,
                     ));
                     let mut candidate = held;

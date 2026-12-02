@@ -21,7 +21,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use control_core::move_slot::{Busy, MoveSlot, SlotRelease};
+use control_core::move_slot::{Busy, MoveSlot};
 use control_core::positive_finite::PositiveFinite;
 use robot_description::{ArmId, PerArm};
 use tokio::sync::mpsc;
@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 use crate::failure::{ARM_BUSY, Failure, FailureKind, GRIPPER_BUSY};
 use crate::lift::lift_silent_refusal;
 use crate::liveness::{Readiness, SharedReadiness};
+use crate::planner::Admitted;
 use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::settle::ContactGap;
 use crate::streams::LeaderActivity;
@@ -124,20 +125,18 @@ pub(crate) fn busy_refusal(busy: Busy, words: &LimbWords) -> Failure {
 
 /// Claim the move slot of the limb on each arm of `arms`, in their order,
 /// `move_slots` being the slots of the arms or of the grippers, `words`
-/// their limb's: the release of each claim in that order, or the first arm
+/// their limb's: each claim in that order ([`Admitted`]), or the first arm
 /// whose slot another move or a holder holds, with its refusal
-/// ([`busy_refusal`]). A refusal drops the releases of the claims before it,
-/// so it never leaves a slot held.
+/// ([`busy_refusal`]). A refusal drops the claims before it, so it never
+/// leaves a slot held.
 pub(crate) fn claim_slots(
     arms: &[ArmId],
     move_slots: &MoveSlots,
     words: &LimbWords,
-) -> Result<Vec<SlotRelease>, (ArmId, Failure)> {
+) -> Result<Vec<Admitted>, (ArmId, Failure)> {
     arms.iter()
         .map(|&arm| {
-            move_slots[arm]
-                .claim()
-                .map_err(|busy| (arm, busy_refusal(busy, words)))
+            Admitted::claim(&move_slots[arm]).map_err(|busy| (arm, busy_refusal(busy, words)))
         })
         .collect()
 }
@@ -147,16 +146,16 @@ pub type MoveSlots = PerArm<MoveSlot, ARMS>;
 
 /// Admit a move on one limb: [`check_limb_free`], then claim the limb's
 /// move slot, or its refusal while another move or a holder holds it
-/// ([`busy_refusal`]). The goal carries the release of the claim, and the
+/// ([`busy_refusal`]). The goal carries the claim ([`Admitted`]), and the
 /// move that runs it then.
 pub fn admit_limb(
     readiness: &SharedReadiness,
     leader: &LeaderActivity,
     move_slot: &MoveSlot,
     words: &LimbWords,
-) -> Result<SlotRelease, Failure> {
+) -> Result<Admitted, Failure> {
     check_limb_free(readiness.get(), leader.streaming(), words)?;
-    move_slot.claim().map_err(|busy| busy_refusal(busy, words))
+    Admitted::claim(move_slot).map_err(|busy| busy_refusal(busy, words))
 }
 
 /// The ends the shares of a goal report on `ends`, once `pending` have
@@ -191,6 +190,7 @@ mod tests {
     use super::*;
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::test_support::{LEFT, RIGHT};
+    use control_core::loop_time::Instants;
 
     /// A limb with no fresh state, and an arm held for the lift's silence,
     /// is unavailable whatever its leader does, each in its own words; a
@@ -217,22 +217,22 @@ mod tests {
         assert_eq!(check_limb_free(Readiness::Fresh, false, &ARM_WORDS), Ok(()));
     }
 
-    /// A free limb is claimed until the release its admission gives drops; a
+    /// A free limb is claimed until the claim its admission gives drops; a
     /// second move on it is refused busy, and a refused move claims nothing.
     #[test]
     fn admitting_a_move_claims_the_limb_once() {
         let fresh = SharedReadiness::default();
         fresh.set(Readiness::Fresh);
-        let idle = LeaderActivity::default();
+        let idle = LeaderActivity::on(Instants::Host);
         let move_slot = MoveSlot::default();
-        let release = admit_limb(&fresh, &idle, &move_slot, &ARM_WORDS).expect("a free limb");
+        let claim = admit_limb(&fresh, &idle, &move_slot, &ARM_WORDS).expect("a free limb");
         assert!(move_slot.is_claimed(), "the move holds the limb");
         assert_eq!(
             admit_limb(&fresh, &idle, &move_slot, &ARM_WORDS).err(),
             Some(Failure::new(FailureKind::PreconditionFailed, ARM_BUSY))
         );
-        drop(release);
-        assert!(!move_slot.is_claimed(), "the release frees the limb");
+        drop(claim);
+        assert!(!move_slot.is_claimed(), "the dropped claim frees the limb");
 
         let held = move_slot.hold(LIFT_GOAL_RUNS).expect("a free limb");
         assert_eq!(
