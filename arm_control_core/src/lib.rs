@@ -29,8 +29,8 @@
 //! - [`settle`]: how a move settles, and the contact gap it ends on.
 //! - [`gripper_move`]: the gripper moves the loop runs.
 //! - [`lift`]: the lift that carries the arms on a robot with one: its
-//!   measurements, its goals, the run of each goal a node implements, and its
-//!   sends.
+//!   measurements, whether its sensing reports, its goals, the run of each
+//!   goal a node implements, and its sends.
 //! - [`governor`]: the self-collision governor over both arms and grippers.
 //! - [`path_checks`]: the judgments of joint paths beside the loop.
 //! - [`liveness`]: each follower's delivery watchdog and cadence, and each

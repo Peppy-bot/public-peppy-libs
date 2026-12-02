@@ -34,7 +34,7 @@ use crate::config::{ArmLaunch, ArmParams};
 use crate::failure::{Failure, PathFailure};
 use crate::governor::{GovState, GuardAt, NearestPair, PathArms, PathBlocked};
 use crate::gripper_move::MoveGripperContext;
-use crate::lift::{LiftContext, LiftGoal, LiftRequest, LiftState};
+use crate::lift::{LiftContext, LiftGoal, LiftRequest, LiftState, LiftStatus};
 use crate::liveness::{Readiness, SharedReadiness};
 use crate::planner::{
     FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext, PathGoal,
@@ -616,6 +616,13 @@ pub fn shared(readiness: Readiness) -> SharedReadiness {
     let shared = SharedReadiness::default();
     shared.set(readiness);
     shared
+}
+
+/// The lift's status as the loop shares it, written `reports`.
+pub fn lift_status(reports: bool) -> LiftStatus {
+    let status = LiftStatus::default();
+    status.set_reports(reports);
+    status
 }
 
 /// The positions of the mount of an OpenArm's arms, which fixed joints alone
