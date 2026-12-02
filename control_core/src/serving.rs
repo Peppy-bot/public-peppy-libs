@@ -1,7 +1,9 @@
 //! The loop that serves one service for the life of a node, and the pause
 //! after a runtime error; the goal an action's decider accepts, kept until
-//! its handler takes it ([`Accepted`]); and the loop that serves an action's
-//! goals one at a time ([`serve_goals`]).
+//! its handler takes it ([`Accepted`]); the loop that serves an action's
+//! goals one at a time ([`serve_goals`]); the hand-over of a goal or a
+//! message to the loop that runs it ([`hand_over`]); and the error of a
+//! goal's end in words ([`error_in_words`]).
 
 use std::fmt::Display;
 use std::future::Future;
@@ -9,7 +11,8 @@ use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use tracing::warn;
+use tokio::sync::mpsc;
+use tracing::{error, warn};
 
 use crate::latched_log::LatchedLog;
 use crate::sync::lock_ignoring_poison;
@@ -127,6 +130,29 @@ pub async fn serve_goals<T, C, E>(
             return Ok(());
         }
     }
+}
+
+/// What a goal's end or feedback, `sent` through the goal's generated context, gives, as the
+/// goal contexts of the libraries give it: its error in words.
+pub async fn error_in_words<E: Display>(
+    sent: impl Future<Output = Result<(), E>>,
+) -> Result<(), String> {
+    sent.await.map_err(|e| e.to_string())
+}
+
+/// Hand `value` to the loop that reads `sender`'s channel: `Continue` once the channel takes
+/// it, or, once the channel is closed, `closed`, the caller's words for the loop that has
+/// ended, logged at error level, and `Break`, which a goal's start ends on.
+pub async fn hand_over<T>(
+    sender: &mpsc::Sender<T>,
+    value: T,
+    closed: impl Display,
+) -> ControlFlow<()> {
+    if sender.send(value).await.is_err() {
+        error!("{closed}");
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
 }
 
 #[cfg(test)]
@@ -428,5 +454,35 @@ mod tests {
             .await;
         });
         serving.await.expect("the loop ends at the cancel");
+    }
+
+    // A goal's end that reaches its caller gives Ok, and one that does not gives its error in
+    // words.
+    #[tokio::test]
+    async fn the_error_of_a_goals_end_is_given_in_words() {
+        assert_eq!(error_in_words(async { Ok::<(), u8>(()) }).await, Ok(()));
+        assert_eq!(
+            error_in_words(async { Err::<(), _>("the caller is gone") }).await,
+            Err("the caller is gone".to_string())
+        );
+    }
+
+    // A value goes to an open channel and keeps its caller going, logging nothing; on a closed
+    // channel the caller's words are logged once and the caller breaks.
+    #[tokio::test]
+    async fn a_hand_over_continues_on_an_open_channel_and_breaks_on_a_closed_one() {
+        let (logged, _guard) = Logged::capture();
+        let closed = "planner: the loop is not running";
+        let (sender, mut receiver) = mpsc::channel(1);
+        assert_eq!(
+            hand_over(&sender, 7, closed).await,
+            ControlFlow::Continue(())
+        );
+        assert_eq!(receiver.recv().await, Some(7));
+        assert_eq!(logged.lines_holding(closed), 0);
+        drop(receiver);
+        assert_eq!(hand_over(&sender, 8, closed).await, ControlFlow::Break(()));
+        assert_eq!(logged.lines_holding(closed), 1);
+        assert_eq!(logged.lines_holding("ERROR"), 1);
     }
 }

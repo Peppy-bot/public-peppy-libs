@@ -25,6 +25,7 @@ use control_core::move_seconds::MoveSeconds;
 use control_core::move_slot::SlotRelease;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, Unplaced};
+use control_core::serving::hand_over;
 use control_core::sync::wait_for;
 use robot_description::ArmId;
 use srs_model::{JointVec, take_targets};
@@ -266,11 +267,12 @@ pub async fn start_joint_move(
         },
         move_slot,
     };
-    if goal_txs[request.arm].send(goal).await.is_err() {
-        error!("move_arm_joints: coordinator channel closed");
-        return ControlFlow::Break(());
-    }
-    ControlFlow::Continue(())
+    hand_over(
+        &goal_txs[request.arm],
+        goal,
+        "move_arm_joints: coordinator channel closed",
+    )
+    .await
 }
 
 /// Admit a `move_arm` goal of `fields`: parsed and its target placed by
@@ -315,11 +317,12 @@ pub async fn start_move_arm(
         ctx,
         move_slot,
     };
-    if goal_txs[request.arm].send(goal).await.is_err() {
-        error!("move_arm: coordinator channel closed");
-        return ControlFlow::Break(());
-    }
-    ControlFlow::Continue(())
+    hand_over(
+        &goal_txs[request.arm],
+        goal,
+        "move_arm: coordinator channel closed",
+    )
+    .await
 }
 
 /// Whether a `move_arm` goal of these fields has a plan: its fields parsed and

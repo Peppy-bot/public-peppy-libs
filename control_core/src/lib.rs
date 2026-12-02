@@ -88,8 +88,10 @@
 //!   of one stream and its follow ([`listen_one`](receiving::listen_one)).
 //! - [`serving`]: the loop that serves one service for the life of a node,
 //!   with the pause after a runtime error, the goal an action's decider
-//!   accepts, kept until its handler takes it, and the loop that serves an
-//!   action's goals one at a time.
+//!   accepts, kept until its handler takes it, the loop that serves an
+//!   action's goals one at a time, the hand-over of a goal or a message
+//!   to the loop that runs it ([`hand_over`](serving::hand_over)), and the
+//!   error of a goal's end in words.
 //! - [`asking`]: the loop that asks another node until it answers, with the
 //!   pause after a failed ask, the wait until another node is ready
 //!   ([`ask_until_ready`](asking::ask_until_ready)), and the ask of a loop of the
@@ -102,8 +104,9 @@
 //!   the robot's initializer names it on each readiness call.
 //! - [`setpoint_stream`]: the latest setpoint, published to a sink on a fixed
 //!   interval until cancelled, with one warning per failure burst.
-//! - [`throttle`]: admitting a repeating event at most once per window, and
-//!   the window of a node's throttled failure log.
+//! - [`throttle`]: admitting a repeating event at most once per window, the
+//!   window of a node's throttled failure log, and a stream's log of the
+//!   messages it drops ([`DropLog`](throttle::DropLog)).
 //! - [`port`]: why a message a library's loop sends through its node's port
 //!   did not go out, the throttled failure log of each of its outputs, the
 //!   messaging the port sends through ([`Messaging`](port::Messaging)), and

@@ -4,9 +4,10 @@
 //! setpoints (drive_link), and runs the base's planned moves (base_motion) and the robot stop
 //! (robot_stop). The node holds its contracts' generated types and the glue around them: it
 //! hands this crate its parameters ([`config::BaseParams`]), each goal's request
-//! ([`goal::DriveGoal`], [`goal::MoveGoal`]) and each event of its streams
-//! ([`control::Event`]), and the control loop sends every message and goal reply back through
-//! the node's port ([`port::BasePort`]).
+//! ([`goal::DriveGoal`], [`goal::MoveGoal`]), each message of its streams
+//! ([`streams::WheelMeasurement`], [`streams::DriveSetpoint`]) and each robot stop, an event of
+//! the control loop ([`control::Event::Stop`]), and the control loop sends every message and goal
+//! reply back through the node's port ([`port::BasePort`]).
 //!
 //! One velocity path carries every motion: the leader's setpoint that the base follows, or the
 //! setpoint a goal plans each step, passes control_core's limiter, stepped once per
@@ -31,6 +32,8 @@
 //! - [`failure`]: why the base refuses or fails a goal.
 //! - [`transforms`]: the odometry frame and the robot frame, and the transforms the base
 //!   measures as the transforms contract carries them.
+//! - [`streams`]: the wheels' measured angles and the leader's setpoints the base receives,
+//!   each handed to the control loop.
 //!
 //! The macros a node expands over its generated crate, each documented with its input, what it
 //! gives and the generated members it needs:
@@ -44,6 +47,8 @@
 //! - [`base_motion_handlers!`]: the node's handlers of drive_base and move_base, each goal
 //!   admitted ([`goal::admit_drive`], [`goal::admit_move`]) and handed to the control loop
 //!   ([`goal::start_drive`], [`goal::start_move`]).
+//! - [`base_listeners!`]: the node's listeners of the wheels' measured angles and the leader's
+//!   setpoints ([`streams::follow_wheels`], [`streams::follow_drive_setpoints`]).
 
 #![forbid(unsafe_code)]
 
@@ -58,6 +63,7 @@ pub mod port;
 mod reports;
 mod rest;
 pub mod status;
+pub mod streams;
 #[cfg(test)]
 mod test_rig;
 pub mod transforms;
