@@ -3,10 +3,13 @@
 //! it), every value the base takes or the refusal (`rejected`) naming the value it does
 //! not; then the goal placed by the robot's tree, refused with the lookup's failure kind
 //! where the tree cannot place it, and its placed value held to the floor plane and to the
-//! base's limits, each refused with `rejected` naming the value as placed and what to send
-//! ([`drive`], [`movement`]); then the goal admitted on the base's state, which claims the
-//! base's move slot for it ([`admit`]).
+//! base's limits, each refused with `rejected` naming the value as placed and what to send;
+//! then the goal admitted on the base's state, which claims the base's move slot for it
+//! ([`admit_drive`], [`admit_move`]). An admitted goal goes with its claim and its context to
+//! the control loop ([`start_drive`], [`start_move`]), and a node declares the handler of each
+//! action over its generated module ([`base_motion_handlers!`](crate::base_motion_handlers)).
 
+use std::ops::ControlFlow;
 use std::time::SystemTime;
 
 use control_core::geometry::{
@@ -21,10 +24,13 @@ use control_core::robot_tree::{Placer, Unplaced};
 use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::normalize_angle;
+use tracing::error;
 
 use crate::config::{AxisSpec, BaseAxes, BaseConfig};
+use crate::control::{AcceptedGoal, Event, EventSender};
 use crate::failure::{Failure, FailureKind, TargetFailure};
 use crate::move_control::{DriveSteering, MoveAxes, MovePlan, Tolerances, plan_move};
+use crate::port::BasePort;
 use crate::status::{Admitted, BaseStatus};
 use crate::transforms::{ODOMETRY_FRAME, odometry_frame};
 
@@ -328,7 +334,7 @@ fn rejected(reason: String) -> TargetFailure {
 
 /// A drive_base goal off the wire: its fields, its velocity placed in the
 /// robot frame by `placer`, then held to the base's limits.
-pub fn drive(
+fn drive(
     data: &DriveGoal,
     config: &BaseConfig,
     placer: &Placer,
@@ -342,7 +348,7 @@ pub fn drive(
 
 /// A move_base goal off the wire: its fields, its target placed by `placer` in
 /// odom and in the robot frame, then held to the floor plane and planned.
-pub fn movement(
+fn movement(
     data: &MoveGoal,
     config: &BaseConfig,
     placer: &Placer,
@@ -369,7 +375,7 @@ pub fn movement(
 /// odometry the robot's tree places by is read before the placement, and the
 /// goal is admitted on it: the control loop fails a goal whose odometry
 /// started over since ([`BaseStatus::odometry_start`]).
-pub fn admit<R>(
+fn admit<R>(
     place: impl FnOnce() -> Result<R, TargetFailure>,
     status: &BaseStatus,
     slot: &MoveSlot,
@@ -381,19 +387,230 @@ pub fn admit<R>(
     Ok((request, admitted))
 }
 
+/// Admit a drive_base goal off the wire: its fields parsed, its velocity placed in the robot
+/// frame by `placer` and held to the base's limits, then the base's move slot claimed for it
+/// on the base's state at the time the node's `clock` reads, giving the request and its claim,
+/// or the refusal. The odometry the robot's tree places by is read before the placement, and
+/// the goal is admitted on it ([`BaseStatus::odometry_start`]).
+pub fn admit_drive(
+    goal: &DriveGoal,
+    config: &BaseConfig,
+    placer: &Placer,
+    status: &BaseStatus,
+    slot: &MoveSlot,
+    clock: RuntimeClock,
+) -> Result<(DriveRequest, Admitted), TargetFailure> {
+    admit(|| drive(goal, config, placer), status, slot, clock)
+}
+
+/// Admit a move_base goal off the wire: its fields parsed, its target placed by `placer` in
+/// odom and in the robot frame, held to the floor plane and planned, then the base's move slot
+/// claimed for it as [`admit_drive`] claims it, giving the request and its claim, or the
+/// refusal.
+pub fn admit_move(
+    goal: &MoveGoal,
+    config: &BaseConfig,
+    placer: &Placer,
+    status: &BaseStatus,
+    slot: &MoveSlot,
+    clock: RuntimeClock,
+) -> Result<(MoveRequest, Admitted), TargetFailure> {
+    admit(|| movement(goal, config, placer), status, slot, clock)
+}
+
+/// Hand an admitted drive_base goal with its claim to the control loop over `events`, with
+/// `ctx`, the goal's context, which the control loop ends: `Break` once the control loop has
+/// ended, which the handler's serving ends on, logged as
+/// `drive_base: the control loop is not running`.
+pub async fn start_drive<P: BasePort>(
+    events: &EventSender<P>,
+    (request, claim): (DriveRequest, Admitted),
+    ctx: P::DriveContext,
+) -> ControlFlow<()> {
+    let goal = AcceptedGoal::Drive {
+        request,
+        ctx: Box::new(ctx),
+        claim,
+    };
+    start(events, "drive_base", goal).await
+}
+
+/// Hand an admitted move_base goal with its claim to the control loop over `events`, with
+/// `ctx`, the goal's context, which the control loop ends and gives its feedback: `Break` once
+/// the control loop has ended, as [`start_drive`], logged as
+/// `move_base: the control loop is not running`.
+pub async fn start_move<P: BasePort>(
+    events: &EventSender<P>,
+    (request, claim): (MoveRequest, Admitted),
+    ctx: P::MoveContext,
+) -> ControlFlow<()> {
+    let goal = AcceptedGoal::Move {
+        request,
+        ctx: Box::new(ctx),
+        claim,
+    };
+    start(events, "move_base", goal).await
+}
+
+/// Hand `goal`, accepted by `action`'s handler, to the control loop over `events`: `Break`
+/// once the control loop has ended, logged.
+async fn start<P: BasePort>(
+    events: &EventSender<P>,
+    action: &str,
+    goal: AcceptedGoal<P>,
+) -> ControlFlow<()> {
+    if events.send(Event::Goal(goal)).await.is_err() {
+        error!("{action}: the control loop is not running");
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
+}
+
+/// Declares a node's handlers of base_motion's drive_base and move_base goals.
+///
+/// Input: the node's wrapper of a generated goal context, the node's port, the node's clock,
+/// and the generated module of each action, as the node has `use`d them:
+///
+/// ```text
+/// base_control_core::base_motion_handlers! {
+///     context: Generated,
+///     port: Port,
+///     clock: clock::now_ns,
+///     drive_base: drive_base,
+///     move_base: move_base,
+/// }
+/// ```
+///
+/// Emits `run_drive_base` and `run_move_base`. Each handler exposes its action, takes each
+/// goal's fields off the wire as this crate parses them, field for field ([`DriveGoal`],
+/// [`MoveGoal`]), admits it ([`admit_drive`], [`admit_move`]), answers a refusal in the
+/// action's failure kinds, and hands an admitted goal with its claim on the base to the
+/// control loop, its generated context behind this crate's context traits ([`start_drive`],
+/// [`start_move`]). A handler returns once its handle stops or the control loop has ended.
+/// The two generated action modules carry distinct types with an identical surface, and each
+/// gets its handler.
+///
+/// Needs: in each action's module, the generated `ActionHandle`, `GoalContext`,
+/// `GoalDecision`, `FailureKind` and `GoalRequestData`; the node's port a [`BasePort`] whose
+/// contexts are the node's wrapper of each generated one
+/// ([`base_goal_contexts!`](crate::base_goal_contexts)); the clock a [`RuntimeClock`]; the
+/// node's dependency `peppygen` under that name, as the path `::peppygen` names it where the
+/// macro expands.
+#[macro_export]
+macro_rules! base_motion_handlers {
+    (
+        context: $context:ident,
+        port: $port:ty,
+        clock: $clock:path,
+        drive_base: $drive:ident,
+        move_base: $move:ident $(,)?
+    ) => {
+        $crate::base_motion_handlers!(@handler
+            /// Expose `drive_base`: each goal off the wire, its fields as base_control_core
+            /// parses them, field for field, placed by `placer` and held to the base's limits,
+            /// then admitted on the base's state at the time the node's clock reads. The
+            /// admitted request and claim pass out of the decider, which the generated handle
+            /// calls once per goal, and go to the control loop over `events` as
+            /// `AcceptedGoal::Drive`, the generated context behind base_control_core's context
+            /// traits. Returns once the action's handle stops or the control loop has ended.
+            run_drive_base: $drive, $context, $port, $clock, admit_drive, start_drive,
+            |d| $crate::goal::DriveGoal {
+                velocity: $crate::goal::GoalVelocity {
+                    frame: d.velocity.frame.clone(),
+                    timestamp: d.velocity.timestamp,
+                    linear_velocity: d.velocity.linear_velocity,
+                    angular_velocity: d.velocity.angular_velocity,
+                },
+                hold_duration_s: d.hold_duration_s,
+                settle_timeout_s: d.settle_timeout_s,
+            }
+        );
+        $crate::base_motion_handlers!(@handler
+            /// Expose `move_base`: each goal off the wire, its fields as base_control_core
+            /// parses them, field for field, placed by `placer`, held to the floor plane and
+            /// planned, then admitted on the base's state at the time the node's clock reads.
+            /// The admitted request and claim pass out of the decider, which the generated
+            /// handle calls once per goal, and go to the control loop over `events` as
+            /// `AcceptedGoal::Move`, the generated context behind base_control_core's context
+            /// traits. Returns once the action's handle stops or the control loop has ended.
+            run_move_base: $move, $context, $port, $clock, admit_move, start_move,
+            |d| $crate::goal::MoveGoal {
+                target: $crate::goal::GoalTarget {
+                    frame: d.target.frame.clone(),
+                    timestamp: d.target.timestamp,
+                    position: d.target.position,
+                    orientation: d.target.orientation,
+                },
+                duration_s: d.duration_s,
+                settle_position_tolerance_m: d.settle_position_tolerance_m,
+                settle_orientation_tolerance_rad: d.settle_orientation_tolerance_rad,
+                settle_timeout_s: d.settle_timeout_s,
+            }
+        );
+    };
+    (@handler
+        $(#[$doc:meta])*
+        $run:ident: $action:ident, $context:ident, $port:ty, $clock:path, $admit:ident,
+        $start:ident, |$data:ident| $goal:expr
+    ) => {
+        $(#[$doc])*
+        pub async fn $run(
+            runner: ::std::sync::Arc<::peppygen::NodeRunner>,
+            config: ::std::sync::Arc<$crate::config::BaseConfig>,
+            placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
+            status: $crate::status::BaseStatus,
+            slot: $crate::__private::control_core::move_slot::MoveSlot,
+            events: $crate::control::EventSender<$port>,
+        ) -> ::peppygen::Result<()> {
+            let mut handle = $action::ActionHandle::expose(&runner).await?;
+            $crate::__private::control_core::serving::serve_goals(
+                async move |accepted_goal| {
+                    handle
+                        .handle_goal_next_request(|req| {
+                            let $data = &req.data;
+                            let goal = $goal;
+                            let admitted = $crate::goal::$admit(
+                                &goal, &config, &placer, &status, &slot, $clock,
+                            )
+                            .map_err(|refusal| refusal.for_member($action::FailureKind::parse));
+                            Ok(accepted_goal.decide(
+                                admitted,
+                                $action::GoalDecision::accept,
+                                $action::GoalDecision::refuse,
+                            ))
+                        })
+                        .await
+                },
+                async move |goal, ctx| $crate::goal::$start(&events, goal, $context(ctx)).await,
+            )
+            .await
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use std::f64::consts::PI;
+    use std::f64::consts::{FRAC_PI_2, PI};
+    use std::sync::Arc;
+    use std::time::Duration;
 
+    use control_core::node_clock::NodeClock;
+    use control_core::odometry::WheelSetpoint;
+    use control_core::port::PortError;
+    use control_core::robot_tree::RobotTree;
     use frame_tree::arithmetic::{quaternion_of_yaw, rotate};
+    use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
+    use tokio::sync::mpsc;
 
-    use crate::config::SlowestSpeeds;
+    use crate::config::{BaseParameters, SlowestSpeeds};
+    use crate::port::{BaseState, DriveState, FinalPose, GoalContext, MoveFeedback};
     use crate::test_rig::{
         AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, ROTATE_TO_HEADING_MIN_ANGLE_RAD,
-        SMOOTHING_FREQUENCY_HZ, botshare_sim_move_axes, move_axes, placer,
+        SMOOTHING_FREQUENCY_HZ, botshare_sim_move_axes, move_axes, params, placer,
     };
+    use crate::transforms::{ROBOT_FRAME, robot_frame};
 
     const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -810,5 +1027,256 @@ mod tests {
         // Asked for 60 s, the same move plans 60 s.
         let asked = at([2.5, 0.0, 0.0], 60.0).expect("within 60 s");
         assert_eq!(asked.plan.duration_s, 60.0);
+    }
+
+    /// The node's clock at 1 s.
+    fn at_one_second() -> Result<i64, String> {
+        Ok(1_000_000_000)
+    }
+
+    /// The rig's base on botshare_base.
+    fn config() -> BaseConfig {
+        BaseParameters::parse(&params())
+            .expect("the rig's parameters")
+            .configure("botshare_base", SystemTime::UNIX_EPOCH)
+            .expect("the bundled base")
+    }
+
+    /// A placer in the robot frame on a robot's tree on the wall clock that holds `transforms`,
+    /// each static.
+    fn placer_holding(transforms: Vec<TransformRecord>) -> Placer {
+        let tree =
+            RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0");
+        let initializer = Publisher {
+            core_node: "core".to_owned(),
+            instance_id: "initializer".to_owned(),
+        };
+        tree.take_static(&initializer, &StaticMessage { transforms })
+            .expect("the static transforms");
+        Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO)
+    }
+
+    /// A placer on a robot's tree whose robot frame stands at odom's origin.
+    fn placer_at_odometry_origin() -> Placer {
+        placer_holding(vec![TransformRecord::new(
+            ODOMETRY_FRAME,
+            ROBOT_FRAME,
+            [0.0; 3],
+            IDENTITY,
+        )])
+    }
+
+    /// The status of a base whose wheels report and whose odometry base_states reported.
+    fn reporting() -> BaseStatus {
+        let status = BaseStatus::default();
+        status.set_wheels_report(true);
+        status.set_odometry_start(SystemTime::UNIX_EPOCH);
+        status
+    }
+
+    // A drive_base velocity in a frame turned a quarter turn about +z from the robot frame is
+    // placed in the robot frame before the base's limits judge it: 0.1 m/s along that frame's
+    // -y is 0.1 m/s ahead, and its turn about z keeps its rate. The admitted drive claims the
+    // base's slot at the time the node's clock reads. The placement waits on the runtime as the
+    // generated decider's does, on a multi-thread runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drive_in_a_turned_frame_is_admitted_placed_in_the_robot_frame() {
+        let placer = placer_holding(vec![TransformRecord::new(
+            ROBOT_FRAME,
+            "turned",
+            [0.2, 0.0, 0.3],
+            quaternion_of_yaw(FRAC_PI_2),
+        )]);
+        let goal = DriveGoal {
+            velocity: GoalVelocity {
+                frame: Some("turned".to_owned()),
+                timestamp: None,
+                linear_velocity: [0.0, -0.1, 0.0],
+                angular_velocity: [0.0, 0.0, 0.2],
+            },
+            hold_duration_s: 1.0,
+            settle_timeout_s: 1.0,
+        };
+        let (status, slot) = (reporting(), MoveSlot::default());
+        let (request, claim) =
+            admit_drive(&goal, &config(), &placer, &status, &slot, at_one_second)
+                .expect("a drive in the turned frame");
+        let velocity = request.velocity;
+        assert!(
+            (velocity.linear_x() - 0.1).abs() < 1e-12
+                && velocity.linear_y() == 0.0
+                && (velocity.angular_z() - 0.2).abs() < 1e-12,
+            "{velocity:?}"
+        );
+        assert_eq!(claim.admitted_ns(), 1_000_000_000);
+        assert!(slot.is_claimed());
+    }
+
+    // A goal is admitted on the odometry the base reported before its placement ran: an
+    // odometry that starts over while the goal is placed leaves the claim on the one before.
+    #[test]
+    fn a_goal_is_admitted_on_the_odometry_read_before_its_placement() {
+        let (status, slot) = (reporting(), MoveSlot::default());
+        let started_over = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(5);
+        let placed = || {
+            status.set_odometry_start(started_over);
+            Ok(())
+        };
+        let ((), claim) = admit(placed, &status, &slot, at_one_second).expect("a placed goal");
+        assert_eq!(status.odometry_start(), Some(started_over));
+        assert_eq!(claim.odometry_start(), SystemTime::UNIX_EPOCH);
+    }
+
+    // A move is placed before the base's state admits it: a target in a frame the robot's tree
+    // does not hold is refused unplaced while the wheels are silent, and a placed move is
+    // refused while they are silent, each claiming nothing; once the wheels report, the move
+    // claims the base's slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_is_placed_then_admitted_on_the_base_state() {
+        let (config, placer, slot) = (config(), placer_at_odometry_origin(), MoveSlot::default());
+        let admit = |goal: &MoveGoal, status: &BaseStatus| {
+            admit_move(goal, &config, &placer, status, &slot, at_one_second)
+        };
+        let ahead = move_goal([1.0, 0.0, 0.0], IDENTITY, 0.0, 0.0);
+        let mut elsewhere = move_goal([1.0, 0.0, 0.0], IDENTITY, 0.0, 0.0);
+        elsewhere.target.frame = Some("elsewhere".to_owned());
+        assert!(matches!(
+            admit(&elsewhere, &BaseStatus::default()),
+            Err(TargetFailure::Unplaced(_))
+        ));
+        assert!(matches!(
+            admit(&ahead, &BaseStatus::default()),
+            Err(TargetFailure::Failed(Failure {
+                kind: FailureKind::ResourceUnavailable,
+                ..
+            }))
+        ));
+        assert!(!slot.is_claimed());
+        let (request, _claim) = admit(&ahead, &reporting()).expect("a move ahead");
+        assert_eq!(request.target, PlanarPose::new(1.0, 0.0, 0.0).unwrap());
+        assert!(slot.is_claimed());
+    }
+
+    /// A goal context that names its goal, and whose ends and feedback reach their caller.
+    struct Named(&'static str);
+
+    impl GoalContext for Named {
+        fn cancel_reason(&self) -> Option<String> {
+            None
+        }
+
+        async fn complete(&self, _: FinalPose, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn complete_cancelled(&self, _: String, _: FinalPose, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn fail(&self, _: Failure) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl MoveFeedback for Named {
+        async fn publish_feedback(&self, _: f64, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A port whose messages reach no one, each goal's context named.
+    struct Unsent;
+
+    impl BasePort for Unsent {
+        type DriveContext = Named;
+        type MoveContext = Named;
+
+        async fn send_wheel_setpoint(
+            &self,
+            _: SystemTime,
+            _: WheelSetpoint,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_base_state(&self, _: BaseState) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_drive_state(&self, _: DriveState) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn send_transforms(&self, _: MovingMessage) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    /// The action and the context's name of the goal `event` carries, `None` for another event.
+    fn goal_of(event: Option<Event<Unsent>>) -> Option<(&'static str, &'static str)> {
+        match event? {
+            Event::Goal(AcceptedGoal::Drive { ctx, .. }) => Some(("drive_base", ctx.0)),
+            Event::Goal(AcceptedGoal::Move { ctx, .. }) => Some(("move_base", ctx.0)),
+            _ => None,
+        }
+    }
+
+    // Each admitted goal goes to the control loop as its action's goal, with its context, and
+    // keeps the handler serving; once the control loop has ended, a start breaks it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_hands_the_goal_to_the_control_loop_and_breaks_once_it_ended() {
+        let (config, placer, status, slot) = (
+            config(),
+            placer_at_odometry_origin(),
+            reporting(),
+            MoveSlot::default(),
+        );
+        let drive = || {
+            admit_drive(
+                &drive_goal([0.1, 0.0, 0.0], [0.0; 3], 1.0, 1.0),
+                &config,
+                &placer,
+                &status,
+                &slot,
+                at_one_second,
+            )
+            .expect("a drive ahead")
+        };
+        let (events, mut control_loop) = mpsc::channel(1);
+        let started = start_drive::<Unsent>(&events, drive(), Named("first")).await;
+        assert_eq!(started, ControlFlow::Continue(()));
+        assert_eq!(
+            goal_of(control_loop.recv().await),
+            Some(("drive_base", "first"))
+        );
+        let movement = admit_move(
+            &move_goal([1.0, 0.0, 0.0], IDENTITY, 0.0, 0.0),
+            &config,
+            &placer,
+            &status,
+            &slot,
+            at_one_second,
+        )
+        .expect("a move ahead");
+        let started = start_move(&events, movement, Named("second")).await;
+        assert_eq!(started, ControlFlow::Continue(()));
+        assert_eq!(
+            goal_of(control_loop.recv().await),
+            Some(("move_base", "second"))
+        );
+        drop(control_loop);
+        let started = start_drive(&events, drive(), Named("third")).await;
+        assert_eq!(started, ControlFlow::Break(()));
+        let movement = admit_move(
+            &move_goal([1.0, 0.0, 0.0], IDENTITY, 0.0, 0.0),
+            &config,
+            &placer,
+            &status,
+            &slot,
+            at_one_second,
+        )
+        .expect("a move ahead");
+        let started = start_move(&events, movement, Named("fourth")).await;
+        assert_eq!(started, ControlFlow::Break(()));
     }
 }
