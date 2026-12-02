@@ -22,8 +22,8 @@
 //! - [`failure`]: why a move is refused or fails, and the kind of the same
 //!   name each generated member takes.
 //! - [`actions`]: the admission of each goal, the parse of its fields and the
-//!   claim of its limbs, and the end of a posture goal and of a joint path
-//!   from the ends of their shares.
+//!   claim of its limbs, the start of each admitted move, and the end of a
+//!   posture goal and of a joint path from the ends of their shares.
 //! - [`planner`]: each arm's planner, which turns its inputs into a candidate
 //!   setpoint each tick, and the joint paths of both arms.
 //! - [`settle`]: how a move settles, and the contact gap it ends on.
@@ -61,6 +61,12 @@
 //!   [`ArmPort`](port::ArmPort) over its messaging, and its declaration.
 //! - [`arm_listeners!`]: the node's listeners of the streams the loop reads,
 //!   each subscribing a pairing's two slots and following the stream.
+//! - [`arm_move_handlers!`]: the node's handlers of `move_arm_joints`,
+//!   `move_arm` and `check_arm_move`, with the context of each action.
+//! - [`gripper_move_handler!`]: the node's handler of `move_gripper`, with its
+//!   context.
+//! - [`joint_path_handler!`]: the node's handler of `execute_joint_path`, with
+//!   its context.
 
 #![forbid(unsafe_code)]
 
@@ -92,5 +98,7 @@ pub mod upstream;
 #[doc(hidden)]
 pub mod __private {
     pub use control_core;
+    pub use robot_description;
+    pub use srs_model;
     pub use tokio;
 }
