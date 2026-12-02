@@ -437,3 +437,119 @@ fn an_empty_window_is_refused() {
         |error, _| matches!(error, ConfigError::EmptyWindow),
     );
 }
+
+/// Stand-ins of a node's generated parameters: the fields base_params! reads.
+mod generated {
+    pub(super) struct Parameters {
+        pub(super) linear_limits: LinearLimits,
+        pub(super) angular_limits: AngularLimits,
+        pub(super) smoothing_frequency_hz: f64,
+        pub(super) velocity_rolling_window_size: u32,
+        pub(super) rotate_to_heading_min_angle_rad: f64,
+        pub(super) min_turn_rate_rad_s: f64,
+        pub(super) min_forward_speed_m_s: f64,
+        pub(super) min_backward_speed_m_s: f64,
+        pub(super) stop_answer_timeout_s: f64,
+        pub(super) cache_window_s: f64,
+        pub(super) lookup_timeout_s: f64,
+    }
+
+    pub(super) struct LinearLimits {
+        pub(super) min_velocity: f64,
+        pub(super) max_velocity: f64,
+        pub(super) max_acceleration: f64,
+        pub(super) max_deceleration: f64,
+        pub(super) deadband: f64,
+        pub(super) rest_velocity: f64,
+    }
+
+    pub(super) struct AngularLimits {
+        pub(super) min_rate: f64,
+        pub(super) max_rate: f64,
+        pub(super) max_acceleration: f64,
+        pub(super) max_deceleration: f64,
+        pub(super) deadband: f64,
+    }
+}
+
+// Each parameter, of a value no other parameter of its type holds, lands in
+// the field of its name: linear_limits' in `linear` with its rest_velocity
+// apart, and angular_limits' in `angular`, min_rate and max_rate its range.
+#[test]
+fn each_generated_parameter_lands_in_the_field_of_its_name() {
+    let given = generated::Parameters {
+        linear_limits: generated::LinearLimits {
+            min_velocity: 1.0,
+            max_velocity: 2.0,
+            max_acceleration: 3.0,
+            max_deceleration: 4.0,
+            deadband: 5.0,
+            rest_velocity: 6.0,
+        },
+        angular_limits: generated::AngularLimits {
+            min_rate: 7.0,
+            max_rate: 8.0,
+            max_acceleration: 9.0,
+            max_deceleration: 10.0,
+            deadband: 11.0,
+        },
+        smoothing_frequency_hz: 12.0,
+        velocity_rolling_window_size: 13,
+        rotate_to_heading_min_angle_rad: 14.0,
+        min_turn_rate_rad_s: 15.0,
+        min_forward_speed_m_s: 16.0,
+        min_backward_speed_m_s: 17.0,
+        stop_answer_timeout_s: 18.0,
+        cache_window_s: 19.0,
+        lookup_timeout_s: 20.0,
+    };
+    let BaseParams {
+        linear,
+        rest_velocity,
+        angular,
+        smoothing_frequency_hz,
+        velocity_rolling_window_size,
+        rotate_to_heading_min_angle_rad,
+        min_turn_rate_rad_s,
+        min_forward_speed_m_s,
+        min_backward_speed_m_s,
+        stop_answer_timeout_s,
+        cache_window_s,
+        lookup_timeout_s,
+    } = crate::base_params!(given);
+    assert_eq!(
+        linear,
+        AxisSpec {
+            min_velocity: 1.0,
+            max_velocity: 2.0,
+            max_acceleration: 3.0,
+            max_deceleration: 4.0,
+            deadband: 5.0,
+        }
+    );
+    assert_eq!(
+        angular,
+        AxisSpec {
+            min_velocity: 7.0,
+            max_velocity: 8.0,
+            max_acceleration: 9.0,
+            max_deceleration: 10.0,
+            deadband: 11.0,
+        }
+    );
+    assert_eq!(velocity_rolling_window_size, 13);
+    assert_eq!(
+        [
+            rest_velocity,
+            smoothing_frequency_hz,
+            rotate_to_heading_min_angle_rad,
+            min_turn_rate_rad_s,
+            min_forward_speed_m_s,
+            min_backward_speed_m_s,
+            stop_answer_timeout_s,
+            cache_window_s,
+            lookup_timeout_s,
+        ],
+        [6.0, 12.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0]
+    );
+}
