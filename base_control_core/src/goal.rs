@@ -21,10 +21,10 @@ use control_core::node_clock::RuntimeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, Unplaced};
+use control_core::serving::hand_over;
 use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::normalize_angle;
-use tracing::error;
 
 use crate::config::{AxisSpec, BaseAxes, BaseConfig};
 use crate::control::{AcceptedGoal, Event, EventSender};
@@ -143,7 +143,7 @@ fn within_range(field: &str, value: f64, limits: &str, range: &AxisSpec) -> Resu
 
 /// The refusal of a velocity that, placed in the robot frame, moves off the
 /// floor plane.
-pub fn velocity_off_the_floor(refusal: &GeometryError) -> String {
+pub(crate) fn velocity_off_the_floor(refusal: &GeometryError) -> String {
     match refusal {
         GeometryError::Vertical { z } => format!(
             "the velocity's linear_velocity, placed in the robot frame, moves {z} m/s along z: \
@@ -164,6 +164,19 @@ fn floor_pose(pose: PlanarPose) -> PlanarPose {
         .expect("a finite heading wraps to a finite heading")
 }
 
+/// A velocity off the wire, `linear_velocity` and `angular_velocity`, in the frame `placer`
+/// reads `frame` as, at `timestamp` or at the latest time for none.
+pub(crate) fn stamped_velocity(
+    placer: &Placer,
+    frame: Option<&str>,
+    timestamp: Option<SystemTime>,
+    linear_velocity: [f64; 3],
+    angular_velocity: [f64; 3],
+) -> Result<Stamped<Twist>, GeometryError> {
+    Twist::parse(linear_velocity, angular_velocity)
+        .and_then(|twist| Stamped::parse(placer.frame_of(frame), timestamp, twist))
+}
+
 /// A drive_base goal's fields off the wire, its velocity in the frame
 /// `placer` reads the goal's frame as.
 fn drive_fields(data: &DriveGoal, placer: &Placer) -> Result<DriveFields, String> {
@@ -171,15 +184,14 @@ fn drive_fields(data: &DriveGoal, placer: &Placer) -> Result<DriveFields, String
         MoveSeconds::positive_from_wire("hold_duration_s", data.hold_duration_s)?.get();
     let settle_timeout_s = MoveSeconds::from_wire("settle_timeout_s", data.settle_timeout_s)?.get();
     let velocity = &data.velocity;
-    let velocity = Twist::parse(velocity.linear_velocity, velocity.angular_velocity)
-        .and_then(|twist| {
-            Stamped::parse(
-                placer.frame_of(velocity.frame.as_deref()),
-                velocity.timestamp,
-                twist,
-            )
-        })
-        .map_err(|e| format!("the velocity: {e}"))?;
+    let velocity = stamped_velocity(
+        placer,
+        velocity.frame.as_deref(),
+        velocity.timestamp,
+        velocity.linear_velocity,
+        velocity.angular_velocity,
+    )
+    .map_err(|e| format!("the velocity: {e}"))?;
     Ok(DriveFields {
         velocity,
         hold_duration_ns: nanoseconds(hold_duration_s),
@@ -432,7 +444,12 @@ pub async fn start_drive<P: BasePort>(
         ctx: Box::new(ctx),
         claim,
     };
-    start(events, "drive_base", goal).await
+    hand_over(
+        events,
+        Event::Goal(goal),
+        "drive_base: the control loop is not running",
+    )
+    .await
 }
 
 /// Hand an admitted move_base goal with its claim to the control loop over `events`, with
@@ -449,21 +466,12 @@ pub async fn start_move<P: BasePort>(
         ctx: Box::new(ctx),
         claim,
     };
-    start(events, "move_base", goal).await
-}
-
-/// Hand `goal`, accepted by `action`'s handler, to the control loop over `events`: `Break`
-/// once the control loop has ended, logged.
-async fn start<P: BasePort>(
-    events: &EventSender<P>,
-    action: &str,
-    goal: AcceptedGoal<P>,
-) -> ControlFlow<()> {
-    if events.send(Event::Goal(goal)).await.is_err() {
-        error!("{action}: the control loop is not running");
-        return ControlFlow::Break(());
-    }
-    ControlFlow::Continue(())
+    hand_over(
+        events,
+        Event::Goal(goal),
+        "move_base: the control loop is not running",
+    )
+    .await
 }
 
 /// Declares a node's handlers of base_motion's drive_base and move_base goals.
@@ -593,24 +601,18 @@ mod tests {
     use super::*;
 
     use std::f64::consts::{FRAC_PI_2, PI};
-    use std::sync::Arc;
-    use std::time::Duration;
 
-    use control_core::node_clock::NodeClock;
-    use control_core::odometry::WheelSetpoint;
-    use control_core::port::PortError;
-    use control_core::robot_tree::RobotTree;
+    use frame_tree::TransformRecord;
     use frame_tree::arithmetic::{quaternion_of_yaw, rotate};
-    use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
     use tokio::sync::mpsc;
 
     use crate::config::{BaseParameters, SlowestSpeeds};
-    use crate::port::{BaseState, DriveState, FinalPose, GoalContext, MoveFeedback};
     use crate::test_rig::{
-        AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, ROTATE_TO_HEADING_MIN_ANGLE_RAD,
-        SMOOTHING_FREQUENCY_HZ, botshare_sim_move_axes, move_axes, params, placer,
+        AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, Named,
+        ROTATE_TO_HEADING_MIN_ANGLE_RAD, SMOOTHING_FREQUENCY_HZ, Unsent, at_one_second,
+        botshare_sim_move_axes, move_axes, params, placer, placer_holding,
     };
-    use crate::transforms::{ROBOT_FRAME, robot_frame};
+    use crate::transforms::ROBOT_FRAME;
 
     const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -1029,31 +1031,12 @@ mod tests {
         assert_eq!(asked.plan.duration_s, 60.0);
     }
 
-    /// The node's clock at 1 s.
-    fn at_one_second() -> Result<i64, String> {
-        Ok(1_000_000_000)
-    }
-
     /// The rig's base on botshare_base.
     fn config() -> BaseConfig {
         BaseParameters::parse(&params())
             .expect("the rig's parameters")
             .configure("botshare_base", SystemTime::UNIX_EPOCH)
             .expect("the bundled base")
-    }
-
-    /// A placer in the robot frame on a robot's tree on the wall clock that holds `transforms`,
-    /// each static.
-    fn placer_holding(transforms: Vec<TransformRecord>) -> Placer {
-        let tree =
-            RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0");
-        let initializer = Publisher {
-            core_node: "core".to_owned(),
-            instance_id: "initializer".to_owned(),
-        };
-        tree.take_static(&initializer, &StaticMessage { transforms })
-            .expect("the static transforms");
-        Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO)
     }
 
     /// A placer on a robot's tree whose robot frame stands at odom's origin.
@@ -1155,61 +1138,6 @@ mod tests {
         let (request, _claim) = admit(&ahead, &reporting()).expect("a move ahead");
         assert_eq!(request.target, PlanarPose::new(1.0, 0.0, 0.0).unwrap());
         assert!(slot.is_claimed());
-    }
-
-    /// A goal context that names its goal, and whose ends and feedback reach their caller.
-    struct Named(&'static str);
-
-    impl GoalContext for Named {
-        fn cancel_reason(&self) -> Option<String> {
-            None
-        }
-
-        async fn complete(&self, _: FinalPose, _: f64) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn complete_cancelled(&self, _: String, _: FinalPose, _: f64) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn fail(&self, _: Failure) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    impl MoveFeedback for Named {
-        async fn publish_feedback(&self, _: f64, _: f64) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    /// A port whose messages reach no one, each goal's context named.
-    struct Unsent;
-
-    impl BasePort for Unsent {
-        type DriveContext = Named;
-        type MoveContext = Named;
-
-        async fn send_wheel_setpoint(
-            &self,
-            _: SystemTime,
-            _: WheelSetpoint,
-        ) -> Result<(), PortError> {
-            Ok(())
-        }
-
-        async fn send_base_state(&self, _: BaseState) -> Result<(), PortError> {
-            Ok(())
-        }
-
-        async fn send_drive_state(&self, _: DriveState) -> Result<(), PortError> {
-            Ok(())
-        }
-
-        async fn send_transforms(&self, _: MovingMessage) -> Result<(), PortError> {
-            Ok(())
-        }
     }
 
     /// The action and the context's name of the goal `event` carries, `None` for another event.
