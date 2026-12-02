@@ -51,6 +51,13 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   checker judges it.
 - `controller` is Nav2's regulated pure pursuit (`PurePursuit::compute`): the forward
   speed and turn rate that follow the pruned plan.
+- `controller_server` runs a follow of a plan cycle by cycle (`Follow::step`), as Nav2's
+  controller server runs one over the four above: the plan pruned, the goal judged, which
+  ends the cycle when it is reached, the progress judged, and the command computed. With a
+  failure tolerance of 0 the first cycle with no valid command fails the follow; above 0
+  such a cycle has no command until none has been valid for longer than the tolerance. Each
+  plan the follow takes holds its own goal checker, and the progress checker runs on across
+  the plans.
 - `stop` slows the commanded velocity so that, at each step of the projection the slowed
   velocity covers within a time, no point of a source's newest frame lies inside the
   padded footprint, as Nav2's collision monitor slows it in its approach mode, one point a
@@ -393,5 +400,5 @@ amd64 build, so it runs with no ROS on the machine.
 
 `cargo test` runs the parity tests above and the properties and cases of each module on
 drawn grids, maps, scenes and plans (`tests/planner.rs`, `tests/goals.rs`,
-`tests/inflation.rs`, `tests/obstacles.rs`, `tests/controller.rs`, `tests/goal_checker.rs`,
-`tests/progress_checker.rs`, `tests/stop.rs`, `tests/behaviors.rs`).
+`tests/inflation.rs`, `tests/obstacles.rs`, `tests/controller.rs`, `tests/controller_server.rs`,
+`tests/goal_checker.rs`, `tests/progress_checker.rs`, `tests/stop.rs`, `tests/behaviors.rs`).

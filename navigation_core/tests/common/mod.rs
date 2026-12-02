@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod clouds;
+pub mod controllers;
 pub mod finite;
 pub mod footprints;
 pub mod layers;
