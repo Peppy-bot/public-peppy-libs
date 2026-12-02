@@ -1,16 +1,17 @@
-//! What the streams the coordination loop reads deliver, as a node's listeners
-//! parse them off the wire: each arm's measured joint state and each
-//! gripper's measured state (the joint_link and gripper_link back-channels), a
-//! leader's joint, pose or gripper command (the upstream pairings' command
-//! direction), the runtime governor controls, and when a leader last streamed
-//! a limb. The subscription of a pairing's two slots ([`subscribe_pair`]),
-//! the follower of each stream, which parses each message and keeps the
-//! latest well-formed one per arm ([`follow_joint_commands`],
-//! [`follow_pose_commands`], [`follow_gripper_commands`],
-//! [`follow_joint_states`], [`follow_gripper_states`],
-//! [`follow_governor_controls`]), and its receive policy are here; a node's
-//! listeners, which [`arm_listeners!`](crate::arm_listeners) declares, hold
-//! the subscriptions and hand each message over field for field.
+//! What the streams the coordination loop reads deliver, as a node's
+//! listeners parse them off the wire: each arm's measured joint state and
+//! each gripper's measured state (the joint_link and gripper_link
+//! back-channels), a leader's joint, pose or gripper command (the upstream
+//! pairings' command direction), the runtime governor controls, and when a
+//! leader last streamed a limb. The listen of a stream, which subscribes its
+//! slots and follows it ([`listen_pair`], [`listen_one`]), the follower of
+//! each stream, which parses each message and keeps the latest well-formed
+//! one per arm ([`follow_joint_commands`], [`follow_pose_commands`],
+//! [`follow_gripper_commands`], [`follow_joint_states`],
+//! [`follow_gripper_states`], [`follow_governor_controls`]), and its receive
+//! policy are here; a node's listeners, which
+//! [`arm_listeners!`](crate::arm_listeners) declares, hold the subscriptions
+//! and hand each message over field for field.
 
 use std::fmt::{Debug, Display};
 use std::future::{Future, ready};
@@ -314,7 +315,7 @@ fn slot_arms() -> [ArmId; ARMS] {
 /// Subscribe both of a pairing's slots, naming the stream `what` if either
 /// fails. `None` ends the listener: a stream that cannot be subscribed never
 /// delivers.
-pub async fn subscribe_pair<L, R, E: Debug>(
+async fn subscribe_pair<L, R, E: Debug>(
     what: &str,
     left: impl Future<Output = Result<L, E>>,
     right: impl Future<Output = Result<R, E>>,
@@ -330,7 +331,7 @@ pub async fn subscribe_pair<L, R, E: Debug>(
 
 /// Subscribe one stream, naming it `what` if it fails. `None` ends the
 /// listener.
-pub async fn subscribe_one<S, E: Display>(
+async fn subscribe_one<S, E: Display>(
     what: &str,
     subscribing: impl Future<Output = Result<S, E>>,
 ) -> Option<S> {
@@ -338,6 +339,35 @@ pub async fn subscribe_one<S, E: Display>(
         .await
         .inspect_err(|e| error!("{what} subscribe: {e}"))
         .ok()
+}
+
+/// Subscribe both of a pairing's slots, then follow the stream with the two
+/// subscriptions by `follow`. A failed subscribe, logged naming the stream
+/// `what` once both slots have answered, ends the listener.
+pub async fn listen_pair<L, R, E: Debug>(
+    what: &str,
+    left: impl Future<Output = Result<L, E>>,
+    right: impl Future<Output = Result<R, E>>,
+    follow: impl AsyncFnOnce(L, R),
+) {
+    let Some((left, right)) = subscribe_pair(what, left, right).await else {
+        return;
+    };
+    follow(left, right).await;
+}
+
+/// Subscribe one stream, then follow it with the subscription by `follow`. A
+/// failed subscribe, logged naming the stream `what`, ends the listener at
+/// once.
+pub async fn listen_one<S, E: Display>(
+    what: &str,
+    subscribing: impl Future<Output = Result<S, E>>,
+    follow: impl AsyncFnOnce(S),
+) {
+    let Some(subscription) = subscribe_one(what, subscribing).await else {
+        return;
+    };
+    follow(subscription).await;
 }
 
 /// Follow a pairing's two slots as [`follow_pair`] follows a stream:
@@ -516,7 +546,7 @@ pub async fn follow_governor_controls<E: Display>(
 }
 
 /// Declares a node's listeners of the streams the coordination loop reads,
-/// each holding its subscriptions for the life of the node.
+/// each holding its subscriptions until the node stops or a slot closes.
 ///
 /// Input: the generated module of each slot the node has `use`d, the left
 /// arm's before the right arm's, and the module of the governor controls:
@@ -544,10 +574,10 @@ pub async fn follow_governor_controls<E: Display>(
 /// setpoints first), `run_joint_state_listener` and
 /// `run_gripper_state_listener` (the [`Latest`] states) and
 /// `run_governor_config_listener` (the watch of the [`GovernorConfig`]). Each
-/// subscribes ([`subscribe_pair`], [`subscribe_one`]), its failure logged
-/// naming the stream and ending the listener, then follows the stream until
-/// the node stops ([`follow_joint_commands`] and its siblings), each message
-/// handed over field for field.
+/// subscribes ([`listen_pair`], [`listen_one`]), a failed subscribe logged
+/// naming the stream and ending the listener, then follows the stream
+/// until the node stops or a slot closes ([`follow_joint_commands`] and its
+/// siblings), each message handed over field for field.
 ///
 /// Needs: in each slot's module, the generated `subscribe`, whose
 /// subscription's `next` gives a message of the fields its follower reads
@@ -585,222 +615,231 @@ macro_rules! arm_listeners {
         ],
         governor_controls: $governor:ident $(,)?
     ) => {
-        /// Receive both arms' upstream pose streams forever, keeping the
-        /// latest well-formed pose per arm, placed in the robot frame by
-        /// `placer`. The Cartesian mirror of [`run_joint_command_listener`];
-        /// `upstream_mode` spawns exactly one of the two.
+        /// Receive both arms' upstream pose streams, keeping the latest
+        /// well-formed pose per arm, placed in the robot frame by `placer`,
+        /// until the node stops or a slot closes; a failed subscribe ends the
+        /// listener. The Cartesian mirror of
+        /// [`run_joint_command_listener`]; `upstream_mode` spawns exactly one
+        /// of the two.
         pub async fn run_pose_command_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
             latest: $crate::streams::Latest<$crate::upstream::Upstream>,
             activity: $crate::streams::Activity,
         ) {
-            let Some((mut left, mut right)) = $crate::streams::subscribe_pair(
+            let stopped = runner.cancellation_token().clone();
+            $crate::streams::listen_pair(
                 $crate::streams::POSE_COMMANDS,
                 $pose_left::$pose_left_topic::subscribe(&runner),
                 $pose_right::$pose_right_topic::subscribe(&runner),
-            )
-            .await
-            else {
-                return;
-            };
-            let stopped = runner.cancellation_token();
-            $crate::streams::follow_pose_commands(
-                || stopped.cancelled(),
-                async move || {
-                    left.next().await.map(|m| {
-                        m.map(|(_, msg)| $crate::streams::PoseSetpoint {
-                            frame: msg.frame,
-                            timestamp: msg.timestamp,
-                            position: msg.position,
-                            orientation: msg.orientation,
-                        })
-                    })
+                async move |mut left, mut right| {
+                    $crate::streams::follow_pose_commands(
+                        || stopped.cancelled(),
+                        async move || {
+                            left.next().await.map(|m| {
+                                m.map(|(_, msg)| $crate::streams::PoseSetpoint {
+                                    frame: msg.frame,
+                                    timestamp: msg.timestamp,
+                                    position: msg.position,
+                                    orientation: msg.orientation,
+                                })
+                            })
+                        },
+                        async move || {
+                            right.next().await.map(|m| {
+                                m.map(|(_, msg)| $crate::streams::PoseSetpoint {
+                                    frame: msg.frame,
+                                    timestamp: msg.timestamp,
+                                    position: msg.position,
+                                    orientation: msg.orientation,
+                                })
+                            })
+                        },
+                        placer,
+                        latest,
+                        activity,
+                    )
+                    .await;
                 },
-                async move || {
-                    right.next().await.map(|m| {
-                        m.map(|(_, msg)| $crate::streams::PoseSetpoint {
-                            frame: msg.frame,
-                            timestamp: msg.timestamp,
-                            position: msg.position,
-                            orientation: msg.orientation,
-                        })
-                    })
-                },
-                placer,
-                latest,
-                activity,
             )
             .await;
         }
 
-        /// Receive both upstream arm setpoint streams forever (the leading
-        /// node's joint_link command direction), keeping the latest
-        /// well-formed message per arm. The slot IS the arm (a pairing
-        /// delivers only its one peer), so there is no id demux.
+        /// Receive both upstream arm setpoint streams (the leading node's
+        /// joint_link command direction), keeping the latest well-formed
+        /// message per arm, until the node stops or a slot closes; a failed
+        /// subscribe ends the listener. The slot IS the arm (a pairing
+        /// delivers only its one peer), so each slot's message goes to the
+        /// arm the slot serves.
         pub async fn run_joint_command_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             latest: $crate::streams::Latest<$crate::upstream::Upstream>,
             activity: $crate::streams::Activity,
         ) {
-            let Some((mut left, mut right)) = $crate::streams::subscribe_pair(
+            let stopped = runner.cancellation_token().clone();
+            $crate::streams::listen_pair(
                 $crate::streams::JOINT_COMMANDS,
                 $joint_left::$joint_left_topic::subscribe(&runner),
                 $joint_right::$joint_right_topic::subscribe(&runner),
-            )
-            .await
-            else {
-                return;
-            };
-            $crate::streams::follow_joint_commands(
-                runner.cancellation_token().cancelled(),
-                async move || left.next().await.map(|m| m.map(|(_, msg)| msg.positions)),
-                async move || right.next().await.map(|m| m.map(|(_, msg)| msg.positions)),
-                latest,
-                activity,
+                async move |mut left, mut right| {
+                    $crate::streams::follow_joint_commands(
+                        stopped.cancelled(),
+                        async move || left.next().await.map(|m| m.map(|(_, msg)| msg.positions)),
+                        async move || right.next().await.map(|m| m.map(|(_, msg)| msg.positions)),
+                        latest,
+                        activity,
+                    )
+                    .await;
+                },
             )
             .await;
         }
 
-        /// Receive both upstream gripper setpoint streams forever, keeping the
-        /// latest well-formed command per arm. The 1-DOF mirror of
-        /// [`run_joint_command_listener`].
+        /// Receive both upstream gripper setpoint streams, keeping the latest
+        /// well-formed command per arm, until the node stops or a slot
+        /// closes; a failed subscribe ends the listener. The 1-DOF
+        /// mirror of [`run_joint_command_listener`].
         pub async fn run_gripper_command_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             latest: $crate::streams::Latest<$crate::streams::GripperCommand>,
             activity: $crate::streams::Activity,
         ) {
-            let Some((mut left, mut right)) = $crate::streams::subscribe_pair(
+            let stopped = runner.cancellation_token().clone();
+            $crate::streams::listen_pair(
                 $crate::streams::GRIPPER_COMMANDS,
                 $gripper_left::$gripper_left_topic::subscribe(&runner),
                 $gripper_right::$gripper_right_topic::subscribe(&runner),
-            )
-            .await
-            else {
-                return;
-            };
-            $crate::streams::follow_gripper_commands(
-                runner.cancellation_token().cancelled(),
-                async move || {
-                    left.next()
-                        .await
-                        .map(|m| m.map(|(_, msg)| (msg.opening, msg.max_effort)))
+                async move |mut left, mut right| {
+                    $crate::streams::follow_gripper_commands(
+                        stopped.cancelled(),
+                        async move || {
+                            left.next()
+                                .await
+                                .map(|m| m.map(|(_, msg)| (msg.opening, msg.max_effort)))
+                        },
+                        async move || {
+                            right
+                                .next()
+                                .await
+                                .map(|m| m.map(|(_, msg)| (msg.opening, msg.max_effort)))
+                        },
+                        latest,
+                        activity,
+                    )
+                    .await;
                 },
-                async move || {
-                    right
-                        .next()
-                        .await
-                        .map(|m| m.map(|(_, msg)| (msg.opening, msg.max_effort)))
-                },
-                latest,
-                activity,
             )
             .await;
         }
 
-        /// Receive both paired arms' measured state forever (the joint_link
-        /// back-channel), keeping the latest per arm. The governor anchors
-        /// only on its exclusive command-loop peers: a stray broadcast
-        /// producer cannot pose as an arm. Non-finite states are dropped so
-        /// the coordinator never anchors a trajectory or a governor query on
-        /// a bad measurement.
+        /// Receive both paired arms' measured state (the joint_link
+        /// back-channel), keeping the latest per arm, until the node stops or
+        /// a slot closes; a failed subscribe ends the listener. The
+        /// governor anchors only on its exclusive command-loop peers: a stray
+        /// broadcast producer cannot pose as an arm. Non-finite states are
+        /// dropped so the coordinator never anchors a trajectory or a
+        /// governor query on a bad measurement.
         pub async fn run_joint_state_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             latest: $crate::streams::Latest<$crate::streams::ArmState>,
         ) {
-            let Some((mut left, mut right)) = $crate::streams::subscribe_pair(
+            let stopped = runner.cancellation_token().clone();
+            $crate::streams::listen_pair(
                 $crate::streams::JOINT_STATES,
                 $state_left::$state_left_topic::subscribe(&runner),
                 $state_right::$state_right_topic::subscribe(&runner),
-            )
-            .await
-            else {
-                return;
-            };
-            $crate::streams::follow_joint_states(
-                runner.cancellation_token().cancelled(),
-                async move || {
-                    left.next()
-                        .await
-                        .map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))
+                async move |mut left, mut right| {
+                    $crate::streams::follow_joint_states(
+                        stopped.cancelled(),
+                        async move || {
+                            left.next().await.map(|m| {
+                                m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities))
+                            })
+                        },
+                        async move || {
+                            right.next().await.map(|m| {
+                                m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities))
+                            })
+                        },
+                        latest,
+                    )
+                    .await;
                 },
-                async move || {
-                    right
-                        .next()
-                        .await
-                        .map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))
-                },
-                latest,
             )
             .await;
         }
 
-        /// Receive both paired grippers' measured aperture forever (the
-        /// gripper_link back-channel), keeping the latest opening fraction per
-        /// arm. The collision model reads finger positions only from these
-        /// exclusive command-loop peers, so a stray broadcast producer cannot
-        /// spoof the modeled fingers.
+        /// Receive both paired grippers' measured state (the gripper_link
+        /// back-channel), keeping each arm's latest well-formed state: the
+        /// opening clamped into `[0, 1]`, the measured effort and the
+        /// follower's effort ceiling, a state with a non-finite field or a
+        /// negative ceiling dropped, until the node stops or a slot closes; a
+        /// failed subscribe ends the listener. The collision model reads finger positions only
+        /// from these exclusive command-loop peers, so a stray broadcast
+        /// producer cannot spoof the modeled fingers.
         pub async fn run_gripper_state_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             latest: $crate::streams::Latest<$crate::streams::GripperState>,
         ) {
-            let Some((mut left, mut right)) = $crate::streams::subscribe_pair(
+            let stopped = runner.cancellation_token().clone();
+            $crate::streams::listen_pair(
                 $crate::streams::GRIPPER_STATES,
                 $aperture_left::$aperture_left_topic::subscribe(&runner),
                 $aperture_right::$aperture_right_topic::subscribe(&runner),
-            )
-            .await
-            else {
-                return;
-            };
-            $crate::streams::follow_gripper_states(
-                runner.cancellation_token().cancelled(),
-                async move || {
-                    left.next()
-                        .await
-                        .map(|m| m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort)))
+                async move |mut left, mut right| {
+                    $crate::streams::follow_gripper_states(
+                        stopped.cancelled(),
+                        async move || {
+                            left.next().await.map(|m| {
+                                m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort))
+                            })
+                        },
+                        async move || {
+                            right.next().await.map(|m| {
+                                m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort))
+                            })
+                        },
+                        latest,
+                    )
+                    .await;
                 },
-                async move || {
-                    right
-                        .next()
-                        .await
-                        .map(|m| m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort)))
-                },
-                latest,
             )
             .await;
         }
 
-        /// Receive the `governor_control` stream forever, mirroring the latest
-        /// governor config into `config`. The producer re-publishes
-        /// periodically, so the lossy QoS cannot strand the backbone in a
-        /// stale state.
+        /// Receive the `governor_control` stream, mirroring the latest
+        /// governor config into `config`, until the node stops or the
+        /// subscription closes; a failed subscribe ends the listener at once.
+        /// The contract's topic is reliable and retains its newest message
+        /// (contracts-hub's openarm/governor_control), so a listener that
+        /// subscribes after the producer published reads the controls in
+        /// force.
         pub async fn run_governor_config_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             config: $crate::__private::tokio::sync::watch::Sender<$crate::streams::GovernorConfig>,
         ) {
-            let Some(mut subscription) = $crate::streams::subscribe_one(
+            let stopped = runner.cancellation_token().clone();
+            $crate::streams::listen_one(
                 $crate::streams::GOVERNOR_CONTROLS,
                 $governor::subscribe(&runner),
-            )
-            .await
-            else {
-                return;
-            };
-            $crate::streams::follow_governor_controls(
-                runner.cancellation_token().cancelled(),
-                async move || {
-                    subscription.next().await.map(|m| {
-                        m.map(|(_, msg)| $crate::streams::GovernorConfig {
-                            enabled: msg.collision_governor_enabled,
-                            d_stop: msg.d_stop,
-                            d_safe: msg.d_safe,
-                            max_stream_ee_velocity_m_s: msg.max_stream_ee_velocity_m_s,
-                            max_gripper_rate_frac_s: msg.max_gripper_rate_frac_s,
-                        })
-                    })
+                async move |mut subscription| {
+                    $crate::streams::follow_governor_controls(
+                        stopped.cancelled(),
+                        async move || {
+                            subscription.next().await.map(|m| {
+                                m.map(|(_, msg)| $crate::streams::GovernorConfig {
+                                    enabled: msg.collision_governor_enabled,
+                                    d_stop: msg.d_stop,
+                                    d_safe: msg.d_safe,
+                                    max_stream_ee_velocity_m_s: msg.max_stream_ee_velocity_m_s,
+                                    max_gripper_rate_frac_s: msg.max_gripper_rate_frac_s,
+                                })
+                            })
+                        },
+                        config,
+                    )
+                    .await;
                 },
-                config,
             )
             .await;
         }
@@ -1174,29 +1213,31 @@ mod tests {
         assert!(!activity.streaming());
     }
 
-    // A pair subscribes when both its slots do, and gives nothing when either
-    // fails; one stream subscribes when its slot does.
+    // A pair is followed when both its slots subscribe, and its listener
+    // ends without following when either fails; one stream is followed when
+    // its slot subscribes.
     #[tokio::test]
-    async fn a_pair_subscribes_only_when_both_its_slots_do() {
+    async fn a_pair_is_followed_only_when_both_its_slots_subscribe() {
         let subscribed = |id: u8| ready(Ok::<_, String>(id));
         let refused = || ready(Err::<u8, _>("no session".to_string()));
-        assert_eq!(
-            subscribe_pair(JOINT_STATES, subscribed(1), subscribed(2)).await,
-            Some((1, 2))
-        );
-        assert_eq!(
-            subscribe_pair(JOINT_STATES, subscribed(1), refused()).await,
-            None
-        );
-        assert_eq!(
-            subscribe_pair(JOINT_STATES, refused(), subscribed(2)).await,
-            None
-        );
-        assert_eq!(
-            subscribe_one(GOVERNOR_CONTROLS, subscribed(3)).await,
-            Some(3)
-        );
-        assert_eq!(subscribe_one(GOVERNOR_CONTROLS, refused()).await, None);
+        let mut followed = Vec::new();
+        listen_pair(JOINT_STATES, subscribed(1), subscribed(2), async |l, r| {
+            followed.push((l, r));
+        })
+        .await;
+        listen_pair(JOINT_STATES, subscribed(1), refused(), async |l, r| {
+            followed.push((l, r));
+        })
+        .await;
+        listen_pair(JOINT_STATES, refused(), subscribed(2), async |l, r| {
+            followed.push((l, r));
+        })
+        .await;
+        assert_eq!(followed, [(1, 2)]);
+        let mut followed = Vec::new();
+        listen_one(GOVERNOR_CONTROLS, subscribed(3), async |s| followed.push(s)).await;
+        listen_one(GOVERNOR_CONTROLS, refused(), async |s| followed.push(s)).await;
+        assert_eq!(followed, [3]);
     }
 
     // Each slot's command reaches the arm the slot serves and marks its
