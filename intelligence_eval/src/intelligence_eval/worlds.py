@@ -6,11 +6,14 @@ at the table's -x side on a 0.47 m riser (its base_link at world
 (0.89775, 0, 0.47), facing +x). A layout places objects on the table top:
 
 - items (things the robot picks) with their centre in `ITEM_REGION`, the part
-  of the top the robot reaches and its chest camera sees (base x 0.14 to
-  0.37, |y| <= 0.22);
-- containers with their centre in `CONTAINER_REGION`, their whole footprint on
-  the table top;
-- every footprint at least `MIN_GAP` from every other one.
+  of the top where both the chest camera sees and an arm grasps top-down
+  (base x 0.20 to 0.37, |y| <= 0.22; closer to the robot than base x 0.20 a
+  low object is out of reach of a top-down grasp);
+- containers with their centre in `CONTAINER_REGION` (the same band, so the
+  place point is reachable), their whole footprint on the table top;
+- every footprint at least `MIN_GAP` from every other one, and every centre at
+  least `MIN_CENTRE_M` from every other one, so that an object carried past
+  its neighbours does not graze them.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ ROBOT_BASE_POSITION = (0.89775, 0.0, 0.47)
 # lets the world settle for 2 s of simulated time after it builds it.
 SPAWN_CLEARANCE_M = 0.002
 MIN_GAP = 0.03
+MIN_CENTRE_M = 0.12
 
 
 @dataclass(frozen=True)
@@ -55,8 +59,8 @@ class Region:
         return {"xmin": self.xmin, "xmax": self.xmax, "ymin": self.ymin, "ymax": self.ymax}
 
 
-ITEM_REGION = Region(1.04, 1.27, -0.22, 0.22)
-CONTAINER_REGION = Region(1.08, 1.25, -0.20, 0.20)
+ITEM_REGION = Region(1.10, 1.27, -0.22, 0.22)
+CONTAINER_REGION = Region(1.10, 1.25, -0.20, 0.20)
 # Every footprint stays inside this part of the table top (the top spans
 # x 0.933 to 2.067 and y -0.353 to 0.353).
 TABLE_LIMIT = Region(0.95, 2.04, -0.33, 0.33)
@@ -101,9 +105,10 @@ class Placement:
 class Layout:
     """Objects placed one at a time at random free spots."""
 
-    def __init__(self, rng: random.Random, gap: float = MIN_GAP, tries: int = 400):
+    def __init__(self, rng: random.Random, gap: float = MIN_GAP, min_centre: float = MIN_CENTRE_M, tries: int = 400):
         self.rng = rng
         self.gap = gap
+        self.min_centre = min_centre
         self.tries = tries
         self.placements: list[Placement] = []
 
@@ -111,7 +116,10 @@ class Layout:
         footprint = placement.footprint
         if not limit.contains_footprint(footprint):
             return False
-        return all(clearance(footprint, other.footprint) >= self.gap for other in self.placements)
+        return all(
+            clearance(footprint, other.footprint) >= self.gap and math.hypot(placement.x - other.x, placement.y - other.y) >= self.min_centre
+            for other in self.placements
+        )
 
     def add_at(self, name: str, key: str, x: float, y: float, yaw: float) -> Placement:
         placement = Placement(name, key, round(x, 4), round(y, 4), round(yaw, 4))

@@ -22,7 +22,7 @@ import random
 import time
 from typing import TYPE_CHECKING
 
-from .assets import asset
+from .assets import asset, asset_by_id
 from .judge import table_top_z
 from .snapshot import ObjectState, Snapshot
 from .worlds import CONTAINER_REGION, ITEM_REGION, Region
@@ -38,8 +38,13 @@ AWAY_FROM_START_M = 0.12
 
 
 def footprint_radius(state: ObjectState) -> float:
+    """The radius of the circle that covers the object's footprint: half its
+    bounds for a round asset, half their diagonal otherwise."""
     half_x, half_y = state.half_extent_xy
-    return math.hypot(half_x, half_y) if min(half_x, half_y) > 0 else 0.0
+    spec = asset_by_id(state.asset_id)
+    if spec is not None and spec.shape == "round":
+        return max(half_x, half_y)
+    return math.hypot(half_x, half_y)
 
 
 def free_spot(

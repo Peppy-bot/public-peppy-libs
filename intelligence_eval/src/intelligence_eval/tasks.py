@@ -31,7 +31,7 @@ from typing import Callable
 
 from .assets import asset
 from .geometry import Circle, Footprint
-from .worlds import CONTAINER_REGION, FAR_REGION, ITEM_REGION, Layout, LayoutError, Placement, Region, world_document
+from .worlds import CONTAINER_REGION, FAR_REGION, ITEM_REGION, MIN_CENTRE_M, MIN_GAP, Layout, LayoutError, Placement, Region, world_document
 
 LAYOUT_TRIES = 60
 
@@ -252,7 +252,7 @@ def gen_t2(rng: random.Random) -> Scenario:
             chosen = chosen[:1]
         for index, key in enumerate(chosen):
             name = f"{key}_{index + 1}" if len(keys) == 1 else key
-            layout.add(name, key, ITEM_REGION_MIDDLE)
+            layout.add(name, key, T2_ITEM_REGION)
             assignments[name] = container_key
     template = rng.choice(T2_TEMPLATES)
     instruction = template.format(
@@ -277,7 +277,9 @@ def gen_t2(rng: random.Random) -> Scenario:
 # T2 keeps the two containers on opposite sides and the items between them.
 CONTAINER_REGION_LEFT = Region(1.10, 1.22, 0.13, 0.20)
 CONTAINER_REGION_RIGHT = Region(1.10, 1.22, -0.20, -0.13)
-ITEM_REGION_MIDDLE = Region(1.04, 1.27, -0.12, 0.12)
+# Sorting needs room for up to four items besides the two containers: its
+# items may stand out to |y| 0.25, still inside the reach of a top-down grasp.
+T2_ITEM_REGION = Region(1.10, 1.27, -0.25, 0.25)
 
 
 def gen_t3(rng: random.Random) -> Scenario:
@@ -315,9 +317,11 @@ def gen_t5(rng: random.Random) -> Scenario:
     occluder_key = rng.choice(T5_OCCLUDERS)
     target_key = rng.choice([key for key in T5_TARGETS if asset(key).height < asset(occluder_key).height - 0.03])
     container_key = rng.choice(("plate", "tray"))
-    layout = Layout(rng, gap=0.01)
+    # The hidden item stands right behind its occluder: closer than the usual
+    # gap and centre spacing, by design (the occluder may be moved).
+    layout = Layout(rng, gap=0.01, min_centre=0.0)
     # A box occluder stands square to the robot, so its far face is at +x.
-    occluder = layout.add(occluder_key, occluder_key, Region(1.08, 1.14, -0.15, 0.15), yaw=0.0 if asset(occluder_key).shape == "box" else None)
+    occluder = layout.add(occluder_key, occluder_key, Region(1.10, 1.15, -0.15, 0.15), yaw=0.0 if asset(occluder_key).shape == "box" else None)
     radius = _half_depth_x(occluder.footprint)
     target_radius = max(asset(target_key).size[:2]) / 2.0
     gap = rng.uniform(0.012, 0.025)
@@ -326,8 +330,9 @@ def gen_t5(rng: random.Random) -> Scenario:
     if x > ITEM_REGION.xmax + 0.01:
         raise LayoutError(f"the hidden {target_key} would stand at x {x:.3f}, out of reach")
     layout.add_at(target_key, target_key, x, y, rng.uniform(-math.pi, math.pi))
-    layout.gap = 0.03
-    side = Region(1.08, 1.25, 0.10, 0.20) if occluder.y < 0 else Region(1.08, 1.25, -0.20, -0.10)
+    layout.gap = MIN_GAP
+    layout.min_centre = MIN_CENTRE_M
+    side = Region(1.10, 1.25, 0.10, 0.20) if occluder.y < 0 else Region(1.10, 1.25, -0.20, -0.10)
     layout.add(container_key, container_key, side)
     distractors = _distractors(rng, layout, rng.randint(0, 1), {_noun(target_key), _noun(occluder_key), _noun(container_key)})
     instruction = rng.choice(T5_TEMPLATES).format(item=_noun(target_key), container=_noun(container_key))
@@ -401,8 +406,8 @@ def gen_u_between(rng: random.Random) -> Scenario:
     ends = rng.choice((("plate", "bowl"), ("bowl", "mug"), ("plate", "bean_can"), ("bowl", "bean_can")))
     item_key = rng.choice(("lemon", "apple", "cube", "tuna_can"))
     layout = Layout(rng)
-    first = layout.add(ends[0], ends[0], Region(1.08, 1.24, 0.10, 0.20))
-    second = layout.add(ends[1], ends[1], Region(1.08, 1.24, -0.20, -0.10))
+    first = layout.add(ends[0], ends[0], Region(1.10, 1.24, 0.10, 0.20))
+    second = layout.add(ends[1], ends[1], Region(1.10, 1.24, -0.20, -0.10))
     if math.hypot(first.x - second.x, first.y - second.y) < 0.25:
         raise LayoutError("the two ends stand too close for anything between them")
     layout.add(item_key, item_key, ITEM_REGION)

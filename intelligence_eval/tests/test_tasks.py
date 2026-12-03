@@ -7,7 +7,7 @@ from intelligence_eval.assets import asset
 from intelligence_eval.geometry import clearance
 from intelligence_eval.judge import already_satisfied
 from intelligence_eval.suites import DEV_SEEDS, HELD_OUT_BASE, held_out_file, held_out_seeds, suite_episodes
-from intelligence_eval.tasks import FAMILIES, generate
+from intelligence_eval.tasks import FAMILIES, T2_ITEM_REGION, generate
 from intelligence_eval.worlds import CONTAINER_REGION, FAR_REGION, ITEM_REGION, TABLE_LIMIT
 
 SEEDS = range(12)
@@ -33,12 +33,17 @@ def test_layout_constraints(family):
                 assert CONTAINER_REGION.contains(placement.x, placement.y, margin=1e-9), (scenario.scenario_id, placement)
             elif family == "NEG_UNREACHABLE" and placement.name == scenario.check["item"]:
                 assert FAR_REGION.contains(placement.x, placement.y), placement
+            elif family == "T2":
+                assert T2_ITEM_REGION.contains(placement.x, placement.y), placement
             else:
                 assert ITEM_REGION.contains(placement.x, placement.y, margin=0.011), (scenario.scenario_id, placement)
             for other in placements[index + 1 :]:
                 # T5 stands its hidden item 1.2 to 2.5 cm behind the occluder.
-                gap = 0.01 if family == "T5" and {placement.name, other.name} == {scenario.check["item"], scenario.check["occluder"]} else 0.03
+                hidden_pair = family == "T5" and {placement.name, other.name} == {scenario.check["item"], scenario.check["occluder"]}
+                gap = 0.01 if hidden_pair else 0.03
                 assert clearance(placement.footprint, other.footprint) >= gap - 1e-9, (scenario.scenario_id, placement, other)
+                if not hidden_pair:
+                    assert ((placement.x - other.x) ** 2 + (placement.y - other.y) ** 2) ** 0.5 >= 0.12 - 1e-9, (scenario.scenario_id, placement, other)
         assert not already_satisfied(scenario)
 
 
