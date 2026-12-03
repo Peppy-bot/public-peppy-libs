@@ -658,8 +658,6 @@ macro_rules! posture_handlers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use control_core::loop_time::Instants;
-    use control_core::move_slot::MoveSlot;
     use srs_model::JointVec;
 
     use robot_description::states;
@@ -668,19 +666,7 @@ mod tests {
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::robot::gripper_name;
-    use crate::test_support::{LEFT, RIGHT, V2, postures, shared};
-
-    /// The limbs of one kind, each with no leader and a free move slot, and
-    /// the queues that take their goals.
-    fn limbs<G>() -> (Limbs<G>, PerArm<mpsc::Receiver<G>, ARMS>) {
-        let (goal_txs, queues) = PerArm::from_fn(|_| mpsc::channel(1)).unzip();
-        let limbs = Limbs {
-            goal_txs,
-            move_slots: PerArm::from_fn(|_| MoveSlot::default()),
-            activity: PerArm::from_fn(|_| LeaderActivity::on(Instants::Host)),
-        };
-        (limbs, queues)
-    }
+    use crate::test_support::{LEFT, RIGHT, V2, limbs, postures, shared};
 
     /// The followers of both arms, each delivering fresh state.
     fn fresh_arms() -> ArmReadiness {
