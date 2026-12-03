@@ -6,8 +6,9 @@ Every routine moves the robot through gateway operations, measures the result
 with operation `skills.<name>` when the measured result is not the goal. The
 numbers come from the OpenArm v2 in Waldo (the scripted grasp of brain_core):
 a pre-grasp 7.5 cm above the grasp point, a slow line down that stops on
-contact, a grasp point 2.5 cm under the object's top, a close that must stop
-above 0.05 of the jaw travel, and a lift checked for slip.
+contact, a grasp point 2.5 cm under the object's top (under the widest part
+of a round object, see `_grasp_heights`), a close that must stop above 0.05
+of the jaw travel, and a lift checked for slip.
 """
 
 from __future__ import annotations
@@ -49,8 +50,23 @@ APPROACH_MARGIN_M = 0.02
 CLEARANCE_M = 0.075
 # The grasp point stands this far under the object's top.
 GRASP_DEPTH_M = 0.025
-# A squat round object is grasped this share of its height under its top.
-SQUAT_ROUND_DEPTH = 0.45
+# A round object about as tall as it is wide (an apple, a ball, a lemon, an
+# orange) is grasped with the grasp point this far under the middle of its
+# height, where it is widest. The OpenArm jaws are fingers that turn about
+# hinges in the hand, and the grasp point is their pinch line, where the
+# tapering pads stand narrowest: closed under the widest part, the squeeze
+# holds the object up; closed above it, the squeeze pushes the object down
+# out of the jaws. Live (logs/slip_probe_1.log), an apple grasped 4 mm above
+# its middle slid down 1 mm/s with the arm still and fell after 30 s; 4 mm
+# under its middle it sank 0.6 mm in 60 s; 8 mm under it, it rose 5 mm into
+# the hand and stayed there, a planned carry included.
+ROUND_GRASP_UNDER_MIDDLE_M = 0.008
+# A round footprint at least this share of its width tall is grasped as
+# above; a lower one (a tuna can, a puck) at the middle of its height.
+ROUND_TALL_RATIO = 0.6
+# The palm's lowest point over the jaws stands about 5.6 cm above the grasp
+# point: an object's measured top stays at most this far above it.
+PALM_ABOVE_GRASP_M = 0.05
 # A close that stops below this opening met nothing.
 HOLD_OPENING_MIN = 0.05
 # An opening that falls more than this after the lift lost the object.
@@ -96,7 +112,8 @@ MORE_TIME_MAY_HELP = "more time may find a goal"
 SAMPLE_TURNS = (math.pi / 2, -math.pi / 2, math.pi)
 CONFIGURATION_SAMPLES = 1 + len(SAMPLE_TURNS)
 # A pick whose line down stops above the grasp point (the joint limits) still
-# closes there when that is this far under the object's top.
+# closes there when that is this far under the object's top (a round object
+# about as tall as it is wide only as a last resort, see `pick`).
 MIN_GRASP_DEPTH_M = 0.02
 # Joint speed (rad/s, the largest joint change over the move's time) of a
 # move to a chosen arm configuration while the hand holds an object: a fast
@@ -883,6 +900,38 @@ def _grasp_yaws(numbers: dict, yaw: float | None, arm: str) -> list[float | None
     return sorted(options, key=lambda heading: min(_circular_distance(heading, p) for p in preferred))
 
 
+def _grasp_heights(numbers: dict, grasp_depth_m: float) -> tuple[float, float]:
+    """Where `pick` closes on an object (`_target_numbers`): the grasp
+    point's height, and the highest it may close at when the line down
+    cannot go that deep (the joint limits).
+
+    The grasp point stands `grasp_depth_m` (at most half the height) under
+    the top, and a line cut short closes at least `MIN_GRASP_DEPTH_M` under
+    it. A round object about as tall as it is wide (`ROUND_TALL_RATIO` to
+    1.3 times its width: an apple, a ball, a lemon) is grasped
+    `ROUND_GRASP_UNDER_MIDDLE_M` under the middle of its height, where it is
+    widest, with its top at most `PALM_ABOVE_GRASP_M` above the grasp point,
+    and closes no higher than that: a line cut short (it closes
+    `LINE_REACH_MARGIN_M` above where it stops) would close at its middle or
+    above it, where the squeeze pushes it out of the jaws (`pick` closes
+    there only as a last resort, when no other try held it). A lower round
+    object (a tuna can) is grasped at the middle of its height. Never lower
+    than 1 cm above the bottom."""
+    top, bottom = numbers["top"], numbers["bottom"]
+    height = max(top - bottom, 0.0)
+    width = max(numbers["width"], 1e-6)
+    middle = bottom + 0.5 * height
+    grasp_z = top - min(grasp_depth_m, 0.5 * height)
+    highest = top - MIN_GRASP_DEPTH_M
+    if numbers["length"] < 1.15 * width and height < 1.3 * width:
+        if height >= ROUND_TALL_RATIO * width:
+            grasp_z = min(grasp_z, max(middle - ROUND_GRASP_UNDER_MIDDLE_M, top - PALM_ABOVE_GRASP_M))
+            highest = min(highest, grasp_z)
+        else:
+            grasp_z = middle
+    return max(bottom + 0.01, grasp_z), highest
+
+
 def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp_depth_m: float = GRASP_DEPTH_M, lift_m: float = LIFT_M, max_attempts: int = 6) -> dict:
     """Pick `target` from above and lift it.
 
@@ -894,16 +943,23 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
     the object's side first, then the other arm, with jaw headings the arm
     reaches (across the narrow side for an elongated object; `yaw` fixes the
     heading). The grasp point stands `grasp_depth_m` under the object's top
-    (45 % of its height for a squat round object such as an apple or a ball,
-    at most half its height). For each try: open the jaws to the width plus
-    a margin; a planned move to 7.5 cm above the grasp point in an arm
-    configuration from which the line down stays inside the joint limits (up
-    to `CONFIGURATION_SAMPLES` dry runs at different jaw headings, a half
-    turn only for a fixed heading; when none reaches the grasp point,
-    the grasp goes as deep as the deepest line, if that is at least
-    `MIN_GRASP_DEPTH_M` under the top, else the try is skipped);
-    a slow line down that stops
-    on contact, a close (an opening under 0.05 means the jaws met nothing:
+    (at most half its height); a round object about as tall as it is wide,
+    such as an apple or a ball, is grasped `ROUND_GRASP_UNDER_MIDDLE_M` under
+    the middle of its height, where it is widest, since jaws closed above
+    the widest part squeeze it out of the hand; a lower round object (a tuna
+    can) at the middle (`_grasp_heights`). For each try: open the jaws to
+    the width plus a margin; a planned move to 7.5 cm above the grasp point
+    in an arm configuration from which the line down stays inside the joint
+    limits (up to `CONFIGURATION_SAMPLES` dry runs at different jaw
+    headings, a half turn only for a fixed heading; when none reaches the
+    grasp point, the grasp goes as deep as the deepest line if that is at
+    least `MIN_GRASP_DEPTH_M` under the top, except for a round object about
+    as tall as it is wide, else the try is skipped; when every other try
+    failed, such a round object's skipped tries run again as a last resort,
+    deepest line first, closing at least `MIN_GRASP_DEPTH_M` under the top,
+    with a note in `attempts` that the object can slide out of such a grasp
+    within tens of seconds); a slow line down that stops on
+    contact, a close (an opening under 0.05 means the jaws met nothing:
     open, back up, next try), the box attached to the hand, a lift by
     `lift_m`, and a slip check of the opening after the lift.
 
@@ -920,13 +976,7 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
     """
     numbers = _target_numbers(target)
     height = max(numbers["top"] - numbers["bottom"], 0.0)
-    depth = grasp_depth_m
-    if numbers["length"] < 1.15 * max(numbers["width"], 1e-6) and height < 1.3 * max(numbers["width"], 1e-6):
-        # A squat round object (an apple, a ball, a lemon, a tuna can):
-        # close near its widest part, not on the narrower cap.
-        depth = max(depth, SQUAT_ROUND_DEPTH * height)
-    depth = min(depth, 0.5 * height)
-    grasp_z = max(numbers["bottom"] + 0.01, numbers["top"] - depth)
+    grasp_z, highest_z = _grasp_heights(numbers, grasp_depth_m)
     width = max(numbers["width"], 0.01)
     if width + 2 * APPROACH_MARGIN_M > JAW_TRAVEL_M + 1e-6:
         raise RobotError("skills.pick", FAILED, "too_wide", f"the object is {width:.3f} m across its narrow side; the jaws open {JAW_TRAVEL_M} m")
@@ -935,11 +985,25 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
     pre = [numbers["x"], numbers["y"], grasp_z + CLEARANCE_M]
     attempts: list[str] = []
     tries = [(name, heading) for name in _arm_order(numbers["y"], arm) for heading in _grasp_yaws(numbers, yaw, name)][:max_attempts]
+    # A round object's tries whose line down stops above `highest_z` but at
+    # least MIN_GRASP_DEPTH_M under the top, with their sampled arm
+    # configuration: the last resort, deepest line first, once every other
+    # try failed.
+    deep_enough = numbers["top"] - MIN_GRASP_DEPTH_M
+    middle = 0.5 * (numbers["top"] + numbers["bottom"])
+    shallow_tries: list[tuple[float, str, float | None, dict]] = []
+
+    def passes():
+        for name, heading in tries:
+            yield name, heading, highest_z, None
+        for _, name, heading, sampled_before in sorted(shallow_tries, key=lambda item: item[0]):
+            yield name, heading, deep_enough, sampled_before
+
     object_id = _scene_object(numbers)
     attached_to: str | None = None
     allowed: set[str] = set()
     try:
-        for name, heading in tries:
+        for name, heading, limit, sampled_before in passes():
             gripper = _gripper_of(name)
             if gripper in _held:
                 attempts.append(f"{name}: its gripper already holds {_held[gripper].label or 'an object'}")
@@ -953,16 +1017,25 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
             line_to, line_z = grasp, grasp_z
             try:
                 robot.move_gripper(gripper, opening)
-                choice = _configuration_for_line(name, pre, orientation, free_axis, grasp, attempts)
+                choice = sampled_before or _configuration_for_line(name, pre, orientation, free_axis, grasp, attempts)
                 if choice is not None and not choice["full"]:
                     shallow = choice["line_z"] + LINE_REACH_MARGIN_M
-                    if shallow > numbers["top"] - MIN_GRASP_DEPTH_M:
+                    if shallow > limit:
                         attempts.append(
-                            f"{label}: from no sampled arm configuration above the grasp point does the line down stay inside the joint limits deep enough (to {choice['line_z']:.3f}, the top at {numbers['top']:.3f})"
+                            f"{label}: from no sampled arm configuration above the grasp point does the line down stay inside the joint limits deep enough (to {choice['line_z']:.3f}, closing no higher than {limit:.3f}, the top at {numbers['top']:.3f})"
                         )
+                        if limit < deep_enough and shallow <= deep_enough:
+                            shallow_tries.append((shallow, name, heading, choice))
                         continue
                     line_to, line_z = [grasp[0], grasp[1], shallow], shallow
                     attempts.append(f"{label}: the line down stays inside the joint limits to {choice['line_z']:.3f} only; grasping at {shallow:.3f}, {numbers['top'] - shallow:.3f} m under the top")
+                    if shallow > highest_z:
+                        # Only a round object's second pass gets here.
+                        attempts.append(
+                            f"{label}: the last resort for a round object: no line down reaches under its widest part from here, so the jaws close "
+                            f"{shallow - middle:+.3f} m from the middle of its height, where the squeeze can push it out of the jaws "
+                            "(live, an apple held still 4 mm above its middle fell after 30 s): carry it at once"
+                        )
                 sampled = choice is not None and _move_to_configuration(name, choice, attempts)
                 if not sampled:
                     _move_planned(name, pre, orientation, free_axis=free_axis, notes=attempts)
