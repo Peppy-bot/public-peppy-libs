@@ -270,28 +270,37 @@ print("RESULT " + json.dumps({"picked": picked, "placed": placed, "holding": hol
 
 
 async def test_place_at_release_and_clear(tmp_path) -> None:
+    """Scene A: the apple to a free spot of the table and back next to where it
+    stood (two `place_at`s, the second from a fresh observation), then the can
+    picked, the planner scene cleared while it is held, and `release`.
+
+    (The cube at base x 0.34 is not used: a probe found no pointing-down
+    grasp point below about 0.39 m there for either arm, under its 0.355 m
+    grasp height; see logs/diag_reach_cube.log.)"""
     truth = await fresh_scene_a()
-    target = (0.24, -0.13)  # where the apple stood in scene A, next to the cube
+    target = (0.24, -0.13)  # beside where the apple stood in scene A
     cell = (
         "import json\n"
         + SCENE_DUMP
         + "o = skills.observe(caption='live test')\n"
-        + "apple_xy = None\n"
-        + nearest_instance_code("cube", truth["cube"])
-        + nearest_instance_code("can", truth["can"])
         + nearest_instance_code("apple", truth["apple"])
         + f"""\
 picked = skills.pick(apple)
 placed = skills.place_at(0.30, -0.20, surface_z=o.scene.plane.z_at(0.30, -0.20))
-picked_cube = skills.pick(cube)
-placed_cube = skills.place_at({target[0]!r}, {target[1]!r}, surface_z=o.scene.plane.z_at({target[0]!r}, {target[1]!r}))
+o = skills.observe(caption='after the first place')
+apple = min(o.scene.instances, key=lambda i: (i.center[0] - 0.30) ** 2 + (i.center[1] + 0.20) ** 2)
+picked_again = skills.pick(apple)
+placed_back = skills.place_at({target[0]!r}, {target[1]!r}, surface_z=o.scene.plane.z_at({target[0]!r}, {target[1]!r}))
+"""
+        + nearest_instance_code("can", truth["can"])
+        + """\
 picked_can = skills.pick(can)
 holding = _scene_now()
 cleared = skills.clear_planning_scene()
 after_clear = _scene_now()
 released = skills.release(picked_can.get("arm"))
 robot.move_to_ready(duration_s=2.0)
-print("RESULT " + json.dumps({{"placed": placed, "placed_cube": placed_cube, "picked_can": picked_can, "holding": holding, "cleared": cleared, "after_clear": after_clear, "released": released, "grippers": robot.state()["grippers"]}}, default=str))
+print("RESULT " + json.dumps({"placed": placed, "placed_back": placed_back, "picked_can": picked_can, "holding": holding, "cleared": cleared, "after_clear": after_clear, "released": released, "grippers": robot.state()["grippers"]}, default=str))
 """
     )
     run = scripted_run(tmp_path, [cell])
@@ -300,12 +309,11 @@ print("RESULT " + json.dumps({{"placed": placed, "placed_cube": placed_cube, "pi
     assert end["ok"], end.get("error")
     measured = printed_result(end)
     after = await ground_truth()
-    print(json.dumps({key: measured[key] for key in ("holding", "cleared", "after_clear", "released", "grippers")}, default=str))
-    apple_error = xy_distance(after["apple"], (0.30, -0.20))
-    cube_error = xy_distance(after["cube"], target)
-    print(f"apple {after['apple'].round(3)} ({apple_error * 1000:.0f} mm from its target), cube {after['cube'].round(3)} ({cube_error * 1000:.0f} mm), can {after['can'].round(3)}")
-    assert apple_error < 0.03 and cube_error < 0.03
-    assert abs(after["cube"][2] - truth["cube"][2]) < 0.01  # set down on the table
+    print(json.dumps({key: measured[key] for key in ("placed", "placed_back", "holding", "cleared", "after_clear", "released", "grippers")}, default=str))
+    apple_error = xy_distance(after["apple"], target)
+    print(f"apple {after['apple'].round(3)} ({apple_error * 1000:.0f} mm from its target), can {after['can'].round(3)}")
+    assert apple_error < 0.03
+    assert abs(after["apple"][2] - truth["apple"][2]) < 0.01  # set down on the table
     # clear_planning_scene removed the held box; release opened the hand and the can is down.
     assert any(item.startswith("brainlib/") for item in measured["holding"]["attached"])
     assert not any(item.startswith("brainlib/") for item in measured["after_clear"]["attached"] + measured["after_clear"]["objects"])
