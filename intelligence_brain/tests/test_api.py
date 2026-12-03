@@ -85,7 +85,7 @@ def test_robot_operations_send_their_argument_shapes(recorder):
     }
     assert ops["robot.move_arm_planned"] == {
         "arm": "left_arm", "position": [0.4, 0.2, 0.9], "orientation": None, "position_tolerance_m": 0.005,
-        "orientation_tolerance_rad": 0.05, "planning_time_s": 3.0, "duration_s": 0.0,
+        "orientation_tolerance_rad": 0.05, "free_axis": "none", "planning_time_s": 3.0, "duration_s": 0.0,
     }
     assert ops["robot.move_arm_joints"] == {"arm": "left_arm", "joint_positions": [0.0] * 7, "duration_s": 1.0}
     assert ops["robot.move_gripper"] == {"gripper": "right_gripper", "opening": 1.0, "max_effort": 5.0}
