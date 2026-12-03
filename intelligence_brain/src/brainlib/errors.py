@@ -53,3 +53,20 @@ class RobotError(Exception):
             failure_kind=str(data.get("failure_kind", "")),
             message=str(data.get("message", "")),
         )
+
+
+# The failure kind of an operation whose capability this deployment withholds.
+WITHHELD = "unavailable"
+
+
+def brain_backend_withheld(operation: str, reason: str) -> RobotError:
+    """The refusal of every `brain.*` operation and of the
+    `peppy_brain.pick_place` policy when the deployment withholds the
+    robot's existing Peppy brain backend."""
+    return RobotError(
+        operation,
+        REFUSED,
+        WITHHELD,
+        f"the existing Peppy brain backend (brain.* and the peppy_brain.pick_place policy) is withheld in this deployment: {reason}; "
+        "use robot, skills and perception instead",
+    )

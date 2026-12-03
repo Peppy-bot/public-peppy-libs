@@ -72,6 +72,14 @@ The worker may name only these operations. The gateway fixes the robot: no opera
 
 Every operation returns `{ok: true, value}` or fails with `{kind, outcome, failure_kind, message}`: `outcome` is `refused` (the robot or the stack would not start it: leased, halted, rejected), `failed` (it started and did not succeed: unreachable, timeout, a brain `success: false`), `cancelled`, `unavailable` (the endpoint could not answer) or `blocked` (budget spent, task stopping, motion locked). A transport success is never read as a robot success.
 
+## The existing brain backend is optional
+
+The `brain.*` operations and the `peppy_brain.pick_place` policy use the robot's existing Peppy brain backend (`vlm_router_brain` and brain_core), whose detection needs that backend's own model provider. A deployment withholds it when it cannot work:
+
+- `INTELLIGENCE_BRAIN_BACKEND=off` in the environment of `intelligence-brain serve` or `intelligence-brain run` (default `on`), with the reason in `INTELLIGENCE_BRAIN_BACKEND_REASON`. A task's `brain_backend` and `brain_backend_reason` options override them.
+- With `off`, the gateway refuses every `brain.*` operation before it sends anything (`refused`, failure_kind `unavailable`, the message names the reason), `policies.run("peppy_brain.pick_place")` raises the same refusal before any motion, and the Director's manual leaves out `brain` and that policy and says in one line that the backend is unavailable and why. `result.json` records the setting under `brain_backend` and `options`; the service's `/health` reports it.
+- The direct-tools mode never offers the backend: its tools call `brain.*` nowhere.
+
 ## Control rules
 
 - One task at a time per robot. A new task while one runs is refused.

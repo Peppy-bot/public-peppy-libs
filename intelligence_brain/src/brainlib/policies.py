@@ -25,7 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from brainlib import geometry, skills
-from brainlib.api import RobotError, brain, progress, robot
+from brainlib.api import RobotError, _brain_backend_withheld, brain, progress, robot
+from brainlib.errors import brain_backend_withheld
 
 __all__ = ["PolicyResult", "names", "on_target", "peppy_brain_pick_place", "run", "skills_pick_place"]
 
@@ -80,6 +81,9 @@ def peppy_brain_pick_place(item: str, target: str, gripper: str = "") -> PolicyR
     when the observation cannot tell, success when an object stands within
     the target's footprint."""
     name = "peppy_brain.pick_place"
+    withheld = _brain_backend_withheld()
+    if withheld is not None:
+        raise brain_backend_withheld(name, withheld)
     progress(f"Asking the Peppy brain backend for {item} and {target}.")
     try:
         found = brain.identify_item(item)
@@ -175,10 +179,14 @@ _POLICIES: dict[str, Callable[..., PolicyResult]] = {
     "peppy_brain.pick_place": peppy_brain_pick_place,
     "skills.pick_place": skills_pick_place,
 }
+# The policies that need the robot's existing Peppy brain backend.
+BRAIN_BACKEND_POLICIES = frozenset({"peppy_brain.pick_place"})
 
 
 def names() -> list[str]:
-    """The policies `run` knows."""
+    """The policies `run` can run in this deployment."""
+    if _brain_backend_withheld() is not None:
+        return sorted(set(_POLICIES) - BRAIN_BACKEND_POLICIES)
     return sorted(_POLICIES)
 
 
@@ -186,4 +194,8 @@ def run(name: str, **context: Any) -> PolicyResult:
     """Run the policy `name` with its context (its keyword arguments) and return its result."""
     if name not in _POLICIES:
         raise ValueError(f"unknown policy {name!r}; known: {', '.join(names())}")
+    if name in BRAIN_BACKEND_POLICIES:
+        withheld = _brain_backend_withheld()
+        if withheld is not None:
+            raise brain_backend_withheld(name, withheld)
     return _POLICIES[name](**context)

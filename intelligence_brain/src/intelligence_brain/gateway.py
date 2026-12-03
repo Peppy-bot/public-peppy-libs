@@ -32,7 +32,7 @@ from typing import Any, Awaitable, Callable
 import cv2
 import numpy as np
 
-from brainlib.errors import BLOCKED, CANCELLED, FAILED, REFUSED, UNAVAILABLE, RobotError
+from brainlib.errors import BLOCKED, CANCELLED, FAILED, REFUSED, UNAVAILABLE, RobotError, brain_backend_withheld
 from brainlib.frame import Frame, Intrinsics
 
 from .events import EventLog
@@ -331,8 +331,14 @@ class _Metrics:
 class RobotGateway:
     """The allowlisted robot operations of one robot, governed."""
 
-    def __init__(self, mcp: McpClient, robot: str, events: EventLog, limits: GatewayLimits | None = None):
+    def __init__(
+        self, mcp: McpClient, robot: str, events: EventLog, limits: GatewayLimits | None = None, *, brain_backend_withheld: str | None = None
+    ):
+        """`brain_backend_withheld`: the reason this deployment withholds the
+        robot's existing Peppy brain backend; every `brain.*` operation is then
+        refused `unavailable` before anything is sent. None offers it."""
         self.mcp = mcp
+        self.brain_backend_withheld = brain_backend_withheld
         self.robot = robot
         self.events = events
         self.limits = limits or GatewayLimits()
@@ -423,6 +429,10 @@ class RobotGateway:
         if not isinstance(args, dict):
             error = RobotError(op, REFUSED, "rejected", "arguments must be an object")
             self._record(op, {}, error, 0.0)
+            raise error
+        if op.startswith("brain.") and self.brain_backend_withheld is not None:
+            error = brain_backend_withheld(op, self.brain_backend_withheld)
+            self._record(op, args, error, 0.0)
             raise error
         if spec.method == "_passthrough":
             return await self._passthrough(op, args)

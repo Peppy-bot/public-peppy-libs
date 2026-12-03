@@ -36,7 +36,13 @@ from typing import Any
 
 from aiohttp import web
 
-from .runner import DEFAULT_ROBOT_ENDPOINT, TaskOptions, TaskRun, TaskSpec
+from .runner import (
+    DEFAULT_ROBOT_ENDPOINT,
+    TaskOptions,
+    TaskRun,
+    TaskSpec,
+    options_from_env,
+)
 
 log = logging.getLogger(__name__)
 
@@ -99,7 +105,17 @@ class BrainService:
     # --- routes ----------------------------------------------------------------
 
     async def health(self, request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "running": dict(self.running), "robot_endpoint": self.robot_endpoint, "lease_url": self.lease_url})
+        defaults = TaskOptions.from_dict(self.default_options)
+        return web.json_response(
+            {
+                "ok": True,
+                "running": dict(self.running),
+                "robot_endpoint": self.robot_endpoint,
+                "lease_url": self.lease_url,
+                "brain_backend": defaults.brain_backend,
+                "brain_backend_reason": defaults.brain_backend_withheld() or "",
+            }
+        )
 
     async def list_tasks(self, request: web.Request) -> web.Response:
         return web.json_response({"tasks": [self._summary(self.tasks[task_id]) for task_id in reversed(self.order[-50:])]})
@@ -226,6 +242,15 @@ class BrainService:
         await response.write(f"event: {event['kind']}\ndata: {data}\n\n".encode())
 
 
+def service_default_options(cli_options: dict | None = None, environ=None) -> dict:
+    """The service's default task options: the deployment's environment
+    (INTELLIGENCE_BRAIN_BACKEND, INTELLIGENCE_BRAIN_BACKEND_REASON), then the
+    `--option` values of the command line. A bad value stops the start."""
+    options = {**options_from_env(environ), **(cli_options or {})}
+    TaskOptions.from_dict(options)
+    return options
+
+
 def serve(*, host: str = "127.0.0.1", port: int = 8910, runs_root: str | Path, robot_endpoint: str = DEFAULT_ROBOT_ENDPOINT, default_options: dict | None = None, sif: str | None = None, lease_url: str | None = None) -> None:
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the Brain service listens on the loopback interface only")
@@ -236,5 +261,9 @@ def serve(*, host: str = "127.0.0.1", port: int = 8910, runs_root: str | Path, r
         log.warning("BRAIN_LEASE_URL is not set: tasks hold no robot lease, so another lease holder can move the robot during a task")
     else:
         log.info("tasks hold the robot lease through %s", lease_url)
+    default_options = service_default_options(default_options)
+    withheld = TaskOptions.from_dict(default_options).brain_backend_withheld()
+    if withheld is not None:
+        log.warning("the existing Peppy brain backend is withheld from every task: %s", withheld)
     service = BrainService(runs_root=runs_root, robot_endpoint=robot_endpoint, token=token, default_options=default_options, sif=sif, lease_url=lease_url, lease_token=lease_token)
     web.run_app(service.app(), host=host, port=port, access_log=None, print=lambda *_: log.info("Brain service on http://%s:%d", host, port))

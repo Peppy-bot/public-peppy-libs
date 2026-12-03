@@ -674,6 +674,18 @@ class Robot:
 # The Peppy brain backend
 
 
+def _brain_backend_withheld() -> str | None:
+    """Why the host withholds the brain backend in this deployment, or None
+    when it offers it (or is a host that does not say)."""
+    try:
+        answer = _call("session.capabilities")
+    except RobotError:
+        return None
+    if isinstance(answer, dict) and answer.get("brain_backend") == "off":
+        return str(answer.get("brain_backend_reason") or "the deployment turned it off")
+    return None
+
+
 class Brain:
     """The existing Peppy brain backend of the robot (`brain.*`): its own item
     perception and its own grasp and place skills. A brain answer with

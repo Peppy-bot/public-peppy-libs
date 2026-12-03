@@ -107,19 +107,36 @@ def object_section(title: str, prefix: str, obj: Any) -> str:
     return "\n\n".join(lines)
 
 
-def api_manual() -> str:
-    """The manual of everything a cell starts with."""
+# The policy functions that need the robot's existing Peppy brain backend.
+BRAIN_BACKEND_POLICY_FUNCTIONS = frozenset({"peppy_brain_pick_place"})
+
+
+def brain_backend_unavailable_line(reason: str) -> str:
+    """The one line of the manual that replaces the brain backend's entries."""
+    return f'The robot\'s existing Peppy brain backend (`brain.*` and `policies.run("peppy_brain.pick_place")`) is unavailable in this deployment: {reason}. Its calls are refused; use robot, skills and perception.'
+
+
+def api_manual(brain_backend_withheld: str | None = None) -> str:
+    """The manual of everything a cell starts with. With
+    `brain_backend_withheld` (the reason), the brain backend's entries are
+    left out and one line says why."""
     from brainlib import api, geometry, perception, policies, skills
 
+    names = "robot, vlm" if brain_backend_withheld else "robot, brain, vlm"
+    policy_names = [name for name in policies.__all__ if not (brain_backend_withheld and name in BRAIN_BACKEND_POLICY_FUNCTIONS)]
+    if brain_backend_withheld:
+        brain_section = brain_backend_unavailable_line(brain_backend_withheld)
+    else:
+        brain_section = object_section("brain: the robot's existing Peppy brain backend (its own detector and scripted grasping)", "brain.", api.brain)
     sections = [
-        "Names a cell starts with: robot, brain, vlm, show, progress, skills, policies, perception, geometry, RobotError, Frame, np (numpy), cv2, math, time. Variables persist between cells of a task.",
+        f"Names a cell starts with: {names}, show, progress, skills, policies, perception, geometry, RobotError, Frame, np (numpy), cv2, math, time. Variables persist between cells of a task.",
         object_section("robot: the robot's sensors and motion", "robot.", api.robot),
         module_section("skills: tested manipulation and observation routines", "skills.", skills),
         skills.catalog(),
-        module_section("policies: whole sub-tasks behind one interface, verified by a fresh observation", "policies.", policies),
+        module_section("policies: whole sub-tasks behind one interface, verified by a fresh observation", "policies.", policies, policy_names),
         module_section("perception: table-top scene measurement", "perception.", perception),
         module_section("geometry: frames, quaternions, projection", "geometry.", geometry, full=False),
-        object_section("brain: the robot's existing Peppy brain backend (its own detector and scripted grasping)", "brain.", api.brain),
+        brain_section,
         object_section("vlm: ask the vision-language model about pictures", "vlm.", api.vlm),
         describe_callable("show", api.show),
         describe_callable("progress", api.progress),
@@ -129,8 +146,8 @@ def api_manual() -> str:
     return "\n\n".join(section for section in sections if section)
 
 
-def system_text() -> str:
-    return SYSTEM_TEMPLATE.format(manual=api_manual())
+def system_text(brain_backend_withheld: str | None = None) -> str:
+    return SYSTEM_TEMPLATE.format(manual=api_manual(brain_backend_withheld))
 
 
 def robot_line(info: dict) -> str:

@@ -9,6 +9,10 @@ The model key is read from the environment (`STUDIO_CHAT_ANTHROPIC_API_KEY` or
 `~/.config/peppy/*.env` fill the environment of this process only. No key is
 printed or written.
 
+`INTELLIGENCE_BRAIN_BACKEND=off` (with `INTELLIGENCE_BRAIN_BACKEND_REASON`)
+withholds the robot's existing Peppy brain backend from every task of `serve`
+and `run`; a task's `brain_backend` option overrides it.
+
 With `--lease-url` or `BRAIN_LEASE_URL` (the stack's `brain_lease` node, for
 example `http://127.0.0.1:8911`), each task holds the robot's lease for its
 whole run; `--no-lease` runs without it.
@@ -74,9 +78,10 @@ def lease_url_of(args: argparse.Namespace) -> str | None:
 
 
 async def run_one(args: argparse.Namespace) -> int:
-    from .runner import TaskOptions, TaskRun, TaskSpec
+    from .runner import TaskOptions, TaskRun, TaskSpec, options_from_env
 
-    spec = TaskSpec(task=args.task, robot=args.robot, context=args.context or [], options=TaskOptions.from_dict(parse_options(args.option)), origin="cli")
+    options = TaskOptions.from_dict({**options_from_env(), **parse_options(args.option)})
+    spec = TaskSpec(task=args.task, robot=args.robot, context=args.context or [], options=options, origin="cli")
     run = TaskRun(spec, runs_root=args.runs, robot_endpoint=args.endpoint, lease_url=lease_url_of(args), lease_token=os.environ.get("BRAIN_LEASE_TOKEN"))
     loop = asyncio.get_running_loop()
     stopping: list[asyncio.Task] = []

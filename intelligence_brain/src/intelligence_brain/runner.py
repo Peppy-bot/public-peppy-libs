@@ -25,12 +25,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import numpy as np
 from PIL import Image
@@ -47,6 +48,11 @@ from .model import ModelClient, ModelTurn, Usage, make_model
 from .sandbox.host import CellResult, WorkerHost
 
 DEFAULT_ROBOT_ENDPOINT = "http://127.0.0.1:8900/robot_control/v1/mcp"
+# The deployment setting of the robot's existing Peppy brain backend.
+BRAIN_BACKEND_ENV = "INTELLIGENCE_BRAIN_BACKEND"
+BRAIN_BACKEND_REASON_ENV = "INTELLIGENCE_BRAIN_BACKEND_REASON"
+BRAIN_BACKEND_SETTINGS = ("on", "off")
+DEFAULT_BRAIN_BACKEND_REASON = f"the deployment turned it off ({BRAIN_BACKEND_ENV}=off)"
 
 FIRST_OBSERVATION_CELL = """\
 from brainlib import policies
@@ -89,6 +95,19 @@ class TaskOptions:
     cell_timeout_s: float = 240.0
     memory_limit_mb: int = 4096
     final_capture: bool = True
+    # "on" offers the robot's existing Peppy brain backend (`brain.*` and the
+    # `peppy_brain.pick_place` policy); "off" withholds it: the Director's
+    # manual leaves it out and the gateway refuses it. The service and the
+    # CLI take the default from INTELLIGENCE_BRAIN_BACKEND and the reason
+    # from INTELLIGENCE_BRAIN_BACKEND_REASON.
+    brain_backend: str = "on"
+    brain_backend_reason: str = ""
+
+    def brain_backend_withheld(self) -> str | None:
+        """Why the brain backend is withheld, or None when it is offered."""
+        if self.brain_backend == "on":
+            return None
+        return self.brain_backend_reason.strip() or DEFAULT_BRAIN_BACKEND_REASON
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "TaskOptions":
@@ -99,7 +118,23 @@ class TaskOptions:
             setattr(options, key, type(getattr(options, key))(value))
         if options.mode not in ("cap", "direct_tools"):
             raise ValueError(f"mode must be cap or direct_tools, not {options.mode!r}")
+        options.brain_backend = options.brain_backend.strip().lower()
+        if options.brain_backend not in BRAIN_BACKEND_SETTINGS:
+            raise ValueError(f"brain_backend must be on or off, not {options.brain_backend!r}")
         return options
+
+
+def options_from_env(environ: Mapping[str, str] | None = None) -> dict:
+    """The task options a deployment sets through the environment of the
+    service or the CLI: INTELLIGENCE_BRAIN_BACKEND ("on" or "off") and
+    INTELLIGENCE_BRAIN_BACKEND_REASON. Unset variables set nothing."""
+    environ = os.environ if environ is None else environ
+    options: dict = {}
+    if environ.get(BRAIN_BACKEND_ENV, "").strip():
+        options["brain_backend"] = environ[BRAIN_BACKEND_ENV].strip().lower()
+    if environ.get(BRAIN_BACKEND_REASON_ENV, "").strip():
+        options["brain_backend_reason"] = environ[BRAIN_BACKEND_REASON_ENV].strip()
+    return options
 
 
 @dataclass
@@ -287,6 +322,9 @@ class TaskRun:
             return None
         if op == "vlm.ask":
             return await self._on_vlm(args)
+        if op == "session.capabilities":
+            withheld = self.options.brain_backend_withheld()
+            return {"brain_backend": "off" if withheld else "on", "brain_backend_reason": withheld or ""}
         if self._gateway is None:
             raise RobotError(op, BLOCKED, "not_ready", "the robot gateway is not ready")
         if is_motion(op) and self.first_motion_s is None and self.started_monotonic is not None:
@@ -444,12 +482,17 @@ class TaskRun:
         watchdog = asyncio.create_task(self._watch_wall_time())
         self.events.emit("task_start", task=self.spec.task, robot=self.spec.robot, origin=self.spec.origin, options=asdict(self.options), context=self.spec.context)
         try:
+            withheld = self.options.brain_backend_withheld()
+            if withheld is not None:
+                self.events.emit("brain_backend_withheld", reason=withheld)
             if self.gateway_factory is not None:
                 self._gateway = self.gateway_factory(self)
+                if withheld is not None and hasattr(self._gateway, "brain_backend_withheld"):
+                    self._gateway.brain_backend_withheld = withheld
             else:
                 self._mcp = McpClient(self.robot_endpoint)
                 limits = GatewayLimits(max_robot_actions=self.options.max_robot_actions)
-                self._gateway = RobotGateway(self._mcp, self.spec.robot, self.events, limits)
+                self._gateway = RobotGateway(self._mcp, self.spec.robot, self.events, limits, brain_backend_withheld=withheld)
             info = await self._gateway.execute("robot.info", {})
             await self._acquire_lease()
             self._worker = WorkerHost(
@@ -470,7 +513,7 @@ class TaskRun:
                 system = direct_tools.SYSTEM
             else:
                 director = Director(model, DirectorConfig(max_rounds=self.options.max_rounds), on_event=self._director_event)
-                system = prompts.system_text()
+                system = prompts.system_text(brain_backend_withheld=withheld)
             budgets = f"at most {self.options.max_rounds} rounds, {self.options.max_robot_actions} robot actions, {self.options.max_wall_s:.0f} s wall time"
             text = prompts.first_message(self.spec.task, info, budgets, self._context_text() + "Observation at the start (already done for you):\n" + first.text)
             first_message = [{"type": "text", "text": text}] + [block for block in self._image_blocks(first)]
@@ -686,6 +729,7 @@ class TaskRun:
             "worker_restarts": self._worker.restarts if self._worker else 0,
             "progress": self.progress_messages,
             "options": asdict(self.options),
+            "brain_backend": {"setting": self.options.brain_backend, "withheld_reason": self.options.brain_backend_withheld()},
             "context": self.spec.context,
             "run_dir": str(self.run_dir),
         }
