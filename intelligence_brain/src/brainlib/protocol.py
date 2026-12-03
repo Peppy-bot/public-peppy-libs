@@ -27,6 +27,7 @@ Messages (README, "The worker pipe"):
 from __future__ import annotations
 
 import base64
+import binascii
 import io
 import json
 import math
@@ -121,7 +122,7 @@ def _array_to_base64(array: np.ndarray) -> str:
         )
     buffer = io.BytesIO()
     np.save(buffer, array, allow_pickle=False)
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
+    return binascii.b2a_base64(buffer.getbuffer(), newline=False).decode("ascii")
 
 
 def _array_from_base64(text: Any) -> np.ndarray:
@@ -136,8 +137,8 @@ def _b64decode(text: Any, what: str) -> bytes:
     if not isinstance(text, str):
         raise ProtocolError(f"a {what} payload must be a base64 string")
     try:
-        return base64.b64decode(text, validate=True)
-    except ValueError as error:
+        return binascii.a2b_base64(text, strict_mode=True)
+    except (binascii.Error, ValueError) as error:
         raise ProtocolError(f"malformed base64 in a {what} payload: {error}") from error
 
 
