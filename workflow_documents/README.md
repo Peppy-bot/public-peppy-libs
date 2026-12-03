@@ -18,7 +18,7 @@ let archive = Bundle::write_archive(&files)?;
 let bundle = Bundle::open_archive(&archive)?;
 let digest = bundle.document.digest();
 
-let trial = Trial::new(&bundle, TrialConfig::of_arguments(&bundle.workflow, &trial_arguments)?)?;
+let trial = Trial::new(&bundle, TrialConfig::of_arguments(&trial_arguments)?)?;
 
 let event: RunEvent = serde_json::from_str(&feedback)?;
 let result = event.run_result();
@@ -107,8 +107,9 @@ sweep or a trial, the thresholds that plain rates and counts do not meet, and
 whether the runs that are left can still meet them.
 
 A `TrialConfig` holds the settings of a trial, which signs off a bundle on one
-physical stack: its name and revision, its workflow, a robot for each role,
-the values of its work cell, its incidents and the number of runs that count.
+physical stack: its name and revision, a robot for each role of the workflow
+of the bundle, the values of its work cell, its incidents and the number of
+runs that count.
 `Trial::new` refuses a trial with no run, a role with no robot of its own, a
 trial whose bundle has no envelope, a value of its work cell outside the
 envelope, and a workflow with an assumption that has no `check`.

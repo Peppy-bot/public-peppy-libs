@@ -12,8 +12,8 @@ use crate::bundle::Bundle;
 use crate::names::{Name, RobotName};
 use crate::refusal::{At, Refusal, Refusals};
 use crate::run::{
-    Attendance, Incidents, RoleBinding, RunConfig, VersionPolicy, WorkflowRef, binding_refusals,
-    robots_named_twice, work_cell_role_refusals,
+    Attendance, Incidents, RoleBinding, RunConfig, VersionPolicy, WorkflowRef, robots_named_twice,
+    role_refusals, work_cell_role_refusals,
 };
 use crate::work_cell::{WorkCell, uncovered_work_cell};
 
@@ -27,8 +27,6 @@ const AUTO: &str = "auto";
 pub struct TrialConfig {
     /// The name and the revision of the trial.
     pub manifest: Manifest,
-    /// The workflow of the bundle.
-    pub workflow: WorkflowRef,
     /// The robot of each role: a trial signs off one binding.
     pub roles: BTreeMap<Name, RobotName>,
     /// The values that the operator measured in the work cell.
@@ -40,14 +38,16 @@ pub struct TrialConfig {
     pub runs: u32,
 }
 
-/// The settings of a trial that fit its bundle: at least one run, the
-/// workflow of the bundle, a robot for each role and no other, none of them
+/// The settings of a trial that fit its bundle: at least one run, a robot
+/// for each role of the workflow of the bundle and no other, none of them
 /// `"auto"`, no robot named for two roles, a bundle with an envelope, each
 /// value of the work cell inside it, and a `check` for each assumption of the
 /// workflow, which the operator judges.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trial {
     pub config: TrialConfig,
+    /// The workflow of the bundle.
+    pub workflow: WorkflowRef,
 }
 
 impl Trial {
@@ -70,9 +70,8 @@ impl Trial {
                 "is 0; a trial counts at least one run",
             ));
         }
-        refusals.extend(binding_refusals(
+        refusals.extend(role_refusals(
             workflow,
-            &config.workflow,
             &config.roles,
             "name one: a trial binds a robot to each role",
         ));
@@ -112,7 +111,11 @@ impl Trial {
                     )
                 }),
         );
-        Refusals::or_ok(refusals, Trial { config })
+        let workflow = WorkflowRef {
+            name: workflow.manifest.name.clone(),
+            revision: workflow.manifest.revision,
+        };
+        Refusals::or_ok(refusals, Trial { config, workflow })
     }
 
     /// The settings of each run of the trial: unattended, with the roles,
@@ -121,7 +124,7 @@ impl Trial {
     pub fn run_config(&self) -> RunConfig {
         let config = &self.config;
         RunConfig {
-            workflow: config.workflow.clone(),
+            workflow: self.workflow.clone(),
             roles: config
                 .roles
                 .iter()
@@ -199,7 +202,6 @@ mod tests {
 
     const LINE: &str = r#"{
       manifest: { name: "line_coordinator", revision: 1 },
-      workflow: { name: "tape_packing_cycle", revision: 3 },
       roles: { so101_a: "arm_left", so101_b: "arm_right" },
       work_cell: { belt_speed_mps: 0.20, belt_top_above_base_m: { so101_a: 0.18, so101_b: 0.21 } },
       runs: 20,
@@ -275,10 +277,9 @@ mod tests {
     }
 
     #[test]
-    fn a_trial_of_another_workflow_or_binding_is_refused_by_each_rule() {
+    fn a_trial_of_another_binding_is_refused_by_each_rule() {
         let bundle = bundle(&tape_workflow(serde_json::json!({})), Some(validation()));
         let text = LINE
-            .replace("revision: 3", "revision: 2")
             .replace(
                 "so101_b: \"arm_right\"",
                 "so101_b: \"arm_left\", courier: \"cart\"",
@@ -287,7 +288,6 @@ mod tests {
         assert_eq!(
             texts(Trial::new(&bundle, config(&text)).unwrap_err()),
             [
-                "workflow: names `tape_packing_cycle` revision 2, and the workflow is `tape_packing_cycle` revision 3",
                 "roles.courier: is no role of the workflow",
                 "roles.so101_b: `arm_left` is the robot of the role `so101_a` too: name another robot for each role",
                 "work_cell.belt_speed_mps: has one value in the bundle; give one value, not a value per role",

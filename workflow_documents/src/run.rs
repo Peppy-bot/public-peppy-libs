@@ -292,9 +292,8 @@ impl Run {
 }
 
 /// The refusals of settings that name the revision `named` of `workflow`
-/// and bind `roles`: another name or revision, a role of the workflow that
-/// `roles` leaves out (with `hint` to bind it), and a role that is not of
-/// the workflow.
+/// and bind `roles`: another name or revision, then the refusals of the
+/// roles ([`role_refusals`]).
 pub fn binding_refusals<T>(
     workflow: &Workflow,
     named: &WorkflowRef,
@@ -311,6 +310,19 @@ pub fn binding_refusals<T>(
             ),
         ));
     }
+    refusals.extend(role_refusals(workflow, roles, hint));
+    refusals
+}
+
+/// The refusals of `roles`, which bind the roles of `workflow`: a role of
+/// the workflow that they leave out (with `hint` to bind it), and a role
+/// that is not of the workflow.
+pub(crate) fn role_refusals<T>(
+    workflow: &Workflow,
+    roles: &BTreeMap<Name, T>,
+    hint: &str,
+) -> Vec<Refusal> {
+    let mut refusals = Vec::new();
     for role in workflow.roles.keys() {
         if !roles.contains_key(role) {
             refusals.push(Refusal::new(

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::names::{Name, RobotName};
 use crate::refusal::{At, Refusal, Refusals};
-use crate::run::{Attendance, Incidents, RoleBinding, RunConfig, VersionPolicy, WorkflowRef};
+use crate::run::{Attendance, Incidents, RoleBinding, RunConfig, VersionPolicy};
 use crate::trial::TrialConfig;
 use crate::work_cell::{WatchParameter, WorkCell};
 use crate::workflow::Workflow;
@@ -133,12 +133,9 @@ impl RunConfig {
 }
 
 impl TrialConfig {
-    /// The settings of a trial of `workflow`, the workflow of its bundle,
-    /// from the arguments of its caller. Each refusal names its argument.
-    pub fn of_arguments(
-        workflow: &Workflow,
-        arguments: &TrialArguments,
-    ) -> Result<TrialConfig, Refusals> {
+    /// The settings of a trial from the arguments of its caller. Each
+    /// refusal names its argument.
+    pub fn of_arguments(arguments: &TrialArguments) -> Result<TrialConfig, Refusals> {
         let mut refusals = Vec::new();
         if arguments.name.trim().is_empty() {
             refusals.push(Refusal::new(
@@ -168,10 +165,6 @@ impl TrialConfig {
             manifest: Manifest {
                 name: arguments.name.clone(),
                 revision,
-            },
-            workflow: WorkflowRef {
-                name: workflow.manifest.name.clone(),
-                revision: workflow.manifest.revision,
             },
             roles,
             work_cell,
@@ -487,12 +480,9 @@ mod tests {
 
     #[test]
     fn the_arguments_of_a_trial_give_its_settings_and_the_settings_give_them_back() {
-        let workflow = workflow();
-        let config = TrialConfig::of_arguments(&workflow, &trial_arguments()).unwrap();
+        let config = TrialConfig::of_arguments(&trial_arguments()).unwrap();
         assert_eq!(config.manifest.name, "home_on_the_line");
         assert_eq!(config.manifest.revision.get(), 3);
-        assert_eq!(config.workflow.name, "home");
-        assert_eq!(config.workflow.revision.get(), 2);
         assert_eq!(
             config.roles,
             BTreeMap::from([
@@ -513,7 +503,7 @@ mod tests {
             arguments
         });
         assert_eq!(
-            TrialConfig::of_arguments(&workflow, &config.arguments()).unwrap(),
+            TrialConfig::of_arguments(&config.arguments()).unwrap(),
             config
         );
         let bare = TrialArguments {
@@ -521,7 +511,7 @@ mod tests {
             incidents: None,
             ..trial_arguments()
         };
-        let config = TrialConfig::of_arguments(&workflow, &bare).unwrap();
+        let config = TrialConfig::of_arguments(&bare).unwrap();
         assert!(config.work_cell.is_empty());
         assert!(config.incidents.is_none());
         assert_eq!(config.arguments(), {
@@ -533,7 +523,6 @@ mod tests {
 
     #[test]
     fn an_argument_of_a_trial_that_does_not_read_is_refused_at_its_name() {
-        let workflow = workflow();
         let arguments = TrialArguments {
             name: "  ".to_owned(),
             revision: 0,
@@ -545,7 +534,7 @@ mod tests {
             }),
             ..trial_arguments()
         };
-        let refused = texts(TrialConfig::of_arguments(&workflow, &arguments).unwrap_err());
+        let refused = texts(TrialConfig::of_arguments(&arguments).unwrap_err());
         let places: Vec<&str> = refused
             .iter()
             .map(|refusal| refusal.split(':').next().unwrap())
@@ -570,7 +559,7 @@ mod tests {
             work_cell: None,
             ..trial_arguments()
         };
-        let config = TrialConfig::of_arguments(&bundle.workflow, &auto).unwrap();
+        let config = TrialConfig::of_arguments(&auto).unwrap();
         let refused = texts(Trial::new(&bundle, config).unwrap_err());
         assert_eq!(
             &refused[..2],
