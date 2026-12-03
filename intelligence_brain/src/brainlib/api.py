@@ -234,12 +234,15 @@ class Planner:
         return _call("planner.apply_collision_objects", {"objects": list(objects)})
 
     def apply_attached_collision_object(
-        self, object_id: str, link_name: str, *, touch_links: Sequence[str] = (), operation: str = "add"
+        self, object_id: str, link_name: str, *, touch_links: Sequence[str] = (), operation: str = "attach"
     ) -> dict:
-        """Attach the collision object `object_id` to the robot link `link_name`
-        (operation "add") or detach it ("remove"), so that the planner moves it
-        with the link (an item held in a gripper). `touch_links` are the links
-        the object may touch (the gripper's fingers). Returns the endpoint's answer."""
+        """Attach the collision object `object_id` of the planning scene to an
+        arm's grasp link `link_name` where it stands (operation "attach"), so
+        that the planner moves it with the link (an item held in a gripper),
+        or detach it where it stands (operation "detach", which reads only
+        `object_id`). `touch_links` are the robot links the object may touch
+        (the arm's `gripper_links` from `robot.info()`). Returns the
+        endpoint's answer."""
         return _call(
             "planner.apply_attached_collision_object",
             {
@@ -275,8 +278,8 @@ class Robot:
         `robot_frame` (the frame of every position and orientation of this
         API), `arms` (a list of dicts: `name`, `gripper`, `joint_names`, joint
         limits, `grasp_link`, `approach_axis` and `closing_axis` of the grasp
-        frame), `cameras` (a list of dicts: `name`, `kind` ("color" or
-        "depth"), `frame`, `carried_by` (the arm that carries it, or empty),
+        frame), `cameras` (a list of dicts: `name`, `kind` ("rgb" for colour only,
+        "rgbd" for colour and depth), `frame`, `carried_by` (the arm that carries it, or empty),
         intrinsics) and the park pose. Does not move the robot."""
         return _call("robot.info")
 
@@ -363,6 +366,86 @@ class Robot:
             },
         )
 
+    def plan_arm_move(
+        self,
+        arm: str,
+        position: Sequence[float],
+        orientation: Sequence[float] | None = None,
+        *,
+        position_tolerance_m: float = 0.005,
+        orientation_tolerance_rad: float = 0.05,
+        free_axis: str = "none",
+        planning_time_s: float = 1.0,
+    ) -> dict:
+        """Whether `move_arm_planned` with the same goal would find a
+        collision-free path, without moving: the planner plans the path and
+        nothing executes it. Not a robot action (no budget spent).
+
+        The arguments mean what they mean for `move_arm_planned`.
+
+        Returns a dict with `reachable` (bool), `failure_kind` and `message`
+        (why not: "unreachable" when no joint positions meet the goal clear of
+        obstacles, "no_path" when none joins them, "start_in_collision" when
+        the arm starts touching or too near an obstacle; empty when
+        reachable), `start_in_collision` (bool), `waypoints` (the number of
+        path points), `planning_s` and `final_pose` (the planned grasp-point
+        `position` and `orientation` at the path's end, None when not
+        reachable). Raises `RobotError` only when the planner refused the
+        request (a rejected value, no depth frame yet) or did not answer."""
+        return _call(
+            "robot.plan_arm_move",
+            {
+                "arm": str(arm),
+                "position": _vector(position, 3, "position"),
+                "orientation": _orientation(orientation),
+                "position_tolerance_m": _nonnegative(position_tolerance_m, "position_tolerance_m"),
+                "orientation_tolerance_rad": _nonnegative(orientation_tolerance_rad, "orientation_tolerance_rad"),
+                "free_axis": str(free_axis),
+                "planning_time_s": _nonnegative(planning_time_s, "planning_time_s"),
+            },
+        )
+
+    def check_line(self, arm: str, waypoints: Iterable[Any], *, avoid_collisions: bool = True) -> dict:
+        """Whether `arm`'s grasp point can follow straight lines from where it
+        stands through `waypoints`, without moving: the planner computes the
+        Cartesian path. Each waypoint is a dict `{"position": [x, y, z],
+        "orientation": [x, y, z, w]}` or a bare position; a missing
+        orientation keeps the grasp point's orientation now. With
+        `avoid_collisions` False only reach and precision are checked (no
+        obstacle), which tells whether an obstacle is what blocks a line.
+
+        Use it before a straight approach or retreat (a descent onto an item,
+        a lift) to learn whether `move_arm` can do it.
+
+        Returns a dict with `fraction` (0 to 1, the share of the lines the
+        arm can follow), `reachable` (bool, fraction >= 0.999), `failure_kind`
+        and `message` (why not, empty when reachable), `waypoints` (the number
+        of path points) and `final_pose` (where the valid part ends)."""
+        poses = [_pose(point, "waypoint") for point in waypoints]
+        if not poses:
+            raise ValueError("waypoints must hold at least one pose")
+        return _call("robot.check_line", {"arm": str(arm), "waypoints": poses, "avoid_collisions": bool(avoid_collisions)})
+
+    def check_joint_path(
+        self, arm: str, waypoints: Iterable[Sequence[float]], *, start_joint_positions: Sequence[float] | None = None
+    ) -> dict:
+        """Whether `arm` can run through the joint configurations `waypoints`
+        (each a list of joint positions, rad, in the order of `robot.info()`
+        joint names) without touching the planning scene, what the depth camera
+        has seen or the robot itself, and within its joint limits, without
+        moving. Starts where the arm stands, or at `start_joint_positions`.
+
+        Returns a dict with `clear` (bool), `clear_waypoints` (how many
+        waypoints from the first pass) and `reason` (what fails and how close
+        it comes, empty when clear)."""
+        points = [[float(value) for value in np.asarray(point, dtype=np.float64).reshape(-1)] for point in waypoints]
+        if not points:
+            raise ValueError("waypoints must hold at least one joint configuration")
+        args: dict[str, Any] = {"arm": str(arm), "waypoints": points}
+        if start_joint_positions is not None:
+            args["start_joint_positions"] = [float(value) for value in np.asarray(start_joint_positions, dtype=np.float64).reshape(-1)]
+        return _call("robot.check_joint_path", args)
+
     def move_arm(
         self,
         arm: str,
@@ -392,8 +475,10 @@ class Robot:
 
         Returns a dict with `final_pose` (the measured grasp-point pose:
         `position`, `orientation`) and `ended_on_contact` (bool). Raises
-        `RobotError` (`refused` for an unreachable target or a leased robot,
-        `failed` when the arm did not settle).
+        `RobotError`: `failed` with failure_kind "unreachable" when no
+        straight line reaches the target (check first with `check_arm_move`
+        or `check_line`, or use `move_arm_planned`), `failed` when the arm
+        did not settle, `refused` for a leased or halted robot.
         """
         return _call(
             "robot.move_arm",
@@ -544,6 +629,8 @@ class Brain:
         """Place the item that `gripper` holds (empty: the one gripper that holds
         an item) on the item `target_item_id`, or at `target` (a pose dict or
         a bare position, robot frame). Returns the brain's answer."""
+        if not target_item_id and target is None:
+            raise ValueError("place_item needs a target_item_id or a target")
         args = {"gripper_name": str(gripper), "target_item_id": str(target_item_id)}
         if target is not None:
             args["target"] = _pose(target, "target")

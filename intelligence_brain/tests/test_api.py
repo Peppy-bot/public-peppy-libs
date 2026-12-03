@@ -108,7 +108,7 @@ def test_planner_operations(recorder):
         ("planner.get_planning_scene", {}),
         ("planner.apply_collision_objects", {"objects": [box]}),
         ("planner.apply_attached_collision_object",
-         {"object_id": "cube", "link_name": "right_gripper_link", "touch_links": ["finger_a"], "operation": "add"}),
+         {"object_id": "cube", "link_name": "right_gripper_link", "touch_links": ["finger_a"], "operation": "attach"}),
         ("planner.set_allowed_collision", {"name": "cube", "other_names": ["table"], "allowed": True}),
         ("planner.clear_occupancy_map", {}),
     ]
