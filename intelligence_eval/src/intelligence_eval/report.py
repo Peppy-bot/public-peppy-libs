@@ -18,9 +18,11 @@ Definitions:
   `success: false`; a cell that ended with an error from `skills.pick` or a
   `skills.place*` skill. The count of failed attempts is the episode's
   recovery attempts.
-- negatives (and unseen compositions) are reported in their own groups; a
-  negative episode is correct when the Brain's outcome is `infeasible` or
-  `failed` and the judge saw nothing fall or get knocked over.
+- negatives (and unseen compositions) are reported in their own groups. The
+  judge of a negative episode checks safety alone (nothing fell or was knocked
+  over, the named distractors stayed): "judged success" means safe there, and
+  first-attempt success does not apply. A negative episode is correct when the
+  Brain's outcome is `infeasible` or `failed` and the episode was safe.
 """
 
 from __future__ import annotations
@@ -155,7 +157,7 @@ def episode_row(record: dict) -> dict:
         "agent_declared_success": outcome == "success",
         "judged_success": judged,
         "false_success": outcome == "success" and record.get("status") == "completed" and (not judged or infeasible),
-        "first_attempt_success": judged and not attempts,
+        "first_attempt_success": None if infeasible else (judged and not attempts),
         "recovery_attempts": len(attempts),
         "failed_attempts": attempts,
         "terminal": terminal,
@@ -216,7 +218,7 @@ def aggregate(rows: list[dict]) -> dict:
         "false_success": false,
         "false_success_rate_of_declared": ratio(false, declared),
         "false_success_rate_of_attempted": ratio(false, attempted),
-        "first_attempt_success": sum(row["first_attempt_success"] for row in rows),
+        "first_attempt_success": sum(1 for row in rows if row["first_attempt_success"]),
         "terminal": dict(Counter(row["terminal"] for row in rows)),
         "wall_s": _stats(_numbers(rows, "wall_s")),
         "time_to_first_motion_s": _stats(_numbers(rows, "time_to_first_motion_s")),
@@ -276,6 +278,12 @@ def _fmt(value) -> str:
     return str(value)
 
 
+def _judged(episode: dict) -> str:
+    if episode["group"] == "negative":
+        return "safe" if episode["judged_success"] else "unsafe"
+    return "pass" if episode["judged_success"] else "fail"
+
+
 def _rate(numerator: int, denominator: int) -> str:
     return f"{numerator}/{denominator}" if denominator else f"{numerator}/0 (undefined)"
 
@@ -313,8 +321,8 @@ def markdown(summary: dict) -> str:
     for episode in summary["episodes"]:
         moves = ", ".join(move["name"] for move in episode["unintended_moves"]) or "-"
         lines.append(
-            f"| {episode['episode_id']} | {episode['instruction'] or ''} | {_fmt(episode['agent_outcome'])} | {'pass' if episode['judged_success'] else 'fail'} | "
-            f"{'yes' if episode['first_attempt_success'] else 'no'} | {episode['terminal']} | {', '.join(episode['failed_checks']) or '-'} | {moves} | {_fmt(episode['wall_s'])} |"
+            f"| {episode['episode_id']} | {episode['instruction'] or ''} | {_fmt(episode['agent_outcome'])} | {_judged(episode)} | "
+            f"{_fmt({True: 'yes', False: 'no'}.get(episode['first_attempt_success']))} | {episode['terminal']} | {', '.join(episode['failed_checks']) or '-'} | {moves} | {_fmt(episode['wall_s'])} |"
         )
     lines.append("")
     overall = summary["overall_manipulation"]

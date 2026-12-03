@@ -136,11 +136,10 @@ def goal_and_near_miss(scenario: Scenario, initial: Snapshot) -> tuple[Configura
         return [Move(piece.name, bx, by, base.top_z + 0.004)], [Move(piece.name, spot[0], spot[1], top + 0.002)], "the cube on the table touching the tuna can"
     if kind == "swap":
         a, b = initial[check["a"]], initial[check["b"]]
-        park = Move(a.name, PARK_SPOT[0], PARK_SPOT[1], top + 0.002)
-        goal = [park, Move(b.name, *a.centre_xy, top + 0.002), Move(a.name, *b.centre_xy, top + 0.002)]
+        goal = [Move(b.name, *a.centre_xy, top + 0.002), Move(a.name, *b.centre_xy, top + 0.002)]
         bx, by = b.centre_xy
         spot = free_near(initial, (bx, by), 0.06, radius_of(a), {a.name, b.name})
-        near = [park, Move(b.name, *a.centre_xy, top + 0.002), Move(a.name, spot[0], spot[1], top + 0.002)]
+        near = [Move(b.name, *a.centre_xy, top + 0.002), Move(a.name, spot[0], spot[1], top + 0.002)]
         return goal, near, f"the {a.name} 6 cm from the {b.name}'s start"
     if kind == "between":
         item = initial[check["item"]]
@@ -188,11 +187,31 @@ def _spot_in(initial: Snapshot, container_name: str, item: str, already: Configu
     return Move(item, cx, cy, container.top_z + tallest + 0.01)
 
 
+def park_spots(initial: Snapshot, count: int) -> list[tuple[float, float]]:
+    """Free spots at the far end of the table, out of the way of every object."""
+    spots: list[tuple[float, float]] = []
+    for x in (1.75, 1.95, 1.85):
+        for y in (-0.22, 0.0, 0.22, -0.11, 0.11):
+            clear = all(math.hypot(x - state.centre_xy[0], y - state.centre_xy[1]) >= 0.15 for state in initial.dynamic())
+            if clear and all(math.hypot(x - sx, y - sy) >= 0.15 for sx, sy in spots):
+                spots.append((x, y))
+    if len(spots) < count:
+        raise RuntimeError(f"{len(spots)} parking spots for {count} objects")
+    return spots[:count]
+
+
 async def apply_configuration(sim: Sim, initial: Snapshot, moves: Configuration) -> None:
+    """Park every object the configuration moves at the far end of the table,
+    then move each to its place: a place can be where another moved object
+    stood, and the simulation refuses a move into another object."""
+    names = list(dict.fromkeys(move.name for move in moves))
+    top = table_top_z(initial)
+    for name, (x, y) in zip(names, park_spots(initial, len(names))):
+        state = initial[name]
+        await sim.move_object(name, origin_for(state, x, y, top + 0.002), list(state.orientation))
     for move in moves:
         state = initial[move.name]
-        orientation = list(state.orientation)
-        await sim.move_object(move.name, origin_for(state, move.x, move.y, move.bottom_z), orientation)
+        await sim.move_object(move.name, origin_for(state, move.x, move.y, move.bottom_z), list(state.orientation))
         await sim.wait_sim(0.3)
 
 
@@ -284,9 +303,10 @@ async def validate_scenario(sim: Sim, robot: McpClient, family: str, seed: int, 
         record["chest"] = await chest_visibility(sim, robot, prepared, out_dir)
     except Exception as error:
         record["chest"] = {"error": f"{type(error).__name__}: {error}"}
-    goal, near, near_label = goal_and_near_miss(scenario, prepared.initial)
-    tests = []
-    if goal or scenario.check["kind"] == "negative":
+    tests: list[dict] = []
+    record["judge_tests"] = tests
+    try:
+        goal, near, near_label = goal_and_near_miss(scenario, prepared.initial)
         if scenario.check["kind"] == "negative":
             earlier, final, _ = await judged_state(sim)
             verdict = judge(scenario.check, prepared.initial, final, earlier)
@@ -294,11 +314,12 @@ async def validate_scenario(sim: Sim, robot: McpClient, family: str, seed: int, 
             verdict = await judge_configuration(sim, prepared, goal)
         tests.append({"case": "goal", "expect": True, "got": verdict.success, "ok": verdict.success, "judgement": verdict.to_dict()})
         await restore(sim, prepared)
-    verdict = await judge_configuration(sim, prepared, near)
-    tests.append({"case": "near_miss", "what": near_label, "expect": False, "got": verdict.success, "ok": not verdict.success, "judgement": verdict.to_dict()})
-    record["judge_tests"] = tests
-    if scenario.disruption is not None:
-        record["disruption_tests"] = [await disruption_test(sim, prepared, kind) for kind in ("slip", "moved_target")]
+        verdict = await judge_configuration(sim, prepared, near)
+        tests.append({"case": "near_miss", "what": near_label, "expect": False, "got": verdict.success, "ok": not verdict.success, "judgement": verdict.to_dict()})
+        if scenario.disruption is not None:
+            record["disruption_tests"] = [await disruption_test(sim, prepared, kind) for kind in ("slip", "moved_target")]
+    except Exception as error:
+        record["error"] = f"{type(error).__name__}: {error}"
     record["elapsed_s"] = round(time.monotonic() - started, 1)
     return record
 
