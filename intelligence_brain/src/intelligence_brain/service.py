@@ -16,6 +16,12 @@ with a user sentence, follow its events, stop it and read its result:
 
 When `BRAIN_SERVICE_TOKEN` is set in the service's environment, every request
 but health needs `Authorization: Bearer <token>`.
+
+When `BRAIN_LEASE_URL` is set (the stack's `brain_lease` node, for example
+`http://127.0.0.1:8911`), each task holds the robot's lease from before its
+first motion to its end, and a task whose robot another client leases ends
+with the outcome `refused`, naming the holder. `BRAIN_LEASE_TOKEN` is the
+node's bearer token, when it has one.
 """
 
 from __future__ import annotations
@@ -40,13 +46,15 @@ MAX_CONTEXT_LINES = 20
 
 
 class BrainService:
-    def __init__(self, *, runs_root: str | Path, robot_endpoint: str = DEFAULT_ROBOT_ENDPOINT, token: str | None = None, default_options: dict | None = None, sif: str | None = None):
+    def __init__(self, *, runs_root: str | Path, robot_endpoint: str = DEFAULT_ROBOT_ENDPOINT, token: str | None = None, default_options: dict | None = None, sif: str | None = None, lease_url: str | None = None, lease_token: str | None = None):
         self.runs_root = Path(runs_root)
         self.runs_root.mkdir(parents=True, exist_ok=True)
         self.robot_endpoint = robot_endpoint
         self.token = token
         self.default_options = dict(default_options or {})
         self.sif = sif
+        self.lease_url = lease_url or None
+        self.lease_token = lease_token or None
         self.tasks: dict[str, TaskRun] = {}
         self.order: list[str] = []
         self.running: dict[str, str] = {}
@@ -91,7 +99,7 @@ class BrainService:
     # --- routes ----------------------------------------------------------------
 
     async def health(self, request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "running": dict(self.running), "robot_endpoint": self.robot_endpoint})
+        return web.json_response({"ok": True, "running": dict(self.running), "robot_endpoint": self.robot_endpoint, "lease_url": self.lease_url})
 
     async def list_tasks(self, request: web.Request) -> web.Response:
         return web.json_response({"tasks": [self._summary(self.tasks[task_id]) for task_id in reversed(self.order[-50:])]})
@@ -119,7 +127,7 @@ class BrainService:
         if robot in self.running:
             return web.json_response({"error": f"robot {robot} already runs a task", "running_task_id": self.running[robot]}, status=409)
         spec = TaskSpec(task=task.strip(), robot=robot, context=[line[:1000] for line in context[-MAX_CONTEXT_LINES:]], options=options, origin=str(body.get("origin", "api"))[:40])
-        run = TaskRun(spec, runs_root=self.runs_root, robot_endpoint=self.robot_endpoint, sif=self.sif)
+        run = TaskRun(spec, runs_root=self.runs_root, robot_endpoint=self.robot_endpoint, sif=self.sif, lease_url=self.lease_url, lease_token=self.lease_token)
         self.tasks[run.task_id] = run
         self.order.append(run.task_id)
         self.running[robot] = run.task_id
@@ -218,9 +226,15 @@ class BrainService:
         await response.write(f"event: {event['kind']}\ndata: {data}\n\n".encode())
 
 
-def serve(*, host: str = "127.0.0.1", port: int = 8910, runs_root: str | Path, robot_endpoint: str = DEFAULT_ROBOT_ENDPOINT, default_options: dict | None = None, sif: str | None = None) -> None:
+def serve(*, host: str = "127.0.0.1", port: int = 8910, runs_root: str | Path, robot_endpoint: str = DEFAULT_ROBOT_ENDPOINT, default_options: dict | None = None, sif: str | None = None, lease_url: str | None = None) -> None:
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the Brain service listens on the loopback interface only")
     token = os.environ.get("BRAIN_SERVICE_TOKEN") or None
-    service = BrainService(runs_root=runs_root, robot_endpoint=robot_endpoint, token=token, default_options=default_options, sif=sif)
+    lease_url = lease_url or os.environ.get("BRAIN_LEASE_URL") or None
+    lease_token = os.environ.get("BRAIN_LEASE_TOKEN") or None
+    if lease_url is None:
+        log.warning("BRAIN_LEASE_URL is not set: tasks hold no robot lease, so another lease holder can move the robot during a task")
+    else:
+        log.info("tasks hold the robot lease through %s", lease_url)
+    service = BrainService(runs_root=runs_root, robot_endpoint=robot_endpoint, token=token, default_options=default_options, sif=sif, lease_url=lease_url, lease_token=lease_token)
     web.run_app(service.app(), host=host, port=port, access_log=None, print=lambda *_: log.info("Brain service on http://%s:%d", host, port))
