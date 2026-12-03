@@ -20,6 +20,8 @@ from pathlib import Path
 G = "test_gateway_live"
 T = "test_tools_live"
 B = "test_brainlib_live"
+J = "test_joint_goal_live"
+L = "test_lease_live"
 
 # (capability group of handoff 01, operation or function, implementation path, tests)
 MATRIX: list[tuple[str, str, str, list[str]]] = [
@@ -38,11 +40,13 @@ MATRIX: list[tuple[str, str, str, list[str]]] = [
     ("Planning (dry run)", "robot.check_arm_move", "gateway -> robot.check_arm_move", [f"{G}::test_check_arm_move_reachable_and_unreachable"]),
     ("Planning (dry run)", "robot.plan_arm_move", "gateway -> planner.plan_joint_path (never executes)", [f"{T}::test_plan_arm_move_never_moves"]),
     ("Planning (dry run)", "robot.check_line", "gateway -> planner.plan_cartesian_path", [f"{T}::test_check_line"]),
+    ("Planning (dry run)", "robot.check_line from given start joints (a plan's end configuration)", "gateway -> planner.plan_cartesian_path start_joint_positions", [f"{J}::test_check_line_from_planned_joints"]),
     ("Planning (dry run)", "robot.check_joint_path", "gateway -> planner.check_joint_path", [f"{T}::test_check_joint_path"]),
     ("Planning scene", "planner.get_planning_scene / apply_collision_objects / set_allowed_collision / apply_attached_collision_object", "gateway -> planner.*", [f"{T}::test_planner_scene_round_trip", f"{B}::test_pick_and_place_on_the_plate"]),
     ("Planning scene", "planner.clear_occupancy_map", "gateway -> planner.clear_occupancy_map", [f"{T}::test_clear_occupancy_map"]),
     ("Motion", "robot.move_arm (straight line, contact stop)", "gateway -> robot.move_arm", [f"{G}::test_move_arm_straight_line", f"{B}::test_pick_and_place_on_the_plate"]),
     ("Motion", "robot.move_arm_planned (collision-aware)", "gateway -> planner.plan_joint_path + robot.execute_joint_path", [f"{G}::test_move_arm_planned_where_no_line_reaches", f"{B}::test_pick_and_place_on_the_plate"]),
+    ("Motion", "robot.move_arm_planned_joints (a chosen arm configuration)", "gateway -> planner.plan_joint_path goal_joint_constraints + robot.execute_joint_path", [f"{J}::test_move_arm_planned_joints_reaches_the_plan", f"{J}::test_joint_target_beyond_a_limit_is_rejected"]),
     ("Motion", "robot.move_arm_joints", "gateway -> robot.move_arm_joints", [f"{B}::test_move_arm_joints"]),
     ("Motion", "robot.move_to_ready / robot.move_to_home", "gateway -> postures", [f"{G}::test_move_to_ready", f"{T}::test_move_to_home_then_ready"]),
     ("Motion", "robot.stop and task cancel", "gateway -> robot.stop, MCP tasks/cancel", [f"{T}::test_robot_stop_ends_a_move", f"{G}::test_cancel_during_long_move"]),
@@ -52,12 +56,13 @@ MATRIX: list[tuple[str, str, str, list[str]]] = [
     ("Gripper & manipulation", "skills.pick + skills.place_on (held-state coherence)", "brainlib.skills in the worker", [f"{B}::test_pick_and_place_on_the_plate", f"{B}::test_carrying_keeps_clear_of_other_objects"]),
     ("Gripper & manipulation", "skills.place_at / skills.release / skills.clear_planning_scene", "brainlib.skills in the worker", [f"{B}::test_place_at_release_and_clear"]),
     ("Active perception", "skills.look_from_above (wrist view after a planned move)", "brainlib.skills in the worker", [f"{B}::test_look_from_above_and_vlm"]),
-    ("Verification", "fresh observation after an action (policy evidence)", "brainlib.policies + skills.observe", [f"{B}::test_skills_pick_place_policy", f"{B}::test_peppy_brain_pick_place_policy"]),
+    ("Verification", "fresh observation after an action (policy evidence)", "brainlib.policies + skills.observe", [f"{B}::test_skills_pick_place_policy"]),
     ("Policies", "policies.run('skills.pick_place')", "brainlib.policies", [f"{B}::test_skills_pick_place_policy"]),
     ("Policies", "policies.run('peppy_brain.pick_place') (existing Peppy backend)", "brainlib.policies -> brain.*", [f"{B}::test_peppy_brain_pick_place_policy"]),
     ("Runtime & control", "stop during a cell's motion (worker + robot goal)", "runner.TaskRun.stop -> gateway.cancel, worker interrupt, robot.stop, reconcile", [f"{B}::test_stop_during_a_cell_motion"]),
     ("Runtime & control", "halted robot refuses motion", "daemon check_move via MCP", [f"{T}::test_halted_robot_refuses_motion"]),
-    ("Runtime & control", "refusals surfaced with Peppy outcome and failure kind", "gateway error convention", [f"{G}::test_refusal_is_surfaced"]),
+    ("Runtime & control", "refusals surfaced with Peppy outcome and failure kind", "gateway error convention", [f"{T}::test_halted_robot_refuses_motion", f"{J}::test_joint_target_beyond_a_limit_is_rejected", f"{L}::test_a_task_is_refused_while_another_holder_has_the_lease"]),
+    ("Runtime & control", "robot lease of a task (brain_lease node: held open while the task runs, released at its end; refused while another holder has it)", "runner TaskLease -> nodes-hub brain_lease on 127.0.0.1:8911", [f"{L}::test_a_task_holds_the_lease_while_it_runs", f"{L}::test_a_task_is_refused_while_another_holder_has_the_lease"]),
 ]
 
 

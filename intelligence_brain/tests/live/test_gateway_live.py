@@ -226,8 +226,3 @@ async def test_brain_scan_items(gateway) -> None:
     print(f"scan in {time.monotonic() - started:.2f} s: {list(zip(scan['item_ids'], scan['labels']))}")
     assert scan["item_ids"] and len(scan["points"]) == len(scan["item_ids"])
     assert scan["frame"] == "base_link"
-
-
-@pytest.mark.skip(reason="a leased refusal needs another lease holder on alpha; world.apply holds the lease only while it rebuilds the world")
-async def test_refusal_is_surfaced() -> None:
-    pass
