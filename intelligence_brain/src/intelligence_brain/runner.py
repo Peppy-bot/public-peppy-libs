@@ -44,6 +44,7 @@ from .sandbox.host import CellResult, WorkerHost
 DEFAULT_ROBOT_ENDPOINT = "http://127.0.0.1:8900/robot_control/v1/mcp"
 
 FIRST_OBSERVATION_CELL = """\
+from brainlib import policies
 try:
     _stale = skills.clear_planning_scene()
     if _stale:

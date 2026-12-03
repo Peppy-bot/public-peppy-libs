@@ -109,13 +109,14 @@ def object_section(title: str, prefix: str, obj: Any) -> str:
 
 def api_manual() -> str:
     """The manual of everything a cell starts with."""
-    from brainlib import api, geometry, perception, skills
+    from brainlib import api, geometry, perception, policies, skills
 
     sections = [
-        "Names a cell starts with: robot, brain, vlm, show, progress, skills, perception, geometry, RobotError, Frame, np (numpy), cv2, math, time. Variables persist between cells of a task.",
+        "Names a cell starts with: robot, brain, vlm, show, progress, skills, policies, perception, geometry, RobotError, Frame, np (numpy), cv2, math, time. Variables persist between cells of a task.",
         object_section("robot: the robot's sensors and motion", "robot.", api.robot),
         module_section("skills: tested manipulation and observation routines", "skills.", skills),
         skills.catalog(),
+        module_section("policies: whole sub-tasks behind one interface, verified by a fresh observation", "policies.", policies),
         module_section("perception: table-top scene measurement", "perception.", perception),
         module_section("geometry: frames, quaternions, projection", "geometry.", geometry, full=False),
         object_section("brain: the robot's existing Peppy brain backend (its own detector and scripted grasping)", "brain.", api.brain),
