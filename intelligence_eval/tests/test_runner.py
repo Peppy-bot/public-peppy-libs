@@ -33,7 +33,7 @@ async def test_brain_client_start_and_events():
 
 
 def config(tmp_path, **options):
-    return EpisodeConfig(out=tmp_path, options=options, label="test", grace_s=0.0)
+    return EpisodeConfig(out=tmp_path, options=options, label="test", grace_s=0.0, reach_probe=False)
 
 
 def finish_t1(sim: FakeSim, scenario_family="T1", seed=0):

@@ -26,6 +26,7 @@ from intelligence_brain.mcp import McpClient
 from .brain_client import TERMINAL_KIND, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT, capture_chest, save_picture, visible_pixels
 from .disruption import run_disruption
+from .reach import ReachProbe
 from .judge import UPRIGHT_DEG, has_upright_pose, judge, on_table
 from .sim import Sim, SimError
 from .snapshot import ObjectState, Snapshot
@@ -86,11 +87,28 @@ class Prepared:
     settle: dict
     feasibility: dict
     rejections: list[dict] = field(default_factory=list)
+    reach: dict | None = None
 
 
-async def prepare(sim: Sim, family: str, seed: int) -> tuple[Prepared | None, list[dict]]:
-    """Draw and apply layout attempts of a seed until one stands as planned.
-    Returns the prepared world (None when every attempt was rejected) and the
+async def reach_verdict(sim: Sim, reach: ReachProbe, scenario: Scenario, initial: Snapshot) -> dict:
+    """The reach probe's result and whether the scenario is acceptable."""
+    position, orientation = await sim.robot_pose()
+    if scenario.family == "NEG_UNREACHABLE":
+        item = scenario.check["item"]
+        result = {"picks": [await reach.pick(initial, item, position, orientation)], "places": []}
+        reachable = result["picks"][0]["ok"]
+        return {**result, "accept": not reachable, "reason": f"an arm reaches the {item} that must be out of reach" if reachable else ""}
+    if scenario.group == "negative":
+        return {"accept": True, "reason": "", "picks": [], "places": []}
+    result = await reach.scenario(scenario.check, initial, position, orientation)
+    return {**result, "accept": result["ok"], "reason": "" if result["ok"] else f"no arm reaches {', '.join(result['unreachable'])}"}
+
+
+async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = None) -> tuple[Prepared | None, list[dict]]:
+    """Draw and apply layout attempts of a seed until one stands as planned
+    and, with `reach`, until an arm reaches every pick and place the task
+    needs (for NEG_UNREACHABLE: until no arm reaches the named item). Returns
+    the prepared world (None when every attempt was rejected) and the
     rejections."""
     rejections: list[dict] = []
     catalogue = await sim.catalogue()
@@ -112,7 +130,13 @@ async def prepare(sim: Sim, family: str, seed: int) -> tuple[Prepared | None, li
         if not verdict["ok"]:
             rejections.append({"attempt": attempt, "stage": "feasibility", "reason": "; ".join(verdict["problems"]), "objects": verdict["objects"]})
             continue
-        return Prepared(scenario, world_text, initial, applied, settle.to_dict(), verdict, rejections), rejections
+        probe = None
+        if reach is not None:
+            probe = await reach_verdict(sim, reach, scenario, initial)
+            if not probe["accept"]:
+                rejections.append({"attempt": attempt, "stage": "reach", "reason": probe["reason"], "probe": probe})
+                continue
+        return Prepared(scenario, world_text, initial, applied, settle.to_dict(), verdict, rejections, probe), rejections
     return None, rejections
 
 
@@ -158,6 +182,8 @@ class EpisodeConfig:
     label: str
     robot: str = "alpha"
     grace_s: float = OUTER_GRACE_S
+    # Reject layouts that no arm can work (dry-run plans, see `reach`).
+    reach_probe: bool = True
 
     @property
     def outer_timeout_s(self) -> float:
@@ -249,7 +275,7 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
     started = time.monotonic()
     stage = "prepare"
     try:
-        prepared, rejections = await prepare(sim, family, seed)
+        prepared, rejections = await prepare(sim, family, seed, ReachProbe(robot, config.robot) if config.reach_probe else None)
         record["layout_rejections"] = rejections
         record["timings"]["prepare_s"] = round(time.monotonic() - started, 2)
         if prepared is None:
@@ -267,6 +293,7 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
             initial_settle=prepared.settle,
             feasibility=prepared.feasibility,
             initial=prepared.initial.to_dict(),
+            reach_probe=prepared.reach,
         )
         target = scenario.check.get("item") if scenario.family == "T5" else None
         record["chest_initial"] = await chest_record(sim, robot, episode_dir / f"{episode_id}.initial.jpg", target, prepared.initial)

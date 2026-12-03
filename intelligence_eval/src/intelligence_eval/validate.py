@@ -3,7 +3,8 @@
 For each scenario of a suite:
 
 1. stand the world up as an episode does (`runner.prepare`): apply, settle,
-   check that every object rests upright on the table where the layout put it;
+   check that every object rests upright on the table where the layout put it,
+   and that an arm reaches every pick and place the task needs (`reach`);
 2. save the chest picture and count each object's depth pixels in it (an
    object with none is not visible from the chest camera at the start); for
    T5, move the occluder off to the far end of the table, count the hidden
@@ -31,6 +32,7 @@ from .assets import asset_by_id
 from .camera import capture_chest, save_picture, visible_pixels
 from .disruption import inject
 from .judge import UPRIGHT_DEG, Judgement, has_upright_pose, judge, on_table, table_top_z
+from .reach import ReachProbe
 from .runner import Prepared, judged_state, now_iso, prepare
 from .sim import Sim
 from .snapshot import ObjectState, Snapshot
@@ -283,7 +285,7 @@ async def chest_visibility(sim: Sim, robot: McpClient, prepared: Prepared, out_d
 async def validate_scenario(sim: Sim, robot: McpClient, family: str, seed: int, out_dir: Path) -> dict:
     started = time.monotonic()
     record: dict = {"family": family, "seed": seed}
-    prepared, rejections = await prepare(sim, family, seed)
+    prepared, rejections = await prepare(sim, family, seed, ReachProbe(robot))
     record["layout_rejections"] = rejections
     if prepared is None:
         record["accepted"] = False
@@ -298,6 +300,7 @@ async def validate_scenario(sim: Sim, robot: McpClient, family: str, seed: int, 
         apply_s=prepared.apply["elapsed_s"],
         settle=prepared.settle,
         feasibility=prepared.feasibility,
+        reach_probe=prepared.reach,
     )
     try:
         record["chest"] = await chest_visibility(sim, robot, prepared, out_dir)
