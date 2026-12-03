@@ -107,3 +107,22 @@ async def test_no_report_is_an_infrastructure_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "run_studio", fake_studio(sim, scenario, None, report=False, log="error: endpoint does not answer"))
     record = await run_episode(sim, FakeRobot(), None, "T1", 0, studio_config(tmp_path))
     assert record["infrastructure_failure"]["stage"] == "studio_eval"
+
+
+async def test_runs_compare_side_by_side(tmp_path, monkeypatch):
+    from intelligence_eval.report import compare_markdown
+
+    summaries = []
+    for label, ending in (("brainlike", "completed"), ("baseline", "aborted")):
+        sim = FakeSim()
+        scenario = generate("T1", 0)
+        monkeypatch.setattr(runner, "run_studio", fake_studio(sim, scenario, ending))
+        out = tmp_path / label
+        await run_episode(sim, FakeRobot(), None, "T1", 0, studio_config(out))
+        summaries.append((label, write_summary(out, {"label": label, "system": "studio_workflow"})))
+    text = compare_markdown(summaries)
+    row = next(line for line in text.splitlines() if line.startswith("| T1 |"))
+    assert row.startswith("| T1 | 1/1 | 1 | 0 | 1 | 0 |")
+    assert "| 0/1 | 0 | 0 | 0 | 0 |" in row
+    assert "Episodes in every run: 1." in text
+    assert summaries[0][1]["episodes"][0]["tokens"] == {"prompt_tokens": 1000, "completion_tokens": 200}

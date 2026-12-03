@@ -203,7 +203,7 @@ def summarize_run(report: dict | None) -> dict:
     if not report:
         return {}
     run = _first_run(report) or {}
-    summary: dict = {"model": report.get("model"), "reasoning_effort": report.get("reasoning_effort"), "chat_commit": report.get("commit")}
+    summary: dict = {"model": report.get("model"), "reasoning_effort": report.get("reasoning_effort"), "chat_commit": report.get("chat_commit")}
     summary["counters"] = run.get("counters")
     summary["scores"] = run.get("scores")
     summary["early_end"] = run.get("early_end")
@@ -224,13 +224,20 @@ def studio_result(record: dict, model_name: str | None = None) -> tuple[dict, di
     quota = quota_failures(log_text) + quota_failures(report_text)
     ending = summary.get("run_ending")
     counters = summary.get("counters") or {}
-    calls = counters.get("model_calls") if isinstance(counters, dict) else None
+    calls = counters.get("model_rounds") if isinstance(counters, dict) else None
     result = {
         "outcome": ENDING_OUTCOME.get(ending or "", "failed"),
         "reason": f"the director's first run ended {ending}" if ending else "no run of the director ended",
         "wall_s": record.get("wall_s"),
         "time_to_first_motion_s": None,
-        "model": {"calls": calls, "cost_usd": None, "director_model": summary.get("model") or model_name, "served_model": summary.get("model") or model_name, "counters": counters},
+        "model": {
+            "calls": calls,
+            "cost_usd": None,
+            "director_model": summary.get("model") or model_name,
+            "served_model": summary.get("model") or model_name,
+            "director_usage": {"prompt_tokens": counters.get("prompt_tokens"), "completion_tokens": counters.get("completion_tokens")} if isinstance(counters, dict) else {},
+            "counters": counters,
+        },
         "gateway": {},
         "workflow_ending": ending,
     }

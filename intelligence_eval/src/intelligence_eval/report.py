@@ -212,6 +212,7 @@ def aggregate(rows: list[dict]) -> dict:
         "attempted": attempted,
         "completed": len(completed),
         "infrastructure_failures": attempted - len(completed),
+        "infrastructure_by_stage": dict(Counter(str((row["infrastructure_failure"] or {}).get("stage")) for row in rows if row["status"] != "completed")),
         "judged_success": sum(row["judged_success"] for row in rows),
         "judged_success_rate": ratio(sum(row["judged_success"] for row in rows), attempted),
         "agent_declared_success": declared,
@@ -349,3 +350,36 @@ def write_summary(out: Path, frozen: dict) -> dict:
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
     (out / "summary.md").write_text(markdown(summary))
     return summary
+
+
+COMPARED = (
+    ("judged", lambda a: f"{a['judged_success']}/{a['attempted']}"),
+    ("declared", lambda a: str(a["agent_declared_success"])),
+    ("false", lambda a: str(a["false_success"])),
+    ("first try", lambda a: str(a["first_attempt_success"])),
+    ("infra", lambda a: str(a["infrastructure_failures"]) + (f" ({', '.join(f'{k} {v}' for k, v in sorted(a.get('infrastructure_by_stage', {}).items()))})" if a["infrastructure_failures"] else "")),
+    ("wall s median", lambda a: _fmt(a["wall_s"]["median"])),
+)
+
+
+def compare_markdown(summaries: list[tuple[str, dict]]) -> str:
+    """Runs side by side (for example the Brain and the Studio Chat workflow
+    baseline on the same episodes): one row per family and group, a block of
+    columns per run."""
+    labels = [label for label, _ in summaries]
+    header = ["family"] + [f"{label}: {name}" for label in labels for name, _ in COMPARED]
+    lines = ["# Comparison", ""]
+    for label, summary in summaries:
+        frozen = summary.get("frozen_config") or {}
+        lines.append(f"- {label}: system {frozen.get('system', 'brain')}, episodes {len(summary.get('episodes') or [])}, options {json.dumps(frozen.get('options') or {})}")
+    lines += ["", "| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    keys = sorted({key for _, summary in summaries for key in (summary.get("families") or {})}) + [f"group {group}" for group in sorted({g for _, summary in summaries for g in (summary.get("groups") or {})})]
+    for key in keys:
+        cells = [key]
+        for _, summary in summaries:
+            block = (summary.get("groups") or {}).get(key[6:]) if key.startswith("group ") else (summary.get("families") or {}).get(key)
+            cells += [fn(block) if block else "-" for _, fn in COMPARED]
+        lines.append("| " + " | ".join(cells) + " |")
+    shared = set.intersection(*[{row["episode_id"] for row in summary.get("episodes") or []} for _, summary in summaries]) if summaries else set()
+    lines += ["", f"Episodes in every run: {len(shared)}.", ""]
+    return "\n".join(lines)

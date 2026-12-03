@@ -5,6 +5,7 @@
         [--label NAME] [--batch N] [--studio-eval-bin PATH] [--studio-config PATH]
     intelligence-eval validate --suite dev [--families ...] [--seeds ...] [--out DIR]
     intelligence-eval report --out DIR
+    intelligence-eval compare RUN_DIR RUN_DIR ... [--out FILE.md]
     intelligence-eval scenarios --suite dev [--families ...] [--seeds ...]
 
 `run --system brain` (the default) gives each instruction to the Brain's task
@@ -34,7 +35,7 @@ from .baseline import StudioConfig
 from .brain_client import BRAIN_URL, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT
 from .lock import lock_path, sim_lock
-from .report import git_commit, write_summary
+from .report import compare_markdown, git_commit, write_summary
 from .runner import EpisodeConfig, now_iso, open_clients, run_suite
 from .sim import SIM_ENDPOINT
 from .suites import SUITES, default_eval_root, suite_episodes
@@ -102,6 +103,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = commands.add_parser("report", help="re-aggregate a run's episodes into summary.json and summary.md")
     report.add_argument("--out", type=Path, required=True)
+
+    compare = commands.add_parser("compare", help="put the summaries of runs side by side (for example Brain and baseline)")
+    compare.add_argument("runs", nargs="+", type=Path, help="run directories, each with summary.json")
+    compare.add_argument("--out", type=Path, help="markdown file to write (default: print)")
 
     scenarios = commands.add_parser("scenarios", help="print the scenarios of a suite (instruction and layout)")
     _common(scenarios)
@@ -221,6 +226,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "scenarios":
         return _scenarios(args)
+    if args.command == "compare":
+        text = compare_markdown([(run.name, json.loads((run / "summary.json").read_text())) for run in args.runs])
+        if args.out:
+            args.out.write_text(text)
+            print(f"comparison: {args.out}")
+        else:
+            print(text)
+        return 0
     with sim_lock(lock_path(args.sim_lock)):
         if args.command == "run":
             return asyncio.run(_run(args))

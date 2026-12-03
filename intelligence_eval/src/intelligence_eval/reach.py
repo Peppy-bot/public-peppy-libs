@@ -1,12 +1,13 @@
 """Dry-run reach probe of a scenario: can an arm grasp each object the task
 must pick, and reach above each place target?
 
-Each pick is probed the way the Brain's `skills.pick` works: a box for the
+Each pick is probed the way the Brain's `skills.pick` tries it: a box for the
 object in the planner's scene (which clears the object's cubes from the
 planner's depth map) with the grippers allowed to touch it; the box is
-removed after the probe. Then, for one arm and then the other: plan the
-collision-aware path to the pre-grasp pose (the grasp point 7.5 cm over the
-grasp height, pointing down, free to turn about the vertical) with
+removed after the probe. Then, for up to six (arm, jaw heading) tries, the
+arm on the object's side first, each arm with any heading and then its two
+preferred headings: plan the collision-aware path to the pre-grasp pose (the
+grasp point 7.5 cm over the grasp height, pointing down) with
 `planner.plan_joint_path` through the Brain's own `RobotGateway`
 (`plan_arm_move`), then check the straight line down to the grasp height (2.5
 cm under the object's top, at most half its height) from the planned pose
@@ -39,6 +40,10 @@ PLACE_CLEARANCE_M = 0.12
 PLANNING_TIME_S = 3.0
 LINE_REACHED = 0.999
 ARMS = ("left_arm", "right_arm")
+# The tries of `skills.pick`: at most this many (arm, jaw heading) pairs, the
+# arm on the object's side first; its preferred headings per arm (degrees).
+MAX_PICK_TRIES = 6
+PREFERRED_HEADINGS_DEG = {"left": (0, 315), "right": (0, 180)}
 # Ids of the boxes the probe adds to the planner's scene start with this.
 SCENE_PREFIX = "intelligence_eval/"
 
@@ -71,6 +76,13 @@ def required_places(check: dict) -> list[str]:
     if kind == "stack":
         return [check["base"]]
     return []
+
+
+def pick_headings(arm: str) -> list[float | None]:
+    """The jaw headings `skills.pick` tries for a round footprint: any
+    heading first (None), then the arm's two most often planned headings."""
+    preferred = PREFERRED_HEADINGS_DEG["left" if "left" in arm else "right"]
+    return [None] + [math.radians(value) for value in preferred[:2]]
 
 
 def to_base(point: tuple[float, float, float], base_position: list[float], base_orientation: list[float]) -> list[float]:
@@ -130,9 +142,12 @@ class ReachProbe:
         except RobotError:
             pass
 
-    async def plan(self, arm: str, position: list[float]) -> dict:
+    async def plan(self, arm: str, position: list[float], heading: float | None = None) -> dict:
+        """A dry-run plan pointing down: any jaw heading (`heading` None, the
+        planner's free z axis) or that heading."""
+        orientation = list(gripper_down_quaternion(0.0 if heading is None else heading))
         try:
-            answer = await self.gateway.plan_arm_move(arm, position, list(gripper_down_quaternion(math.pi / 2)), free_axis="z", planning_time_s=PLANNING_TIME_S)
+            answer = await self.gateway.plan_arm_move(arm, position, orientation, free_axis="z" if heading is None else "none", planning_time_s=PLANNING_TIME_S)
         except RobotError as error:
             return {"reachable": False, "failure_kind": error.failure_kind, "message": error.message[:300]}
         return answer
@@ -167,9 +182,15 @@ class ReachProbe:
 
     async def _pick_tries(self, name: str, grasp: list[float], pre: list[float], boxed: bool) -> dict:
         tries = []
-        for arm in sorted(ARMS, key=lambda arm: (arm == "left_arm") != (grasp[1] >= 0)):
-            planned = await self.plan(arm, pre)
-            attempt: dict = {"arm": arm, "pre_grasp": [round(v, 4) for v in pre], "plan": {k: planned.get(k) for k in ("reachable", "failure_kind", "message", "planning_s")}}
+        order = sorted(ARMS, key=lambda arm: (arm == "left_arm") != (grasp[1] >= 0))
+        for arm, heading in [(arm, heading) for arm in order for heading in pick_headings(arm)][:MAX_PICK_TRIES]:
+            planned = await self.plan(arm, pre, heading)
+            attempt: dict = {
+                "arm": arm,
+                "heading_deg": None if heading is None else round(math.degrees(heading)),
+                "pre_grasp": [round(v, 4) for v in pre],
+                "plan": {k: planned.get(k) for k in ("reachable", "failure_kind", "message", "planning_s")},
+            }
             tries.append(attempt)
             if not planned.get("reachable"):
                 continue
