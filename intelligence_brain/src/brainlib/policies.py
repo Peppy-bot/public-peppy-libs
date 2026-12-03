@@ -20,13 +20,14 @@ Code-as-policy cells are the third kind; they need no entry here.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
-from brainlib import skills
-from brainlib.api import RobotError, brain, progress
+from brainlib import geometry, skills
+from brainlib.api import RobotError, brain, progress, robot
 
-__all__ = ["PolicyResult", "run", "names", "peppy_brain_pick_place", "skills_pick_place", "on_target"]
+__all__ = ["PolicyResult", "names", "on_target", "peppy_brain_pick_place", "run", "skills_pick_place"]
 
 
 @dataclass
@@ -62,11 +63,17 @@ def _nearest(observation: Any, point: list[float]) -> Any | None:
     return None if best is None or best[0] > 0.08 else best[1]
 
 
-def peppy_brain_pick_place(item: str, target: str) -> PolicyResult:
+def peppy_brain_pick_place(item: str, target: str, gripper: str = "") -> PolicyResult:
     """Pick the item described by `item` and place it on the item described by
     `target` (both in plain words, such as "the red apple", "the plate") with
     the robot's existing Peppy brain backend, then verify from a fresh chest
     observation that an object stands on the target.
+
+    `gripper` chooses the hand; by default the gripper on the target's side
+    takes the item (the backend's own choice is the item's side, from where
+    the other side of the table can be out of reach), and the backend's
+    choice is tried when that grab fails. When the place fails, the backend
+    puts the item back where it took it.
 
     Outcome infeasible when the backend finds no item matching a description,
     failed when its grab or place fails (its own message is kept), uncertain
@@ -82,14 +89,33 @@ def peppy_brain_pick_place(item: str, target: str) -> PolicyResult:
             return PolicyResult(name, "infeasible", f"the backend found nothing matching: {error.message}", {"error": error.to_wire()})
         return PolicyResult(name, "failed", f"identify_item failed: {error.message}", {"error": error.to_wire()})
     details: dict = {"item": found, "target": goal}
+    goal_point = goal.get("item_point", {}).get("position") or [0.0, 0.0, 0.0]
+    chosen = gripper or ("left_gripper" if float(goal_point[1]) >= 0 else "right_gripper")
+    grabbed = None
+    for hand in dict.fromkeys([chosen, ""]):
+        try:
+            grabbed = brain.grab_item(item_id=found["item_id"], gripper=hand)
+            details["grab"] = grabbed
+            break
+        except RobotError as error:
+            details.setdefault("grab_failures", []).append(error.to_wire())
+            if error.outcome in ("cancelled", "blocked", "unavailable") or error.failure_kind in ("leased", "halted"):
+                break
+    if grabbed is None:
+        last = details["grab_failures"][-1]
+        return PolicyResult(name, "failed", f"brain.grab_item failed: {last.get('message', '')}", details)
+    held_by = grabbed.get("gripper_name", "") or chosen
     try:
-        grabbed = brain.grab_item(item_id=found["item_id"])
-        details["grab"] = grabbed
-        placed = brain.place_item(gripper=grabbed.get("gripper_name", ""), target_item_id=goal["item_id"])
-        details["place"] = placed
+        details["place"] = brain.place_item(gripper=held_by, target_item_id=goal["item_id"])
     except RobotError as error:
         details["error"] = error.to_wire()
-        return PolicyResult(name, "failed", f"{error.operation} failed: {error.message}", details)
+        back = (found.get("item_point") or {}).get("position")
+        if back is not None and error.outcome not in ("cancelled", "blocked", "unavailable"):
+            try:
+                details["put_back"] = brain.place_item(gripper=held_by, target=back)
+            except RobotError as put_back_error:
+                details["put_back_error"] = put_back_error.to_wire()
+        return PolicyResult(name, "failed", f"{error.operation} failed: {error.message}" + ("; the item was put back where it was taken" if "put_back" in details else ""), details)
     observation = skills.observe(caption="after the Peppy brain backend's place")
     target_point = goal.get("item_point", {}).get("position") or [0.0, 0.0, 0.0]
     target_instance = _nearest(observation, target_point)
@@ -107,15 +133,32 @@ def peppy_brain_pick_place(item: str, target: str) -> PolicyResult:
     )
 
 
+def _arm_for_both(item: Any, target: Any) -> str | None:
+    """The arm on the target's side when a dry-run plan reaches above both
+    the item and the target with it (so that it does not carry the item to
+    a target only the other arm reaches); None lets `skills.pick` choose."""
+    arm = "left_arm" if float(target.center[1]) >= 0 else "right_arm"
+    down = list(geometry.gripper_down_quaternion(0.0))
+    for instance, above in ((item, 0.10), (target, 0.15)):
+        point = [float(instance.center[0]), float(instance.center[1]), float(instance.top_z) + above]
+        try:
+            plan = robot.plan_arm_move(arm, point, down, free_axis="z", planning_time_s=2.0)
+        except RobotError:
+            return None
+        if not plan.get("reachable"):
+            return None
+    return arm
+
+
 def skills_pick_place(item: Any, target: Any) -> PolicyResult:
     """Pick the perception instance `item` with `skills.pick` and put it on the
     instance `target` with `skills.place_on`, then verify from a fresh chest
     observation. Both instances come from one recent observation."""
     name = "skills.pick_place"
     target_xy = (float(target.center[0]), float(target.center[1]))
-    details: dict = {}
+    details: dict = {"arm": _arm_for_both(item, target)}
     try:
-        details["pick"] = skills.pick(item)
+        details["pick"] = skills.pick(item, arm=details["arm"])
         details["place"] = skills.place_on(target)
     except RobotError as error:
         details["error"] = error.to_wire()
