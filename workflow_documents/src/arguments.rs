@@ -19,22 +19,30 @@ use crate::trial::TrialConfig;
 use crate::work_cell::{WatchParameter, WorkCell};
 use crate::workflow::Workflow;
 
-/// The arguments of a run: each one optional.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The arguments of a run: each one optional. Their serde form is the object
+/// of the arguments of a request, with no key for an argument left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunArguments {
     /// JSON5 text of an object from each role to a robot name or `"auto"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles: Option<String>,
     /// `attended` or `unattended`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attendance: Option<String>,
     /// `refuse` or `warn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<String>,
     /// The assumptions without a check that the caller confirms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incidents: Option<IncidentArguments>,
     /// JSON5 text of the work cell block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_cell: Option<String>,
     /// JSON5 text of an object from each watch parameter to
     /// `{ unit, observation }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<String>,
 }
 
@@ -57,8 +65,9 @@ pub struct MonitorArguments {
     pub stack_instance: String,
 }
 
-/// The arguments of a trial.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The arguments of a trial. Their serde form is the object of the arguments
+/// of a request, with no key for an argument left out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialArguments {
     pub name: String,
     pub revision: u32,
@@ -67,7 +76,9 @@ pub struct TrialArguments {
     /// The number of runs that count.
     pub runs: u32,
     /// JSON5 text of the work cell block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_cell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incidents: Option<IncidentArguments>,
 }
 
@@ -543,6 +554,54 @@ mod tests {
             places,
             ["name", "revision", "roles", "work_cell", "incidents"],
             "{refused:?}"
+        );
+    }
+
+    /// The serde form of the arguments is the object of a request: one key
+    /// for each argument given, and none for an argument left out.
+    #[test]
+    fn the_arguments_write_as_the_object_of_a_request_and_read_back() {
+        let run = RunArguments {
+            roles: Some(r#"{ arm: "alpha" }"#.to_owned()),
+            confirmed: Some(vec!["table_clear".to_owned()]),
+            incidents: Some(monitor_arguments()),
+            ..RunArguments::default()
+        };
+        let written = serde_json::to_value(&run).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "roles": r#"{ arm: "alpha" }"#,
+                "confirmed": ["table_clear"],
+                "incidents": {
+                    "monitor": {
+                        "contract": "anomaly_monitor:v1",
+                        "member": "look",
+                        "stack_instance": "monitor_inst",
+                    },
+                    "continue_on_severity": ["low"],
+                },
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RunArguments>(written).unwrap(),
+            run
+        );
+        assert_eq!(
+            serde_json::to_value(RunArguments::default()).unwrap(),
+            serde_json::json!({})
+        );
+        let trial = TrialArguments {
+            work_cell: None,
+            incidents: None,
+            ..trial_arguments()
+        };
+        let written = serde_json::to_value(&trial).unwrap();
+        let keys: Vec<&String> = written.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["name", "revision", "roles", "runs"]);
+        assert_eq!(
+            serde_json::from_value::<TrialArguments>(written).unwrap(),
+            trial
         );
     }
 
