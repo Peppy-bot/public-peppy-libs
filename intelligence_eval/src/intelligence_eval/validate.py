@@ -27,6 +27,7 @@ from pathlib import Path
 
 from intelligence_brain.mcp import McpClient
 
+from .assets import asset_by_id
 from .camera import capture_chest, save_picture, visible_pixels
 from .disruption import inject
 from .judge import UPRIGHT_DEG, Judgement, has_upright_pose, judge, on_table, table_top_z
@@ -105,11 +106,8 @@ def goal_and_near_miss(scenario: Scenario, initial: Snapshot) -> tuple[Configura
                 goal.append(Move(item, cx, cy + offset, container.top_z + 0.004))
         first_item = sorted(check["assignments"])[0]
         wrong = next(name for name in check["containers"] if name != check["assignments"][first_item])
-        wrong_container = initial[wrong]
         near = [move for move in goal if move.name != first_item]
-        others_there = sum(1 for move in near if check["assignments"][move.name] == wrong)
-        wx, wy = wrong_container.centre_xy
-        near.append(Move(first_item, wx, wy, wrong_container.top_z + 0.004 + 0.07 * others_there))
+        near.append(_spot_in(initial, wrong, first_item, [move for move in near if check["assignments"][move.name] == wrong]))
         return goal, near, f"the {first_item} in the {wrong} instead"
     if kind == "order":
         names = list(check["objects"])
@@ -158,6 +156,36 @@ def goal_and_near_miss(scenario: Scenario, initial: Snapshot) -> tuple[Configura
         victim = next(state for state in initial.dynamic())
         return [], [Move(victim.name, FLOOR_SPOT[0], FLOOR_SPOT[1], 0.02)], f"the {victim.name} on the floor beside the table"
     raise ValueError(f"no validation for check kind {kind}")
+
+
+OFFSETS = sorted({(dx, dy) for dx in (0.0, 0.03, -0.03, 0.05, -0.05, 0.08, -0.08) for dy in (0.0, 0.03, -0.03, 0.05, -0.05, 0.08, -0.08)}, key=lambda d: (math.hypot(*d), d))
+
+
+def _spot_in(initial: Snapshot, container_name: str, item: str, already: Configuration) -> Move:
+    """A move of `item` into a container that keeps clear of the items
+    `already` moved there; on top of them when the container is full (the
+    simulation refuses a move that sinks an object into another)."""
+    container = initial[container_name]
+    spec = asset_by_id(container.asset_id)
+    cx, cy = container.centre_xy
+    radius = radius_of(initial[item])
+    half_x, half_y = container.half_extent_xy
+
+    def inside(dx: float, dy: float) -> bool:
+        if spec is not None and spec.relation == "in":
+            return math.hypot(dx, dy) <= (spec.opening_radius or 0.0) - radius - 0.005
+        if spec is not None and spec.shape == "round":
+            return math.hypot(dx, dy) <= min(half_x, half_y) - radius - 0.02
+        return abs(dx) <= half_x - radius - 0.005 and abs(dy) <= half_y - radius - 0.005
+
+    for dx, dy in OFFSETS:
+        if not inside(dx, dy):
+            continue
+        x, y = cx + dx, cy + dy
+        if all(math.hypot(x - move.x, y - move.y) >= radius + radius_of(initial[move.name]) + 0.005 for move in already):
+            return Move(item, x, y, container.top_z + 0.004)
+    tallest = max((initial[move.name].height for move in already), default=0.0)
+    return Move(item, cx, cy, container.top_z + tallest + 0.01)
 
 
 async def apply_configuration(sim: Sim, initial: Snapshot, moves: Configuration) -> None:

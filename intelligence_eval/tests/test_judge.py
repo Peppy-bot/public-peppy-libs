@@ -61,9 +61,14 @@ def test_bowl_needs_the_item_inside_its_opening():
     check = place_check(container="bowl", relation="in", keep_still=())
     initial = snap(obj("apple", "apple", 1.10, -0.10), obj("bowl", "bowl", 1.18, 0.12))
     inside = snap(obj("apple", "apple", 1.19, 0.13, TOP + 0.004), obj("bowl", "bowl", 1.18, 0.12))
-    on_rim = snap(obj("apple", "apple", 1.18, 0.19, TOP + 0.045), obj("bowl", "bowl", 1.18, 0.12))
+    leaning = snap(obj("apple", "apple", 1.18, 0.16, TOP + 0.04), obj("bowl", "bowl", 1.18, 0.12))
+    on_rim = snap(obj("apple", "apple", 1.18, 0.19, TOP + 0.05), obj("bowl", "bowl", 1.18, 0.12))
+    stacked_above_rim = snap(obj("apple", "apple", 1.18, 0.12, TOP + 0.05), obj("bowl", "bowl", 1.18, 0.12))
     assert judge(check, initial, inside, inside).success
+    assert judge(check, initial, leaning, leaning).success
     assert not judge(check, initial, on_rim, on_rim).success
+    level = judge(check, initial, stacked_above_rim, stacked_above_rim).checks[0].measured
+    assert level["inside_footprint"] and not level["at_level"]
 
 
 def test_tray_uses_its_heading():

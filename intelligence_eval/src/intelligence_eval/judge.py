@@ -12,8 +12,10 @@ Tolerances (metres and degrees):
   shrunk by a margin (plate: its bounds' inscribed circle less 2 cm; tray: its
   rectangle less 1.5 cm at the tray's heading; bowl: its 7.26 cm opening
   radius less 1.5 cm), and the item's bottom lies between 1 cm under the
-  container's bottom and 3 cm over its top ("on"), or no higher than 3.5 cm
-  over the container's bottom ("in");
+  container's bottom and 3 cm over its top ("on"), or between 1 cm under the
+  container's bottom and 1 cm under its rim ("in": an item that leans on the
+  bowl's wall is in it, an item resting on the rim or on another item above
+  the rim is not);
 - stable: no task object's centre moved more than 5 mm in the last second;
 - unmoved: an object's centre moved at most 3 cm in the horizontal plane and,
   for an object with one upright pose, it tilted by at most 20 degrees more;
@@ -50,7 +52,7 @@ TRAY_MARGIN_M = 0.015
 OPENING_MARGIN_M = 0.015
 ON_BELOW_BOTTOM_M = 0.01
 ON_ABOVE_TOP_M = 0.03
-IN_ABOVE_BOTTOM_M = 0.035
+IN_BELOW_RIM_M = 0.01
 STILL_M = 0.005
 UNMOVED_M = 0.03
 UPRIGHT_DEG = 20.0
@@ -150,7 +152,7 @@ def container_holds(item: ObjectState, container: ObjectState, container_key: st
         radius = (spec.opening_radius or 0.0) - OPENING_MARGIN_M
         distance = math.hypot(ix - cx, iy - cy)
         inside = distance <= radius
-        low, high = container.bottom_z - ON_BELOW_BOTTOM_M, container.bottom_z + IN_ABOVE_BOTTOM_M
+        low, high = container.bottom_z - ON_BELOW_BOTTOM_M, container.top_z - IN_BELOW_RIM_M
         measured.update(distance=_round(distance), allowed_radius=_round(radius))
     elif spec.shape == "round":
         half_x, half_y = container.half_extent_xy
