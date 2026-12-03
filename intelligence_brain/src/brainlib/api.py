@@ -498,7 +498,11 @@ class Robot:
 class Brain:
     """The existing Peppy brain backend of the robot (`brain.*`): its own item
     perception and its own grasp and place skills. A brain answer with
-    `success: false` raises `RobotError` (`failed`)."""
+    `success: false` raises `RobotError` (`failed`).
+
+    The requests carry the argument names of the robot endpoint's brain tools
+    (`gripper_name`, `item_id`, `target`, `target_item_id`), which the gateway
+    checks against the tool's own schema."""
 
     def scan_items(self) -> dict:
         """Find the items in view of the perception camera. Returns the
@@ -523,25 +527,25 @@ class Brain:
         gripper that took the item."""
         if not item_id and target is None:
             raise ValueError("grab_item needs an item_id or a target")
-        return _call(
-            "brain.grab_item",
-            {"item_id": str(item_id), "gripper": str(gripper), "target": _pose(target, "target")},
-        )
+        args = {"item_id": str(item_id), "gripper_name": str(gripper)}
+        if target is not None:
+            args["target"] = _pose(target, "target")
+        return _call("brain.grab_item", args)
 
     def place_item(self, gripper: str = "", target_item_id: str = "", target: Any = None) -> dict:
         """Place the item that `gripper` holds (empty: the one gripper that holds
         an item) on the item `target_item_id`, or at `target` (a pose dict or
         a bare position, robot frame). Returns the brain's answer."""
-        return _call(
-            "brain.place_item",
-            {"gripper": str(gripper), "target_item_id": str(target_item_id), "target": _pose(target, "target")},
-        )
+        args = {"gripper_name": str(gripper), "target_item_id": str(target_item_id)}
+        if target is not None:
+            args["target"] = _pose(target, "target")
+        return _call("brain.place_item", args)
 
     def drop_item(self, gripper: str = "", target_item_id: str = "") -> dict:
         """Open `gripper` (empty: the one that holds an item) above where it is,
         or above the item `target_item_id`, and let the item fall. Returns the
         brain's answer."""
-        return _call("brain.drop_item", {"gripper": str(gripper), "target_item_id": str(target_item_id)})
+        return _call("brain.drop_item", {"gripper_name": str(gripper), "target_item_id": str(target_item_id)})
 
     def get_state(self) -> dict:
         """The brain's state: the items it knows and what each gripper holds."""
