@@ -33,6 +33,7 @@ from .brain_client import TERMINAL_KIND, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT, capture_chest, save_picture, visible_pixels
 from .disruption import run_disruption
 from .reach import ReachProbe, required_places
+from .lock import episode_lock
 from .judge import UPRIGHT_DEG, has_upright_pose, judge, on_table
 from .sim import Sim, SimError
 from .snapshot import ObjectState, Snapshot
@@ -245,6 +246,8 @@ class EpisodeConfig:
     # "brain" or "studio_workflow"; the latter needs `studio`.
     system: str = "brain"
     studio: StudioConfig | None = None
+    # The shared simulation lock, held for each episode (see `lock`).
+    lock_file: str | None = None
 
     @property
     def outer_timeout_s(self) -> float:
@@ -482,7 +485,8 @@ async def run_suite(
 ) -> list[dict]:
     records = []
     for family, seed in episodes:
-        record = await run_episode(sim, robot, brain, family, seed, config)
+        async with episode_lock(config.lock_file):
+            record = await run_episode(sim, robot, brain, family, seed, config)
         records.append(record)
         if on_episode is not None:
             maybe = on_episode(record)

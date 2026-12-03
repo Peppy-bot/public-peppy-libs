@@ -126,3 +126,23 @@ async def test_runs_compare_side_by_side(tmp_path, monkeypatch):
     assert "| 0/1 | 0 | 0 | 0 | 0 |" in row
     assert "Episodes in every run: 1." in text
     assert summaries[0][1]["episodes"][0]["tokens"] == {"prompt_tokens": 1000, "completion_tokens": 200}
+
+
+async def test_full_summary_reports_each_run(tmp_path, monkeypatch):
+    from intelligence_eval.report import full_markdown, full_summary
+
+    summaries = []
+    for label, ending, log in (("brain", "completed", ""), ("studio_workflow", "aborted", "brain.grab_item failed: 429 RESOURCE_EXHAUSTED")):
+        sim = FakeSim()
+        scenario = generate("T1", 0)
+        monkeypatch.setattr(runner, "run_studio", fake_studio(sim, scenario, ending, log=log))
+        out = tmp_path / label
+        await run_episode(sim, FakeRobot(), None, "T1", 0, studio_config(out))
+        summaries.append((label, write_summary(out, {"label": label, "system": label, "options": {}})))
+    combined = full_summary("full-test", {"suite": "dev", "seeds": "dev"}, summaries, {"direct_tools": "no episodes"})
+    assert combined["runs"]["brain"]["headline"]["manipulation_success"] == "1/1"
+    assert combined["runs"]["studio_workflow"]["headline"]["infrastructure_by_stage"] == {"robot_brain_quota": 1}
+    text = full_markdown(combined, summaries)
+    assert "| manipulation success (T1-T6) | 1/1 | 0/1 |" in text
+    assert "direct_tools: not run (no episodes)" in text
+    assert "robot_brain_quota" in text and "## Per family" in text

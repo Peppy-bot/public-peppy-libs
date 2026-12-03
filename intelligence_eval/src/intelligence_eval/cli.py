@@ -6,6 +6,8 @@
     intelligence-eval validate --suite dev [--families ...] [--seeds ...] [--out DIR]
     intelligence-eval report --out DIR
     intelligence-eval compare RUN_DIR RUN_DIR ... [--out FILE.md]
+    intelligence-eval full --batch N [--suite all] [--label L] [--families ...] [--seeds ...]
+        [--options key=value ...] [--skip-baseline] [--skip-ablation] [--ablation-families T1,T2]
     intelligence-eval scenarios --suite dev [--families ...] [--seeds ...]
 
 `run --system brain` (the default) gives each instruction to the Brain's task
@@ -14,8 +16,15 @@ direct-tools ablation, `max_wall_s=600`). `run --system studio_workflow` runs
 each episode through the Studio Chat workflow baseline (`baseline`) with the
 same world, instruction and `max_wall_s` budget, and never calls the Brain.
 
-`run` and `validate` hold the simulation lock (`--sim-lock` or
-`$INTELLIGENCE_EVAL_SIM_LOCK`) for their whole duration.
+`full` runs, on the episodes of one suite (`all` by default: the held-out
+T1-T6 with T6's disruptions, the negatives and the unseen compositions): the
+Brain, the Studio Chat workflow baseline, and the direct-tools ablation
+(`mode=direct_tools`) on the T1-T6 episodes; then it writes one summary.json
+and summary.md under `<eval root>/<label>/`, each run in its own directory.
+
+`run` and `full` hold the simulation lock (`--sim-lock` or
+`$INTELLIGENCE_EVAL_SIM_LOCK`) for each episode; `validate` holds it for the
+whole pass.
 """
 
 from __future__ import annotations
@@ -35,11 +44,11 @@ from .baseline import StudioConfig
 from .brain_client import BRAIN_URL, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT
 from .lock import lock_path, sim_lock
-from .report import compare_markdown, git_commit, write_summary
-from .runner import EpisodeConfig, now_iso, open_clients, run_suite
+from .report import compare_markdown, full_markdown, full_summary, git_commit, write_summary
+from .runner import DEFAULT_MAX_WALL_S, EpisodeConfig, now_iso, open_clients, run_suite
 from .sim import SIM_ENDPOINT
 from .suites import SUITES, default_eval_root, suite_episodes
-from .tasks import generate
+from .tasks import MANIPULATION_FAMILIES, generate
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 
@@ -108,70 +117,94 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("runs", nargs="+", type=Path, help="run directories, each with summary.json")
     compare.add_argument("--out", type=Path, help="markdown file to write (default: print)")
 
+    full = commands.add_parser("full", help="the whole evaluation: Brain, Studio Chat workflow baseline and direct-tools ablation, compared")
+    _common(full)
+    _live(full)
+    full.set_defaults(suite="all")
+    full.add_argument("--label", help="results go to <eval root>/<label>/ (default: full-<suite>-batch<N>-<time>)")
+    full.add_argument("--brain", default=BRAIN_URL)
+    full.add_argument("--options", nargs="*", default=[], help="Brain task options, key=value (the baseline takes max_wall_s alone)")
+    full.add_argument("--skip-baseline", action="store_true", help="leave the Studio Chat workflow baseline out")
+    full.add_argument("--skip-ablation", action="store_true", help="leave the direct-tools ablation out")
+    full.add_argument("--ablation-families", help="families of the ablation (default: T1-T6 of the suite)")
+    full.add_argument("--studio-eval-bin", type=Path)
+    full.add_argument("--studio-config", type=Path)
+
     scenarios = commands.add_parser("scenarios", help="print the scenarios of a suite (instruction and layout)")
     _common(scenarios)
     return parser
 
 
-async def _run(args: argparse.Namespace) -> int:
-    root = args.eval_root or default_eval_root()
-    episodes, source = suite_episodes(args.suite, root=root, batch=args.batch, families=_list(args.families), seeds=_seeds(args.seeds))
-    options = parse_options(args.options)
-    out: Path = args.out
+async def run_system(
+    *,
+    out: Path,
+    episodes: list[tuple[str, int]],
+    source: dict,
+    system: str,
+    options: dict,
+    label: str,
+    root: Path,
+    brain_url: str,
+    sim_endpoint: str,
+    robot_endpoint: str,
+    lock_file: str | None,
+    studio_bin: Path | None = None,
+    studio_config: Path | None = None,
+) -> dict | None:
+    """Run `episodes` through one system, write the run's frozen config and
+    summary under `out`; the summary, or None when the system is not there."""
     out.mkdir(parents=True, exist_ok=True)
     frozen = {
-        "label": args.label or out.name,
+        "label": label,
         **source,
         "episodes": [f"{family}-s{seed}" for family, seed in episodes],
-        "brain_url": args.brain,
+        "system": system,
+        "brain_url": brain_url,
         "options": options,
         "brain_commit": git_commit(REPOSITORY),
         "started_at": now_iso(),
     }
     studio = None
-    if args.system == "studio_workflow":
+    if system == "studio_workflow":
         workspace = root.parent
         studio = StudioConfig(
-            eval_bin=args.studio_eval_bin or workspace / "baseline" / "platform" / "target" / "debug" / "eval",
-            config=args.studio_config or workspace / "baseline" / "studio-chat.eval.json5",
+            eval_bin=studio_bin or workspace / "baseline" / "platform" / "target" / "debug" / "eval",
+            config=studio_config or workspace / "baseline" / "studio-chat.eval.json5",
         )
         for path in (studio.eval_bin, studio.config):
             if not path.exists():
                 print(f"the studio baseline needs {path}", file=sys.stderr)
-                return 2
+                return None
         if "intelligence_brain" in studio.config.read_text():
             # A config that names the Brain lets the robot session hand tasks to it.
             print(f"{studio.config} names the intelligence Brain; the baseline must not use it", file=sys.stderr)
-            return 2
+            return None
         commit_file = studio.eval_bin.parents[2] / "COMMIT"
         frozen.update(
-            system="studio_workflow",
             brain_url=None,
             studio=studio.describe(),
             studio_config_sha256=hashlib.sha256(studio.config.read_bytes()).hexdigest(),
             platform_commit=commit_file.read_text().strip() if commit_file.exists() else None,
         )
-    else:
-        frozen["system"] = "brain"
     token = os.environ.get("BRAIN_SERVICE_TOKEN") or None
     async with AsyncExitStack() as stack:
         brain = None
         if studio is None:
-            brain = await stack.enter_async_context(BrainClient(args.brain, token=token))
+            brain = await stack.enter_async_context(BrainClient(brain_url, token=token))
             try:
                 frozen["brain_health"] = await brain.health()
             except BrainError as error:
                 print(f"the Brain service does not answer: {error}", file=sys.stderr)
-                return 2
+                return None
         (out / "frozen_config.json").write_text(json.dumps(frozen, indent=1, default=str))
-        sim, robot = open_clients(args.sim, args.robot_endpoint)
+        sim, robot = open_clients(sim_endpoint, robot_endpoint)
         try:
-            config = EpisodeConfig(out=out, options=options, label=frozen["label"], system=args.system, studio=studio)
+            config = EpisodeConfig(out=out, options=options, label=label, system=system, studio=studio, lock_file=lock_file)
 
             def progress(record: dict) -> None:
                 judgement = record.get("judgement") or {}
                 result = ((record.get("brain") or {}).get("result")) or {}
-                print(f"{record['episode_id']}: status={record['status']} agent={result.get('outcome')} judged={judgement.get('success')}", flush=True)
+                print(f"[{label}] {record['episode_id']}: status={record['status']} agent={result.get('outcome')} judged={judgement.get('success')}", flush=True)
 
             await run_suite(episodes, config, sim=sim, robot=robot, brain=brain, on_episode=progress)
         finally:
@@ -179,9 +212,74 @@ async def _run(args: argparse.Namespace) -> int:
             await robot.aclose()
     frozen["ended_at"] = now_iso()
     (out / "frozen_config.json").write_text(json.dumps(frozen, indent=1, default=str))
-    write_summary(out, frozen)
+    summary = write_summary(out, frozen)
     print(f"summary: {out / 'summary.md'}")
-    return 0
+    return summary
+
+
+async def _run(args: argparse.Namespace) -> int:
+    root = args.eval_root or default_eval_root()
+    episodes, source = suite_episodes(args.suite, root=root, batch=args.batch, families=_list(args.families), seeds=_seeds(args.seeds))
+    summary = await run_system(
+        out=args.out,
+        episodes=episodes,
+        source=source,
+        system=args.system,
+        options=parse_options(args.options),
+        label=args.label or args.out.name,
+        root=root,
+        brain_url=args.brain,
+        sim_endpoint=args.sim,
+        robot_endpoint=args.robot_endpoint,
+        lock_file=lock_path(args.sim_lock),
+        studio_bin=args.studio_eval_bin,
+        studio_config=args.studio_config,
+    )
+    return 0 if summary is not None else 2
+
+
+async def _full(args: argparse.Namespace) -> int:
+    root = args.eval_root or default_eval_root()
+    episodes, source = suite_episodes(args.suite, root=root, batch=args.batch, families=_list(args.families), seeds=_seeds(args.seeds))
+    label = args.label or f"full-{args.suite}-batch{args.batch}-{now_iso().replace(':', '').replace('+0000', 'Z')}"
+    base = root / label
+    if base.exists() and any(base.iterdir()):
+        print(f"{base} holds results already; give another --label", file=sys.stderr)
+        return 2
+    base.mkdir(parents=True)
+    options = parse_options(args.options)
+    common = dict(source=source, root=root, brain_url=args.brain, sim_endpoint=args.sim, robot_endpoint=args.robot_endpoint, lock_file=lock_path(args.sim_lock))
+    plan = [("brain", "brain", episodes, options)]
+    if not args.skip_baseline:
+        plan.append(("studio_workflow", "studio_workflow", episodes, {"max_wall_s": options.get("max_wall_s", DEFAULT_MAX_WALL_S)}))
+    if not args.skip_ablation:
+        ablation_families = set(_list(args.ablation_families) or MANIPULATION_FAMILIES)
+        plan.append(("direct_tools", "brain", [episode for episode in episodes if episode[0] in ablation_families], {**options, "mode": "direct_tools"}))
+    summaries: list[tuple[str, dict]] = []
+    skipped: dict[str, str] = {}
+    for name, system, run_episodes, run_options in plan:
+        if not run_episodes:
+            skipped[name] = "no episodes"
+            continue
+        summary = await run_system(
+            out=base / name,
+            episodes=run_episodes,
+            system=system,
+            options=run_options,
+            label=f"{label}/{name}",
+            studio_bin=args.studio_eval_bin,
+            studio_config=args.studio_config,
+            **common,
+        )
+        if summary is None:
+            skipped[name] = "the system was not there (see the log)"
+            continue
+        summaries.append((name, summary))
+    combined = full_summary(label, source, summaries, skipped)
+    (base / "summary.json").write_text(json.dumps(combined, indent=1, default=str))
+    (base / "summary.md").write_text(full_markdown(combined, summaries))
+    print(f"summary: {base / 'summary.md'}")
+    return 0 if summaries else 2
 
 
 async def _validate(args: argparse.Namespace) -> int:
@@ -234,9 +332,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(text)
         return 0
+    if args.command == "run":
+        return asyncio.run(_run(args))
+    if args.command == "full":
+        return asyncio.run(_full(args))
+    # A validation pass holds the simulation lock from start to end.
     with sim_lock(lock_path(args.sim_lock)):
-        if args.command == "run":
-            return asyncio.run(_run(args))
         return asyncio.run(_validate(args))
 
 

@@ -28,6 +28,7 @@ Definitions:
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 import re
 import statistics
 import subprocess
@@ -383,3 +384,112 @@ def compare_markdown(summaries: list[tuple[str, dict]]) -> str:
     shared = set.intersection(*[{row["episode_id"] for row in summary.get("episodes") or []} for _, summary in summaries]) if summaries else set()
     lines += ["", f"Episodes in every run: {len(shared)}.", ""]
     return "\n".join(lines)
+
+
+def headline(summary: dict) -> dict:
+    """The numbers of one run that the full evaluation reports."""
+    groups = summary.get("groups") or {}
+    manipulation = groups.get("manipulation") or {}
+    every = aggregate(summary.get("episodes") or [])
+    negative = groups.get("negative") or {}
+    t6 = (summary.get("families") or {}).get("T6") or {}
+    return {
+        "episodes": every["attempted"],
+        "infrastructure_failures": every["infrastructure_failures"],
+        "infrastructure_by_stage": every["infrastructure_by_stage"],
+        "manipulation_success": f"{manipulation.get('judged_success', 0)}/{manipulation.get('attempted', 0)}",
+        "manipulation_success_rate": manipulation.get("judged_success_rate"),
+        "first_attempt_success": manipulation.get("first_attempt_success"),
+        "declared_success": every["agent_declared_success"],
+        "false_success": every["false_success"],
+        "false_success_rate_of_declared": every["false_success_rate_of_declared"],
+        "negatives_correct": f"{negative.get('negative_correct', 0)}/{negative.get('attempted', 0)}" if negative else None,
+        "unseen_success": f"{(groups.get('unseen') or {}).get('judged_success', 0)}/{(groups.get('unseen') or {}).get('attempted', 0)}" if groups.get("unseen") else None,
+        "wall_s": every["wall_s"],
+        "time_to_first_motion_s": every["time_to_first_motion_s"],
+        "model_calls": every["model_calls"],
+        "tokens": every["tokens"],
+        "cost_usd": every["cost_usd"],
+        "tool_errors": every["tool_errors"],
+        "recovery_attempts": every["recovery_attempts"],
+        "t6": {"success": f"{t6.get('judged_success', 0)}/{t6.get('attempted', 0)}", "disruptions_injected": t6.get("disruptions_injected")} if t6 else None,
+        "unintended_moves": every["unintended_moves"],
+        "objects_fell_off": every["objects_fell_off"],
+    }
+
+
+def full_summary(label: str, source: dict, summaries: list[tuple[str, dict]], skipped: dict) -> dict:
+    """The summary of a full evaluation: the frozen config of each run, the
+    headline numbers of each run, the runs that did not run."""
+    runs = {}
+    for name, summary in summaries:
+        frozen = summary.get("frozen_config") or {}
+        runs[name] = {
+            "frozen_config": {key: frozen.get(key) for key in ("system", "options", "brain_commit", "platform_commit", "studio", "studio_config_sha256", "director_models", "served_models", "brain_health", "started_at", "ended_at")},
+            "headline": headline(summary),
+            "summary_file": f"{name}/summary.json",
+        }
+    return {"label": label, "source": source, "runs": runs, "skipped": skipped, "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+
+
+HEADLINE_ROWS = (
+    ("episodes", "episodes"),
+    ("infrastructure failures", "infrastructure_failures"),
+    ("manipulation success (T1-T6)", "manipulation_success"),
+    ("first-attempt success", "first_attempt_success"),
+    ("declared success", "declared_success"),
+    ("false success (declared, judge says fail)", "false_success"),
+    ("false-success rate of declared", "false_success_rate_of_declared"),
+    ("negatives handled correctly", "negatives_correct"),
+    ("unseen compositions success", "unseen_success"),
+    ("recovery attempts (failed tries before the end)", "recovery_attempts"),
+    ("unintended moves", "unintended_moves"),
+    ("objects that fell off", "objects_fell_off"),
+)
+
+
+def full_markdown(combined: dict, summaries: list[tuple[str, dict]]) -> str:
+    source = combined["source"]
+    names = list(combined["runs"])
+    lines = [f"# Full evaluation {combined['label']}", ""]
+    lines.append(f"Suite {source.get('suite')}, seeds {source.get('seeds')}, batch {source.get('batch', '-')}, seeds file sha256 {source.get('seeds_file_sha256', '-')}.")
+    lines.append("")
+    lines += ["## Frozen config", ""]
+    for name in names:
+        frozen = combined["runs"][name]["frozen_config"]
+        commit = frozen.get("brain_commit") or {}
+        lines.append(
+            f"- {name}: system {frozen.get('system')}, options {json.dumps(frozen.get('options') or {})}, "
+            f"public-peppy-libs commit {commit.get('commit', commit) if isinstance(commit, dict) else commit}, "
+            f"models {', '.join(frozen.get('director_models') or []) or 'n/a'}"
+            + (f", platform commit {frozen.get('platform_commit')}" if frozen.get("platform_commit") else "")
+        )
+    for name, reason in combined["skipped"].items():
+        lines.append(f"- {name}: not run ({reason})")
+    lines += ["", "## Headline", "", "| | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
+    for title, key in HEADLINE_ROWS:
+        lines.append(f"| {title} | " + " | ".join(_fmt(combined["runs"][name]["headline"].get(key)) for name in names) + " |")
+    for title, key in (("wall s per episode (median / p90)", "wall_s"), ("time to first motion s (median / p90)", "time_to_first_motion_s"), ("model calls (median / total)", "model_calls"), ("cost USD (total)", "cost_usd")):
+        cells = []
+        for name in names:
+            stats = combined["runs"][name]["headline"].get(key) or {}
+            if key == "model_calls":
+                cells.append(f"{_fmt(stats.get('median'))} / {_fmt(stats.get('total'))}" if stats.get("n") else "n/a")
+            elif key == "cost_usd":
+                cells.append(_fmt(stats.get("total")) if stats.get("n") else "n/a")
+            else:
+                cells.append(f"{_fmt(stats.get('median'))} / {_fmt(stats.get('p90'))}" if stats.get("n") else "n/a")
+        lines.append(f"| {title} | " + " | ".join(cells) + " |")
+    lines += ["", "## Infrastructure failures, by stage", ""]
+    for name in names:
+        lines.append(f"- {name}: {json.dumps(combined['runs'][name]['headline']['infrastructure_by_stage']) or '{}'}")
+    lines += ["", "Infrastructure failures (for example `robot_brain_quota`: the robot brain's model provider refused for quota) are not task failures; their episodes count as attempted and not successful in the rates above.", ""]
+    lines += ["## Tokens and tool failures", ""]
+    for name in names:
+        headline_ = combined["runs"][name]["headline"]
+        lines.append(f"- {name}: tokens {json.dumps(headline_['tokens'])}; tool failures by kind {json.dumps(headline_['tool_errors'])}")
+    lines += ["", "## Recovery (T6)", ""]
+    for name in names:
+        lines.append(f"- {name}: {json.dumps(combined['runs'][name]['headline']['t6'])}")
+    lines += ["", compare_markdown(summaries).replace("# Comparison", "## Per family", 1) if summaries else ""]
+    return "\n".join(lines) + "\n"
