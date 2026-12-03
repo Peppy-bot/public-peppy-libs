@@ -158,7 +158,7 @@ async def t5_reach(sim: Sim, reach: ReachProbe, scenario: Scenario, initial: Sna
     if first["ok"] and len(picks) == 1:
         failed.append(item)
     drift = math.dist(after[occluder].centre_xy, initial[occluder].centre_xy) if occluder in after.objects else float("inf")
-    result = {"picks": picks, "places": [], "occluder_parked_for_item": first["ok"], "occluder_return_drift_m": round(drift, 4)}
+    result = {"picks": picks, "places": [], "last_resort": [entry["object"] for entry in picks if entry.get("last_resort")], "occluder_parked_for_item": first["ok"], "occluder_return_drift_m": round(drift, 4)}
     if failed:
         return {**result, "accept": False, "reason": f"no arm reaches {', '.join(failed)}"}, after
     places = [await reach.place(after, name, position, orientation) for name in required_places(scenario.check)]

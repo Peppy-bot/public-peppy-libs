@@ -89,58 +89,87 @@ async def test_t5_rejects_an_occluder_no_arm_picks():
 def test_grasp_height_follows_skills_pick():
     from helpers import TOP, obj
 
-    from intelligence_eval.reach import grasp_height
+    from intelligence_eval.reach import footprint_numbers, grasp_height, grasp_heights
 
     apple = obj("apple", "apple", 1.2, 0.0)
     soup = obj("soup_can", "soup_can", 1.2, 0.0)
-    assert grasp_height(apple) == pytest.approx(apple.top_z - 0.45 * apple.height)
+    tuna = obj("tuna_can", "tuna_can", 1.2, 0.0)
+    # A round object about as tall as it is wide: 8 mm under its middle, at most 5 cm under its top, closing no higher.
+    middle = apple.bottom_z + 0.5 * apple.height
+    assert grasp_heights(footprint_numbers(apple)) == pytest.approx((middle - 0.008, middle - 0.008))
+    # Tall and round (soup can is 1.5 times as tall as wide): 2.5 cm under its top.
     assert grasp_height(soup) == pytest.approx(soup.top_z - 0.025)
+    assert grasp_heights(footprint_numbers(soup))[1] == pytest.approx(soup.top_z - 0.02)
+    # A squat round object: its middle.
+    assert grasp_height(tuna) == pytest.approx(tuna.bottom_z + 0.5 * tuna.height)
     assert apple.bottom_z == pytest.approx(TOP)
 
 
-async def test_configuration_samples_until_a_full_line():
+def test_an_elongated_object_is_grasped_across_its_narrow_side():
+    import math
+
+    from intelligence_eval.reach import pick_headings
+
+    numbers = {"top": 0.9, "bottom": 0.8, "width": 0.06, "length": 0.10, "yaw": 0.0}
+    headings = pick_headings("left_arm", numbers)
+    assert sorted(round(math.degrees(h)) for h in headings) == [-90, 90]
+    assert pick_headings("left_arm", {**numbers, "length": 0.062}) == [None, 0.0, pytest.approx(math.radians(315))]
+
+
+def _probe(plan, line):
     from intelligence_eval.reach import ReachProbe
 
     probe = ReachProbe.__new__(ReachProbe)
+    probe.plan, probe.line = plan, line
+    return probe
+
+
+async def test_configuration_samples_turned_headings_until_a_full_line():
+    import math
+
     lines = iter([False, False, True])
     planned = []
 
-    async def plan(arm, position, heading=None):
-        planned.append(arm)
+    async def plan(arm, position, heading=None, planning_time_s=3.0):
+        planned.append((None if heading is None else round(math.degrees(heading)), planning_time_s))
+        # Pointing down with the jaws closing along -y: heading -90 degrees.
         return {"reachable": True, "final_joint_positions": [0.0] * 7, "final_pose": {"orientation": [1, 0, 0, 0]}}
 
     async def line(arm, joints, position, orientation):
-        return {"reachable": next(lines)}
+        return {"reachable": next(lines), "fraction": 0.5, "end_z": 0.36}
 
-    probe.plan, probe.line = plan, line
-    choice = await probe._configuration("left_arm", [0.3, 0.0, 0.4], None, [0.3, 0.0, 0.33])
-    assert choice["full"] and len(choice["samples"]) == 3
+    choice = await _probe(plan, line)._configuration("left_arm", [0.3, 0.0, 0.4], None, [0.3, 0.0, 0.33])
+    assert choice["full"] and choice["line_z"] == pytest.approx(0.33) and len(choice["samples"]) == 3
+    assert planned == [(None, 3.0), (0, 1.5), (180, 1.5)]
 
-    async def no_path(arm, position, heading=None):
+    planned.clear()
+    lines = iter([False, False])
+    choice = await _probe(plan, line)._configuration("left_arm", [0.3, 0.0, 0.4], math.radians(30), [0.3, 0.0, 0.33])
+    # A fixed heading gets the half turn only.
+    assert planned == [(30, 3.0), (-150, 1.5)] and not choice["full"] and choice["line_z"] == pytest.approx(0.36)
+
+    async def no_path(arm, position, heading=None, planning_time_s=3.0):
         return {"reachable": False, "failure_kind": "unreachable"}
 
-    probe.plan = no_path
-    choice = await probe._configuration("left_arm", [0.3, 0.0, 0.4], None, [0.3, 0.0, 0.33])
+    choice = await _probe(no_path, line)._configuration("left_arm", [0.3, 0.0, 0.4], None, [0.3, 0.0, 0.33])
     assert not choice["path"] and len(choice["samples"]) == 1
 
 
-async def test_a_partial_line_grasps_higher_when_deep_enough():
-    from intelligence_eval.reach import ReachProbe
-
-    probe = ReachProbe.__new__(ReachProbe)
-
-    async def plan(arm, position, heading=None):
+async def test_a_partial_line_grasps_higher_when_the_object_allows():
+    async def plan(arm, position, heading=None, planning_time_s=3.0):
         return {"reachable": True, "final_joint_positions": [0.0] * 7, "final_pose": {"orientation": [1, 0, 0, 0]}}
 
-    ends = iter([0.390, 0.383, 0.386, 0.388])
-
     async def line(arm, joints, position, orientation):
-        return {"reachable": False, "fraction": 0.6, "end_z": next(ends)}
+        return {"reachable": False, "fraction": 0.6, "end_z": 0.383}
 
-    probe.plan, probe.line = plan, line
-    # Wanted 0.374 under a top at 0.41: the deepest line ends at 0.383, so the grasp goes to 0.388, 2.2 cm under the top.
-    choice = await probe._configuration("right_arm", [0.293, -0.197, 0.449], None, [0.293, -0.197, 0.374], top=0.41)
-    assert not choice["full"] and choice["usable"] and choice["grasp_z"] == pytest.approx(0.388)
-    ends = iter([0.390, 0.383, 0.386, 0.388])
-    choice = await probe._configuration("right_arm", [0.293, -0.197, 0.449], None, [0.293, -0.197, 0.374], top=0.40)
-    assert not choice["usable"]
+    grasp, pre = [0.293, -0.197, 0.374], [0.293, -0.197, 0.449]
+    # Not round: closes 5 mm above the deepest line's end, 2.2 cm under the top.
+    result = await _probe(plan, line)._pick_tries("box", grasp, pre, {"top": 0.41, "highest": 0.39}, True)
+    assert result["ok"] and not result["last_resort"] and result["grasp_z"] == pytest.approx(0.388)
+    # Too shallow under a top at 0.40.
+    result = await _probe(plan, line)._pick_tries("box", grasp, pre, {"top": 0.40, "highest": 0.38}, True)
+    assert not result["ok"]
+    # A round object closes no higher than its grasp point, except as the last resort.
+    result = await _probe(plan, line)._pick_tries("apple", grasp, pre, {"top": 0.41, "highest": 0.374}, True)
+    assert result["ok"] and result["last_resort"] and result["grasp_z"] == pytest.approx(0.388)
+    assert len(result["tries"]) == 6

@@ -1,22 +1,31 @@
 """Dry-run reach probe of a scenario: can an arm grasp each object the task
 must pick, and reach above each place target?
 
-Each pick is probed the way the Brain's `skills.pick` tries it: a box for the
-object in the planner's scene (which clears the object's cubes from the
-planner's depth map) with the grippers allowed to touch it; the box is
-removed after the probe. Then, for up to six (arm, jaw heading) tries, the
-arm on the object's side first, each arm with any heading and then its two
-preferred headings: up to four dry-run plans (`planner.plan_joint_path`
-through the Brain's own `RobotGateway`, `plan_arm_move`) to the pre-grasp
-pose (the grasp point 7.5 cm over the grasp height, pointing down), each
-followed by the straight line down to the grasp height from that plan's end
-joints (`planner.plan_cartesian_path`), until one line is full; with no full
-line, the try grasps 5 mm above the deepest line's end if that is 2 cm or more
-under the object's top, else the next try runs. The grasp
-height is 2.5 cm under the object's top, or 45 % of its height for a squat
-round object, at most half its height. The line is checked for reach alone:
-the object itself stands in its way in the planner's depth map. Each place
-target needs a plan to a point 12 cm over its top. Nothing moves the robot.
+Each pick is probed the way the Brain's `skills.pick` (brainlib.skills,
+`_grasp_heights`, `_grasp_yaws`, `_configuration_for_line` and `pick`)
+tries it: a box for the object in the planner's scene (which clears the
+object's cubes from the planner's depth map) with the grippers allowed to
+touch it; the box is removed after the probe. The grasp point stands 2.5 cm
+under the top (at most half the height); a round object about as tall as it
+is wide (0.6 to 1.3 times its width) min(that, max(middle - 8 mm, top -
+5 cm)), closing no higher than that; a lower round object at its middle;
+never under bottom + 1 cm. Then, for up to six (arm, jaw heading) tries, the
+arm on the object's side first (a round footprint: any heading, then the
+arm's two preferred headings; an elongated one: across its narrow side in
+both wrist turns, the one nearer a preferred heading first), dry-run
+arm configurations at the pre-grasp (7.5 cm over the grasp point, pointing
+down): the first with the try's heading (free z for "any", 3 s), the others
+turning the first's reached heading by +90, -90 and 180 degrees (a fixed
+heading: 180 only; heading fixed, 1.5 s), each followed by the straight line
+down to the grasp point from that plan's end joints
+(`planner.plan_cartesian_path`, reach only), keeping the deepest line and
+stopping at the first full one. A try with no full line grasps 5 mm above
+the deepest line's end if that is no higher than the highest it may close
+at; a round object's tries whose line ends higher but still 2 cm or more
+under its top are its last resort, which `skills.pick` runs only after
+every other try failed: the probe counts such a pick as pickable and marks
+it `last_resort`. Each place target needs a plan to a point 12 cm over its
+top. Nothing moves the robot.
 
 A positive scenario whose required pick or place no arm reaches is rejected
 (see `runner.prepare`). T5's hidden item stands closer to its occluder than
@@ -32,21 +41,27 @@ import uuid
 
 import numpy as np
 from brainlib.errors import RobotError
-from brainlib.geometry import gripper_down_quaternion
+from brainlib.geometry import gripper_down_quaternion, quat_rotate, wrap_angle
 from intelligence_brain.events import EventLog
 from intelligence_brain.gateway import RobotGateway
 from intelligence_brain.mcp import McpClient, McpToolError
 
-from .geometry import rotation_matrix
+from .assets import asset_by_id
+from .geometry import rotation_matrix, yaw_of
 from .snapshot import Snapshot
 
 PRE_GRASP_M = 0.075
 GRASP_DEPTH_M = 0.025
-SQUAT_ROUND_DEPTH = 0.45
-# Dry-run arm configurations sampled per (arm, heading) try for a line down.
-CONFIGURATION_SAMPLES = 4
-# With no full line, a try grasps this far above where its deepest line ends,
-# if that is at least MIN_GRASP_DEPTH_M under the object's top.
+ROUND_GRASP_UNDER_MIDDLE_M = 0.008
+ROUND_TALL_RATIO = 0.6
+PALM_ABOVE_GRASP_M = 0.05
+# The samples after the first turn its jaw heading by these (radians); a
+# fixed heading gets only the half turn.
+SAMPLE_TURNS = (math.pi / 2, -math.pi / 2, math.pi)
+CONFIGURATION_SAMPLES = 1 + len(SAMPLE_TURNS)
+DRY_RUN_TIME_S = 1.5
+# A line cut short ends the grasp this far above where it stops, if that is
+# no higher than the grasp may close (at least MIN_GRASP_DEPTH_M under the top).
 LINE_REACH_MARGIN_M = 0.005
 MIN_GRASP_DEPTH_M = 0.02
 PLACE_CLEARANCE_M = 0.12
@@ -56,7 +71,7 @@ ARMS = ("left_arm", "right_arm")
 # The tries of `skills.pick`: at most this many (arm, jaw heading) pairs, the
 # arm on the object's side first; its preferred headings per arm (degrees).
 MAX_PICK_TRIES = 6
-PREFERRED_HEADINGS_DEG = {"left": (0, 315), "right": (0, 180)}
+PREFERRED_HEADINGS_DEG = {"left": (0, 315, 180, 225, 270, 45), "right": (0, 180, 225, 135, 315, 270)}
 # Tries and wait while the planner's depth map fills again after a refresh.
 MAP_FILL_TRIES = 12
 MAP_FILL_WAIT_S = 0.5
@@ -94,25 +109,63 @@ def required_places(check: dict) -> list[str]:
     return []
 
 
+def footprint_numbers(state) -> dict:
+    """The numbers `skills.pick` reads of its target: top, bottom, width
+    (across the jaws), length and the world yaw of the major side; from the
+    pinned asset's size and the object's yaw, else from its bounds."""
+    spec = asset_by_id(state.asset_id) if state.asset_id else None
+    if spec is not None:
+        length, width = max(spec.size[:2]), min(spec.size[:2])
+        yaw = yaw_of(state.orientation) + (math.pi / 2 if spec.size[1] > spec.size[0] else 0.0)
+    else:
+        length, width = max(state.half_extent_xy) * 2.0, min(state.half_extent_xy) * 2.0
+        yaw = 0.0 if state.half_extent_xy[0] >= state.half_extent_xy[1] else math.pi / 2
+    return {"top": state.top_z, "bottom": state.bottom_z, "width": width, "length": length, "yaw": wrap_angle(yaw)}
+
+
+def grasp_heights(numbers: dict, grasp_depth_m: float = GRASP_DEPTH_M) -> tuple[float, float]:
+    """`skills._grasp_heights`: the grasp point's height and the highest the
+    jaws may close at when the line down cannot go that deep."""
+    top, bottom = numbers["top"], numbers["bottom"]
+    height = max(top - bottom, 0.0)
+    width = max(numbers["width"], 1e-6)
+    middle = bottom + 0.5 * height
+    grasp_z = top - min(grasp_depth_m, 0.5 * height)
+    highest = top - MIN_GRASP_DEPTH_M
+    if numbers["length"] < 1.15 * width and height < 1.3 * width:
+        if height >= ROUND_TALL_RATIO * width:
+            grasp_z = min(grasp_z, max(middle - ROUND_GRASP_UNDER_MIDDLE_M, top - PALM_ABOVE_GRASP_M))
+            highest = min(highest, grasp_z)
+        else:
+            grasp_z = middle
+    return max(bottom + 0.01, grasp_z), highest
+
+
 def grasp_height(state) -> float:
-    """The grasp point's height, as `skills.pick` chooses it: 2.5 cm under
-    the top, or 45 % of the height for a squat round object (footprint
-    length under 1.15 times its width, height under 1.3 times its width),
-    at most half the height and at least 1 cm over the bottom."""
-    length, width = max(state.half_extent_xy) * 2.0, min(state.half_extent_xy) * 2.0
-    height = state.height
-    depth = GRASP_DEPTH_M
-    if length < 1.15 * max(width, 1e-6) and height < 1.3 * max(width, 1e-6):
-        depth = max(depth, SQUAT_ROUND_DEPTH * height)
-    depth = min(depth, 0.5 * height)
-    return max(state.bottom_z + 0.01, state.top_z - depth)
+    return grasp_heights(footprint_numbers(state))[0]
 
 
-def pick_headings(arm: str) -> list[float | None]:
-    """The jaw headings `skills.pick` tries for a round footprint: any
-    heading first (None), then the arm's two most often planned headings."""
-    preferred = PREFERRED_HEADINGS_DEG["left" if "left" in arm else "right"]
-    return [None] + [math.radians(value) for value in preferred[:2]]
+def preferred_headings(arm: str) -> list[float]:
+    return [math.radians(value) for value in PREFERRED_HEADINGS_DEG["left" if "left" in arm else "right"]]
+
+
+def pick_headings(arm: str, numbers: dict | None = None, base_yaw: float = 0.0) -> list[float | None]:
+    """`skills._grasp_yaws` with no fixed yaw, in the robot's frame: a round
+    footprint any heading first (None), then the arm's two preferred
+    headings; an elongated one across its narrow side, in both wrist turns,
+    the one nearer a preferred heading first."""
+    preferred = preferred_headings(arm)
+    if numbers is None or numbers["length"] < 1.15 * max(numbers["width"], 1e-6):
+        return [None] + preferred[:2]
+    across = numbers["yaw"] - base_yaw + math.pi / 2
+    options = [wrap_angle(across), wrap_angle(across + math.pi)]
+    return sorted(options, key=lambda heading: min(abs(wrap_angle(heading - p)) for p in preferred))
+
+
+def heading_of(orientation) -> float:
+    """`skills._heading_of`: the jaw heading of a pointing-down orientation."""
+    closing = quat_rotate(orientation, [0.0, 1.0, 0.0])
+    return math.atan2(float(closing[1]), float(closing[0]))
 
 
 def to_base(point: tuple[float, float, float], base_position: list[float], base_orientation: list[float]) -> list[float]:
@@ -178,20 +231,21 @@ class ReachProbe:
         depth frames (after the evaluator moved an object)."""
         await self.gateway.clear_occupancy_map()
 
-    async def plan(self, arm: str, position: list[float], heading: float | None = None) -> dict:
+    async def plan(self, arm: str, position: list[float], heading: float | None = None, planning_time_s: float = PLANNING_TIME_S) -> dict:
         """A dry-run plan pointing down: any jaw heading (`heading` None, the
         planner's free z axis) or that heading. A planner whose depth map is
-        filling again (`precondition_failed`) is asked again."""
+        filling again (`precondition_failed`) is asked again; another refusal
+        is marked `error` (`skills.pick` stops sampling on it)."""
         orientation = list(gripper_down_quaternion(0.0 if heading is None else heading))
         for _ in range(MAP_FILL_TRIES):
             try:
-                return await self.gateway.plan_arm_move(arm, position, orientation, free_axis="z" if heading is None else "none", planning_time_s=PLANNING_TIME_S)
+                return await self.gateway.plan_arm_move(arm, position, orientation, free_axis="z" if heading is None else "none", planning_time_s=planning_time_s)
             except RobotError as error:
                 if error.failure_kind == "precondition_failed":
                     await asyncio.sleep(MAP_FILL_WAIT_S)
                     continue
-                return {"reachable": False, "failure_kind": error.failure_kind, "message": error.message[:300]}
-        return {"reachable": False, "failure_kind": "precondition_failed", "message": "the planner's depth map did not fill again"}
+                return {"reachable": False, "error": True, "failure_kind": error.failure_kind, "message": error.message[:300]}
+        return {"reachable": False, "error": True, "failure_kind": "precondition_failed", "message": "the planner's depth map did not fill again"}
 
     async def line(self, arm: str, start_joints: list[float], position: list[float], orientation: list[float]) -> dict:
         request = {
@@ -232,55 +286,91 @@ class ReachProbe:
             await self.clear_stale_boxes()
         state = snapshot[name]
         x, y = state.centre_xy
-        grasp = to_base((x, y, grasp_height(state)), base_position, base_orientation)
+        numbers = footprint_numbers(state)
+        grasp_z, highest_z = grasp_heights(numbers)
+        grasp = to_base((x, y, grasp_z), base_position, base_orientation)
         pre = [grasp[0], grasp[1], grasp[2] + PRE_GRASP_M]
-        top = to_base((x, y, state.top_z), base_position, base_orientation)[2]
+        # Heights in the base frame (the base stands upright).
+        dz = grasp[2] - grasp_z
+        heights = {"top": numbers["top"] + dz, "highest": highest_z + dz}
         box = await self._add_box(name, state, base_position, base_orientation)
         try:
-            return await self._pick_tries(name, grasp, pre, top, box is not None)
+            return await self._pick_tries(name, grasp, pre, heights, box is not None, numbers, yaw_of(base_orientation))
         finally:
             await self._remove_box(box)
 
-    async def _configuration(self, arm: str, pre: list[float], heading: float | None, grasp: list[float], top: float | None = None) -> dict:
-        """Up to CONFIGURATION_SAMPLES dry-run plans to the pre-grasp, each
-        with the line down from its end joints, stopping at the first full
-        line (as `skills._configuration_for_line`). No path on the first
-        plan ends the try; a later sample without a path is skipped. When no
-        line is full, the try still grasps where the deepest line ends plus
-        LINE_REACH_MARGIN_M, if that is MIN_GRASP_DEPTH_M or more under the
-        object's `top`."""
-        samples = []
-        deepest: float | None = None
-        for sample in range(1, CONFIGURATION_SAMPLES + 1):
-            planned = await self.plan(arm, pre, heading)
-            entry: dict = {"plan": {k: planned.get(k) for k in ("reachable", "failure_kind", "message", "planning_s")}}
+    async def _configuration(self, arm: str, pre: list[float], heading: float | None, grasp: list[float]) -> dict:
+        """`skills._configuration_for_line`: dry-run plans to the pre-grasp,
+        the first with `heading` (None: free z, PLANNING_TIME_S), the others
+        turning the first's reached heading by SAMPLE_TURNS (a fixed heading:
+        the half turn only) with a fixed heading for DRY_RUN_TIME_S, each with
+        the line down from its end joints; the deepest line is kept, the
+        first full one ends the sampling. `path` False: the first plan found
+        no path (the skill then makes a plain planned move; the probe counts
+        the try as failed). A later sample with no path is skipped; a refused
+        request ends the sampling."""
+        samples: list[dict] = []
+        best: dict | None = None
+        turns = SAMPLE_TURNS if heading is None else (math.pi,)
+        base = heading
+        for sample in range(1, 2 + len(turns)):
+            if sample == 1:
+                planned = await self.plan(arm, pre, heading, PLANNING_TIME_S)
+            else:
+                planned = await self.plan(arm, pre, wrap_angle(base + turns[sample - 2]), DRY_RUN_TIME_S)
+            entry: dict = {"heading_deg": None if sample == 1 and heading is None else round(math.degrees(heading if sample == 1 else wrap_angle(base + turns[sample - 2]))), "plan": {k: planned.get(k) for k in ("reachable", "failure_kind", "message", "planning_s")}}
             samples.append(entry)
+            if planned.get("error"):
+                break
             joints = planned.get("final_joint_positions")
             orientation = (planned.get("final_pose") or {}).get("orientation")
             if not planned.get("reachable") or not joints or not orientation:
-                if sample == 1:
-                    return {"path": False, "full": False, "usable": False, "samples": samples}
+                if best is None:
+                    break
                 continue
+            if base is None:
+                base = heading_of(orientation)
             entry["line"] = line = await self.line(arm, joints, grasp, orientation)
-            if line["reachable"]:
-                return {"path": True, "full": True, "usable": True, "grasp_z": grasp[2], "samples": samples}
-            line_z = float(line["end_z"]) if "end_z" in line else float(pre[2])
-            deepest = line_z if deepest is None else min(deepest, line_z)
-        choice: dict = {"path": True, "full": False, "usable": False, "samples": samples}
-        if deepest is not None and top is not None:
-            grasp_z = deepest + LINE_REACH_MARGIN_M
-            choice.update(deepest_line_z=round(deepest, 4), grasp_z=round(grasp_z, 4), usable=top - grasp_z >= MIN_GRASP_DEPTH_M)
-        return choice
+            if line.get("failure_kind") and not line.get("fraction"):
+                break
+            full = bool(line["reachable"])
+            line_z = grasp[2] if full else (float(line["end_z"]) if "end_z" in line else float(pre[2]))
+            if best is None or line_z < best["line_z"] - 1e-4:
+                best = {"line_z": round(line_z, 4), "full": full, "sample": sample}
+            if full:
+                break
+        if best is None:
+            return {"path": False, "full": False, "samples": samples}
+        return {"path": True, **best, "samples": samples}
 
-    async def _pick_tries(self, name: str, grasp: list[float], pre: list[float], top: float | None, boxed: bool) -> dict:
+    async def _pick_tries(self, name: str, grasp: list[float], pre: list[float], heights: dict, boxed: bool, numbers: dict | None = None, base_yaw: float = 0.0) -> dict:
+        """`skills.pick`'s tries, dry: the first usable try picks; with none,
+        a round object's last resort (deepest line first) picks."""
         tries = []
+        top, highest = heights["top"], heights["highest"]
+        deep_enough = top - MIN_GRASP_DEPTH_M
+        last_resort: list[tuple[float, str]] = []
         order = sorted(ARMS, key=lambda arm: (arm == "left_arm") != (grasp[1] >= 0))
-        for arm, heading in [(arm, heading) for arm in order for heading in pick_headings(arm)][:MAX_PICK_TRIES]:
-            choice = await self._configuration(arm, pre, heading, grasp, top)
-            tries.append({"arm": arm, "heading_deg": None if heading is None else round(math.degrees(heading)), "pre_grasp": [round(v, 4) for v in pre], **choice})
-            if choice["usable"]:
-                return {"object": name, "ok": True, "arm": arm, "grasp": [round(v, 4) for v in grasp], "grasp_z": choice["grasp_z"], "full_line": choice["full"], "scene_box": boxed, "tries": tries}
-        return {"object": name, "ok": False, "grasp": [round(v, 4) for v in grasp], "scene_box": boxed, "tries": tries}
+        result = {"object": name, "grasp": [round(v, 4) for v in grasp], "highest_z": round(highest, 4), "top_z": round(top, 4), "scene_box": boxed, "tries": tries}
+        for arm, heading in [(arm, heading) for arm in order for heading in pick_headings(arm, numbers, base_yaw)][:MAX_PICK_TRIES]:
+            choice = await self._configuration(arm, pre, heading, grasp)
+            entry = {"arm": arm, "heading_deg": None if heading is None else round(math.degrees(heading)), "pre_grasp": [round(v, 4) for v in pre], **choice}
+            tries.append(entry)
+            if not choice["path"]:
+                continue
+            if choice["full"]:
+                return {**result, "ok": True, "arm": arm, "grasp_z": round(grasp[2], 4), "full_line": True, "last_resort": False}
+            shallow = choice["line_z"] + LINE_REACH_MARGIN_M
+            entry["shallow_z"] = round(shallow, 4)
+            if shallow > highest + 1e-9:
+                if highest < deep_enough and shallow <= deep_enough + 1e-9:
+                    last_resort.append((shallow, arm))
+                continue
+            return {**result, "ok": True, "arm": arm, "grasp_z": round(shallow, 4), "full_line": False, "last_resort": False}
+        if last_resort:
+            shallow, arm = min(last_resort)
+            return {**result, "ok": True, "arm": arm, "grasp_z": round(shallow, 4), "full_line": False, "last_resort": True}
+        return {**result, "ok": False}
 
     async def place(self, snapshot: Snapshot, name: str, base_position: list[float], base_orientation: list[float]) -> dict:
         state = snapshot[name]
@@ -298,4 +388,5 @@ class ReachProbe:
         picks = [await self.pick(snapshot, name, base_position, base_orientation) for name in required_picks(check)]
         places = [await self.place(snapshot, name, base_position, base_orientation) for name in required_places(check)]
         failed = [item["object"] for item in picks if not item["ok"]] + [item["target"] for item in places if not item["ok"]]
-        return {"ok": not failed, "unreachable": failed, "picks": picks, "places": places}
+        last_resort = [item["object"] for item in picks if item.get("last_resort")]
+        return {"ok": not failed, "unreachable": failed, "last_resort": last_resort, "picks": picks, "places": places}
