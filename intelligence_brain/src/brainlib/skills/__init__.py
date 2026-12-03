@@ -77,6 +77,8 @@ DRY_RUN_TIME_S = 1.5
 # this; only this many of the best release points are tried.
 CLEARANCE_MARGIN_M = 0.005
 MAX_RELEASE_POINTS = 16
+# A line cut short by the joint limits ends this far above where it stops.
+LINE_REACH_MARGIN_M = 0.005
 
 
 @dataclass
@@ -942,13 +944,27 @@ def _lower_and_open(
                 if orientation is None:
                     # Any heading failed: one fixed heading cannot do better.
                     break
-                for z in line_ends:
+                for index, z in enumerate(line_ends):
                     try:
                         down = _line(held.arm, [x, y, z], orientation, contact=True)
                     except RobotError as error:
                         if _fatal(error) or error.failure_kind != "unreachable":
                             raise
                         failures.append(f"line down to ({x:.3f}, {y:.3f}, {z:.3f}): {error.message[:90]}")
+                        # Go as deep as the joint limits let the line go,
+                        # when that is lower than the next height.
+                        if index + 1 < len(line_ends):
+                            reach = _line_reach_z(held.arm, [x, y, z], orientation)
+                            if reach is not None and reach + LINE_REACH_MARGIN_M < line_ends[index + 1]:
+                                try:
+                                    down = _line(held.arm, [x, y, reach + LINE_REACH_MARGIN_M], orientation, contact=True)
+                                except RobotError as reach_error:
+                                    if _fatal(reach_error) or reach_error.failure_kind != "unreachable":
+                                        raise
+                                    failures.append(f"line down to the reachable depth {reach + LINE_REACH_MARGIN_M:.3f}: {reach_error.message[:90]}")
+                                    continue
+                                failures.append(f"descended to {reach + LINE_REACH_MARGIN_M:.3f}, as deep as the line stays inside the joint limits")
+                                return _open_and_back_up(held, down, [x, y, reach + LINE_REACH_MARGIN_M], orientation, approach_m, failures)
                         continue
                     return _open_and_back_up(held, down, [x, y, z], orientation, approach_m, failures)
         if neighbours_shrunk or not held.obstacles:
@@ -966,6 +982,22 @@ def _lower_and_open(
         _shrink_obstacles(held, near)
         failures.append(f"planned again with the boxes of {len(near)} neighbouring object(s) shrunk to a 1 cm clearance")
     raise RobotError("skills.place", FAILED, "unreachable", "no release point worked with the held object: " + "; ".join(failures))
+
+
+def _line_reach_z(arm: str, target: Sequence[float], orientation: Sequence[float]) -> float | None:
+    """The height where a straight line from the grasp point now toward
+    `target` leaves the joint limits (`robot.check_line`, reach only: the line
+    stops on contact anyway); None when it cannot tell."""
+    try:
+        result = robot.check_line(arm, [{"position": [float(v) for v in target], "orientation": list(orientation)}], avoid_collisions=False)
+    except RobotError as error:
+        if _fatal(error):
+            raise
+        return None
+    final = (result.get("final_pose") or {}).get("position")
+    if not final or float(result.get("fraction") or 0.0) <= 0.0:
+        return None
+    return float(final[2])
 
 
 def _dry_run_carried(held: _Held, pre: list[float], failures: list[str]) -> bool:

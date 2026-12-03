@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from conftest import ROBOT_CONTROL, SIMULATION, _apply_world
 
+from brainlib.errors import RobotError
 from intelligence_brain.cli import load_env_files
 from intelligence_brain.mcp import McpClient
 from intelligence_brain.model import ModelTurn, ToolCall, Usage, make_model
@@ -246,6 +247,8 @@ holding = robot.state()["grippers"]
 during = _scene_now()
 placed = skills.place_on(plate)
 after = _scene_now()
+print("tries: " + str(len(placed.get("tries", []))))
+placed["tries"] = placed.get("tries", [])[-3:]  # the cell's stdout keeps its last 4000 characters
 print("RESULT " + json.dumps({"picked": picked, "placed": placed, "holding": holding, "during": during, "after": after}, default=str))
 """
     )
@@ -300,6 +303,8 @@ cleared = skills.clear_planning_scene()
 after_clear = _scene_now()
 released = skills.release(picked_can.get("arm"))
 robot.move_to_ready(duration_s=2.0)
+for _p in (placed, placed_back):
+    _p["tries"] = _p.get("tries", [])[-3:]  # the cell's stdout keeps its last 4000 characters
 print("RESULT " + json.dumps({"placed": placed, "placed_back": placed_back, "picked_can": picked_can, "holding": holding, "cleared": cleared, "after_clear": after_clear, "released": released, "grippers": robot.state()["grippers"]}, default=str))
 """
     )
@@ -337,6 +342,7 @@ picked = skills.pick(beans, arm="right_arm")
 carrying = _scene_now()
 placed = skills.place_at(0.32, -0.17, surface_z=o.scene.plane.z_at(0.32, -0.17), arm="right_arm")
 after = _scene_now()
+placed["tries"] = placed.get("tries", [])[-3:]  # the cell's stdout keeps its last 4000 characters
 print("RESULT " + json.dumps({"picked": picked, "carrying": carrying, "placed": placed, "after": after}, default=str))
 """
     )
@@ -383,6 +389,13 @@ print("RESULT " + json.dumps({"policy": r.policy, "outcome": r.outcome, "evidenc
     assert measured["outcome"] == "success" and on_plate
 
 
+def skip_if_rate_limited(text: str, where: str) -> None:
+    """The existing brain backend's model provider (Gemini) out of quota is an
+    external limit, not a result of the code under test: skip, saying so."""
+    if "RESOURCE_EXHAUSTED" in text or "RateLimitError" in text:
+        pytest.skip(f"the brain backend's model provider is rate limited ({where}): external quota")
+
+
 async def test_peppy_brain_pick_place_policy(tmp_path) -> None:
     """The existing Peppy brain backend behind the policy interface; its claimed
     outcome must agree with the ground truth."""
@@ -401,6 +414,7 @@ print("RESULT " + json.dumps({"policy": r.policy, "outcome": r.outcome, "evidenc
     on_plate = xy_distance(after["apple"], after["plate"]) < PLATE_RADIUS_M and after["apple"][2] > truth["apple"][2] + 0.003
     print(f"outcome {measured['outcome']}: {measured['evidence']}; ground truth on the plate: {on_plate}")
     print(f"details: {json.dumps(measured['details'], default=str)[:1500]}")
+    skip_if_rate_limited(json.dumps(measured, default=str), "peppy_brain.pick_place")
     assert (measured["outcome"] == "success") == on_plate, "the policy's outcome disagrees with the ground truth"
     assert measured["outcome"] == "success"
 
@@ -492,12 +506,20 @@ async def test_brain_grab_then_drop(gateway) -> None:
     truth = await fresh_scene_a()
     await gateway.move_to_ready(2.0)
     await gateway.execute("brain.forget", {})
-    scan = await gateway.execute("brain.scan_items", {})
+    try:
+        scan = await gateway.execute("brain.scan_items", {})
+    except RobotError as error:
+        skip_if_rate_limited(error.message, "brain.scan_items")
+        raise
     cubes = [item for item, label in zip(scan["item_ids"], scan["labels"]) if "cube" in label or "block" in label]
     apples = [item for item, label in zip(scan["item_ids"], scan["labels"]) if "apple" in label]
     print(f"scan labels {scan['labels']}")
     item = (apples or cubes)[0]
-    grabbed = await gateway.execute("brain.grab_item", {"item_id": item})
+    try:
+        grabbed = await gateway.execute("brain.grab_item", {"item_id": item})
+    except RobotError as error:
+        skip_if_rate_limited(error.message, "brain.grab_item")
+        raise
     held = await gateway.execute("brain.get_state", {})
     print(f"grabbed {grabbed}; brain state {held}")
     assert any(held["holding"])
