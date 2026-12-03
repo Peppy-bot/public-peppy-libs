@@ -87,3 +87,11 @@ def test_rate_is_undefined_without_declarations(tmp_path):
     summary = summarize([record(tmp_path, "T1-s0", "T1", "manipulation", "failed", False)], {"label": "x"})
     assert summary["families"]["T1"]["false_success_rate_of_declared"] is None
     assert "0/0 (undefined)" in markdown(summary)
+
+
+def test_operation_latencies_are_aggregated(tmp_path):
+    events = [{"kind": "op", "op": "robot.capture", "outcome": "ok", "elapsed_s": 0.5}, {"kind": "op", "op": "robot.capture", "outcome": "ok", "elapsed_s": 1.5}]
+    summary = summarize([record(tmp_path, "T1-s0", "T1", "manipulation", "success", True, events=events)], {"label": "x"})
+    stats = summary["families"]["T1"]["op_latency_s"]["robot.capture"]
+    assert stats["n"] == 2 and stats["median"] == 1.0
+    assert "| robot.capture | 2 |" in markdown(summary)

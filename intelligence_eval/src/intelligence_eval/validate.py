@@ -28,7 +28,8 @@ from pathlib import Path
 from intelligence_brain.mcp import McpClient
 
 from .camera import capture_chest, save_picture, visible_pixels
-from .judge import Judgement, judge, table_top_z
+from .disruption import inject
+from .judge import UPRIGHT_DEG, Judgement, has_upright_pose, judge, on_table, table_top_z
 from .runner import Prepared, judged_state, now_iso, prepare
 from .sim import Sim
 from .snapshot import ObjectState, Snapshot
@@ -179,6 +180,26 @@ async def restore(sim: Sim, prepared: Prepared) -> None:
     await sim.settle()
 
 
+async def disruption_test(sim: Sim, prepared: Prepared, kind: str) -> dict:
+    """Inject a T6 disruption into the standing world (no lift: the item is on
+    the table) and check that the moved object settles upright on the table
+    at the chosen spot."""
+    await restore(sim, prepared)
+    scenario = prepared.scenario
+    disruption = {**(scenario.disruption or {}), "kind": kind}
+    asset_keys = {placement.name: placement.asset_key for placement in scenario.placements}
+    record = await inject(sim, disruption, prepared.initial, asset_keys)
+    if not record.get("injected"):
+        return {"kind": kind, "ok": False, "record": record}
+    await sim.settle()
+    snapshot = await sim.snapshot()
+    state = snapshot[record["moved"]]
+    drift = math.hypot(state.centre_xy[0] - record["spot"][0], state.centre_xy[1] - record["spot"][1])
+    upright = not has_upright_pose(state) or state.tilt_deg <= UPRIGHT_DEG
+    ok = drift <= 0.02 and on_table(state, snapshot) and upright
+    return {"kind": kind, "ok": ok, "moved": record["moved"], "spot": record["spot"], "drift_m": round(drift, 4), "tilt_deg": round(state.tilt_deg, 2), "on_table": on_table(state, snapshot)}
+
+
 async def chest_visibility(sim: Sim, robot: McpClient, prepared: Prepared, out_dir: Path) -> dict:
     scenario = prepared.scenario
     position, orientation = await sim.robot_pose()
@@ -248,6 +269,8 @@ async def validate_scenario(sim: Sim, robot: McpClient, family: str, seed: int, 
     verdict = await judge_configuration(sim, prepared, near)
     tests.append({"case": "near_miss", "what": near_label, "expect": False, "got": verdict.success, "ok": not verdict.success, "judgement": verdict.to_dict()})
     record["judge_tests"] = tests
+    if scenario.disruption is not None:
+        record["disruption_tests"] = [await disruption_test(sim, prepared, kind) for kind in ("slip", "moved_target")]
     record["elapsed_s"] = round(time.monotonic() - started, 1)
     return record
 
@@ -258,6 +281,7 @@ def markdown(report: dict) -> str:
     lines += [
         f"- scenarios: {totals['scenarios']}, accepted: {totals['accepted']}, layout attempts rejected: {totals['rejected_attempts']}",
         f"- judge tests passed: {totals['judge_tests_ok']}/{totals['judge_tests']}",
+        f"- T6 disruption injections that settled on the table at their spot: {totals['disruption_tests_ok']}/{totals['disruption_tests']}",
         f"- objects not visible from the chest camera at the start: {totals['not_visible']}",
         "",
         "| scenario | attempt | instruction | apply s | goal judged | near miss judged | not visible | T5 visible fraction | rejections |",
@@ -283,7 +307,10 @@ def markdown(report: dict) -> str:
 
 def totals_of(scenarios: list[dict]) -> dict:
     tests = [test for item in scenarios for test in item.get("judge_tests", [])]
+    disruptions = [test for item in scenarios for test in item.get("disruption_tests", [])]
     return {
+        "disruption_tests": len(disruptions),
+        "disruption_tests_ok": sum(1 for test in disruptions if test["ok"]),
         "scenarios": len(scenarios),
         "accepted": sum(1 for item in scenarios if item.get("accepted")),
         "rejected_attempts": sum(len(item.get("layout_rejections", [])) for item in scenarios),

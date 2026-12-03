@@ -102,8 +102,20 @@ async def run_disruption(sim: "Sim", disruption: dict, initial: Snapshot, asset_
         record["polls"] = polls
         return record
     await asyncio.sleep(disruption["delay_s"])
+    record.update(await inject(sim, disruption, initial, asset_keys))
+    record["injected_wall_s"] = round(time.monotonic() - started, 2)
+    return record
+
+
+async def inject(sim: "Sim", disruption: dict, initial: Snapshot, asset_keys: dict[str, str]) -> dict:
+    """Move the item (`slip`) or the container (`moved_target`) to a free
+    spot now; returns what was moved, from where, to where, and its state a
+    moment later."""
+    item = disruption["item"]
+    container = disruption["container"]
+    record: dict = {"injected": False}
     try:
-        record["trigger_sim_time"] = str(await sim.now())
+        record["injected_sim_time"] = await sim.now()
         current = await sim.snapshot()
         moved = item if disruption["kind"] == "slip" else container
         state = current[moved]
@@ -114,16 +126,16 @@ async def run_disruption(sim: "Sim", disruption: dict, initial: Snapshot, asset_
         if spot is None:
             record["error"] = "no free spot for the disruption"
             return record
-        origin_above_bottom = initial[moved].position[2] - initial[moved].bottom_z
-        position = [spot[0], spot[1], table_top_z(current) + origin_above_bottom + 0.003]
-        # The bounds' centre and the origin differ for some assets: keep that offset.
-        offset_x = initial[moved].position[0] - initial[moved].centre_xy[0]
-        offset_y = initial[moved].position[1] - initial[moved].centre_xy[1]
-        position[0] += offset_x
-        position[1] += offset_y
-        orientation = list(initial[moved].orientation) if moved == item else None
+        # The origin keeps its offset from the bounds' centre and bottom.
+        reference = initial[moved]
+        position = [
+            spot[0] + reference.position[0] - reference.centre_xy[0],
+            spot[1] + reference.position[1] - reference.centre_xy[1],
+            table_top_z(current) + reference.position[2] - reference.bottom_z + 0.003,
+        ]
+        orientation = list(reference.orientation) if moved == item else None
         await sim.move_object(moved, position, orientation)
-        record.update(injected=True, moved=moved, moved_from=[round(v, 4) for v in state.position], moved_to=[round(v, 4) for v in position], injected_wall_s=round(time.monotonic() - started, 2))
+        record.update(injected=True, moved=moved, spot=list(spot), moved_from=[round(v, 4) for v in state.position], moved_to=[round(v, 4) for v in position])
         await asyncio.sleep(0.3)
         record["after"] = (await sim.object_state(moved)).to_dict()
     except Exception as error:

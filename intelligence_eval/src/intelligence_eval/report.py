@@ -92,6 +92,15 @@ def failed_attempts(events: Iterable[dict]) -> list[dict]:
     return found
 
 
+def op_latencies(events: Iterable[dict]) -> dict[str, list[float]]:
+    """The elapsed seconds of each robot operation, by operation."""
+    latencies: dict[str, list[float]] = {}
+    for event in events:
+        if event.get("kind") == "op" and isinstance(event.get("elapsed_s"), (int, float)):
+            latencies.setdefault(str(event.get("op")), []).append(float(event["elapsed_s"]))
+    return latencies
+
+
 def percentile(values: list[float], fraction: float) -> float | None:
     """The `fraction` quantile by linear interpolation; None without values."""
     if not values:
@@ -161,6 +170,8 @@ def episode_row(record: dict) -> dict:
         "tokens": usage,
         "cost_usd": model.get("cost_usd"),
         "robot_actions": gateway.get("robot_actions"),
+        "brain_sim_s": (record.get("timings") or {}).get("brain_sim_s"),
+        "op_latency_s": op_latencies(events),
         "tool_errors": gateway.get("failures") or {},
         "director_model": model.get("director_model"),
         "served_model": model.get("served_model"),
@@ -189,9 +200,12 @@ def aggregate(rows: list[dict]) -> dict:
     false = sum(row["false_success"] for row in rows)
     tokens: Counter = Counter()
     errors: Counter = Counter()
+    latencies: dict[str, list[float]] = {}
     for row in rows:
         tokens.update({key: value for key, value in row["tokens"].items()})
         errors.update(row["tool_errors"])
+        for op, values in row["op_latency_s"].items():
+            latencies.setdefault(op, []).extend(values)
     summary = {
         "attempted": attempted,
         "completed": len(completed),
@@ -206,6 +220,8 @@ def aggregate(rows: list[dict]) -> dict:
         "terminal": dict(Counter(row["terminal"] for row in rows)),
         "wall_s": _stats(_numbers(rows, "wall_s")),
         "time_to_first_motion_s": _stats(_numbers(rows, "time_to_first_motion_s")),
+        "brain_sim_s": _stats(_numbers(rows, "brain_sim_s")),
+        "op_latency_s": {op: _stats(values) for op, values in sorted(latencies.items())},
         "model_calls": _stats(_numbers(rows, "model_calls")),
         "cost_usd": _stats(_numbers(rows, "cost_usd")),
         "robot_actions": _stats(_numbers(rows, "robot_actions")),
@@ -303,6 +319,10 @@ def markdown(summary: dict) -> str:
     lines.append("")
     overall = summary["overall_manipulation"]
     lines += ["## Terminal reasons and tool errors (manipulation)", "", f"- terminal: `{json.dumps(overall['terminal'])}`", f"- tool errors: `{json.dumps(overall['tool_errors'])}`", f"- tokens: `{json.dumps(overall['tokens'])}`", ""]
+    if overall["op_latency_s"]:
+        lines += ["| operation | n | median s | p90 s |", "|---|---|---|---|"]
+        lines += [f"| {op} | {stats['n']} | {_fmt(stats['median'])} | {_fmt(stats['p90'])} |" for op, stats in overall["op_latency_s"].items()]
+        lines.append("")
     return "\n".join(lines)
 
 

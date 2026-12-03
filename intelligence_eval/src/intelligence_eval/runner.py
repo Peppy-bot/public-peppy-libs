@@ -255,6 +255,7 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
 
         stage = "brain_start"
         brain_started = time.monotonic()
+        sim_started = await sim.now()
         try:
             answer = await brain.start(scenario.instruction, robot=config.robot, options=config.options)
         except BrainError as error:
@@ -275,6 +276,7 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
         record["brain"].update(follow)
         record["brain"]["events_file"] = str(episode_dir / f"{episode_id}.events.jsonl")
         record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
+        record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
         if disruption_task is not None:
             record["disruption"] = await disruption_task
         task_record = await wait_result(brain, task_id)
