@@ -63,11 +63,13 @@ refuses the run, the measured value of each parameter of its work cell
 (`work_cell`, one value or one per role) and the observations that the
 director reads before the initialization (`watch`, `{ unit, observation }`).
 A caller gives the settings as the arguments of `run` of the workflow
-director, each one optional (`RunArguments`): `roles`, `work_cell` and
-`watch`, whose keys are names of the workflow, are JSON5 text.
-`RunConfig::of_arguments` reads them, each refusal at the name of its
-argument, a role that `roles` leaves out takes `"auto"`, and
-`RunConfig::arguments` gives the arguments of the settings back.
+director, each one optional (`RunArguments`), as the message of the contract
+holds them: `roles`, `work_cell` and `watch`, whose keys are names of the
+workflow, are JSON5 text, and `attendance`, `versions` and each severity of
+`incidents` (`IncidentArguments`) are strings. `RunConfig::of_arguments`
+reads them, each refusal at the name of its argument, a role that `roles`
+leaves out takes `"auto"`, and `RunConfig::arguments` gives the arguments of
+the settings back.
 `RunConfig::of_roles` gives the settings of a run that names its roles alone.
 `RunConfig::to_json5` writes the record of the settings and
 `RunConfig::parse` reads it. `Run::new` checks the

@@ -41,7 +41,7 @@ pub mod work_cell;
 pub mod workflow;
 
 pub use archive::{ARCHIVE_LIMITS, ArchiveLimits};
-pub use arguments::{RunArguments, TrialArguments};
+pub use arguments::{IncidentArguments, MonitorArguments, RunArguments, TrialArguments};
 pub use bundle::{Bundle, BundleFile};
 pub use documents_core::{Revision, parse};
 pub use event::{EventKind, RunEvent};

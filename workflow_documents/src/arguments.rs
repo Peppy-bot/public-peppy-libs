@@ -1,12 +1,15 @@
 //! The settings of a run and of a trial as a caller gives them: the
-//! arguments of `run` and of `trial` of the workflow director. An argument
-//! whose keys are names of a workflow (`roles`, `work_cell` and `watch`) is
-//! JSON5 text, since the message format of a contract has no type for an
-//! object with such keys.
+//! arguments of `run` and of `trial` of the workflow director, each as the
+//! message of the contract holds it. An argument whose keys are names of a
+//! workflow (`roles`, `work_cell` and `watch`) is JSON5 text, since the
+//! message format of a contract has no type for an object with such keys,
+//! and a word of a closed set (`attendance`, `versions`, a severity) is a
+//! string.
 
 use documents_core::{Manifest, Revision};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::names::{Name, RobotName};
@@ -17,15 +20,17 @@ use crate::work_cell::{WatchParameter, WorkCell};
 use crate::workflow::Workflow;
 
 /// The arguments of a run: each one optional.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunArguments {
     /// JSON5 text of an object from each role to a robot name or `"auto"`.
     pub roles: Option<String>,
-    pub attendance: Option<Attendance>,
-    pub versions: Option<VersionPolicy>,
+    /// `attended` or `unattended`.
+    pub attendance: Option<String>,
+    /// `refuse` or `warn`.
+    pub versions: Option<String>,
     /// The assumptions without a check that the caller confirms.
     pub confirmed: Option<Vec<String>>,
-    pub incidents: Option<Incidents>,
+    pub incidents: Option<IncidentArguments>,
     /// JSON5 text of the work cell block.
     pub work_cell: Option<String>,
     /// JSON5 text of an object from each watch parameter to
@@ -33,8 +38,27 @@ pub struct RunArguments {
     pub watch: Option<String>,
 }
 
+/// The argument `incidents` of a run and of a trial.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentArguments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<MonitorArguments>,
+    /// `low`, `medium` or `high`, each at most once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_on_severity: Option<Vec<String>>,
+}
+
+/// The anomaly monitor of the argument `incidents`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorArguments {
+    /// The contract of the monitor, as `name:tag`.
+    pub contract: String,
+    pub member: String,
+    pub stack_instance: String,
+}
+
 /// The arguments of a trial.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrialArguments {
     pub name: String,
     pub revision: u32,
@@ -44,7 +68,7 @@ pub struct TrialArguments {
     pub runs: u32,
     /// JSON5 text of the work cell block.
     pub work_cell: Option<String>,
-    pub incidents: Option<Incidents>,
+    pub incidents: Option<IncidentArguments>,
 }
 
 impl RunConfig {
@@ -66,16 +90,28 @@ impl RunConfig {
         );
         let watch: BTreeMap<Name, WatchParameter> =
             taken(of_text("watch", arguments.watch.as_deref()), &mut refusals);
-        let confirmed = taken(
-            confirmed_of(arguments.confirmed.as_deref().unwrap_or_default()),
+        let attendance: Attendance = taken(
+            of_value("attendance", arguments.attendance.as_ref()),
+            &mut refusals,
+        );
+        let versions: VersionPolicy = taken(
+            of_value("versions", arguments.versions.as_ref()),
+            &mut refusals,
+        );
+        let confirmed: BTreeSet<Name> = taken(
+            of_value("confirmed", arguments.confirmed.as_ref()),
+            &mut refusals,
+        );
+        let incidents: Incidents = taken(
+            of_value("incidents", arguments.incidents.as_ref()),
             &mut refusals,
         );
         Refusals::or_ok(refusals, ())?;
         Ok(RunConfig {
-            attendance: arguments.attendance.unwrap_or_default(),
+            attendance,
             confirmed,
-            incidents: arguments.incidents.clone().unwrap_or_default(),
-            versions: arguments.versions.unwrap_or_default(),
+            incidents,
+            versions,
             work_cell,
             watch,
             ..RunConfig::of_roles(workflow, roles)?
@@ -86,11 +122,10 @@ impl RunConfig {
     pub fn arguments(&self) -> RunArguments {
         RunArguments {
             roles: Some(text_of(&self.roles)),
-            attendance: Some(self.attendance),
-            versions: Some(self.versions),
-            confirmed: (!self.confirmed.is_empty())
-                .then(|| self.confirmed.iter().map(Name::to_string).collect()),
-            incidents: (!self.incidents.is_none()).then(|| self.incidents.clone()),
+            attendance: Some(argument_of(&self.attendance)),
+            versions: Some(argument_of(&self.versions)),
+            confirmed: (!self.confirmed.is_empty()).then(|| argument_of(&self.confirmed)),
+            incidents: incident_arguments(&self.incidents),
             work_cell: (!self.work_cell.is_empty()).then(|| text_of(&self.work_cell)),
             watch: (!self.watch.is_empty()).then(|| text_of(&self.watch)),
         }
@@ -124,6 +159,10 @@ impl TrialConfig {
             of_text("work_cell", arguments.work_cell.as_deref()),
             &mut refusals,
         );
+        let incidents: Incidents = taken(
+            of_value("incidents", arguments.incidents.as_ref()),
+            &mut refusals,
+        );
         Refusals::or_ok(refusals, ())?;
         Ok(TrialConfig {
             manifest: Manifest {
@@ -136,7 +175,7 @@ impl TrialConfig {
             },
             roles,
             work_cell,
-            incidents: arguments.incidents.clone().unwrap_or_default(),
+            incidents,
             runs: arguments.runs,
         })
     }
@@ -149,7 +188,7 @@ impl TrialConfig {
             roles: text_of(&self.roles),
             runs: self.runs,
             work_cell: (!self.work_cell.is_empty()).then(|| text_of(&self.work_cell)),
-            incidents: (!self.incidents.is_none()).then(|| self.incidents.clone()),
+            incidents: incident_arguments(&self.incidents),
         }
     }
 }
@@ -160,24 +199,45 @@ fn of_text<T: DeserializeOwned + Default>(field: &str, text: Option<&str>) -> Re
     let Some(text) = text else {
         return Ok(T::default());
     };
-    let refused = |reason: String| Refusal::new(At::field(field), reason);
-    let tree = documents_core::parse(text).map_err(|error| refused(error.to_string()))?;
-    serde_path_to_error::deserialize(tree).map_err(|error| refused(error.to_string()))
+    let tree = documents_core::parse(text)
+        .map_err(|error| Refusal::new(At::field(field), error.to_string()))?;
+    of_tree(field, tree)
+}
+
+/// The value of the argument `field` from what its message holds, or the
+/// default of an argument that the caller leaves out.
+fn of_value<T: DeserializeOwned + Default>(
+    field: &str,
+    argument: Option<&impl Serialize>,
+) -> Result<T, Refusal> {
+    let Some(argument) = argument else {
+        return Ok(T::default());
+    };
+    of_tree(field, tree_of(argument))
+}
+
+fn of_tree<T: DeserializeOwned>(field: &str, tree: Value) -> Result<T, Refusal> {
+    serde_path_to_error::deserialize(tree)
+        .map_err(|error| Refusal::new(At::field(field), error.to_string()))
+}
+
+fn tree_of(value: &impl Serialize) -> Value {
+    documents_core::tree_of(value).expect("an argument serializes to a value tree")
 }
 
 /// The JSON5 text of the argument that gives `value`.
-fn text_of<T: Serialize>(value: &T) -> String {
-    let tree = documents_core::tree_of(value).expect("an argument serializes to a value tree");
-    json5::to_string(&tree).expect("a value tree serializes to JSON5")
+fn text_of(value: &impl Serialize) -> String {
+    json5::to_string(&tree_of(value)).expect("a value tree serializes to JSON5")
 }
 
-/// The names of the argument `confirmed`.
-fn confirmed_of(names: &[String]) -> Result<BTreeSet<Name>, Refusal> {
-    names
-        .iter()
-        .map(|name| Name::parse(name))
-        .collect::<Result<BTreeSet<Name>, _>>()
-        .map_err(|error| Refusal::new(At::field("confirmed"), error.to_string()))
+/// What the message of an argument holds for `value`.
+fn argument_of<T: DeserializeOwned>(value: &impl Serialize) -> T {
+    serde_json::from_value(tree_of(value)).expect("a setting reads as its argument")
+}
+
+/// The argument `incidents` of `incidents`: none with no monitor.
+fn incident_arguments(incidents: &Incidents) -> Option<IncidentArguments> {
+    (!incidents.is_none()).then(|| argument_of(incidents))
 }
 
 /// The value that `read` gives, or its default once its refusal is in
@@ -240,6 +300,17 @@ mod tests {
         }
     }
 
+    fn monitor_arguments() -> IncidentArguments {
+        IncidentArguments {
+            monitor: Some(MonitorArguments {
+                contract: "anomaly_monitor:v1".to_owned(),
+                member: "look".to_owned(),
+                stack_instance: "monitor_inst".to_owned(),
+            }),
+            continue_on_severity: Some(vec!["low".to_owned()]),
+        }
+    }
+
     fn texts(refusals: Refusals) -> Vec<String> {
         refusals.iter().map(Refusal::to_string).collect()
     }
@@ -268,10 +339,10 @@ mod tests {
         let workflow = workflow();
         let arguments = RunArguments {
             roles: Some(r#"{ arm: "alpha" }"#.to_owned()),
-            attendance: Some(Attendance::Unattended),
-            versions: Some(VersionPolicy::Warn),
+            attendance: Some("unattended".to_owned()),
+            versions: Some("warn".to_owned()),
             confirmed: Some(vec!["table_clear".to_owned()]),
-            incidents: Some(monitored()),
+            incidents: Some(monitor_arguments()),
             work_cell: Some("{ belt_speed: 0.2, reach: { arm: 0.4, helper: 0.5 } }".to_owned()),
             watch: Some(
                 r#"{ loose_items: { unit: "items", observation: "posture.count" } }"#.to_owned(),
@@ -301,10 +372,22 @@ mod tests {
         );
         assert_eq!(config.watch[&name("loose_items")].unit, "items");
         assert!(Run::new(&workflow, config.clone()).is_ok());
+        let given = config.arguments();
         assert_eq!(
-            RunConfig::of_arguments(&workflow, &config.arguments()).unwrap(),
-            config
+            (
+                given.attendance.as_deref(),
+                given.versions.as_deref(),
+                &given.confirmed,
+                &given.incidents
+            ),
+            (
+                Some("unattended"),
+                Some("warn"),
+                &arguments.confirmed,
+                &arguments.incidents
+            )
         );
+        assert_eq!(RunConfig::of_arguments(&workflow, &given).unwrap(), config);
         let plain = RunConfig::of_roles(&workflow, BTreeMap::new()).unwrap();
         let given = plain.arguments();
         assert_eq!(
@@ -324,10 +407,15 @@ mod tests {
         let workflow = workflow();
         let arguments = RunArguments {
             roles: Some("{ arm: 4 }".to_owned()),
+            attendance: Some("alone".to_owned()),
+            versions: Some("ignore".to_owned()),
             confirmed: Some(vec!["Table Clear".to_owned()]),
+            incidents: Some(IncidentArguments {
+                monitor: None,
+                continue_on_severity: Some(vec!["low".to_owned()]),
+            }),
             work_cell: Some("[".to_owned()),
             watch: Some(r#"{ loose_items: { unit: "items" } }"#.to_owned()),
-            ..RunArguments::default()
         };
         let refused = texts(RunConfig::of_arguments(&workflow, &arguments).unwrap_err());
         let places: Vec<&str> = refused
@@ -336,12 +424,44 @@ mod tests {
             .collect();
         assert_eq!(
             places,
-            ["roles", "work_cell", "watch", "confirmed"],
+            [
+                "roles",
+                "work_cell",
+                "watch",
+                "attendance",
+                "versions",
+                "confirmed",
+                "incidents"
+            ],
             "{refused:?}"
         );
         assert!(refused[0].starts_with("roles: arm: "), "{refused:?}");
         assert!(
             refused[2].contains("missing field `observation`"),
+            "{refused:?}"
+        );
+        assert!(
+            refused[3].contains("unknown variant `alone`, expected `attended` or `unattended`"),
+            "{refused:?}"
+        );
+        assert!(
+            refused[6].contains("`continue_on_severity` needs a `monitor`"),
+            "{refused:?}"
+        );
+        let monitor = RunArguments {
+            incidents: Some(IncidentArguments {
+                monitor: Some(MonitorArguments {
+                    contract: "anomaly_monitor".to_owned(),
+                    ..monitor_arguments().monitor.unwrap()
+                }),
+                continue_on_severity: Some(vec!["grave".to_owned()]),
+            }),
+            ..RunArguments::default()
+        };
+        let refused = texts(RunConfig::of_arguments(&workflow, &monitor).unwrap_err());
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].starts_with("incidents: monitor.contract: "),
             "{refused:?}"
         );
         let stranger = RunArguments {
@@ -361,7 +481,7 @@ mod tests {
             roles: r#"{ arm: "alpha", helper: "bravo" }"#.to_owned(),
             runs: 20,
             work_cell: Some("{ belt_speed: 0.2 }".to_owned()),
-            incidents: Some(monitored()),
+            incidents: Some(monitor_arguments()),
         }
     }
 
@@ -419,6 +539,10 @@ mod tests {
             revision: 0,
             roles: "{ arm: [] }".to_owned(),
             work_cell: Some("{ belt_speed: true }".to_owned()),
+            incidents: Some(IncidentArguments {
+                monitor: None,
+                continue_on_severity: Some(vec!["low".to_owned()]),
+            }),
             ..trial_arguments()
         };
         let refused = texts(TrialConfig::of_arguments(&workflow, &arguments).unwrap_err());
@@ -428,7 +552,7 @@ mod tests {
             .collect();
         assert_eq!(
             places,
-            ["name", "revision", "roles", "work_cell"],
+            ["name", "revision", "roles", "work_cell", "incidents"],
             "{refused:?}"
         );
     }
