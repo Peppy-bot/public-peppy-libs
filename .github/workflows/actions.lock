@@ -23,21 +23,6 @@ dependencies:
         commit: 'sha1-64ab729a6294000f5aa4a4bc0b73d1f32bc45510'
         owner_id: 44036562
         repo_id: 642580244
-    'actions/download-artifact@v8.0.2':
-        ref: 'v8.0.2'
-        commit: 'sha1-9000827ccba6bdab643e8b6fd33ac0654aef8333'
-        owner_id: 44036562
-        repo_id: 192626254
-    'actions/github-script@v9.0.0':
-        ref: 'v9.0.0'
-        commit: 'sha1-3a2844b7e9c422d3c10d287c895573f7108da1b3'
-        owner_id: 44036562
-        repo_id: 205262760
-    'actions/upload-artifact@v7.0.2':
-        ref: 'v7.0.2'
-        commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        owner_id: 44036562
-        repo_id: 192625955
     'dorny/paths-filter@v4.0.3':
         ref: 'v4.0.3'
         commit: 'sha1-ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d'
@@ -45,15 +30,11 @@ dependencies:
         repo_id: 265601040
     'peppy-bot/peppy@dev':
         ref: 'dev'
-        commit: 'sha1-3ebb3ab46ffb3e57ce7634c76de0acebe9d8879d'
+        commit: 'sha1-a6cc428db92567b247165a0eac5ffef97c81a2d7'
         owner_id: 211768652
         repo_id: 1028771363
         uses:
-            - 'actions/checkout@v7.0.1'
             - 'actions/create-github-app-token@v3.3.0'
-            - 'actions/download-artifact@v8.0.2'
-            - 'actions/github-script@v9.0.0'
-            - 'actions/upload-artifact@v7.0.2'
     'runs-on/action@v2.5.0':
         ref: 'v2.5.0'
         commit: 'sha1-17b59092eb37ebfdbb034460892887c09100eaa3'
