@@ -1,5 +1,5 @@
 {
-  "catalog_version": "1.2.0",
+  "catalog_version": "1.3.0",
   "skills": [
     {
       "name": "observe",
@@ -19,7 +19,7 @@
     },
     {
       "name": "pick",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "description": "Top-down pick of a measured object: the object's box in the planner scene, a planned move to 7.5 cm above the grasp point (any jaw heading for round objects, across the narrow side for elongated ones), a 5 cm/s line down that stops on contact, a close that must stop above 0.05 opening, the box attached to the hand, a lift and a slip check. While the object is carried, boxes of the other objects of the last observation are in the planner's scene (the held box is exempt only from the depth map, from the moment it is attached), so plans keep the carried object clear of them.",
       "applies_when": "Graspable objects up to about 0.10 m across their narrow side standing on the table, both arms, the arm on the object's side first.",
       "not_for": "Flat objects under about 1 cm high, objects wider than the jaws, objects stacked inside a container.",
@@ -27,16 +27,16 @@
     },
     {
       "name": "place_on",
-      "version": "1.3.0",
-      "description": "Put the held object on or into a measured target: release points on a grid inside the target (the centre first, then points that keep the held object 4 cm clear of the other objects' boxes, nearest the holding arm's side first), a 1.5 s dry-run plan that skips points the arm cannot reach with the object, a planned move above the first reachable one, a line down toward the target's floor that stops on contact, open, back up. When no point works, the boxes of neighbours that can block a release point are shrunk to a 1 cm clearance (never removed) and the points are tried again.",
+      "version": "1.4.0",
+      "description": "Put the held object on or into a measured target: release points on rings inside the target (never overlapping another object; the centre first, then points that keep the held object 4 cm clear of the other objects' boxes, nearest the holding arm's side first), a dry-run plan that skips points the arm cannot reach with the object, a planned move above the first reachable one, a line down that stops on contact (to near the floor for a plate or a bowl, going as deep as the joint limits allow), open, back up. When planning blocked every point, the full-size boxes of neighbours that can block a release point are shrunk once to a 1 cm clearance (a box is removed only when a start still touches it after shrinking). A failed place puts the carried object's boxes back as they were.",
       "applies_when": "Plates, bowls, trays, boxes and the tops of other objects.",
       "not_for": "Exact placement (use place_at), targets smaller than the held object.",
       "evidence": "Live scene a: apple onto the plate with the right arm (earlier version: released 6.8 cm off the plate centre where the centre was out of reach). Diagnosis 2026-12-03: the right arm reaches only the plate's near rim, inside the 4 cm clearance of the soup can's box."
     },
     {
       "name": "place_at",
-      "version": "1.3.0",
-      "description": "Set the held object down at a robot-frame table point on the measured plane (a dry-run plan first). The carried object keeps 4 cm clear of the other observed objects' boxes; when that blocks the point, the neighbours' boxes are shrunk to a 1 cm clearance and it is tried again.",
+      "version": "1.4.0",
+      "description": "Set the held object down at a robot-frame table point on the measured plane (a dry-run plan first). The carried object keeps 4 cm clear of the other observed objects' boxes; when planning is blocked, the neighbours' boxes are shrunk once to a 1 cm clearance and it is tried again; a failed place puts the boxes back.",
       "applies_when": "Arranging objects at computed positions (rows, spacing, ordering, clearing space).",
       "not_for": "Points the holding arm cannot reach (it raises unreachable; choose another point or arm).",
       "evidence": "Live scene a (2026-12-03): apple to (0.30, -0.20), re-picked and set back at (0.24, -0.13): ground truth 6 mm from the target, on the table; scene b: bean can carried past the soup can, tuna can and bowl to (0.32, -0.17), none of them moved."

@@ -80,8 +80,8 @@ def test_shrink_keeps_a_smaller_box_then_removes_it() -> None:
         assert math.isclose(small["length"], 0.10 - 2 * by) and math.isclose(small["width"], 0.08 - 2 * by)
         assert math.isclose(small["top"], 0.43 - by)
         ops = [(op, [o["operation"] for o in args["objects"]]) for op, args in transport.calls]
-        assert ops == [("planner.apply_collision_objects", ["remove"]), ("planner.apply_collision_objects", ["add"])]
-        added = transport.calls[1][1]["objects"][0]
+        assert ops == [("planner.apply_collision_objects", ["remove", "add"])]  # one all-or-none batch
+        added = transport.calls[0][1]["objects"][1]
         assert added["id"] == new_id and math.isclose(added["shapes"][0]["dimensions"][2], 0.43 - by - 0.33)
         # A second shrink of the same object removes it.
         transport.calls.clear()
@@ -94,3 +94,38 @@ def test_shrink_keeps_a_smaller_box_then_removes_it() -> None:
             if key == "box-a" or _obstacle_numbers[key].get("label") == "can":
                 _obstacle_numbers.pop(key, None)
         skills._obstacle_xy.pop("box-a", None)
+
+
+def test_points_overlapping_a_neighbour_are_left_out() -> None:
+    """A flat item already lies at the plate's centre: no release point puts
+    the held object on it."""
+    flat = {"x": 0.30, "y": 0.10, "yaw": 0.0, "length": 0.06, "width": 0.06, "top": 0.345, "bottom": 0.335}
+    _obstacle_numbers["test-flat"] = flat
+    try:
+        held = _Held("left_arm", "left_gripper", [1.0, 0.0, 0.0, 0.0], 0.05, 0.08, 0.06, 0.3, obstacles=["test-flat"], length_m=0.06)
+        points = _release_points(held, 0.30, 0.10, 0.07, approach_bottom=0.42)
+        assert (0.30, 0.10) not in points
+        assert points and all(_rect_distance(x, y, flat) >= 0.03 for x, y in points)
+    finally:
+        _obstacle_numbers.pop("test-flat", None)
+
+
+def test_reset_puts_the_full_size_boxes_back() -> None:
+    from brainlib import api
+
+    transport = _RecordingTransport()
+    api.set_transport(transport)
+    can = {"x": 0.2, "y": 0.0, "yaw": 0.0, "length": 0.07, "width": 0.07, "top": 0.43, "bottom": 0.33, "label": "can"}
+    held = _Held("right_arm", "right_gripper", [1.0, 0.0, 0.0, 0.0], 0.05, 0.08, 0.06, 0.3, obstacles=["shrunk-can"], length_m=0.06)
+    _obstacle_numbers["shrunk-can"] = dict(can, length=0.01, width=0.01, shrunk=True)
+    try:
+        skills._reset_obstacles(held, [can])
+        (call,) = transport.calls
+        assert [o["operation"] for o in call[1]["objects"]] == ["remove", "add"]
+        (new_id,) = held.obstacles
+        assert new_id != "shrunk-can" and _obstacle_numbers[new_id] == can
+        assert call[1]["objects"][1]["shapes"][0]["dimensions"][:2] == [0.07, 0.07]
+    finally:
+        api.set_transport(None)
+        for key in [k for k, v in _obstacle_numbers.items() if v.get("label") == "can"]:
+            _obstacle_numbers.pop(key, None)
