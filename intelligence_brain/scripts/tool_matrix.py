@@ -22,6 +22,7 @@ T = "test_tools_live"
 B = "test_brainlib_live"
 J = "test_joint_goal_live"
 L = "test_lease_live"
+K = "test_brain_backend_live"
 
 # (capability group of handoff 01, operation or function, implementation path, tests)
 MATRIX: list[tuple[str, str, str, list[str]]] = [
@@ -62,6 +63,7 @@ MATRIX: list[tuple[str, str, str, list[str]]] = [
     ("Runtime & control", "stop during a cell's motion (worker + robot goal)", "runner.TaskRun.stop -> gateway.cancel, worker interrupt, robot.stop, reconcile", [f"{B}::test_stop_during_a_cell_motion"]),
     ("Runtime & control", "halted robot refuses motion", "daemon check_move via MCP", [f"{T}::test_halted_robot_refuses_motion"]),
     ("Runtime & control", "refusals surfaced with Peppy outcome and failure kind", "gateway error convention", [f"{T}::test_halted_robot_refuses_motion", f"{J}::test_joint_target_beyond_a_limit_is_rejected", f"{L}::test_a_task_is_refused_while_another_holder_has_the_lease"]),
+    ("Runtime & control", "existing brain backend withheld when not usable (brain.* and peppy_brain.pick_place refused `unavailable` before any request, left out of the Director's manual)", "TaskOptions.brain_backend -> gateway refusal + policies + manual", [f"{K}::test_a_task_with_the_backend_off_is_refused_brain_calls"]),
     ("Runtime & control", "robot lease of a task (brain_lease node: held open while the task runs, released at its end; refused while another holder has it)", "runner TaskLease -> nodes-hub brain_lease on 127.0.0.1:8911", [f"{L}::test_a_task_holds_the_lease_while_it_runs", f"{L}::test_a_task_is_refused_while_another_holder_has_the_lease"]),
 ]
 
