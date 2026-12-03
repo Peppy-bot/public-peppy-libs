@@ -1,0 +1,336 @@
+"""Episodes: stand a scenario's world up, give the Brain its instruction
+through the task service, judge the outcome from ground truth, keep a record.
+
+One rollout per scenario. A world whose layout the simulation does not stand
+up as planned (the apply fails, or objects do not settle upright on the table
+where the layout put them) is rejected before the Brain sees it, and the next
+layout attempt of the same seed is drawn; each rejection is recorded. An
+episode is never retried: an infrastructure failure during it is recorded as
+such.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import traceback
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from intelligence_brain.mcp import McpClient
+
+from .brain_client import TERMINAL_KIND, BrainClient, BrainError
+from .camera import ROBOT_ENDPOINT, capture_chest, save_picture, visible_pixels
+from .disruption import run_disruption
+from .judge import UPRIGHT_DEG, has_upright_pose, judge, on_table
+from .sim import Sim, SimError
+from .snapshot import ObjectState, Snapshot
+from .tasks import Scenario, generate
+from .worlds import LayoutError
+
+log = logging.getLogger(__name__)
+
+MAX_LAYOUT_ATTEMPTS = 3
+DRIFT_M = 0.03
+FEASIBLE_TILT_DEG = 10.0
+# The Brain's own default wall budget; the evaluator stops a task this much
+# after the budget the task was given.
+DEFAULT_MAX_WALL_S = 900.0
+OUTER_GRACE_S = 120.0
+STOP_WAIT_S = 90.0
+SETTLE_AFTER_END_S = 2.0
+STABILITY_WINDOW_S = 1.0
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def feasibility(scenario: Scenario, snapshot: Snapshot, settled: bool) -> dict:
+    """Whether the world stands as the layout planned it."""
+    problems: list[str] = []
+    measured: dict[str, dict] = {}
+    if not settled:
+        problems.append("the world did not settle")
+    for placement in scenario.placements:
+        if placement.name not in snapshot:
+            problems.append(f"{placement.name} is missing")
+            continue
+        state = snapshot[placement.name]
+        drift = ((state.position[0] - placement.x) ** 2 + (state.position[1] - placement.y) ** 2) ** 0.5
+        resting = on_table(state, snapshot)
+        tilt = state.tilt_deg
+        measured[placement.name] = {"drift_m": round(drift, 4), "on_table": resting, "tilt_deg": round(tilt, 2), "bottom_z": round(state.bottom_z, 4)}
+        if drift > DRIFT_M:
+            problems.append(f"{placement.name} stands {drift:.3f} m from its planned spot")
+        if not resting:
+            problems.append(f"{placement.name} does not rest on the table (bottom z {state.bottom_z:.3f})")
+        if has_upright_pose(state) and tilt > FEASIBLE_TILT_DEG:
+            problems.append(f"{placement.name} is tilted {tilt:.1f} deg")
+    return {"ok": not problems, "problems": problems, "objects": measured}
+
+
+@dataclass
+class Prepared:
+    """A world that stands as its scenario planned it."""
+
+    scenario: Scenario
+    world_text: str
+    initial: Snapshot
+    apply: dict
+    settle: dict
+    feasibility: dict
+    rejections: list[dict] = field(default_factory=list)
+
+
+async def prepare(sim: Sim, family: str, seed: int) -> tuple[Prepared | None, list[dict]]:
+    """Draw and apply layout attempts of a seed until one stands as planned.
+    Returns the prepared world (None when every attempt was rejected) and the
+    rejections."""
+    rejections: list[dict] = []
+    catalogue = await sim.catalogue()
+    for attempt in range(MAX_LAYOUT_ATTEMPTS):
+        try:
+            scenario = generate(family, seed, attempt)
+        except LayoutError as error:
+            rejections.append({"attempt": attempt, "stage": "layout", "reason": str(error)})
+            continue
+        world_text = scenario.world_text(catalogue)
+        try:
+            applied = await sim.apply_world(world_text)
+        except SimError as error:
+            rejections.append({"attempt": attempt, "stage": "apply", "reason": str(error)})
+            continue
+        settle = await sim.settle()
+        initial = await sim.snapshot()
+        verdict = feasibility(scenario, initial, settle.settled)
+        if not verdict["ok"]:
+            rejections.append({"attempt": attempt, "stage": "feasibility", "reason": "; ".join(verdict["problems"]), "objects": verdict["objects"]})
+            continue
+        return Prepared(scenario, world_text, initial, applied, settle.to_dict(), verdict, rejections), rejections
+    return None, rejections
+
+
+async def judged_state(sim: Sim) -> tuple[Snapshot, Snapshot, dict]:
+    """The settled world after a task: wait `SETTLE_AFTER_END_S` simulated
+    seconds, wait until objects are still, then two snapshots one simulated
+    second apart (the earlier for the stability check)."""
+    await sim.wait_sim(SETTLE_AFTER_END_S)
+    settle = await sim.settle()
+    earlier = await sim.snapshot()
+    await sim.wait_sim(STABILITY_WINDOW_S)
+    final = await sim.snapshot()
+    return earlier, final, settle.to_dict()
+
+
+async def chest_record(sim: Sim, robot: McpClient, path: Path, highlight_name: str | None, snapshot: Snapshot) -> dict:
+    """Save the chest picture; with `highlight_name`, count that object's visible pixels."""
+    try:
+        position, orientation = await sim.robot_pose()
+        capture = await capture_chest(robot, position, orientation)
+        state = snapshot.objects.get(highlight_name) if highlight_name else None
+        save_picture(path, capture, state)
+        record: dict = {"picture": str(path), "capture_index": capture.capture_index, "timestamp": capture.timestamp}
+        if state is not None:
+            record["target"] = highlight_name
+            record["target_visible_pixels"] = visible_pixels(capture, state)
+        return record
+    except Exception as error:
+        return {"error": f"{type(error).__name__}: {error}"}
+
+
+def _write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(value, indent=1, default=str))
+    tmp.replace(path)
+
+
+@dataclass
+class EpisodeConfig:
+    out: Path
+    options: dict
+    label: str
+    robot: str = "alpha"
+    grace_s: float = OUTER_GRACE_S
+
+    @property
+    def outer_timeout_s(self) -> float:
+        """The task's wall budget (its `max_wall_s` option, else the Brain's
+        default) plus the grace the Brain needs to stop and report."""
+        return float(self.options.get("max_wall_s", DEFAULT_MAX_WALL_S)) + self.grace_s
+
+
+async def follow_task(brain: BrainClient, task_id: str, events_path: Path, timeout_s: float) -> dict:
+    """Store the task's events until `task_end`; stop the task through the
+    API when `timeout_s` passes first."""
+    record: dict = {"event_count": 0, "stopped_by_evaluator": False, "stream_error": None, "saw_task_end": False}
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+
+    async def consume() -> None:
+        with events_path.open("w") as sink:
+            async for event in brain.events(task_id):
+                sink.write(json.dumps(event, default=str) + "\n")
+                sink.flush()
+                record["event_count"] += 1
+                if event.get("kind") == TERMINAL_KIND:
+                    record["saw_task_end"] = True
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(asyncio.shield(consumer), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        record["stopped_by_evaluator"] = True
+        try:
+            record["stop_answer"] = await brain.stop(task_id, f"the evaluator's time limit of {timeout_s:.0f} s passed")
+        except BrainError as error:
+            record["stop_error"] = str(error)
+        try:
+            await asyncio.wait_for(consumer, timeout=STOP_WAIT_S)
+        except asyncio.TimeoutError:
+            consumer.cancel()
+            record["stream_error"] = f"no task_end within {STOP_WAIT_S} s of the stop"
+        except BrainError as error:
+            record["stream_error"] = str(error)
+    except BrainError as error:
+        record["stream_error"] = str(error)
+    return record
+
+
+async def wait_result(brain: BrainClient, task_id: str, timeout_s: float = 60.0) -> dict:
+    """The task's record once it finished (the event stream can end first)."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        answer = await brain.get(task_id)
+        if answer.get("status") == "finished" and "result" in answer:
+            return answer
+        if time.monotonic() > deadline:
+            return answer
+        await asyncio.sleep(1.0)
+
+
+async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: str, seed: int, config: EpisodeConfig) -> dict:
+    episode_id = f"{family}-s{seed}"
+    episode_dir = config.out / "episodes"
+    record: dict = {
+        "episode_id": episode_id,
+        "family": family,
+        "seed": seed,
+        "label": config.label,
+        "brain_url": brain.base_url,
+        "options": config.options,
+        "started_at": now_iso(),
+        "status": "running",
+        "infrastructure_failure": None,
+        "timings": {},
+    }
+    started = time.monotonic()
+    stage = "prepare"
+    try:
+        prepared, rejections = await prepare(sim, family, seed)
+        record["layout_rejections"] = rejections
+        record["timings"]["prepare_s"] = round(time.monotonic() - started, 2)
+        if prepared is None:
+            record["status"] = "infrastructure_failure"
+            record["infrastructure_failure"] = {"stage": "world", "message": f"every one of {MAX_LAYOUT_ATTEMPTS} layout attempts was rejected"}
+            return record
+        scenario = prepared.scenario
+        record.update(
+            scenario=scenario.to_dict(),
+            group=scenario.group,
+            instruction=scenario.instruction,
+            expected_outcome=scenario.expected_outcome,
+            world_text=prepared.world_text,
+            apply=prepared.apply,
+            initial_settle=prepared.settle,
+            feasibility=prepared.feasibility,
+            initial=prepared.initial.to_dict(),
+        )
+        target = scenario.check.get("item") if scenario.family == "T5" else None
+        record["chest_initial"] = await chest_record(sim, robot, episode_dir / f"{episode_id}.initial.jpg", target, prepared.initial)
+
+        stage = "brain_start"
+        brain_started = time.monotonic()
+        try:
+            answer = await brain.start(scenario.instruction, robot=config.robot, options=config.options)
+        except BrainError as error:
+            record["status"] = "infrastructure_failure"
+            record["infrastructure_failure"] = {"stage": stage, "message": str(error), "status": error.status, "body": error.body}
+            return record
+        task_id = str(answer.get("task_id"))
+        record["brain"] = {"task_id": task_id, "start_answer": answer}
+
+        stage = "brain_task"
+        stop_watch = asyncio.Event()
+        disruption_task = None
+        if scenario.disruption is not None:
+            asset_keys = {placement.name: placement.asset_key for placement in scenario.placements}
+            disruption_task = asyncio.create_task(run_disruption(sim, scenario.disruption, prepared.initial, asset_keys, stop_watch))
+        follow = await follow_task(brain, task_id, episode_dir / f"{episode_id}.events.jsonl", config.outer_timeout_s)
+        stop_watch.set()
+        record["brain"].update(follow)
+        record["brain"]["events_file"] = str(episode_dir / f"{episode_id}.events.jsonl")
+        record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
+        if disruption_task is not None:
+            record["disruption"] = await disruption_task
+        task_record = await wait_result(brain, task_id)
+        record["brain"]["result"] = task_record.get("result")
+        record["brain"]["status"] = task_record.get("status")
+
+        stage = "judge"
+        judge_started = time.monotonic()
+        earlier, final, settle = await judged_state(sim)
+        reference = prepared.initial
+        disruption = record.get("disruption") or {}
+        if disruption.get("injected") and disruption.get("after"):
+            reference = Snapshot(prepared.initial.sim_time, dict(prepared.initial.objects))
+            moved = ObjectState.from_dict(disruption["after"])
+            reference.objects[disruption["moved"]] = moved
+        judgement = judge(scenario.check, prepared.initial, final, earlier, reference)
+        record.update(final_settle=settle, final_earlier=earlier.to_dict(), final=final.to_dict(), judgement=judgement.to_dict())
+        record["timings"]["judge_s"] = round(time.monotonic() - judge_started, 2)
+        record["chest_final"] = await chest_record(sim, robot, episode_dir / f"{episode_id}.final.jpg", None, final)
+        try:
+            metadata, _ = await robot.read_resource(f"{config.robot}/robot.collision_status")
+            record["collision_status"] = metadata
+        except Exception as error:
+            record["collision_status"] = {"error": f"{type(error).__name__}: {error}"}
+        record["status"] = "completed"
+    except Exception as error:
+        record["status"] = "infrastructure_failure"
+        record["infrastructure_failure"] = {"stage": stage, "message": f"{type(error).__name__}: {error}", "traceback": traceback.format_exc()[-4000:]}
+    finally:
+        record["ended_at"] = now_iso()
+        record["timings"]["episode_s"] = round(time.monotonic() - started, 2)
+        _write_json(episode_dir / f"{episode_id}.json", record)
+    return record
+
+
+async def run_suite(
+    episodes: list[tuple[str, int]],
+    config: EpisodeConfig,
+    *,
+    sim: Sim,
+    robot: McpClient,
+    brain: BrainClient,
+    on_episode: Callable[[dict], Awaitable[None] | None] | None = None,
+) -> list[dict]:
+    records = []
+    for family, seed in episodes:
+        record = await run_episode(sim, robot, brain, family, seed, config)
+        records.append(record)
+        if on_episode is not None:
+            maybe = on_episode(record)
+            if asyncio.iscoroutine(maybe):
+                await maybe
+    return records
+
+
+def open_clients(sim_endpoint: str, robot_endpoint: str = ROBOT_ENDPOINT) -> tuple[Sim, McpClient]:
+    from .sim import CLIENT_INFO
+
+    return Sim(sim_endpoint), McpClient(robot_endpoint, timeout_s=60.0, client_info=CLIENT_INFO)
