@@ -181,6 +181,59 @@ async def test_a_stop_cancels_the_move_in_flight_and_reports_it_cancelled_with_i
     await asyncio.wait_for(robot.stop(), WAIT)
 
 
+async def test_a_stop_that_reaches_the_brain_before_a_goals_acceptance_cancels_the_goal_once_accepted():
+    """The backbone accepted the goal, and the stop reaches the brain before
+    the acceptance does: the goal is cancelled once its acceptance reaches
+    the brain. A goal sent after the stop runs on."""
+    robot, move_arm, _ = backbone()
+    acceptance = asyncio.Event()
+    move_arm.hold_next_acceptance(acceptance)
+    move = asyncio.create_task(robot.move_arm("left_arm", POSITION, ORIENTATION, duration_s=0.0, **BARS))
+    goal = await asyncio.wait_for(move_arm.next_goal(), WAIT)
+    await asyncio.wait_for(robot.stop(), WAIT)
+    assert robot.moves_in_flight == 0 and not goal.cancel_asked.is_set()
+    acceptance.set()
+    await asyncio.wait_for(goal.cancel_asked.wait(), WAIT)
+    goal.complete_cancelled("cancelled by its caller", arm_result())
+    result = await asyncio.wait_for(move, WAIT)
+    assert (result.end, result.message) == (MoveEnd.CANCELLED, "cancelled by its caller")
+
+    move = asyncio.create_task(robot.move_arm("left_arm", POSITION, ORIENTATION, duration_s=0.0, **BARS))
+    goal = await asyncio.wait_for(move_arm.next_goal(), WAIT)
+    await asyncio.wait_for(in_flight(robot), WAIT)
+    goal.complete(arm_result())
+    assert (await asyncio.wait_for(move, WAIT)).end == MoveEnd.COMPLETED
+    assert not goal.cancel_asked.is_set()
+
+
+async def test_a_goal_whose_acceptance_arrives_while_a_stop_waits_on_a_cancel_is_cancelled_once_accepted():
+    """The stop waits for the backbone's reply to the cancel of the goal in
+    flight, and the acceptance of a goal sent before the stop reaches the
+    brain meanwhile: that goal is cancelled once accepted, and both moves
+    end cancelled."""
+    robot, move_arm, _ = backbone()
+    left = asyncio.create_task(robot.move_arm("left_arm", POSITION, ORIENTATION, duration_s=0.0, **BARS))
+    left_goal = await asyncio.wait_for(move_arm.next_goal(), WAIT)
+    await asyncio.wait_for(in_flight(robot), WAIT)
+    reply = asyncio.Event()
+    left_goal.hold_next_cancel_reply(reply)
+    acceptance = asyncio.Event()
+    move_arm.hold_next_acceptance(acceptance)
+    right = asyncio.create_task(robot.move_arm("right_arm", POSITION, ORIENTATION, duration_s=0.0, **BARS))
+    right_goal = await asyncio.wait_for(move_arm.next_goal(), WAIT)
+    stop = asyncio.create_task(robot.stop())
+    await asyncio.wait_for(left_goal.cancel_asked.wait(), WAIT)
+    acceptance.set()
+    await asyncio.wait_for(right_goal.cancel_asked.wait(), WAIT)
+    assert not stop.done()
+    reply.set()
+    await asyncio.wait_for(stop, WAIT)
+    for goal in (left_goal, right_goal):
+        goal.complete_cancelled("cancelled by its caller", arm_result())
+    ends = [(await asyncio.wait_for(move, WAIT)).end for move in (left, right)]
+    assert ends == [MoveEnd.CANCELLED, MoveEnd.CANCELLED]
+
+
 async def test_a_move_the_backbones_stop_ends_reports_the_stops_reason_without_a_cancel():
     """The backbone's stop service ends a move as cancelled with no cancel
     from the brain: the move ends cancelled with the stop's reason, so a
