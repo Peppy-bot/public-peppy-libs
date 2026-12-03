@@ -180,6 +180,20 @@ class TaskRun:
         self._stopped = asyncio.Event()
         self._done = asyncio.Event()
         self._stop_task: asyncio.Task | None = None
+        # The task session: what the task is, what was last observed, what
+        # the grippers hold, the last cell and the budgets (session.json).
+        self.session: dict[str, Any] = {
+            "task_id": self.task_id,
+            "instruction": spec.task,
+            "robot": spec.robot,
+            "context": list(spec.context),
+            "status": "pending",
+            "latest_observation": None,
+            "grippers": None,
+            "last_cell": None,
+            "budgets": {},
+            "outcome": None,
+        }
 
     # --- control ---------------------------------------------------------
 
@@ -241,6 +255,12 @@ class TaskRun:
             self.progress_messages.append(message)
             self.events.emit("progress", message=message)
             return None
+        if op == "session.observed":
+            observation = {key: args.get(key) for key in ("camera", "capture_index", "timestamp", "plane_z", "objects")}
+            observation["received_s"] = round(time.monotonic() - (self.started_monotonic or time.monotonic()), 3)
+            self.session["latest_observation"] = observation
+            self.events.emit("observation", capture_index=observation["capture_index"], objects=len(observation.get("objects") or []))
+            return None
         if op == "vlm.ask":
             return await self._on_vlm(args)
         if self._gateway is None:
@@ -286,10 +306,12 @@ class TaskRun:
         self._cell_images = []
         self.events.emit("cell_start", label=label, code=code)
         result = await self._worker.run_cell(code)
+        await self._refresh_grippers()
         view = self._view(result)
         record = {
             "cell_id": result.cell_id,
             "label": label,
+            "code": code,
             "ok": result.ok,
             "duration_s": round(result.duration_s, 3),
             "error": result.error,
@@ -300,8 +322,38 @@ class TaskRun:
             "variables_lost": result.variables_lost,
         }
         self.cells.append(record)
-        self.events.emit("cell_end", **record, stdout=result.stdout[-4000:], value=result.value)
+        self.events.emit("cell_end", **{key: value for key, value in record.items() if key != "code"}, stdout=result.stdout[-4000:], value=result.value)
+        self.session["last_cell"] = {key: record[key] for key in ("cell_id", "label", "ok", "duration_s", "error")}
+        self.session["budgets"] = self._budget_text()
+        self._write_session()
         return view
+
+    async def _refresh_grippers(self) -> None:
+        """The measured gripper openings after a cell, for the session."""
+        gateway = self._gateway
+        if gateway is None or self.cancel_event.is_set() or getattr(gateway, "stopping", False):
+            return
+        try:
+            state = await gateway.execute("robot.state", {})
+        except Exception:
+            return
+        grippers = state.get("grippers") if isinstance(state, dict) else None
+        if isinstance(grippers, dict):
+            self.session["grippers"] = {name: round(float(value), 3) for name, value in grippers.items() if isinstance(value, (int, float))}
+
+    def _write_session(self) -> None:
+        (self.run_dir / "session.json").write_text(json.dumps(self.session, indent=1, default=str))
+
+    def _session_line(self) -> str:
+        parts = []
+        grippers = self.session.get("grippers")
+        if grippers:
+            parts.append("gripper openings now " + ", ".join(f"{name} {value:.2f}" for name, value in grippers.items()) + " (1 open, 0 closed; a closed gripper above about 0.05 holds something)")
+        observation = self.session.get("latest_observation")
+        if observation:
+            age = (time.monotonic() - (self.started_monotonic or time.monotonic())) - float(observation.get("received_s") or 0.0)
+            parts.append(f"latest observation: capture {observation.get('capture_index')}, {len(observation.get('objects') or [])} objects, {age:.0f} s ago")
+        return "session: " + "; ".join(parts) if parts else ""
 
     def _view(self, result: CellResult) -> CellView:
         moved = False
@@ -341,6 +393,9 @@ class TaskRun:
             lines.append("stderr (last lines):\n" + result.stderr[-1000:])
         if result.notes:
             lines.append("notes: " + "; ".join(result.notes))
+        session_line = self._session_line()
+        if session_line:
+            lines.append(session_line)
         lines.append(f"cell time {result.duration_s:.1f} s; budgets used: {self._budget_text()}")
         return CellView("\n".join(lines), images=list(self._cell_images), moved_robot=moved, observed_after_motion=observed, ok=result.ok)
 
@@ -356,6 +411,7 @@ class TaskRun:
 
     async def run(self) -> dict:
         self.status = "running"
+        self.session["status"] = "running"
         self.started_monotonic = time.monotonic()
         started_at = now_iso()
         director_result: DirectorResult | None = None
@@ -420,11 +476,45 @@ class TaskRun:
             await self._close()
         self.result = self._result(director_result, failure, started_at)
         (self.run_dir / "result.json").write_text(json.dumps(self.result, indent=2, default=str))
+        self.session["status"] = "finished"
+        self.session["outcome"] = {key: self.result[key] for key in ("outcome", "reason", "summary", "evidence")}
+        self._write_session()
+        self._save_candidate_policy()
         self.events.emit("task_end", **{key: self.result[key] for key in ("outcome", "reason", "summary", "wall_s")})
         self.events.close()
         self.status = "finished"
         self._done.set()
         return self.result
+
+    def _save_candidate_policy(self) -> None:
+        """Keep the cells of a task that ended in success as a candidate
+        policy: a file apart from the skills, marked unvalidated, and a line in
+        `candidates/index.jsonl` of the runs directory. A candidate is never
+        loaded on its own; one rollout does not validate it."""
+        if self.result is None or self.result["outcome"] != "success":
+            return
+        cells = [cell for cell in self.cells if cell["label"] == "director" and cell["ok"]]
+        if not cells:
+            return
+        header = [
+            "# Candidate policy (unvalidated): the cells of one successful task.",
+            f"# task_id: {self.task_id}",
+            f"# instruction: {self.spec.task}",
+            f"# robot: {self.spec.robot}; mode: {self.options.mode}; model: {self.options.model}",
+            f"# Brain verdict: {self.result['outcome']} ({self.result['reason']}); no independent judgement recorded here.",
+            "",
+        ]
+        body = []
+        for cell in cells:
+            body.append(f"# --- cell {cell['cell_id']} ({cell['duration_s']} s)")
+            body.append(cell["code"].rstrip())
+            body.append("")
+        path = self.run_dir / "candidate_policy.py"
+        path.write_text("\n".join(header + body))
+        index = self.run_dir.parent / "candidates" / "index.jsonl"
+        index.parent.mkdir(parents=True, exist_ok=True)
+        with open(index, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"task_id": self.task_id, "instruction": self.spec.task, "outcome": self.result["outcome"], "file": str(path), "cells": len(cells), "status": "candidate"}) + "\n")
 
     def _context_text(self) -> str:
         if not self.spec.context:

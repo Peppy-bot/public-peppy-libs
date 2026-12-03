@@ -115,6 +115,7 @@ def api_manual() -> str:
         "Names a cell starts with: robot, brain, vlm, show, progress, skills, perception, geometry, RobotError, Frame, np (numpy), cv2, math, time. Variables persist between cells of a task.",
         object_section("robot: the robot's sensors and motion", "robot.", api.robot),
         module_section("skills: tested manipulation and observation routines", "skills.", skills),
+        skills.catalog(),
         module_section("perception: table-top scene measurement", "perception.", perception),
         module_section("geometry: frames, quaternions, projection", "geometry.", geometry, full=False),
         object_section("brain: the robot's existing Peppy brain backend (its own detector and scripted grasping)", "brain.", api.brain),

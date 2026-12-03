@@ -34,6 +34,7 @@ __all__ = [
     "release",
     "arms_to_ready",
     "clear_planning_scene",
+    "catalog",
     "holding",
     "arm_names",
     "JAW_TRAVEL_M",
@@ -298,6 +299,43 @@ def arms_to_ready(force: bool = False) -> None:
             _ready_points[entry["name"]] = point
 
 
+def catalog() -> str:
+    """The skill catalogue: each skill's version, what it does, when it
+    applies, what it is not for, and the evidence it rests on."""
+    import json
+    from pathlib import Path
+
+    data = json.loads((Path(__file__).with_name("catalog.json")).read_text())
+    lines = [f"skills catalogue {data['catalog_version']}"]
+    for entry in data["skills"]:
+        lines.append(
+            f"- {entry['name']} v{entry['version']}: {entry['description']} Applies: {entry['applies_when']} Not for: {entry['not_for']} Evidence: {entry['evidence']}"
+        )
+    return "\n".join(lines)
+
+
+def _note_observation(scene: Any) -> None:
+    """Tell the task session what the latest observation measured (no pictures)."""
+    from brainlib import api
+
+    try:
+        api._call(
+            "session.observed",
+            {
+                "camera": scene.camera,
+                "capture_index": scene.capture_index,
+                "timestamp": scene.timestamp,
+                "plane_z": round(float(scene.plane.height_z), 4),
+                "objects": [
+                    {key: value for key, value in instance.to_dict().items() if key in ("id", "color", "center", "size_major", "size_minor", "height_m", "notes")}
+                    for instance in scene.instances
+                ],
+            },
+        )
+    except Exception:
+        pass
+
+
 @dataclass
 class Observation:
     """A fresh chest observation: `frame` (the RGB-D Frame), `scene` (the
@@ -336,6 +374,7 @@ def observe(*, clear_view: bool = True, show_picture: bool = True, caption: str 
     notes: list[str] = []
     scene = perception.segment_tabletop(frame, **segment_options)
     picture = perception.annotate(frame, scene)
+    _note_observation(scene)
     if show_picture:
         show(picture, caption)
         print(scene.describe())

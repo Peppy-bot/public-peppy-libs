@@ -134,6 +134,15 @@ async def test_a_task_runs_observation_cells_and_finish(tmp_path):
     kinds = [json.loads(line)["kind"] for line in (run.run_dir / "events.jsonl").read_text().splitlines()]
     assert kinds[0] == "task_start" and kinds[-1] == "task_end" and "image" in kinds
     assert "robot.move_to_ready" in gateway.calls
+    session = json.loads((run.run_dir / "session.json").read_text())
+    assert session["status"] == "finished" and session["outcome"]["outcome"] == "success"
+    assert len(session["latest_observation"]["objects"]) == 4
+    assert session["grippers"] == {"left_gripper": 1.0, "right_gripper": 1.0}
+    assert "session: gripper openings now" in cell_result
+    candidate = (run.run_dir / "candidate_policy.py").read_text()
+    assert "unvalidated" in candidate and "len(obs.scene.instances)" in candidate
+    index = (tmp_path / "candidates" / "index.jsonl").read_text().splitlines()
+    assert json.loads(index[0])["task_id"] == run.task_id
 
 
 async def test_a_cell_error_reaches_the_model_with_its_traceback(tmp_path):
