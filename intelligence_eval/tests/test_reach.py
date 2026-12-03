@@ -122,3 +122,25 @@ async def test_configuration_samples_until_a_full_line():
     probe.plan = no_path
     choice = await probe._configuration("left_arm", [0.3, 0.0, 0.4], None, [0.3, 0.0, 0.33])
     assert not choice["path"] and len(choice["samples"]) == 1
+
+
+async def test_a_partial_line_grasps_higher_when_deep_enough():
+    from intelligence_eval.reach import ReachProbe
+
+    probe = ReachProbe.__new__(ReachProbe)
+
+    async def plan(arm, position, heading=None):
+        return {"reachable": True, "final_joint_positions": [0.0] * 7, "final_pose": {"orientation": [1, 0, 0, 0]}}
+
+    ends = iter([0.390, 0.383, 0.386, 0.388])
+
+    async def line(arm, joints, position, orientation):
+        return {"reachable": False, "fraction": 0.6, "end_z": next(ends)}
+
+    probe.plan, probe.line = plan, line
+    # Wanted 0.374 under a top at 0.41: the deepest line ends at 0.383, so the grasp goes to 0.388, 2.2 cm under the top.
+    choice = await probe._configuration("right_arm", [0.293, -0.197, 0.449], None, [0.293, -0.197, 0.374], top=0.41)
+    assert not choice["full"] and choice["usable"] and choice["grasp_z"] == pytest.approx(0.388)
+    ends = iter([0.390, 0.383, 0.386, 0.388])
+    choice = await probe._configuration("right_arm", [0.293, -0.197, 0.449], None, [0.293, -0.197, 0.374], top=0.40)
+    assert not choice["usable"]
