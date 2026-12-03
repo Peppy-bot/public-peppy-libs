@@ -166,12 +166,26 @@ def test_a_line_that_reaches_under_the_middle_needs_no_last_resort(one_arm) -> N
     assert [op for op, _ in transport.calls].count("robot.plan_arm_move") == 1
 
 
+BOX = {"center": [0.30, -0.20, 0.36], "top_z": 0.41, "bottom_z": 0.33, "size_minor": 0.05, "size_major": 0.15, "yaw": 0.0, "label": "box"}
+
+
 def test_an_elongated_object_closes_where_its_line_stops(one_arm) -> None:
-    """Not round: a line cut short closes as deep as it goes when that is
-    at least MIN_GRASP_DEPTH_M under the top, on the first try."""
-    box = {"center": [0.30, -0.20, 0.36], "top_z": 0.41, "bottom_z": 0.33, "size_minor": 0.05, "size_major": 0.15, "yaw": 0.0, "label": "box"}
+    """Not round, asked 4 cm deep (grasp point 0.370): a line cut short at
+    0.380 closes 5 mm above it (0.385, 2.5 cm under the top, within
+    MIN_GRASP_DEPTH_M), on the first try."""
     transport = one_arm(line_reach_z=0.38)
-    result = skills.pick(box, arm="right_arm")
+    result = skills.pick(BOX, arm="right_arm", grasp_depth_m=0.04)
     assert math.isclose(result["grasp_point"][2], 0.385, abs_tol=1e-6)
     assert not any("last resort" in note for note in result["attempts"])
     assert len(transport.lines_down()) == 1
+    assert any("stays inside the joint limits to 0.380 only" in note for note in result["attempts"])
+
+
+def test_with_the_default_depth_a_line_short_of_the_grasp_point_is_skipped(one_arm) -> None:
+    """Default depth (grasp point 0.385): a line that stops at 0.387 would
+    close at 0.392, under 2 cm from the top, so no try goes down."""
+    transport = one_arm(line_reach_z=0.387)
+    with pytest.raises(RobotError) as raised:
+        skills.pick(BOX, arm="right_arm")
+    assert raised.value.failure_kind == "no_grasp"
+    assert transport.lines_down() == []

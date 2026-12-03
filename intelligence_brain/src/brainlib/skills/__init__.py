@@ -952,9 +952,12 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
     in an arm configuration from which the line down stays inside the joint
     limits (up to `CONFIGURATION_SAMPLES` dry runs at different jaw
     headings, a half turn only for a fixed heading; when none reaches the
-    grasp point, the grasp goes as deep as the deepest line if that is at
-    least `MIN_GRASP_DEPTH_M` under the top, except for a round object about
-    as tall as it is wide, else the try is skipped; when every other try
+    grasp point, the grasp goes as deep as the deepest line if it closes
+    (`LINE_REACH_MARGIN_M` above where the line stops) at least
+    `MIN_GRASP_DEPTH_M` under the top, except for a round object about as
+    tall as it is wide, else the try is skipped: with the default
+    `grasp_depth_m` that leaves no room, so the line must reach the grasp
+    point, and a deeper `grasp_depth_m` leaves room for a shorter line; when every other try
     failed, such a round object's skipped tries run again as a last resort,
     deepest line first, closing at least `MIN_GRASP_DEPTH_M` under the top,
     with a note in `attempts` that the object can slide out of such a grasp
@@ -1247,6 +1250,7 @@ def _release_at(
     if _circular_distance(_heading_of(orientation), held_heading) > math.radians(10):
         orientation = _plan_carried(held, pre, held_heading, failures, deepest)
         if orientation is not None:
+            _check_still_held(held, f"above the release point ({x:.3f}, {y:.3f})")
             result = _descend(held, x, y, line_ends, orientation, approach_m, failures)
             if result is not None:
                 return result, False
