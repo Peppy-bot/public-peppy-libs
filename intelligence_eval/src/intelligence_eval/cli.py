@@ -87,7 +87,7 @@ def _common(parser: argparse.ArgumentParser) -> None:
 def _live(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--sim", default=SIM_ENDPOINT, help="simulation MCP endpoint (privileged, evaluator only)")
     parser.add_argument("--robot-endpoint", default=ROBOT_ENDPOINT, help="robot_control MCP endpoint (read only)")
-    parser.add_argument("--sim-lock", help="lock file held for the whole run (default $INTELLIGENCE_EVAL_SIM_LOCK)")
+    parser.add_argument("--sim-lock", help="lock file held per scenario or episode (default $INTELLIGENCE_EVAL_SIM_LOCK)")
 
 
 def build_parser() -> argparse.ArgumentParser:
