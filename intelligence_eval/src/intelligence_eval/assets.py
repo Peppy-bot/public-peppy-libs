@@ -76,6 +76,8 @@ ASSETS: dict[str, Asset] = {
         Asset("ball", "object/ball", "blue ball", (0.06, 0.06, 0.06), "round", origin_z=0.03, mass=0.05, colour="blue", kind="ball"),
         Asset("tuna_can", "object/ycb_tuna_fish_can", "tuna can", (0.086, 0.086, 0.034), "round", kind="can", upright=True),
         Asset("soup_can", "object/ycb_tomato_soup_can", "soup can", (0.068, 0.068, 0.102), "round", kind="can", upright=True),
+        # No family uses the bean can: world.apply refuses it off the table's
+        # centre line, where the ready arms would sink into it.
         Asset("bean_can", "object/polyhaven_long_life_food_beans", "bean can", (0.088, 0.088, 0.148), "round", kind="can", upright=True),
         Asset("meat_can", "object/ycb_potted_meat_can", "potted meat can", (0.102, 0.060, 0.084), "box", kind="can", upright=True),
         Asset("mug", "object/ycb_mug", "mug", (0.117, 0.093, 0.081), "box", mass=0.118, kind="kitchen", graspable=False, upright=True),
