@@ -45,6 +45,12 @@ DEFAULT_ROBOT_ENDPOINT = "http://127.0.0.1:8900/robot_control/v1/mcp"
 
 FIRST_OBSERVATION_CELL = """\
 try:
+    _stale = skills.clear_planning_scene()
+    if _stale:
+        print(f"removed {len(_stale)} object(s) an earlier task left in the planner's scene")
+except Exception as error:
+    print(f"could not clear the planner's scene: {type(error).__name__}: {error}")
+try:
     obs = skills.observe(caption="chest camera at the start of the task")
 except Exception as error:
     print(f"table-top perception failed: {type(error).__name__}: {error}")

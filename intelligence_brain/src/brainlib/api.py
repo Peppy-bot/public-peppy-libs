@@ -419,6 +419,7 @@ class Robot:
         *,
         position_tolerance_m: float = 0.005,
         orientation_tolerance_rad: float = 0.05,
+        free_axis: str = "none",
         planning_time_s: float = 5.0,
         duration_s: float = 0.0,
     ) -> dict:
@@ -428,9 +429,15 @@ class Robot:
         around the planning scene (`robot.planner`) and the robot executes the
         path.
 
-        `position_tolerance_m` and `orientation_tolerance_rad` bound the goal,
-        `planning_time_s` the planner's time, `duration_s` the execution (0 for
-        the fastest).
+        `position_tolerance_m` and `orientation_tolerance_rad` bound the goal.
+        `free_axis` ("none", "x", "y" or "z") leaves the rotation about that
+        axis of the grasp frame free: "z" keeps the approach direction but
+        lets the jaws take any heading about it, which the arm reaches in many
+        more places (use it when the jaw heading does not matter, such as
+        above a round object or to set a held object down).
+        `planning_time_s` is the planner's time (its inverse kinematics samples
+        until then; more time finds goals in tight places), `duration_s` the
+        execution (0 for the fastest).
 
         Returns a dict with `final_pose` (the measured grasp-point pose).
         Raises `RobotError` (`failed` when no path was found or execution did
@@ -444,6 +451,7 @@ class Robot:
                 "orientation": _orientation(orientation),
                 "position_tolerance_m": _nonnegative(position_tolerance_m, "position_tolerance_m"),
                 "orientation_tolerance_rad": _nonnegative(orientation_tolerance_rad, "orientation_tolerance_rad"),
+                "free_axis": str(free_axis),
                 "planning_time_s": _nonnegative(planning_time_s, "planning_time_s"),
                 "duration_s": _nonnegative(duration_s, "duration_s"),
             },
