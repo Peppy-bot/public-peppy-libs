@@ -1,0 +1,131 @@
+"""The controlled disruptions of T6, injected by the evaluator through the
+simulation while the Brain works.
+
+The evaluator watches the task's item at about 5 Hz. When the item first
+stands `lift_threshold_m` over its start (the robot lifted it), it waits
+`delay_s` and then:
+
+- `slip`: moves the item back onto the table at another free reachable spot
+  (the gripper is then empty, as if the item had slipped out);
+- `moved_target`: moves the container to another free reachable spot.
+
+A free spot keeps 3 cm from every other object's footprint, 12 cm from where
+the item is now (the arm is there) and, for the container, 12 cm from where
+the container stood. The spot is drawn from the scenario's own seed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import random
+import time
+from typing import TYPE_CHECKING
+
+from .assets import asset
+from .judge import table_top_z
+from .snapshot import ObjectState, Snapshot
+from .worlds import CONTAINER_REGION, ITEM_REGION, Region
+
+if TYPE_CHECKING:
+    from .sim import Sim
+
+POLL_S = 0.2
+GRID_M = 0.01
+GAP_M = 0.03
+AWAY_FROM_ARM_M = 0.12
+AWAY_FROM_START_M = 0.12
+
+
+def footprint_radius(state: ObjectState) -> float:
+    half_x, half_y = state.half_extent_xy
+    return math.hypot(half_x, half_y) if min(half_x, half_y) > 0 else 0.0
+
+
+def free_spot(
+    snapshot: Snapshot,
+    radius: float,
+    region: Region,
+    rng: random.Random,
+    *,
+    ignore: set[str],
+    avoid: list[tuple[float, float, float]],
+) -> tuple[float, float] | None:
+    """A random spot in `region` whose circle of `radius` keeps `GAP_M` from
+    every dynamic object but `ignore`, and from each (x, y, distance) of `avoid`."""
+    others = [state for state in snapshot.dynamic() if state.name not in ignore]
+    candidates = []
+    steps_x = int(round((region.xmax - region.xmin) / GRID_M))
+    steps_y = int(round((region.ymax - region.ymin) / GRID_M))
+    for i in range(steps_x + 1):
+        x = region.xmin + i * GRID_M
+        for j in range(steps_y + 1):
+            y = region.ymin + j * GRID_M
+            if any(math.hypot(x - ax, y - ay) < distance for ax, ay, distance in avoid):
+                continue
+            if all(math.hypot(x - other.centre_xy[0], y - other.centre_xy[1]) - footprint_radius(other) - radius >= GAP_M for other in others):
+                candidates.append((round(x, 3), round(y, 3)))
+    return rng.choice(candidates) if candidates else None
+
+
+def spot_region(name_asset_key: str) -> Region:
+    return CONTAINER_REGION if asset(name_asset_key).relation is not None else ITEM_REGION
+
+
+async def run_disruption(sim: "Sim", disruption: dict, initial: Snapshot, asset_keys: dict[str, str], stop: asyncio.Event) -> dict:
+    """Watch for the lift and inject the disruption once; returns its record."""
+    item = disruption["item"]
+    container = disruption["container"]
+    record: dict = {"kind": disruption["kind"], "triggered": False, "injected": False}
+    start_z = initial[item].centre[2]
+    started = time.monotonic()
+    polls = 0
+    while not stop.is_set():
+        try:
+            state = await sim.object_state(item)
+        except Exception as error:
+            record.setdefault("poll_errors", []).append(f"{type(error).__name__}: {error}")
+            if len(record["poll_errors"]) > 20:
+                return record
+            await asyncio.sleep(POLL_S)
+            continue
+        polls += 1
+        lifted = state.centre[2] - start_z
+        if lifted > disruption["lift_threshold_m"]:
+            record.update(triggered=True, lifted_m=round(lifted, 4), trigger_wall_s=round(time.monotonic() - started, 2), polls=polls)
+            break
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=POLL_S)
+        except asyncio.TimeoutError:
+            pass
+    if not record["triggered"]:
+        record["polls"] = polls
+        return record
+    await asyncio.sleep(disruption["delay_s"])
+    try:
+        record["trigger_sim_time"] = str(await sim.now())
+        current = await sim.snapshot()
+        moved = item if disruption["kind"] == "slip" else container
+        state = current[moved]
+        rng = random.Random(disruption["spot_seed"])
+        item_xy = current[item].centre_xy
+        avoid = [(item_xy[0], item_xy[1], AWAY_FROM_ARM_M), (initial[moved].centre_xy[0], initial[moved].centre_xy[1], AWAY_FROM_START_M)]
+        spot = free_spot(current, footprint_radius(initial[moved]), spot_region(asset_keys[moved]), rng, ignore={item, moved}, avoid=avoid)
+        if spot is None:
+            record["error"] = "no free spot for the disruption"
+            return record
+        origin_above_bottom = initial[moved].position[2] - initial[moved].bottom_z
+        position = [spot[0], spot[1], table_top_z(current) + origin_above_bottom + 0.003]
+        # The bounds' centre and the origin differ for some assets: keep that offset.
+        offset_x = initial[moved].position[0] - initial[moved].centre_xy[0]
+        offset_y = initial[moved].position[1] - initial[moved].centre_xy[1]
+        position[0] += offset_x
+        position[1] += offset_y
+        orientation = list(initial[moved].orientation) if moved == item else None
+        await sim.move_object(moved, position, orientation)
+        record.update(injected=True, moved=moved, moved_from=[round(v, 4) for v in state.position], moved_to=[round(v, 4) for v in position], injected_wall_s=round(time.monotonic() - started, 2))
+        await asyncio.sleep(0.3)
+        record["after"] = (await sim.object_state(moved)).to_dict()
+    except Exception as error:
+        record["error"] = f"{type(error).__name__}: {error}"
+    return record
