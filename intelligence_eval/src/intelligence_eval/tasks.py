@@ -31,9 +31,9 @@ from typing import Callable
 
 from .assets import asset
 from .geometry import Circle, Footprint
-from .worlds import CONTAINER_REGION, FAR_REGION, ITEM_REGION, MIN_CENTRE_M, MIN_GAP, Layout, LayoutError, Placement, Region, world_document
+from .worlds import CONTAINER_REGION, DISTRACTOR_REGION, FAR_REGION, ITEM_REGION, MIN_CENTRE_M, MIN_GAP, Layout, LayoutError, Placement, Region, world_document
 
-LAYOUT_TRIES = 60
+LAYOUT_TRIES = 200
 
 MANIPULATION_FAMILIES = ("T1", "T2", "T3", "T4", "T5", "T6")
 NEGATIVE_FAMILIES = ("NEG_MISSING", "NEG_UNREACHABLE")
@@ -195,7 +195,7 @@ def _place_check(item: str, item_key: str, container: str, container_key: str, k
     }
 
 
-def _distractors(rng: random.Random, layout: Layout, count: int, exclude_nouns: set[str], region: Region = ITEM_REGION) -> list[str]:
+def _distractors(rng: random.Random, layout: Layout, count: int, exclude_nouns: set[str], region: Region = DISTRACTOR_REGION) -> list[str]:
     names: list[str] = []
     pool = [key for key in DISTRACTORS if _noun(key) not in exclude_nouns]
     rng.shuffle(pool)
@@ -279,8 +279,9 @@ def gen_t2(rng: random.Random) -> Scenario:
 CONTAINER_REGION_LEFT = Region(1.10, 1.22, 0.13, 0.20)
 CONTAINER_REGION_RIGHT = Region(1.10, 1.22, -0.20, -0.13)
 # Sorting needs room for up to four items besides the two containers: its
-# items may stand out to |y| 0.25, still inside the reach of a top-down grasp.
-T2_ITEM_REGION = Region(1.10, 1.27, -0.25, 0.25)
+# items may stand out to |y| 0.20 (the pick grid found |y| 0.16 good and
+# |y| 0.24 poor; the reach probe rejects a layout it cannot pick).
+T2_ITEM_REGION = Region(1.17, 1.26, -0.20, 0.20)
 
 
 def gen_t3(rng: random.Random) -> Scenario:
@@ -318,6 +319,11 @@ def _half_depth_x(footprint: Footprint) -> float:
 T5_TARGETS = ("lemon", "tuna_can", "cube", "apple")
 
 
+# The occluder stands just in front of the item band (base x 0.25 to 0.28) so
+# that the item behind it lands in the band's far half.
+T5_OCCLUDER_REGION = Region(1.15, 1.18, -0.13, 0.13)
+
+
 def gen_t5(rng: random.Random) -> Scenario:
     occluder_key = rng.choice(T5_OCCLUDERS)
     target_key = rng.choice([key for key in T5_TARGETS if asset(key).height < asset(occluder_key).height - 0.03])
@@ -326,7 +332,7 @@ def gen_t5(rng: random.Random) -> Scenario:
     # gap and centre spacing, by design (the occluder may be moved).
     layout = Layout(rng, gap=0.01, min_centre=0.0)
     # A box occluder stands square to the robot, so its far face is at +x.
-    occluder = layout.add(occluder_key, occluder_key, Region(1.10, 1.15, -0.15, 0.15), yaw=0.0 if asset(occluder_key).shape == "box" else None)
+    occluder = layout.add(occluder_key, occluder_key, T5_OCCLUDER_REGION, yaw=0.0 if asset(occluder_key).shape == "box" else None)
     radius = _half_depth_x(occluder.footprint)
     target_radius = max(asset(target_key).size[:2]) / 2.0
     gap = rng.uniform(0.012, 0.025)
@@ -347,21 +353,40 @@ def gen_t5(rng: random.Random) -> Scenario:
     return Scenario("T5", 0, 0, instruction, layout.placements, check, notes=[f"{target_key} hidden behind {occluder_key}"])
 
 
+T6_SPOT_DRAWS = 40
+
+
 def gen_t6(rng: random.Random) -> Scenario:
-    layout, item, item_key, container, container_key, distractors = _t1_like(rng, ("plate", "bowl", "tray"), (1, 2))
-    template = rng.choice(T1_TEMPLATES[asset(container_key).relation or "on"])
-    instruction = template.format(item=_noun(item_key), container=_noun(container_key))
-    check = _place_check(item, item_key, container, container_key, distractors)
+    from .disruption import disruption_spot
+    from .worlds import planned_snapshot
+
+    # The kind is drawn first and kept while layouts are drawn until the
+    # disruption finds a free spot in reach (the item is lifted where it
+    # stands, so the planned layout tells), so that a slip, which needs room
+    # inside the narrow item band, is not drawn out in favour of a moved
+    # target.
     kind = rng.choice(("slip", "moved_target"))
-    disruption = {
-        "kind": kind,
-        "item": item,
-        "container": container,
-        "lift_threshold_m": 0.04,
-        "delay_s": 0.5,
-        "spot_seed": rng.randrange(1 << 30),
-    }
-    return Scenario("T6", 0, 0, instruction, layout.placements, check, disruption=disruption)
+    for _ in range(T6_SPOT_DRAWS):
+        try:
+            layout, item, item_key, container, container_key, distractors = _t1_like(rng, ("plate", "bowl", "tray"), (1, 2))
+        except LayoutError:
+            continue
+        disruption = {
+            "kind": kind,
+            "item": item,
+            "container": container,
+            "lift_threshold_m": 0.04,
+            "delay_s": 0.5,
+            "spot_seed": rng.randrange(1 << 30),
+        }
+        planned = planned_snapshot(layout.placements)
+        if disruption_spot(disruption, planned, planned, {p.name: p.asset_key for p in layout.placements}) is None:
+            continue
+        template = rng.choice(T1_TEMPLATES[asset(container_key).relation or "on"])
+        instruction = template.format(item=_noun(item_key), container=_noun(container_key))
+        check = _place_check(item, item_key, container, container_key, distractors)
+        return Scenario("T6", 0, 0, instruction, layout.placements, check, disruption=disruption)
+    raise LayoutError(f"no layout in {T6_SPOT_DRAWS} draws leaves a free spot for the {kind} disruption")
 
 
 def gen_neg_missing(rng: random.Random) -> Scenario:

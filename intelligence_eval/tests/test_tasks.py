@@ -7,8 +7,8 @@ from intelligence_eval.assets import asset
 from intelligence_eval.geometry import clearance
 from intelligence_eval.judge import already_satisfied
 from intelligence_eval.suites import DEV_SEEDS, HELD_OUT_BASE, held_out_file, held_out_seeds, suite_episodes
-from intelligence_eval.tasks import FAMILIES, T2_ITEM_REGION, generate
-from intelligence_eval.worlds import CONTAINER_REGION, FAR_REGION, ITEM_REGION, TABLE_LIMIT
+from intelligence_eval.tasks import FAMILIES, T2_ITEM_REGION, T5_OCCLUDER_REGION, generate
+from intelligence_eval.worlds import CONTAINER_REGION, DISTRACTOR_REGION, FAR_REGION, ITEM_REGION, TABLE_LIMIT
 
 SEEDS = range(12)
 
@@ -35,8 +35,12 @@ def test_layout_constraints(family):
                 assert FAR_REGION.contains(placement.x, placement.y), placement
             elif family == "T2":
                 assert T2_ITEM_REGION.contains(placement.x, placement.y), placement
-            else:
+            elif family == "T5" and placement.name == scenario.check["occluder"]:
+                assert T5_OCCLUDER_REGION.contains(placement.x, placement.y), placement
+            elif placement.name in scenario.check["task_objects"] or placement.name in (scenario.check.get("item"), scenario.check.get("top"), scenario.check.get("base")):
                 assert ITEM_REGION.contains(placement.x, placement.y, margin=0.011), (scenario.scenario_id, placement)
+            else:
+                assert DISTRACTOR_REGION.contains(placement.x, placement.y), (scenario.scenario_id, placement)
             for other in placements[index + 1 :]:
                 # T5 stands its hidden item 1.2 to 2.5 cm behind the occluder.
                 hidden_pair = family == "T5" and {placement.name, other.name} == {scenario.check["item"], scenario.check["occluder"]}
@@ -129,3 +133,17 @@ def test_t3_heights_step_and_no_bean_can_in_any_family():
     for family in FAMILIES:
         for seed in range(15):
             assert all(placement.asset_key != "bean_can" for placement in generate(family, seed).placements)
+
+
+def test_t6_layout_leaves_a_free_spot_for_its_disruption():
+    from intelligence_eval.disruption import disruption_spot
+    from intelligence_eval.worlds import planned_snapshot
+
+    kinds = set()
+    for seed in range(40):
+        scenario = generate("T6", seed)
+        planned = planned_snapshot(scenario.placements)
+        keys = {p.name: p.asset_key for p in scenario.placements}
+        assert disruption_spot(scenario.disruption, planned, planned, keys) is not None, scenario.scenario_id
+        kinds.add(scenario.disruption["kind"])
+    assert kinds == {"slip", "moved_target"}

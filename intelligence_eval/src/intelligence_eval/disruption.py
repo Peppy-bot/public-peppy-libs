@@ -77,6 +77,21 @@ def spot_region(name_asset_key: str) -> Region:
     return CONTAINER_REGION if asset(name_asset_key).relation is not None else ITEM_REGION
 
 
+def moved_object(disruption: dict) -> str:
+    return disruption["item"] if disruption["kind"] == "slip" else disruption["container"]
+
+
+def disruption_spot(disruption: dict, current: Snapshot, initial: Snapshot, asset_keys: dict[str, str]) -> tuple[float, float] | None:
+    """Where the disruption puts the object it moves, given the world
+    `current` at the moment of the injection; None when no spot is free."""
+    item = disruption["item"]
+    moved = moved_object(disruption)
+    rng = random.Random(disruption["spot_seed"])
+    item_xy = current[item].centre_xy
+    avoid = [(item_xy[0], item_xy[1], AWAY_FROM_ARM_M), (initial[moved].centre_xy[0], initial[moved].centre_xy[1], AWAY_FROM_START_M)]
+    return free_spot(current, footprint_radius(initial[moved]), spot_region(asset_keys[moved]), rng, ignore={item, moved}, avoid=avoid)
+
+
 async def run_disruption(sim: "Sim", disruption: dict, initial: Snapshot, asset_keys: dict[str, str], stop: asyncio.Event) -> dict:
     """Watch for the lift and inject the disruption once; returns its record."""
     item = disruption["item"]
@@ -122,12 +137,9 @@ async def inject(sim: "Sim", disruption: dict, initial: Snapshot, asset_keys: di
     try:
         record["injected_sim_time"] = await sim.now()
         current = await sim.snapshot()
-        moved = item if disruption["kind"] == "slip" else container
+        moved = moved_object(disruption)
         state = current[moved]
-        rng = random.Random(disruption["spot_seed"])
-        item_xy = current[item].centre_xy
-        avoid = [(item_xy[0], item_xy[1], AWAY_FROM_ARM_M), (initial[moved].centre_xy[0], initial[moved].centre_xy[1], AWAY_FROM_START_M)]
-        spot = free_spot(current, footprint_radius(initial[moved]), spot_region(asset_keys[moved]), rng, ignore={item, moved}, avoid=avoid)
+        spot = disruption_spot(disruption, current, initial, asset_keys)
         if spot is None:
             record["error"] = "no free spot for the disruption"
             return record

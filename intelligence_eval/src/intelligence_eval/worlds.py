@@ -7,8 +7,12 @@ at the table's -x side on a 0.47 m riser (its base_link at world
 
 - items (things the robot picks) with their centre in `ITEM_REGION`, the part
   of the top where both the chest camera sees and an arm grasps top-down
-  (base x 0.20 to 0.37, |y| <= 0.22; closer to the robot than base x 0.20 a
-  low object is out of reach of a top-down grasp);
+  (base x 0.27 to 0.36, |y| <= 0.16). The pick grid of the reach probe
+  (evaluation/validation/pick_grid_v2.json, cube and tuna can on a 8 cm grid)
+  found 23 of 30 points pickable there, against 8 of 28 at base x 0.20 to
+  0.24 and 4 of 20 at |y| 0.24;
+- distractors (never picked) with their centre in the wider
+  `DISTRACTOR_REGION`;
 - containers with their centre in `CONTAINER_REGION` (the same band, so the
   place point is reachable), their whole footprint on the table top;
 - every footprint at least `MIN_GAP` from every other one, and every centre at
@@ -59,7 +63,8 @@ class Region:
         return {"xmin": self.xmin, "xmax": self.xmax, "ymin": self.ymin, "ymax": self.ymax}
 
 
-ITEM_REGION = Region(1.10, 1.27, -0.22, 0.22)
+ITEM_REGION = Region(1.17, 1.26, -0.16, 0.16)
+DISTRACTOR_REGION = Region(1.10, 1.27, -0.22, 0.22)
 CONTAINER_REGION = Region(1.10, 1.25, -0.20, 0.20)
 # Every footprint stays inside this part of the table top (the top spans
 # x 0.933 to 2.067 and y -0.353 to 0.353).
