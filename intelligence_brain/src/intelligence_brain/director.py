@@ -98,6 +98,10 @@ class DirectorConfig:
     max_images_per_round: int = 4
     image_max_side: int = 1024
     max_tokens: int = 16000
+    # The longest a final report after a round limit or a spent budget may take,
+    # and the least time left that is worth one.
+    final_report_timeout_s: float = 90.0
+    final_report_min_s: float = 15.0
     # Reject a first `success` that no observation after the last motion supports.
     require_post_motion_observation: bool = True
 
@@ -167,12 +171,17 @@ class Director:
         run_cell: Callable[[str], Awaitable[CellView]],
         cancel: asyncio.Event,
         budget_left: Callable[[], str | None],
+        report_time_left: Callable[[], float] | None = None,
     ) -> DirectorResult:
         """Drive the loop until `finish`, a spent budget, a cancel or a model failure.
 
         `budget_left` returns None while the task may go on, else the reason it
-        must stop (wall time, robot actions, model calls).
+        must stop (wall time, robot actions, model calls). `report_time_left`
+        returns the seconds a final report may take after a round limit or a
+        spent budget (0 or less: no final report, e.g. the model-call budget
+        is spent); without it the report may take `final_report_timeout_s`.
         """
+        self._report_time_left = report_time_left
         usage = Usage()
         messages: list[dict] = [{"role": "user", "content": first_message}]
         tools = [*(self.action_tools or [PYTHON_TOOL]), FINISH_TOOL]
@@ -248,8 +257,10 @@ class Director:
                         reason="finish",
                         round_seconds=round_seconds,
                     )
-                    if outcome == "success" and moved_since_observation:
-                        finished.reason = "finish without an observation after the last motion"
+                    if outcome == "success" and moved_since_observation and self.config.require_post_motion_observation:
+                        # A second success with no observation after the last motion: not verified.
+                        finished.outcome = "uncertain"
+                        finished.reason = "success claimed without an observation after the last motion"
                     results.append({"type": "tool_result", "tool_use_id": call.id, "content": "Finished."})
                     continue
                 if call.name in action_names:
@@ -290,15 +301,25 @@ class Director:
         the task ends as `ended`."""
         if cancel.is_set():
             return ended
+        allowed = self.config.final_report_timeout_s
+        report_time_left = getattr(self, "_report_time_left", None)
+        if report_time_left is not None:
+            allowed = min(allowed, report_time_left())
+        if allowed < self.config.final_report_min_s:
+            self.on_event("final_report", {"ok": False, "reason": f"no time or model calls left for a report ({allowed:.0f} s)"})
+            return ended
         note = {"type": "text", "text": f"Stop: {why}. No more actions run. Call finish now with the outcome, summary and evidence that your observations so far support."}
         if messages and messages[-1]["role"] == "user":
             messages[-1] = {"role": "user", "content": [*messages[-1]["content"], note]}
         else:
             messages.append({"role": "user", "content": [note]})
         try:
-            turn = await self._complete(system, messages, tools, cancel)
+            turn = await asyncio.wait_for(self._complete(system, messages, tools, cancel), timeout=allowed)
         except ModelError as error:
             self.on_event("final_report", {"ok": False, "reason": f"model: {error}"})
+            return ended
+        except asyncio.TimeoutError:
+            self.on_event("final_report", {"ok": False, "reason": f"no answer within {allowed:.0f} s"})
             return ended
         if turn is None:
             return ended
@@ -329,7 +350,12 @@ class Director:
         """One model call that a cancel interrupts (None when cancelled)."""
         request = asyncio.ensure_future(self.model.complete(system=system, messages=messages, tools=tools, max_tokens=self.config.max_tokens))
         waiter = asyncio.ensure_future(cancel.wait())
-        done, _ = await asyncio.wait({request, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        try:
+            done, _ = await asyncio.wait({request, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:  # a timeout or the task's end: no request left behind
+            request.cancel()
+            waiter.cancel()
+            raise
         if request in done:
             waiter.cancel()
             return request.result()

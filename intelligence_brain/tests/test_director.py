@@ -79,11 +79,11 @@ async def test_success_right_after_motion_is_rejected_once():
     assert "fresh observation" in rejection["content"]
 
 
-async def test_second_unverified_success_is_recorded_as_such():
+async def test_second_unverified_success_is_recorded_as_uncertain():
     model = ScriptedModel([[cell("move")], [finish()], [finish()]])
     result = await run(model, [CellView("moved", moved_robot=True)])
-    assert result.outcome == "success"
-    assert result.reason == "finish without an observation after the last motion"
+    assert result.outcome == "uncertain"
+    assert result.reason == "success claimed without an observation after the last motion"
 
 
 async def test_infeasible_needs_no_observation():
@@ -209,3 +209,37 @@ async def test_a_spent_budget_gets_a_final_report_but_not_a_spent_model_call_bud
     result, model = await go("model calls")
     assert result.outcome == "failed" and result.reason == "budget: model calls"
     assert len(model.seen) == 1
+
+
+async def run_with_report_time(model, views, seconds, config):
+    queue = list(views)
+
+    async def run_cell(code):
+        return queue.pop(0)
+
+    director = Director(model, config)
+    return await director.run(
+        system="s", first_message=[{"type": "text", "text": "t"}], run_cell=run_cell, cancel=asyncio.Event(), budget_left=lambda: None, report_time_left=lambda: seconds
+    )
+
+
+async def test_no_final_report_without_time_or_model_calls_left():
+    model = ScriptedModel([[cell("a")], [finish("partial")]])
+    result = await run_with_report_time(model, [CellView("a")], 0.0, DirectorConfig(max_rounds=1))
+    assert result.outcome == "failed" and result.reason == "round limit"
+    assert len(model.seen) == 1
+
+
+class SlowModel(ScriptedModel):
+    async def complete(self, *, system, messages, tools, max_tokens):
+        if len(self.seen) >= 1:
+            self.seen.append(messages[-1])
+            await asyncio.sleep(10)
+        return await super().complete(system=system, messages=messages, tools=tools, max_tokens=max_tokens)
+
+
+async def test_a_final_report_that_takes_too_long_is_given_up():
+    model = SlowModel([[cell("a")], [finish("partial")]])
+    config = DirectorConfig(max_rounds=1, final_report_min_s=0.0)
+    result = await run_with_report_time(model, [CellView("a")], 0.05, config)
+    assert result.outcome == "failed" and result.reason == "round limit"

@@ -53,6 +53,10 @@ BRAIN_BACKEND_ENV = "INTELLIGENCE_BRAIN_BACKEND"
 BRAIN_BACKEND_REASON_ENV = "INTELLIGENCE_BRAIN_BACKEND_REASON"
 BRAIN_BACKEND_SETTINGS = ("on", "off")
 DEFAULT_BRAIN_BACKEND_REASON = f"the deployment turned it off ({BRAIN_BACKEND_ENV}=off)"
+# The watchdog ends a task this long after its wall time (a cell or model call
+# that runs past it); a final report leaves room for the final record capture.
+WATCHDOG_GRACE_S = 60.0
+FINAL_CAPTURE_RESERVE_S = 30.0
 
 FIRST_OBSERVATION_CELL = """\
 from brainlib import policies
@@ -304,6 +308,17 @@ class TaskRun:
                 return "robot actions"
         return None
 
+    def report_time_left(self) -> float:
+        """Seconds a final report may take after a round limit or a spent
+        budget: none once the model-call budget is spent; else what is left
+        before the wall-time watchdog (`max_wall_s` + 60 s), less 30 s for
+        the final record capture."""
+        if self.model_calls >= self.options.max_model_calls:
+            return 0.0
+        if self.started_monotonic is None:
+            return float("inf")
+        return self.options.max_wall_s + WATCHDOG_GRACE_S - FINAL_CAPTURE_RESERVE_S - (time.monotonic() - self.started_monotonic)
+
     # --- the worker's requests ---------------------------------------------
 
     async def _handle(self, op: str, args: dict) -> Any:
@@ -524,6 +539,7 @@ class TaskRun:
                 run_cell=lambda code: self.run_cell(code),
                 cancel=self.cancel_event,
                 budget_left=self.budget_left,
+                report_time_left=self.report_time_left,
             )
             if self.options.final_capture and not self.cancel_event.is_set() and director_result.outcome != "cancelled":
                 self.events.set_step("record")
@@ -611,7 +627,7 @@ class TaskRun:
     async def _watch_wall_time(self) -> None:
         # The Director checks the budget between rounds; this ends a task whose
         # cell or model call runs past the wall time, with a grace period.
-        await asyncio.sleep(self.options.max_wall_s + 60.0)
+        await asyncio.sleep(self.options.max_wall_s + WATCHDOG_GRACE_S)
         if not self._done.is_set():
             # Its own task: cancelling the watchdog must not cut a stop short.
             self._stop_task = asyncio.create_task(self.stop("the task's wall time ran out"))
