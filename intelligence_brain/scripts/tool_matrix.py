@@ -9,7 +9,10 @@ Apptainer worker on this host (they need no simulation).
 
 A capability is PASS only when every test listed for it passed in the
 report; a test missing from the report makes it NOT RUN, a failed or
-errored one FAIL, a skipped one SKIPPED.
+errored one FAIL, a skipped one SKIPPED. With several reports, a test's
+result is its last one (pass reruns after the full suite), and every
+earlier failure stays in the table: such a capability is "PASS (failed in
+k of n runs)", with the failure messages in the JSON.
 """
 
 from __future__ import annotations
@@ -99,8 +102,16 @@ def read_reports(paths: list[Path]) -> dict[str, dict]:
                     status, message = "failed", (child.get("message") or "")[:300]
                 elif child.tag == "skipped":
                     status, message = "skipped", (child.get("message") or "")[:300]
-            results[key] = {"status": status, "seconds": round(float(case.get("time", 0.0)), 2), "message": message, "report": str(path)}
+            history = results.get(key, {}).get("history", [])
+            history = history + [{"status": status, "message": message, "report": str(path)}]
+            results[key] = {"status": status, "seconds": round(float(case.get("time", 0.0)), 2), "message": message, "report": str(path), "history": history}
     return results
+
+
+def failures_of(tests: list[str], results: dict[str, dict]) -> tuple[int, int]:
+    """(failed runs, runs) over the listed tests' histories."""
+    runs = [entry for test in tests for entry in results.get(test, {}).get("history", [])]
+    return sum(1 for entry in runs if entry["status"] == "failed"), len(runs)
 
 
 def verdict(tests: list[str], results: dict[str, dict]) -> str:
@@ -124,6 +135,9 @@ def main(argv: list[str] | None = None) -> int:
     rows = []
     for group, operation, path, tests in MATRIX:
         result = verdict(tests, results)
+        failed, runs = failures_of(tests, results)
+        if result == "PASS" and failed:
+            result = f"PASS (failed in {failed} of {runs} runs)"
         if result == "SKIPPED" and operation in OPTIONAL:
             result = "SKIPPED (optional backend)"
         rows.append(
@@ -137,11 +151,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     lines = ["| Capability | Operation | Implementation | Live tests (s) | Result |", "|---|---|---|---|---|"]
     for row in rows:
-        tests = "<br>".join(f"`{item['test'].split('::')[1]}` {item['status']} ({item.get('seconds', '-')})" for item in row["tests"])
+        tests = "<br>".join(
+            f"`{item['test'].split('::')[1]}` {item['status']} ({item.get('seconds', '-')})"
+            + (f", runs: {' '.join(entry['status'] for entry in item['history'])}" if len(item.get("history", [])) > 1 else "")
+            for item in row["tests"]
+        )
         lines.append(f"| {row['group']} | {row['operation']} | {row['implementation']} | {tests} | {row['verdict']} |")
-    counts = {name: sum(1 for row in rows if row["verdict"] == name) for name in ("PASS", "FAIL", "SKIPPED", "SKIPPED (optional backend)", "NOT RUN")}
+    names = ("PASS", "FAIL", "SKIPPED", "SKIPPED (optional backend)", "NOT RUN")
+    counts = {name: sum(1 for row in rows if row["verdict"].split(" (failed")[0] == name) for name in names}
+    counts["PASS after a failed run"] = sum(1 for row in rows if row["verdict"].startswith("PASS (failed"))
     lines.append("")
-    lines.append(", ".join(f"{name} {count}" for name, count in counts.items()) + f" of {len(rows)} capabilities")
+    lines.append(", ".join(f"{name} {count}" for name, count in counts.items() if name != "PASS after a failed run") + f" of {len(rows)} capabilities; {counts['PASS after a failed run']} of the PASS rows failed in an earlier run")
     text = "\n".join(lines)
     print(text)
     if args.markdown:
