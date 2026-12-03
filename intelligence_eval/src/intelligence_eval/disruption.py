@@ -89,7 +89,10 @@ def disruption_spot(disruption: dict, current: Snapshot, initial: Snapshot, asse
     rng = random.Random(disruption["spot_seed"])
     item_xy = current[item].centre_xy
     avoid = [(item_xy[0], item_xy[1], AWAY_FROM_ARM_M), (initial[moved].centre_xy[0], initial[moved].centre_xy[1], AWAY_FROM_START_M)]
-    return free_spot(current, footprint_radius(initial[moved]), spot_region(asset_keys[moved]), rng, ignore={item, moved}, avoid=avoid)
+    # A moved target keeps clear of the item's footprint too: in validation
+    # the item stands on the table, live it hangs in the hand right above.
+    ignore = {item, moved} if moved == item else {moved}
+    return free_spot(current, footprint_radius(initial[moved]), spot_region(asset_keys[moved]), rng, ignore=ignore, avoid=avoid)
 
 
 async def run_disruption(sim: "Sim", disruption: dict, initial: Snapshot, asset_keys: dict[str, str], stop: asyncio.Event) -> dict:
