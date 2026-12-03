@@ -52,6 +52,8 @@ PLANNER = "rrt_connect"
 REFINER = "none"
 PLANNING_TIME_S = 1.0
 PLANNERS = ("rrt_connect", "rrt_star")
+# A line check passes when its lines are covered to this share.
+LINE_REACHED_FRACTION = 0.999
 REFINERS = ("none", "chomp")
 FREE_AXES = ("none", "x", "y", "z")
 # The endpoint takes move durations up to 60 s.
@@ -107,6 +109,9 @@ OPERATIONS: dict[str, OpSpec] = {
     "robot.describe_workspace": OpSpec("read", "describe_workspace"),
     "robot.check_positions": OpSpec("read", "check_positions"),
     "robot.check_arm_move": OpSpec("read", "check_arm_move"),
+    "robot.plan_arm_move": OpSpec("read", "plan_arm_move"),
+    "robot.check_line": OpSpec("read", "check_line"),
+    "robot.check_joint_path": OpSpec("read", "check_joint_path"),
     "robot.move_arm": OpSpec("motion", "move_arm"),
     "robot.move_arm_planned": OpSpec("motion", "move_arm_planned"),
     "robot.move_arm_joints": OpSpec("motion", "move_arm_joints"),
@@ -948,6 +953,223 @@ class RobotGateway:
 
         return await self._governed("robot.check_arm_move", args, check, run)
 
+    def _plan_request(
+        self,
+        arm: Any,
+        position: Any,
+        orientation: Any,
+        position_tolerance_m: Any,
+        orientation_tolerance_rad: Any,
+        free_axis: Any,
+        planning_time_s: Any,
+        planner: Any,
+        refiner: Any,
+    ) -> tuple[dict, dict]:
+        """The arm's description and the `planner.plan_joint_path` request that
+        brings its grasp link to the pose."""
+        described = self._arm(arm)
+        link = described["grasp_link"]
+        if not link:
+            raise _Invalid(f"arm {arm} has no grasp link to plan for")
+        goal_orientation = []
+        if orientation is not None:
+            goal_orientation.append(
+                {
+                    "link_name": link,
+                    "orientation": _quaternion("orientation", orientation),
+                    "tolerance_rad": _number("orientation_tolerance_rad", orientation_tolerance_rad, low=1e-4, high=math.pi),
+                    "free_axis": _choice("free_axis", free_axis, FREE_AXES),
+                }
+            )
+        plan = {
+            "arms": [{"arm_name": described["name"], "start_joint_positions": []}],
+            "goal_joint_constraints": [],
+            "goal_position_constraints": [
+                {
+                    "link_name": link,
+                    "position": _position("position", position),
+                    "tolerance_m": _number("position_tolerance_m", position_tolerance_m, low=1e-4, high=0.2),
+                }
+            ],
+            "goal_orientation_constraints": goal_orientation,
+            "path_orientation_constraints": [],
+            "planner": _choice("planner", planner, PLANNERS),
+            "refiner": _choice("refiner", refiner, REFINERS),
+            "allowed_planning_time_s": _number("planning_time_s", planning_time_s, low=0.01, high=MAX_DURATION_S),
+        }
+        return described, plan
+
+    async def plan_arm_move(
+        self,
+        arm: str,
+        position: list,
+        orientation: list | None = None,
+        position_tolerance_m: float = PLAN_POSITION_TOLERANCE_M,
+        orientation_tolerance_rad: float = PLAN_ORIENTATION_TOLERANCE_RAD,
+        free_axis: str = "none",
+        planning_time_s: float = PLANNING_TIME_S,
+    ) -> dict:
+        """Dry run of `move_arm_planned`: plan the collision-aware path to the
+        pose with `planner.plan_joint_path` and never execute it.
+
+        A plan the planner could not make is an answer, not an error:
+        `reachable` false with the planner's `failure_kind` and `message`.
+        Refusals (a rejected value, no depth frame yet), a cancel and an
+        endpoint that does not answer raise `RobotError`."""
+        args = {
+            "arm": arm,
+            "position": position,
+            "orientation": orientation,
+            "position_tolerance_m": position_tolerance_m,
+            "orientation_tolerance_rad": orientation_tolerance_rad,
+            "free_axis": free_axis,
+            "planning_time_s": planning_time_s,
+        }
+
+        def check() -> tuple[dict, dict]:
+            return self._plan_request(
+                arm, position, orientation, position_tolerance_m, orientation_tolerance_rad, free_axis, planning_time_s, PLANNER, REFINER
+            )
+
+        async def run(params: tuple[dict, dict]) -> dict:
+            described, plan = params
+            started = time.monotonic()
+            try:
+                planned = await self._tool("planner.plan_joint_path", plan)
+            except McpTaskLost as error:
+                raise RobotError("robot.plan_arm_move", UNAVAILABLE, "no_answer", error.message) from None
+            except McpToolError as error:
+                if error.outcome != FAILED:
+                    raise
+                return {
+                    "reachable": False,
+                    "failure_kind": error.failure_kind,
+                    "message": error.message,
+                    "waypoints": 0,
+                    "planning_s": round(time.monotonic() - started, 3),
+                    "final_pose": None,
+                    "start_in_collision": error.failure_kind == "start_in_collision",
+                }
+            path = next((item for item in planned.get("arms") or [] if item.get("arm_name") == described["name"]), None)
+            waypoints = (path or {}).get("waypoints") or []
+            if not waypoints:
+                return {
+                    "reachable": False,
+                    "failure_kind": "no_path",
+                    "message": "the planner answered no waypoints",
+                    "waypoints": 0,
+                    "planning_s": round(time.monotonic() - started, 3),
+                    "final_pose": None,
+                    "start_in_collision": False,
+                }
+            last = waypoints[-1]
+            return {
+                "reachable": True,
+                "failure_kind": "",
+                "message": "",
+                "waypoints": len(waypoints),
+                "planning_s": round(time.monotonic() - started, 3),
+                "final_pose": {"frame": planned.get("frame"), "position": last.get("position"), "orientation": last.get("orientation")},
+                "final_joint_positions": last.get("joint_positions"),
+                "start_in_collision": False,
+            }
+
+        return await self._governed("robot.plan_arm_move", args, check, run)
+
+    async def check_line(self, arm: str, waypoints: list, avoid_collisions: bool = True) -> dict:
+        """Whether the arm's grasp point can follow straight lines through
+        `waypoints` (each `{position, orientation}` or a bare position; a
+        missing orientation keeps the grasp point's orientation now), checked
+        by `planner.plan_cartesian_path` without moving.
+
+        Returns `fraction` (0 to 1, the share of the lines covered),
+        `reachable` (fraction >= 0.999), `failure_kind` and `message` (empty
+        when reachable), `waypoints` (path points) and `final_pose` (where the
+        valid part of the path ends)."""
+        args = {"arm": arm, "waypoints": waypoints, "avoid_collisions": avoid_collisions}
+
+        def check() -> tuple[dict, list[dict], bool]:
+            described = self._arm(arm)
+            if not described["grasp_link"]:
+                raise _Invalid(f"arm {arm} has no grasp link to check a line for")
+            listed = waypoints.tolist() if isinstance(waypoints, np.ndarray) else waypoints
+            if not isinstance(listed, (list, tuple)) or not listed:
+                raise _Invalid("`waypoints` must be a non-empty list of {position, orientation}")
+            poses = []
+            for index, point in enumerate(listed):
+                if isinstance(point, dict):
+                    pose = {"position": _position(f"waypoints[{index}].position", point.get("position"))}
+                    if point.get("orientation") is not None:
+                        pose["orientation"] = _quaternion(f"waypoints[{index}].orientation", point["orientation"])
+                else:
+                    pose = {"position": _position(f"waypoints[{index}]", point)}
+                poses.append(pose)
+            return described, poses, _boolean("avoid_collisions", avoid_collisions)
+
+        async def run(params: tuple[dict, list[dict], bool]) -> dict:
+            described, poses, avoid = params
+            if any("orientation" not in pose for pose in poses):
+                now = _state_of(await self._limb_state(), {})["arms"][described["name"]]["orientation"]
+                poses = [{**pose, "orientation": pose.get("orientation", now)} for pose in poses]
+            request = {
+                "arm_name": described["name"],
+                "start_joint_positions": [],
+                "link_name": described["grasp_link"],
+                "waypoints": poses,
+                "avoid_collisions": avoid,
+            }
+            try:
+                answer = await self._tool("planner.plan_cartesian_path", request)
+            except McpTaskLost as error:
+                raise RobotError("robot.check_line", UNAVAILABLE, "no_answer", error.message) from None
+            except McpToolError as error:
+                if error.outcome != FAILED:
+                    raise
+                return {"fraction": 0.0, "reachable": False, "failure_kind": error.failure_kind, "message": error.message, "waypoints": 0, "final_pose": None}
+            fraction = float(answer.get("fraction") or 0.0)
+            path = answer.get("waypoints") or []
+            last = path[-1] if path else None
+            reachable = fraction >= LINE_REACHED_FRACTION
+            return {
+                "fraction": fraction,
+                "reachable": reachable,
+                "failure_kind": "" if reachable else "partial",
+                "message": "" if reachable else f"the lines are covered to {fraction:.3f}: a pose is out of reach, collides, or its precision cannot be kept",
+                "waypoints": len(path),
+                "final_pose": None if last is None else {"frame": answer.get("frame"), "position": last.get("position"), "orientation": last.get("orientation")},
+            }
+
+        return await self._governed("robot.check_line", args, check, run)
+
+    async def check_joint_path(self, arm: str, waypoints: list, start_joint_positions: list | None = None) -> dict:
+        """Whether the joint path `robot.execute_joint_path` would run for the
+        arm (each waypoint a list of joint positions, rad, in the arm's joint
+        order) passes the planning scene, the depth map, the robot's own body
+        and the joint limits, checked by `planner.check_joint_path` without
+        moving. Starts where the arm stands, or at `start_joint_positions`.
+
+        Returns `clear` (bool), `clear_waypoints` (how many waypoints from the
+        first pass) and `reason` (what fails, empty when clear)."""
+        args = {"arm": arm, "waypoints": waypoints, "start_joint_positions": start_joint_positions}
+
+        def check() -> dict:
+            described = self._arm(arm)
+            listed = waypoints.tolist() if isinstance(waypoints, np.ndarray) else waypoints
+            if not isinstance(listed, (list, tuple)) or not listed:
+                raise _Invalid("`waypoints` must be a non-empty list of joint position lists")
+            points = []
+            for index, point in enumerate(listed):
+                joints = point.get("joint_positions") if isinstance(point, dict) else point
+                points.append({"joint_positions": _vector(f"waypoints[{index}]", joints, described["joints"])})
+            start = [] if start_joint_positions is None else _vector("start_joint_positions", start_joint_positions, described["joints"])
+            return {"arms": [{"arm_name": described["name"], "start_joint_positions": start, "waypoints": points}]}
+
+        async def run(request: dict) -> dict:
+            answer = await self._tool("planner.check_joint_path", request)
+            return {"clear": bool(answer.get("clear")), "clear_waypoints": int(answer.get("clear_waypoints") or 0), "reason": answer.get("reason", "")}
+
+        return await self._governed("robot.check_joint_path", args, check, run)
+
     # --- Motions -------------------------------------------------------
 
     async def move_arm(
@@ -1028,37 +1250,10 @@ class RobotGateway:
             "contact_gap_m": contact_gap_m,
         }
 
-        def check() -> dict:
-            described = self._arm(arm)
-            link = described["grasp_link"]
-            if not link:
-                raise _Invalid(f"arm {arm} has no grasp link to plan for")
-            goal_orientation = []
-            if orientation is not None:
-                goal_orientation.append(
-                    {
-                        "link_name": link,
-                        "orientation": _quaternion("orientation", orientation),
-                        "tolerance_rad": _number("orientation_tolerance_rad", orientation_tolerance_rad, low=1e-4, high=math.pi),
-                        "free_axis": _choice("free_axis", free_axis, FREE_AXES),
-                    }
-                )
-            plan = {
-                "arms": [{"arm_name": described["name"], "start_joint_positions": []}],
-                "goal_joint_constraints": [],
-                "goal_position_constraints": [
-                    {
-                        "link_name": link,
-                        "position": _position("position", position),
-                        "tolerance_m": _number("position_tolerance_m", position_tolerance_m, low=1e-4, high=0.2),
-                    }
-                ],
-                "goal_orientation_constraints": goal_orientation,
-                "path_orientation_constraints": [],
-                "planner": _choice("planner", planner, PLANNERS),
-                "refiner": _choice("refiner", refiner, REFINERS),
-                "allowed_planning_time_s": _number("planning_time_s", planning_time_s, low=0.01, high=MAX_DURATION_S),
-            }
+        def check() -> tuple:
+            described, plan = self._plan_request(
+                arm, position, orientation, position_tolerance_m, orientation_tolerance_rad, free_axis, planning_time_s, planner, refiner
+            )
             run_args = {
                 "duration_s": _number("duration_s", duration_s, low=0.0, high=MAX_DURATION_S),
                 "settle_timeout_s": _number("settle_timeout_s", settle_timeout_s, low=0.0, high=MAX_DURATION_S),
