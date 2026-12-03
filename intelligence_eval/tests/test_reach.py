@@ -84,3 +84,41 @@ async def test_t5_rejects_an_occluder_no_arm_picks():
     occluder = generate("T5", 0).check["occluder"]
     prepared, rejections = await prepare(sim, "T5", 0, FakeProbe(unreachable={occluder}))
     assert prepared is None and rejections and all(rejection["stage"] == "reach" for rejection in rejections)
+
+
+def test_grasp_height_follows_skills_pick():
+    from helpers import TOP, obj
+
+    from intelligence_eval.reach import grasp_height
+
+    apple = obj("apple", "apple", 1.2, 0.0)
+    soup = obj("soup_can", "soup_can", 1.2, 0.0)
+    assert grasp_height(apple) == pytest.approx(apple.top_z - 0.45 * apple.height)
+    assert grasp_height(soup) == pytest.approx(soup.top_z - 0.025)
+    assert apple.bottom_z == pytest.approx(TOP)
+
+
+async def test_configuration_samples_until_a_full_line():
+    from intelligence_eval.reach import ReachProbe
+
+    probe = ReachProbe.__new__(ReachProbe)
+    lines = iter([False, False, True])
+    planned = []
+
+    async def plan(arm, position, heading=None):
+        planned.append(arm)
+        return {"reachable": True, "final_joint_positions": [0.0] * 7, "final_pose": {"orientation": [1, 0, 0, 0]}}
+
+    async def line(arm, joints, position, orientation):
+        return {"reachable": next(lines)}
+
+    probe.plan, probe.line = plan, line
+    choice = await probe._configuration("left_arm", [0.3, 0.0, 0.4], None, [0.3, 0.0, 0.33])
+    assert choice["full"] and len(choice["samples"]) == 3
+
+    async def no_path(arm, position, heading=None):
+        return {"reachable": False, "failure_kind": "unreachable"}
+
+    probe.plan = no_path
+    choice = await probe._configuration("left_arm", [0.3, 0.0, 0.4], None, [0.3, 0.0, 0.33])
+    assert not choice["path"] and len(choice["samples"]) == 1

@@ -6,13 +6,14 @@ object in the planner's scene (which clears the object's cubes from the
 planner's depth map) with the grippers allowed to touch it; the box is
 removed after the probe. Then, for up to six (arm, jaw heading) tries, the
 arm on the object's side first, each arm with any heading and then its two
-preferred headings: plan the collision-aware path to the pre-grasp pose (the
-grasp point 7.5 cm over the grasp height, pointing down) with
-`planner.plan_joint_path` through the Brain's own `RobotGateway`
-(`plan_arm_move`), then check the straight line down to the grasp height (2.5
-cm under the object's top, at most half its height) from the planned pose
-with `planner.plan_cartesian_path`. The line is checked for reach alone: the
-object itself stands in its way in the planner's depth map. Each place
+preferred headings: up to four dry-run plans (`planner.plan_joint_path`
+through the Brain's own `RobotGateway`, `plan_arm_move`) to the pre-grasp
+pose (the grasp point 7.5 cm over the grasp height, pointing down), each
+followed by the straight line down to the grasp height from that plan's end
+joints (`planner.plan_cartesian_path`), until one line is full. The grasp
+height is 2.5 cm under the object's top, or 45 % of its height for a squat
+round object, at most half its height. The line is checked for reach alone:
+the object itself stands in its way in the planner's depth map. Each place
 target needs a plan to a point 12 cm over its top. Nothing moves the robot.
 
 A positive scenario whose required pick or place no arm reaches is rejected
@@ -39,6 +40,9 @@ from .snapshot import Snapshot
 
 PRE_GRASP_M = 0.075
 GRASP_DEPTH_M = 0.025
+SQUAT_ROUND_DEPTH = 0.45
+# Dry-run arm configurations sampled per (arm, heading) try for a line down.
+CONFIGURATION_SAMPLES = 4
 PLACE_CLEARANCE_M = 0.12
 PLANNING_TIME_S = 3.0
 LINE_REACHED = 0.999
@@ -84,6 +88,20 @@ def required_places(check: dict) -> list[str]:
     return []
 
 
+def grasp_height(state) -> float:
+    """The grasp point's height, as `skills.pick` chooses it: 2.5 cm under
+    the top, or 45 % of the height for a squat round object (footprint
+    length under 1.15 times its width, height under 1.3 times its width),
+    at most half the height and at least 1 cm over the bottom."""
+    length, width = max(state.half_extent_xy) * 2.0, min(state.half_extent_xy) * 2.0
+    height = state.height
+    depth = GRASP_DEPTH_M
+    if length < 1.15 * max(width, 1e-6) and height < 1.3 * max(width, 1e-6):
+        depth = max(depth, SQUAT_ROUND_DEPTH * height)
+    depth = min(depth, 0.5 * height)
+    return max(state.bottom_z + 0.01, state.top_z - depth)
+
+
 def pick_headings(arm: str) -> list[float | None]:
     """The jaw headings `skills.pick` tries for a round footprint: any
     heading first (None), then the arm's two most often planned headings."""
@@ -101,6 +119,7 @@ class ReachProbe:
         self.robot = robot
         self.robot_name = robot_name
         self.gateway = RobotGateway(robot, robot_name, EventLog(None))
+        self._cleared = False
 
     async def _arm(self, arm: str) -> dict:
         info = await self.gateway.info()
@@ -184,11 +203,25 @@ class ReachProbe:
         fraction = float(answer.get("fraction") or 0.0)
         return {"reachable": fraction >= LINE_REACHED, "fraction": round(fraction, 4)}
 
+    async def clear_stale_boxes(self) -> list[str]:
+        """Remove boxes that an earlier probe left in the planner's scene
+        (a probe that was interrupted); their ids."""
+        try:
+            scene = await self.gateway.get_planning_scene()
+        except RobotError:
+            return []
+        stale = [str(entry.get("id")) for entry in scene.get("objects") or [] if str(entry.get("id", "")).startswith(SCENE_PREFIX)]
+        for object_id in stale:
+            await self._remove_box(object_id)
+        return stale
+
     async def pick(self, snapshot: Snapshot, name: str, base_position: list[float], base_orientation: list[float]) -> dict:
+        if not self._cleared:
+            self._cleared = True
+            await self.clear_stale_boxes()
         state = snapshot[name]
         x, y = state.centre_xy
-        depth = min(GRASP_DEPTH_M, 0.5 * state.height)
-        grasp = to_base((x, y, state.top_z - depth), base_position, base_orientation)
+        grasp = to_base((x, y, grasp_height(state)), base_position, base_orientation)
         pre = [grasp[0], grasp[1], grasp[2] + PRE_GRASP_M]
         box = await self._add_box(name, state, base_position, base_orientation)
         try:
@@ -196,23 +229,34 @@ class ReachProbe:
         finally:
             await self._remove_box(box)
 
+    async def _configuration(self, arm: str, pre: list[float], heading: float | None, grasp: list[float]) -> dict:
+        """Up to CONFIGURATION_SAMPLES dry-run plans to the pre-grasp, each
+        with the line down from its end joints, stopping at the first full
+        line (as `skills._configuration_for_line`). No path on the first
+        plan ends the try; a later sample without a path is skipped."""
+        samples = []
+        for sample in range(1, CONFIGURATION_SAMPLES + 1):
+            planned = await self.plan(arm, pre, heading)
+            entry: dict = {"plan": {k: planned.get(k) for k in ("reachable", "failure_kind", "message", "planning_s")}}
+            samples.append(entry)
+            joints = planned.get("final_joint_positions")
+            orientation = (planned.get("final_pose") or {}).get("orientation")
+            if not planned.get("reachable") or not joints or not orientation:
+                if sample == 1:
+                    return {"path": False, "full": False, "samples": samples}
+                continue
+            entry["line"] = await self.line(arm, joints, grasp, orientation)
+            if entry["line"]["reachable"]:
+                return {"path": True, "full": True, "samples": samples}
+        return {"path": True, "full": False, "samples": samples}
+
     async def _pick_tries(self, name: str, grasp: list[float], pre: list[float], boxed: bool) -> dict:
         tries = []
         order = sorted(ARMS, key=lambda arm: (arm == "left_arm") != (grasp[1] >= 0))
         for arm, heading in [(arm, heading) for arm in order for heading in pick_headings(arm)][:MAX_PICK_TRIES]:
-            planned = await self.plan(arm, pre, heading)
-            attempt: dict = {
-                "arm": arm,
-                "heading_deg": None if heading is None else round(math.degrees(heading)),
-                "pre_grasp": [round(v, 4) for v in pre],
-                "plan": {k: planned.get(k) for k in ("reachable", "failure_kind", "message", "planning_s")},
-            }
-            tries.append(attempt)
-            if not planned.get("reachable"):
-                continue
-            orientation = (planned.get("final_pose") or {}).get("orientation") or list(gripper_down_quaternion(math.pi / 2))
-            attempt["line"] = await self.line(arm, planned.get("final_joint_positions") or [], grasp, orientation)
-            if attempt["line"]["reachable"]:
+            choice = await self._configuration(arm, pre, heading, grasp)
+            tries.append({"arm": arm, "heading_deg": None if heading is None else round(math.degrees(heading)), "pre_grasp": [round(v, 4) for v in pre], **choice})
+            if choice["full"]:
                 return {"object": name, "ok": True, "arm": arm, "grasp": [round(v, 4) for v in grasp], "scene_box": boxed, "tries": tries}
         return {"object": name, "ok": False, "grasp": [round(v, 4) for v in grasp], "scene_box": boxed, "tries": tries}
 
