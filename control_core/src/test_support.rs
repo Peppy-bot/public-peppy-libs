@@ -4,7 +4,9 @@
 //! nanoseconds of the rig's clock, the text logged while a test runs
 //! ([`Logged`]), a runtime clock a test sets ([`runtime_clock`]), one every
 //! thread of a test reads ([`shared_runtime_clock`]) and one before its first
-//! tick ([`unticked`]); and what this crate's loop tests share.
+//! tick ([`unticked`]); the stand-ins of a node's generated crate that the
+//! tests of the macros a node expands share ([`generated`]); and what this
+//! crate's loop tests share.
 
 use std::cell::Cell;
 use std::fmt::Display;
@@ -16,6 +18,7 @@ use std::time::{Duration, SystemTime};
 use crate::node_clock::ns_from_wire;
 use crate::sync::lock_ignoring_poison;
 
+pub mod generated;
 #[cfg(test)]
 pub(crate) mod loops;
 

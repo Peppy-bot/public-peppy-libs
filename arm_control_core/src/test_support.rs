@@ -1,35 +1,36 @@
 //! What the unit tests of this crate and of the nodes on it share, behind the
 //! `testing` feature for a node's: the arms by their places, the bundled
 //! descriptions, the arms and the postures built from them, the arms'
-//! parameters of a launch and their parse, the planner
-//! config and the planners of the tests, the poses the tests hold the arms
-//! at, an arm's joint state measured standing still at a time of its own,
-//! each arm measured where its planner holds it, how far a point
-//! stands from a segment, a placer over a tree of one fixed frame and a pose
-//! setpoint it places, move slots claimed as at a goal's admission, a goal
-//! context that sees whether its slot is free when each end is built, a goal
-//! of the lift and a measurement of it, the goals of joint paths and where
-//! their shares report, a path guard that
-//! lets every path through and one that holds every path short, the guard
-//! the tests judge paths against, the stop of a judgment that runs to its
-//! end, and the paths of a step no joint path moves.
+//! parameters of a launch and their parse, the planner config and the planners
+//! of the tests, the poses the tests hold the arms at, an arm's joint state
+//! measured standing still at a time of its own, each arm measured where its
+//! planner holds it, how far a point stands from a segment, a placer over a
+//! tree of one fixed frame and a pose setpoint it places, a placer over a tree
+//! whose frame rises between two times, the limbs of one kind with the queues
+//! of their goals, move slots claimed as at a goal's admission, a goal context
+//! that sees whether its slot is free when each end is built, a goal of the
+//! lift and a measurement of it, the goals of joint paths and where their
+//! shares report, a path guard that lets every path through and one that holds
+//! every path short, the guard the tests judge paths against, the stop of a
+//! judgment that runs to its end, and the paths of a step no joint path moves.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
-use control_core::loop_time::LoopTime;
+use control_core::loop_time::{Instants, LoopTime};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::node_clock::NodeClock;
 use control_core::path_timing::RoundedPath;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, RobotTree};
-use frame_tree::{FrameName, Publisher, StaticMessage, TransformRecord};
+use frame_tree::{FrameName, MovingMessage, Publisher, StaticMessage, TransformRecord};
 use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, BaseFrame, JointVec, Limit};
 use tokio::sync::mpsc;
 
 use crate::actions::MoveSlots;
+use crate::actions::postures::Limbs;
 use crate::arm_order::ArmOrder;
 use crate::config::{ArmLaunch, ArmParams};
 use crate::failure::{Failure, PathFailure};
@@ -43,7 +44,7 @@ use crate::planner::{
 };
 use crate::robot::{self, ARMS, Posture};
 use crate::settle::{ContactGap, Settle};
-use crate::streams::{ArmState, PoseSetpoint};
+use crate::streams::{ArmState, LeaderActivity, PoseSetpoint};
 
 /// The per-joint acceleration limits of the test planners: above the node's
 /// default (peppy.json5), so a move a test plays takes few ticks.
@@ -275,6 +276,57 @@ pub fn placer_waiting(wait: Duration) -> Placer {
         FrameName::parse("base_link").expect("a frame name"),
         wait,
     )
+}
+
+/// A placer on a node's clock that reads 1 s after [`measured_at`], whose tree
+/// holds the frame `mount` above the robot frame, `base_link`: 1 m above it at
+/// [`measured_at`], and 1.5 m above it at the clock's reading, the latest time
+/// it holds. It waits for nothing.
+pub fn placer_on_a_moving_mount() -> Placer {
+    let then = measured_at();
+    let now = then + Duration::from_secs(1);
+    let (clock, feed) = NodeClock::simulation();
+    let now_ns = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("a time after the epoch")
+        .as_nanos();
+    feed.tick(u64::try_from(now_ns).expect("a time within u64 nanoseconds"));
+    let tree = RobotTree::new(Duration::from_secs(10), clock).expect("a window");
+    let lift = Publisher {
+        core_node: "core".to_string(),
+        instance_id: "lift_inst".to_string(),
+    };
+    for (timestamp, height) in [(then, 1.0), (now, 1.5)] {
+        let measured = MovingMessage {
+            timestamp,
+            transforms: vec![TransformRecord {
+                frame: "base_link".to_string(),
+                child_frame: "mount".to_string(),
+                position: [0.0, 0.0, height],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            }],
+            start_timestamp: then,
+        };
+        tree.take_moving(&lift, &measured)
+            .expect("a transform of the mount");
+    }
+    Placer::new(
+        Arc::new(tree),
+        FrameName::parse("base_link").expect("a frame name"),
+        Duration::ZERO,
+    )
+}
+
+/// The limbs of one kind, each with no leader and a free move slot, and the
+/// queues that take their goals.
+pub fn limbs<G>() -> (Limbs<G>, PerArm<mpsc::Receiver<G>, ARMS>) {
+    let (goal_txs, queues) = PerArm::from_fn(|_| mpsc::channel(1)).unzip();
+    let limbs = Limbs {
+        goal_txs,
+        move_slots: PerArm::from_fn(|_| MoveSlot::default()),
+        activity: PerArm::from_fn(|_| LeaderActivity::on(Instants::Host)),
+    };
+    (limbs, queues)
 }
 
 /// A pose setpoint in `frame` at `timestamp`, or at the latest time for

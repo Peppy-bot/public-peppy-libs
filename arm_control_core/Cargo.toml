@@ -25,6 +25,10 @@ control_core = { path = "../control_core", features = ["testing"] }
 hegeltest = { version = "0.51", features = ["static-engine"] }
 tokio = { version = "1", features = ["test-util"] }
 
+[[test]]
+name = "node_macros"
+required-features = ["testing"]
+
 [profile.dev.package.self_collision_model]
 opt-level = 3
 

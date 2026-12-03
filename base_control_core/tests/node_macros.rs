@@ -4,21 +4,25 @@
 //! through the generated context, its final pose and its failure kind mapped, the handlers of
 //! base_motion_handlers! answer a refused goal in its action's failure kinds, and the listeners
 //! of base_listeners! hand the control loop each wheel measurement and each leader setpoint
-//! field for field. The macros name the node's crates by the paths `::peppygen` and
-//! `::peppylib`, so this crate stands in for both under those names, its root holding the items
-//! of each.
+//! field for field; and the port names each topic in the log of its refused declare. The macros
+//! name the node's crates by the paths `::peppygen` and `::peppylib`, so this crate stands in for
+//! both under those names, its root holding the items of each, those every such test shares from
+//! control_core's test_support.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
 
+pub use control_core::test_support::generated::{
+    CancelCause, CancellationToken, Decided, Error, IDENTITY, NANOS_PER_MILLI, Processor, Result,
+};
+
 use std::collections::VecDeque;
 use std::f64::consts::FRAC_PI_2;
-use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base_control_core::config::{AxisSpec, BaseConfig, BaseParameters, BaseParams};
-use base_control_core::control::{self, AcceptedGoal, Base, Event, WheelState};
+use base_control_core::control::{self, AcceptedGoal, Base, Event, Output, WheelState};
 use base_control_core::failure::{Failure, FailureKind as BaseFailureKind};
 use base_control_core::goal::{DriveGoal, GoalTarget, GoalVelocity, MoveGoal};
 use base_control_core::port::{FinalPose, GoalContext as _, MoveFeedback as _};
@@ -30,23 +34,11 @@ use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::test_support::{
-    RUNTIME_NS, SharedRuntimeClock, runtime_clock, shared_runtime_clock,
+    Logged, RUNTIME_NS, SharedRuntimeClock, runtime_clock, shared_runtime_clock, within,
 };
 use frame_tree::arithmetic::quaternion_of_yaw;
 use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
 use tokio::sync::{mpsc, oneshot};
-
-/// The generated crate's error. No stand-in fails.
-#[derive(Debug)]
-pub enum Error {}
-
-impl fmt::Display for Error {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {}
-    }
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
 
 /// The pose of a message of base_state's topics.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,29 +121,6 @@ impl TopicPublisher {
     }
 }
 
-/// The node's processor: the instance the runtime bound the node to.
-pub struct Processor;
-
-impl Processor {
-    pub fn bound_core_node(&self) -> &str {
-        "core"
-    }
-
-    pub fn bound_instance_id(&self) -> &str {
-        "base"
-    }
-}
-
-/// The cancel of a node that runs until its test ends.
-#[derive(Clone)]
-pub struct CancellationToken;
-
-impl CancellationToken {
-    pub async fn cancelled(&self) {
-        std::future::pending().await
-    }
-}
-
 /// The peer that sent a message.
 pub struct PeerInfo {
     pub producer: Producer,
@@ -176,22 +145,17 @@ impl<M> Subscription<M> {
     }
 }
 
-/// How the handler of an action decided a goal: accepted, or refused with a failure kind of the
-/// action and a message.
-#[derive(Debug, PartialEq)]
-pub enum Decided<K> {
-    Accepted,
-    Refused(K, String),
-}
-
 /// The decisions of an action's handler, in order.
 pub type Decisions<K> = Arc<Mutex<Vec<Decided<K>>>>;
 
-/// A node whose publishers record what they publish, whose streams carry the messages queued
-/// on them, each once, and whose actions decide the goals queued on them, once each.
+/// A node whose publishers record what they publish, which refuses the declare of the publisher
+/// of `refused`, whose streams carry the messages queued on them, each once, and whose actions
+/// decide the goals queued on them, once each.
 #[derive(Default)]
 pub struct NodeRunner {
     published: Published,
+    refused: Option<&'static str>,
+    stopped: CancellationToken,
     wheels: Mutex<Vec<(PeerInfo, joint_states::Message)>>,
     setpoints: Mutex<Vec<(PeerInfo, drive_setpoints::Message)>>,
     drive_goals: Mutex<Vec<drive_base::GoalRequestData>>,
@@ -206,12 +170,20 @@ impl NodeRunner {
     }
 
     pub fn cancellation_token(&self) -> &CancellationToken {
-        &CancellationToken
+        &self.stopped
     }
 
     /// The publisher of a topic.
     fn publisher(&self) -> TopicPublisher {
         TopicPublisher(Arc::clone(&self.published))
+    }
+
+    /// The publisher of `topic` as its declare gives it: the runtime refuses `refused`.
+    fn declared(&self, topic: &'static str) -> Result<TopicPublisher> {
+        if self.refused == Some(topic) {
+            return Err(Error::Refused(topic.to_owned()));
+        }
+        Ok(self.publisher())
     }
 }
 
@@ -222,13 +194,15 @@ macro_rules! emitted_topic {
             pub use crate::{MessageAngularLimits, MessageLinearLimits, MessagePose, MessageTwist};
             use crate::{NodeRunner, Payload, Result, TopicPublisher};
 
+            pub const TOPIC: &str = module_path!();
+
             #[allow(clippy::too_many_arguments)]
             pub fn build_message($($field: $type),*) -> Result<Payload> {
                 Ok($build)
             }
 
             pub async fn declare_publisher(runner: &NodeRunner) -> Result<TopicPublisher> {
-                Ok(runner.publisher())
+                runner.declared(TOPIC)
             }
         }
     };
@@ -327,15 +301,6 @@ pub mod drive_setpoints {
 
     pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<Message>> {
         Ok(Subscription::of(&runner.setpoints))
-    }
-}
-
-/// Why a goal's caller cancelled it.
-pub struct CancelCause(String);
-
-impl CancelCause {
-    pub fn reason(&self) -> &str {
-        &self.0
     }
 }
 
@@ -607,12 +572,9 @@ mod streams {
     }
 }
 
-const NANOS_PER_MILLI: i64 = 1_000_000;
-
 /// The reading a test on a multi-thread runtime holds the shared runtime clock at
 /// ([`SharedRuntimeClock`]), which its handlers and its control loop read on every thread.
 const SHARED_NS: i64 = 1_000 * NANOS_PER_MILLI;
-const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// The parameters of the base of the tests: each of its limits a value of its own, so a
 /// message that carried one limit in another's field shows it.
@@ -805,6 +767,34 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
             .iter()
             .any(|payload| matches!(payload, Payload::Transforms(_)))
     );
+}
+
+// The port declares each topic's publisher under its own output's name: a port whose declare of
+// one topic's publisher the runtime refuses gives no publishers, and logs that one declare under
+// the name of the topic's output.
+#[tokio::test]
+async fn a_refused_declare_is_logged_under_its_outputs_name() {
+    let topics = [
+        (joint_setpoints::TOPIC, Output::Wheels),
+        (base_states::TOPIC, Output::BaseStates),
+        (drive_states::TOPIC, Output::DriveStates),
+    ];
+    for (topic, output) in topics {
+        let (logged, _capture) = Logged::capture();
+        let runner = NodeRunner {
+            refused: Some(topic),
+            ..Default::default()
+        };
+        let tree =
+            RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0");
+        let declared = port::publishers(&runner, Arc::new(tree), runner.publisher()).await;
+        assert!(declared.is_err(), "the refused declare of {topic}");
+        assert_eq!(
+            logged.lines_holding(&format!("declare {} publisher", output.name())),
+            1,
+            "{topic}"
+        );
+    }
 }
 
 /// A final pose of the tests.
@@ -1060,7 +1050,9 @@ async fn reporting_status(config: &Arc<BaseConfig>) -> (BaseStatus, SharedRuntim
         })
         .await
         .expect("the control loop runs");
-    stopped.await.expect("the control loop answers the stop");
+    within("the control loop's answer to the stop", stopped)
+        .await
+        .expect("the control loop answers the stop");
     control_loop.abort();
     assert!(status.reports() && status.odometry_start().is_some());
     (status, clock)
@@ -1138,7 +1130,9 @@ async fn an_admitted_goal_reaches_the_control_loop_field_for_field() {
     )
     .await
     .expect("the handler serves its goals");
-    let Some(Event::Goal(AcceptedGoal::Drive { request, .. })) = control_loop.recv().await else {
+    let Some(Event::Goal(AcceptedGoal::Drive { request, .. })) =
+        within("the drive_base goal", control_loop.recv()).await
+    else {
         panic!("the drive_base goal reaches the control loop");
     };
     let drive_goal = DriveGoal {
@@ -1174,7 +1168,9 @@ async fn an_admitted_goal_reaches_the_control_loop_field_for_field() {
     )
     .await
     .expect("the handler serves its goals");
-    let Some(Event::Goal(AcceptedGoal::Move { request, .. })) = control_loop.recv().await else {
+    let Some(Event::Goal(AcceptedGoal::Move { request, .. })) =
+        within("the move_base goal", control_loop.recv()).await
+    else {
         panic!("the move_base goal reaches the control loop");
     };
     let move_goal = MoveGoal {
@@ -1240,7 +1236,7 @@ async fn the_listeners_hand_each_message_to_the_control_loop_field_for_field() {
     streams::run_wheel_listener(Arc::clone(&runner), events.clone()).await;
     streams::run_setpoint_listener(runner, placer, events).await;
 
-    let Some(Event::Wheels(wheels)) = receiving.recv().await else {
+    let Some(Event::Wheels(wheels)) = within("the wheels' state", receiving.recv()).await else {
         panic!("the wheels' state");
     };
     assert_eq!(
@@ -1254,7 +1250,7 @@ async fn the_listeners_hand_each_message_to_the_control_loop_field_for_field() {
     let Some(Event::Setpoint {
         velocity,
         received_ns,
-    }) = receiving.recv().await
+    }) = within("the leader's setpoint", receiving.recv()).await
     else {
         panic!("the leader's setpoint");
     };
