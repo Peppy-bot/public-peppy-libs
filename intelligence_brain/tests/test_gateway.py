@@ -371,6 +371,13 @@ async def test_only_allowlisted_operations_run(tmp_path, op: str) -> None:
         ("robot.capture", {"camera": "chest", "after": "soon"}, "after"),
         ("robot.move_arm_joints", {"arm": "left_arm", "joint_positions": [0.0] * 6}, "joint_positions"),
         ("robot.move_arm_joints", {"arm": "left_arm", "joint_positions": [2.0] + [0.0] * 6}, "limit"),
+        ("robot.move_arm_planned_joints", {"arm": "left_arm", "joint_positions": [0.0] * 6}, "joint_positions"),
+        ("robot.move_arm_planned_joints", {"arm": "left_arm", "joint_positions": [0.0] * 6 + [-1.502]}, "lower limit"),
+        ("robot.move_arm_planned_joints", {"arm": "left_arm", "joint_positions": [0.0] * 6 + [float("inf")]}, "finite"),
+        ("robot.move_arm_planned_joints", {"arm": "left_arm", "joint_positions": [0.0] * 7, "tolerance_rad": 0.0}, "tolerance_rad"),
+        ("robot.check_line", {"arm": "left_arm", "waypoints": [[0.3, 0.2, 0.4]], "start_joint_positions": [0.0] * 6}, "start_joint_positions"),
+        ("robot.check_line", {"arm": "left_arm", "waypoints": [{"position": [0.3, 0.2, 0.4], "orientation": [0, 1, 0, 0]}], "start_joint_positions": [0.0] * 6 + [float("nan")]}, "finite"),
+        ("robot.check_line", {"arm": "left_arm", "waypoints": [[0.3, 0.2, 0.4]], "start_joint_positions": [0.0] * 7}, "orientation"),
         ("brain.grab_item", {"item_id": "i1", "robot": "beta"}, "robot"),
         ("brain.grab_item", {"item_id": "i1", "gripper_name": "tentacle"}, "gripper"),
         ("brain.scan_items", {"timeout_s": "soon"}, "timeout_s"),
@@ -412,6 +419,95 @@ async def test_move_arm_planned_plans_then_executes(tmp_path) -> None:
     assert run["arms"][0]["settle_tolerances_rad"] == [0.05] * 7
     assert result["waypoints"] == 1 and result["final_pose"]["position"] == [0.4, -0.28, 0.56]
     assert gateway.metrics()["robot_actions"] == 1
+
+
+async def test_move_arm_planned_joints_plans_then_executes(tmp_path) -> None:
+    fake, world = fake_robot()
+    world.move_task = lambda: Task(polls=1, result={"arms": [{"arm_name": "right_arm", "final_joint_positions": [0.1] * 7, "ended_on_contact": False}]})
+    gateway, events = make_gateway(tmp_path, fake)
+    target = [0.1, 0.2, -0.3, 0.4, 0.0, 1.5005, -1.5]  # 1.5005 lies within the 0.001 slack past the limit
+    result = await gateway.execute("robot.move_arm_planned_joints", {"arm": "right_arm", "joint_positions": target, "tolerance_rad": 0.02, "planning_time_s": 2.0})
+    plan = mutating_calls(fake, "planner.plan_joint_path")[-1]["params"]["arguments"]
+    assert plan["arms"] == [{"arm_name": "right_arm", "start_joint_positions": []}]
+    assert plan["goal_joint_constraints"] == [
+        {"joint_name": f"right_arm_j{index}", "joint_position": value, "tolerance_above": 0.02, "tolerance_below": 0.02} for index, value in enumerate(target)
+    ]
+    assert plan["goal_position_constraints"] == [] and plan["goal_orientation_constraints"] == [] and plan["path_orientation_constraints"] == []
+    assert plan["allowed_planning_time_s"] == 2.0 and plan["planner"] == "rrt_connect" and plan["refiner"] == "none"
+    run = mutating_calls(fake, "robot.execute_joint_path")[-1]["params"]["arguments"]
+    assert run["arms"][0]["arm_name"] == "right_arm" and run["arms"][0]["waypoints"] == [{"joint_positions": [0.1] * 7}]
+    assert run["arms"][0]["expected_start_joint_positions"] == [0.0] * 7 and run["arms"][0]["settle_tolerances_rad"] == [0.05] * 7
+    assert run["duration_s"] == 0.0 and run["contact_gap_m"] == 0.0
+    assert result["final_joint_positions"] == [0.1] * 7 and result["final_pose"]["position"] == [0.4, -0.28, 0.56]
+    assert result["planned_joint_positions"] == [0.1] * 7 and result["waypoints"] == 1 and result["ended_on_contact"] is False
+    assert gateway.metrics()["robot_actions"] == 1
+    op = [event for event in events.recent("op") if event["op"] == "robot.move_arm_planned_joints"][-1]
+    assert op["outcome"] == "ok" and op["limb_state_start_ts"] and op["limb_state_end_ts"]
+
+
+async def test_move_arm_planned_joints_outside_a_limit_moves_nothing(tmp_path) -> None:
+    fake, _ = fake_robot()
+    gateway, _ = make_gateway(tmp_path, fake)
+    with pytest.raises(RobotError) as raised:
+        await gateway.move_arm_planned_joints("left_arm", [0.0, 1.6, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert (raised.value.outcome, raised.value.failure_kind, raised.value.operation) == (REFUSED, "rejected", "robot.move_arm_planned_joints")
+    assert "joint_positions[1]" in raised.value.message and "upper limit" in raised.value.message
+    assert mutating_calls(fake, "planner.plan_joint_path") == [] and mutating_calls(fake, "robot.execute_joint_path") == []
+    assert gateway.metrics()["robot_actions"] == 0
+
+
+@pytest.mark.parametrize("kind", ["no_path", "start_in_collision"])
+async def test_move_arm_planned_joints_planning_failure_is_failed(tmp_path, kind: str) -> None:
+    fake, _ = fake_robot()
+    fake.tools["planner.plan_joint_path"] = lambda _args: Task(
+        polls=0, status="failed", error={"code": -32603, "message": "x", "data": {"outcome": "failed", "failure_kind": kind, "message": f"{kind} here"}}
+    )
+    gateway, _ = make_gateway(tmp_path, fake)
+    with pytest.raises(RobotError) as raised:
+        await gateway.move_arm_planned_joints("left_arm", [0.0] * 7)
+    assert (raised.value.outcome, raised.value.failure_kind, raised.value.operation) == (FAILED, kind, "robot.move_arm_planned_joints")
+    assert raised.value.message == f"planning: {kind} here"
+    assert mutating_calls(fake, "robot.execute_joint_path") == []
+    assert gateway.metrics()["robot_actions"] == 1 and not gateway.motion_locked
+
+
+async def test_move_arm_planned_joints_is_governed_like_a_motion(tmp_path) -> None:
+    fake, _ = fake_robot()
+    gateway, _ = make_gateway(tmp_path, fake, max_robot_actions=1)
+    await gateway.move_arm_planned_joints("left_arm", [0.0] * 7)
+    with pytest.raises(RobotError) as raised:
+        await gateway.move_arm_planned_joints("left_arm", [0.0] * 7)
+    assert (raised.value.outcome, raised.value.failure_kind) == (BLOCKED, "budget")
+    gateway.limits.max_robot_actions = None
+    gateway.cancel("stop")
+    with pytest.raises(RobotError) as raised:
+        await gateway.move_arm_planned_joints("left_arm", [0.0] * 7)
+    assert raised.value.failure_kind == "stopping"
+    gateway.resume()
+    with pytest.raises(RobotError) as raised:
+        await gateway.move_arm_planned_joints("left_arm", [0.0] * 7)
+    assert raised.value.failure_kind == "motion_locked"
+    assert len(mutating_calls(fake, "planner.plan_joint_path")) == 1
+
+
+async def test_move_arm_planned_joints_cancel_while_executing(tmp_path) -> None:
+    import asyncio
+
+    fake, world = fake_robot()
+    world.move_task = lambda: Task(never_ends=True)
+    gateway, _ = make_gateway(tmp_path, fake)
+    await gateway.info()
+
+    async def cancel_soon() -> None:
+        await asyncio.sleep(0.05)
+        gateway.cancel("user stop")
+
+    canceller = asyncio.create_task(cancel_soon())
+    with pytest.raises(RobotError) as raised:
+        await gateway.move_arm_planned_joints("right_arm", [0.0] * 7)
+    await canceller
+    assert raised.value.outcome == CANCELLED and raised.value.operation == "robot.move_arm_planned_joints"
+    assert len(fake.methods("tasks/cancel")) == 1 and gateway.motion_locked
 
 
 async def test_brain_success_false_is_a_failure(tmp_path) -> None:
@@ -606,6 +702,25 @@ async def test_check_joint_path(tmp_path) -> None:
     assert raised.value.failure_kind == "rejected"
 
 
+async def test_check_line_from_start_joints(tmp_path) -> None:
+    fake, _ = fake_robot()
+    fake.tools["planner.plan_cartesian_path"] = direct(
+        {"frame": "base_link", "start_joint_positions": [0.2] * 7, "waypoints": [{"joint_positions": [0.2] * 7, "position": [0.3, -0.2, 0.35], "orientation": [0, 1, 0, 0]}], "fraction": 1.0}
+    )
+    gateway, _ = make_gateway(tmp_path, fake, max_robot_actions=0)
+    start = np.array([0.2, -0.1, 0.0, 1.2, 0.0, 0.3, -0.4])
+    down = {"position": [0.3, -0.2, 0.35], "orientation": [0, 1, 0, 0]}
+    result = await gateway.execute("robot.check_line", {"arm": "right_arm", "waypoints": [down], "start_joint_positions": start})
+    assert result["reachable"] is True and result["final_pose"]["position"] == [0.3, -0.2, 0.35]
+    sent = mutating_calls(fake, "planner.plan_cartesian_path")[-1]["params"]["arguments"]
+    assert sent["start_joint_positions"] == start.tolist() and sent["waypoints"] == [{"position": [0.3, -0.2, 0.35], "orientation": [0.0, 1.0, 0.0, 0.0]}]
+    reads = fake.methods("resources/read")
+    await gateway.check_line("right_arm", [down], start_joint_positions=None)
+    assert mutating_calls(fake, "planner.plan_cartesian_path")[-1]["params"]["arguments"]["start_joint_positions"] == []
+    assert len(fake.methods("resources/read")) == len(reads)  # every orientation given: no limb state read
+    assert gateway.metrics()["robot_actions"] == 0 and mutating_calls(fake, "robot.execute_joint_path") == []
+
+
 async def test_dry_runs_are_blocked_while_stopping(tmp_path) -> None:
     fake, _ = fake_robot()
     gateway, _ = make_gateway(tmp_path, fake)
@@ -656,6 +771,8 @@ async def test_cell_api_calls_fit_the_gateway(tmp_path) -> None:
                 api.robot.plan_arm_move("right_arm", [0.4, -0.2, 0.5], [0, 1, 0, 0], free_axis="z")["reachable"],
                 api.robot.check_line("right_arm", [[0.4, -0.2, 0.45], {"position": [0.4, -0.2, 0.4], "orientation": [0, 1, 0, 0]}])["reachable"],
                 api.robot.check_joint_path("right_arm", [np.zeros(7)])["clear"],
+                api.robot.check_line("right_arm", [{"position": [0.4, -0.2, 0.4], "orientation": [0, 1, 0, 0]}], start_joint_positions=np.full(7, 0.2))["reachable"],
+                api.robot.move_arm_planned_joints("right_arm", np.full(7, 0.3), tolerance_rad=0.02, planning_time_s=2, duration_s=1)["waypoints"],
                 api.robot.move_arm("right_arm", [0.4, -0.2, 0.5], duration_s=1)["ended_on_contact"],
                 api.robot.move_arm_planned("right_arm", [0.4, -0.2, 0.5], [0, 1, 0, 0], free_axis="z")["waypoints"],
                 api.robot.move_arm_joints("right_arm", np.zeros(7), duration_s=1)["ended_on_contact"],
@@ -673,5 +790,11 @@ async def test_cell_api_calls_fit_the_gateway(tmp_path) -> None:
     assert values[0] == "alpha" and values[2] == 10 and values[4] == (4, 4)
     assert values[5] is True and values[6] is True and values[7] is True and values[8] is True
     assert values[-1] == ["apple"]
+    assert values[9] is True and values[10] == 1
     sent = mutating_calls(fake, "planner.apply_attached_collision_object")[-1]["params"]["arguments"]
     assert sent == {"object_id": "test/box", "link_name": "right_arm_tcp", "touch_links": [], "operation": "detach", "robot": "alpha"}
+    line = mutating_calls(fake, "planner.plan_cartesian_path")[-1]["params"]["arguments"]
+    assert line["start_joint_positions"] == [0.2] * 7
+    plan = next(call for call in mutating_calls(fake, "planner.plan_joint_path") if call["params"]["arguments"]["goal_joint_constraints"])["params"]["arguments"]
+    assert [item["joint_position"] for item in plan["goal_joint_constraints"]] == [0.3] * 7
+    assert {item["tolerance_above"] for item in plan["goal_joint_constraints"]} == {0.02} and plan["allowed_planning_time_s"] == 2.0

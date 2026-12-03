@@ -97,6 +97,28 @@ def test_robot_operations_send_their_argument_shapes(recorder):
         assert protocol.encode_value(args) == args
 
 
+def test_joint_goal_operations_send_their_argument_shapes(recorder):
+    down = {"position": np.array([0.3, -0.2, 0.4]), "orientation": (0, 2, 0, 0)}
+    api.robot.check_line("right_arm", [down])
+    api.robot.check_line("right_arm", [down], start_joint_positions=np.arange(7) / 10, avoid_collisions=False)
+    api.robot.move_arm_planned_joints("right_arm", np.arange(7) / 10)
+    api.robot.move_arm_planned_joints("right_arm", [0.1] * 7, tolerance_rad=0.02, planning_time_s=5, duration_s=2)
+    assert [op for op, _ in recorder.calls] == ["robot.check_line"] * 2 + ["robot.move_arm_planned_joints"] * 2
+    pose = {"position": [0.3, -0.2, 0.4], "orientation": [0.0, 1.0, 0.0, 0.0]}
+    assert recorder.calls[0][1] == {"arm": "right_arm", "waypoints": [pose], "avoid_collisions": True}
+    assert recorder.calls[1][1] == {
+        "arm": "right_arm", "waypoints": [pose], "avoid_collisions": False, "start_joint_positions": [index / 10 for index in range(7)],
+    }
+    assert recorder.calls[2][1] == {
+        "arm": "right_arm", "joint_positions": [index / 10 for index in range(7)], "tolerance_rad": 0.01, "planning_time_s": 3.0, "duration_s": 0.0,
+    }
+    assert recorder.calls[3][1] == {
+        "arm": "right_arm", "joint_positions": [0.1] * 7, "tolerance_rad": 0.02, "planning_time_s": 5.0, "duration_s": 2.0,
+    }
+    for _, args in recorder.calls:
+        assert protocol.encode_value(args) == args
+
+
 def test_planner_operations(recorder):
     box = {"id": "table", "operation": "add", "position": [0.5, 0, 0.7], "orientation": [0, 0, 0, 1], "shapes": []}
     api.robot.planner.get_planning_scene()
@@ -172,6 +194,12 @@ def test_lookup_transform_returns_a_4x4(recorder):
         (lambda: api.robot.move_arm("a", [0, 0, 1], duration_s=-1), "duration_s"),
         (lambda: api.robot.move_gripper("g", 1.5), "between 0 and 1"),
         (lambda: api.robot.check_positions([]), "at least one point"),
+        (lambda: api.robot.move_arm_planned_joints("a", []), "finite numbers"),
+        (lambda: api.robot.move_arm_planned_joints("a", [0.0, float("nan")]), "finite numbers"),
+        (lambda: api.robot.move_arm_planned_joints("a", ["x"]), "joint positions"),
+        (lambda: api.robot.move_arm_planned_joints("a", [0.0] * 7, tolerance_rad=-0.1), "tolerance_rad"),
+        (lambda: api.robot.check_line("a", [[0, 0, 1]], start_joint_positions=[0.0, float("inf")]), "start_joint_positions"),
+        (lambda: api.robot.check_line("a", [[0, 0, 1]], start_joint_positions=[0.0] * 7), "orientation"),
         (lambda: api.show(np.zeros((4, 4, 3), dtype=np.float64)), "uint8"),
         (lambda: api.vlm.ask("q", [np.zeros((4, 4, 2), dtype=np.uint8)]), "H x W x 3"),
     ],

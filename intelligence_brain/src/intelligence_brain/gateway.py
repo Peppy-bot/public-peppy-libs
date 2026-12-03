@@ -51,6 +51,9 @@ PLAN_ORIENTATION_TOLERANCE_RAD = 0.05
 PLANNER = "rrt_connect"
 REFINER = "none"
 PLANNING_TIME_S = 1.0
+# The planned joint move's goal tolerance per joint and planning time.
+PLAN_JOINT_TOLERANCE_RAD = 0.01
+PLAN_JOINTS_TIME_S = 3.0
 PLANNERS = ("rrt_connect", "rrt_star")
 # A line check passes when its lines are covered to this share.
 LINE_REACHED_FRACTION = 0.999
@@ -114,6 +117,7 @@ OPERATIONS: dict[str, OpSpec] = {
     "robot.check_joint_path": OpSpec("read", "check_joint_path"),
     "robot.move_arm": OpSpec("motion", "move_arm"),
     "robot.move_arm_planned": OpSpec("motion", "move_arm_planned"),
+    "robot.move_arm_planned_joints": OpSpec("motion", "move_arm_planned_joints"),
     "robot.move_arm_joints": OpSpec("motion", "move_arm_joints"),
     "robot.move_gripper": OpSpec("motion", "move_gripper"),
     "robot.move_to_ready": OpSpec("motion", "move_to_ready"),
@@ -1076,19 +1080,23 @@ class RobotGateway:
 
         return await self._governed("robot.plan_arm_move", args, check, run)
 
-    async def check_line(self, arm: str, waypoints: list, avoid_collisions: bool = True) -> dict:
+    async def check_line(
+        self, arm: str, waypoints: list, avoid_collisions: bool = True, start_joint_positions: list | None = None
+    ) -> dict:
         """Whether the arm's grasp point can follow straight lines through
         `waypoints` (each `{position, orientation}` or a bare position; a
         missing orientation keeps the grasp point's orientation now), checked
-        by `planner.plan_cartesian_path` without moving.
+        by `planner.plan_cartesian_path` without moving. The lines start where
+        the arm stands, or at `start_joint_positions` (rad, the arm's joint
+        order), where every waypoint must name its orientation.
 
         Returns `fraction` (0 to 1, the share of the lines covered),
         `reachable` (fraction >= 0.999), `failure_kind` and `message` (empty
         when reachable), `waypoints` (path points) and `final_pose` (where the
         valid part of the path ends)."""
-        args = {"arm": arm, "waypoints": waypoints, "avoid_collisions": avoid_collisions}
+        args = {"arm": arm, "waypoints": waypoints, "avoid_collisions": avoid_collisions, "start_joint_positions": start_joint_positions}
 
-        def check() -> tuple[dict, list[dict], bool]:
+        def check() -> tuple[dict, list[dict], bool, list[float]]:
             described = self._arm(arm)
             if not described["grasp_link"]:
                 raise _Invalid(f"arm {arm} has no grasp link to check a line for")
@@ -1104,16 +1112,20 @@ class RobotGateway:
                 else:
                     pose = {"position": _position(f"waypoints[{index}]", point)}
                 poses.append(pose)
-            return described, poses, _boolean("avoid_collisions", avoid_collisions)
+            start = [] if start_joint_positions is None else _vector("start_joint_positions", start_joint_positions, described["joints"])
+            if start and any("orientation" not in pose for pose in poses):
+                # The orientation now belongs to where the arm stands, not to the start.
+                raise _Invalid("with `start_joint_positions` every waypoint must name its orientation")
+            return described, poses, _boolean("avoid_collisions", avoid_collisions), start
 
-        async def run(params: tuple[dict, list[dict], bool]) -> dict:
-            described, poses, avoid = params
+        async def run(params: tuple[dict, list[dict], bool, list[float]]) -> dict:
+            described, poses, avoid, start = params
             if any("orientation" not in pose for pose in poses):
                 now = _state_of(await self._limb_state(), {})["arms"][described["name"]]["orientation"]
                 poses = [{**pose, "orientation": pose.get("orientation", now)} for pose in poses]
             request = {
                 "arm_name": described["name"],
-                "start_joint_positions": [],
+                "start_joint_positions": start,
                 "link_name": described["grasp_link"],
                 "waypoints": poses,
                 "avoid_collisions": avoid,
@@ -1254,65 +1266,144 @@ class RobotGateway:
             described, plan = self._plan_request(
                 arm, position, orientation, position_tolerance_m, orientation_tolerance_rad, free_axis, planning_time_s, planner, refiner
             )
-            run_args = {
-                "duration_s": _number("duration_s", duration_s, low=0.0, high=MAX_DURATION_S),
-                "settle_timeout_s": _number("settle_timeout_s", settle_timeout_s, low=0.0, high=MAX_DURATION_S),
-                "contact_gap_m": _number("contact_gap_m", contact_gap_m, low=0.0, high=1.0),
-            }
-            tolerance = _number("settle_tolerance_rad", settle_tolerance_rad, low=1e-4, high=1.0)
-            return described, plan, run_args, tolerance
+            return described, plan, *self._execute_args(duration_s, settle_timeout_s, contact_gap_m, settle_tolerance_rad)
 
         async def run(params: tuple) -> dict:
-            described, plan, run_args, tolerance = params
-            started = time.monotonic()
-            try:
-                planned = await self._tool("planner.plan_joint_path", plan)
-            except McpToolError as error:
-                if isinstance(error, McpTaskLost):
-                    # A plan moves nothing; its lost end leaves the robot where it was.
-                    raise RobotError("robot.move_arm_planned", UNAVAILABLE, "no_answer", f"planning: {error.message}") from None
-                raise RobotError("robot.move_arm_planned", error.outcome, error.failure_kind, f"planning: {error.message}") from None
-            planning_s = time.monotonic() - started
-            path = next((item for item in planned.get("arms") or [] if item.get("arm_name") == described["name"]), None)
-            if path is None or not path.get("waypoints"):
-                raise RobotError("robot.move_arm_planned", FAILED, "no_path", "the planner answered no waypoints")
-            joints = len(path.get("start_joint_positions") or path["waypoints"][0]["joint_positions"])
-            remaining = self.limits.operation_deadline_s - (time.monotonic() - started)
-            ran = await self._tool(
-                "robot.execute_joint_path",
-                {
-                    "arms": [
-                        {
-                            "arm_name": described["name"],
-                            "waypoints": [{"joint_positions": list(point["joint_positions"])} for point in path["waypoints"]],
-                            "expected_start_joint_positions": list(path.get("start_joint_positions") or []),
-                            "settle_tolerances_rad": [tolerance] * joints,
-                        }
-                    ],
-                    **run_args,
-                },
-                deadline_s=max(1.0, remaining),
-            )
-            moved = next((item for item in ran.get("arms") or [] if item.get("arm_name") == described["name"]), {})
-            last = path["waypoints"][-1]
-            final_pose = None
-            try:
-                limb = await self._limb_state()
-                pose = _state_of(limb, {})["arms"].get(described["name"])
-                if pose is not None:
-                    final_pose = {"frame": limb.get("frame"), "timestamp": limb.get("timestamp"), "position": pose["position"], "orientation": pose["orientation"]}
-            except (McpTransportError, McpProtocolError):
-                pass
-            return {
-                "final_pose": final_pose,
-                "final_joint_positions": moved.get("final_joint_positions"),
-                "ended_on_contact": bool(moved.get("ended_on_contact")),
-                "planned_pose": {"frame": planned.get("frame"), "position": last.get("position"), "orientation": last.get("orientation")},
-                "waypoints": len(path["waypoints"]),
-                "planning_s": round(planning_s, 3),
-            }
+            return await self._plan_and_execute("robot.move_arm_planned", *params)
 
         return await self._governed("robot.move_arm_planned", args, check, run)
+
+    async def move_arm_planned_joints(
+        self,
+        arm: str,
+        joint_positions: list,
+        tolerance_rad: float = PLAN_JOINT_TOLERANCE_RAD,
+        planning_time_s: float = PLAN_JOINTS_TIME_S,
+        duration_s: float = 0.0,
+        planner: str = PLANNER,
+        refiner: str = REFINER,
+        settle_tolerance_rad: float = SETTLE_JOINT_TOLERANCE_RAD,
+        settle_timeout_s: float = SETTLE_TIMEOUT_S,
+        contact_gap_m: float = 0.0,
+    ) -> dict:
+        """Move one arm to a joint configuration (rad, the arm's joint order)
+        on a collision-aware path: `planner.plan_joint_path` with a goal
+        constraint on every joint of the arm (within `tolerance_rad` either
+        side), then `robot.execute_joint_path`."""
+        args = {
+            "arm": arm,
+            "joint_positions": joint_positions,
+            "tolerance_rad": tolerance_rad,
+            "planning_time_s": planning_time_s,
+            "duration_s": duration_s,
+            "planner": planner,
+            "refiner": refiner,
+            "settle_tolerance_rad": settle_tolerance_rad,
+            "settle_timeout_s": settle_timeout_s,
+            "contact_gap_m": contact_gap_m,
+        }
+
+        def check() -> tuple:
+            described = self._arm(arm)
+            joints = self._joint_target(described, joint_positions)
+            names = described["joint_names"]
+            if len(names) != len(joints):
+                raise _Invalid(f"arm {arm} names {len(names)} joints for its {len(joints)} joint positions")
+            goal_tolerance = _number("tolerance_rad", tolerance_rad, low=1e-4, high=0.5)
+            plan = {
+                "arms": [{"arm_name": described["name"], "start_joint_positions": []}],
+                "goal_joint_constraints": [
+                    {"joint_name": name, "joint_position": value, "tolerance_above": goal_tolerance, "tolerance_below": goal_tolerance}
+                    for name, value in zip(names, joints)
+                ],
+                "goal_position_constraints": [],
+                "goal_orientation_constraints": [],
+                "path_orientation_constraints": [],
+                "planner": _choice("planner", planner, PLANNERS),
+                "refiner": _choice("refiner", refiner, REFINERS),
+                "allowed_planning_time_s": _number("planning_time_s", planning_time_s, low=0.01, high=MAX_DURATION_S),
+            }
+            return described, plan, *self._execute_args(duration_s, settle_timeout_s, contact_gap_m, settle_tolerance_rad)
+
+        async def run(params: tuple) -> dict:
+            return await self._plan_and_execute("robot.move_arm_planned_joints", *params)
+
+        return await self._governed("robot.move_arm_planned_joints", args, check, run)
+
+    @staticmethod
+    def _execute_args(duration_s: Any, settle_timeout_s: Any, contact_gap_m: Any, settle_tolerance_rad: Any) -> tuple[dict, float]:
+        """The `robot.execute_joint_path` timing arguments and the settle
+        tolerance per joint of a planned move."""
+        run_args = {
+            "duration_s": _number("duration_s", duration_s, low=0.0, high=MAX_DURATION_S),
+            "settle_timeout_s": _number("settle_timeout_s", settle_timeout_s, low=0.0, high=MAX_DURATION_S),
+            "contact_gap_m": _number("contact_gap_m", contact_gap_m, low=0.0, high=1.0),
+        }
+        return run_args, _number("settle_tolerance_rad", settle_tolerance_rad, low=1e-4, high=1.0)
+
+    async def _plan_and_execute(self, op: str, described: dict, plan: dict, run_args: dict, tolerance: float) -> dict:
+        """Plan with `planner.plan_joint_path`, run the path with
+        `robot.execute_joint_path` and read where the arm ended."""
+        started = time.monotonic()
+        try:
+            planned = await self._tool("planner.plan_joint_path", plan)
+        except McpToolError as error:
+            if isinstance(error, McpTaskLost):
+                # A plan moves nothing; its lost end leaves the robot where it was.
+                raise RobotError(op, UNAVAILABLE, "no_answer", f"planning: {error.message}") from None
+            raise RobotError(op, error.outcome, error.failure_kind, f"planning: {error.message}") from None
+        planning_s = time.monotonic() - started
+        path = next((item for item in planned.get("arms") or [] if item.get("arm_name") == described["name"]), None)
+        if path is None or not path.get("waypoints"):
+            raise RobotError(op, FAILED, "no_path", "the planner answered no waypoints")
+        joints = len(path.get("start_joint_positions") or path["waypoints"][0]["joint_positions"])
+        remaining = self.limits.operation_deadline_s - (time.monotonic() - started)
+        ran = await self._tool(
+            "robot.execute_joint_path",
+            {
+                "arms": [
+                    {
+                        "arm_name": described["name"],
+                        "waypoints": [{"joint_positions": list(point["joint_positions"])} for point in path["waypoints"]],
+                        "expected_start_joint_positions": list(path.get("start_joint_positions") or []),
+                        "settle_tolerances_rad": [tolerance] * joints,
+                    }
+                ],
+                **run_args,
+            },
+            deadline_s=max(1.0, remaining),
+        )
+        moved = next((item for item in ran.get("arms") or [] if item.get("arm_name") == described["name"]), {})
+        last = path["waypoints"][-1]
+        final_pose = None
+        try:
+            limb = await self._limb_state()
+            pose = _state_of(limb, {})["arms"].get(described["name"])
+            if pose is not None:
+                final_pose = {"frame": limb.get("frame"), "timestamp": limb.get("timestamp"), "position": pose["position"], "orientation": pose["orientation"]}
+        except (McpTransportError, McpProtocolError):
+            pass
+        return {
+            "final_pose": final_pose,
+            "final_joint_positions": moved.get("final_joint_positions"),
+            "ended_on_contact": bool(moved.get("ended_on_contact")),
+            "planned_pose": {"frame": planned.get("frame"), "position": last.get("position"), "orientation": last.get("orientation")},
+            "planned_joint_positions": list(last.get("joint_positions") or []),
+            "waypoints": len(path["waypoints"]),
+            "planning_s": round(planning_s, 3),
+        }
+
+    def _joint_target(self, described: dict, joint_positions: Any) -> list[float]:
+        """A joint configuration of the arm, each joint at most
+        `JOINT_LIMIT_SLACK_RAD` outside its limits."""
+        joints = _vector("joint_positions", joint_positions, described["joints"])
+        lower, upper = described["joint_lower_limits"], described["joint_upper_limits"]
+        for index, value in enumerate(joints):
+            if index < len(lower) and value < lower[index] - JOINT_LIMIT_SLACK_RAD:
+                raise _Invalid(f"`joint_positions[{index}]` {value:.4f} is below the joint's lower limit {lower[index]}")
+            if index < len(upper) and value > upper[index] + JOINT_LIMIT_SLACK_RAD:
+                raise _Invalid(f"`joint_positions[{index}]` {value:.4f} is above the joint's upper limit {upper[index]}")
+        return joints
 
     async def move_arm_joints(
         self,
@@ -1335,13 +1426,7 @@ class RobotGateway:
 
         def check() -> dict:
             described = self._arm(arm)
-            joints = _vector("joint_positions", joint_positions, described["joints"])
-            lower, upper = described["joint_lower_limits"], described["joint_upper_limits"]
-            for index, value in enumerate(joints):
-                if index < len(lower) and value < lower[index] - JOINT_LIMIT_SLACK_RAD:
-                    raise _Invalid(f"`joint_positions[{index}]` {value:.4f} is below the joint's lower limit {lower[index]}")
-                if index < len(upper) and value > upper[index] + JOINT_LIMIT_SLACK_RAD:
-                    raise _Invalid(f"`joint_positions[{index}]` {value:.4f} is above the joint's upper limit {upper[index]}")
+            joints = self._joint_target(described, joint_positions)
             tolerance = _number("settle_tolerance_rad", settle_tolerance_rad, low=1e-4, high=1.0)
             return {
                 "arm_name": described["name"],

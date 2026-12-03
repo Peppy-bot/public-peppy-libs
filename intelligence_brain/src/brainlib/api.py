@@ -160,6 +160,17 @@ def _pose(value: Any, name: str) -> dict | None:
     return {"position": _vector(value, 3, name)}
 
 
+def _joints(value: Any, name: str) -> list[float]:
+    """A non-empty list of finite joint positions (rad)."""
+    try:
+        joints = [float(item) for item in np.asarray(value, dtype=np.float64).reshape(-1)]
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} must be joint positions (numbers), not {value!r}") from error
+    if not joints or not all(_math.isfinite(item) for item in joints):
+        raise ValueError(f"{name} must be finite numbers, one per joint of the arm, not {joints}")
+    return joints
+
+
 def _nonnegative(value: float, name: str) -> float:
     number = float(value)
     if not _math.isfinite(number) or number < 0:
@@ -388,10 +399,16 @@ class Robot:
         obstacles, "no_path" when none joins them, "start_in_collision" when
         the arm starts touching or too near an obstacle; empty when
         reachable), `start_in_collision` (bool), `waypoints` (the number of
-        path points), `planning_s` and `final_pose` (the planned grasp-point
+        path points), `planning_s`, `final_pose` (the planned grasp-point
         `position` and `orientation` at the path's end, None when not
-        reachable). Raises `RobotError` only when the planner refused the
-        request (a rejected value, no depth frame yet) or did not answer."""
+        reachable) and, when reachable, `final_joint_positions` (the arm's
+        joints at the path's end, rad, in the order of `robot.info()` joint
+        names). The planner samples its goal joints anew each time, so two
+        plans to one pose can end in different arm configurations: pass the
+        `final_joint_positions` of the plan you choose to `check_line(...,
+        start_joint_positions=...)` and `move_arm_planned_joints`. Raises
+        `RobotError` only when the planner refused the request (a rejected
+        value, no depth frame yet) or did not answer."""
         return _call(
             "robot.plan_arm_move",
             {
@@ -405,7 +422,14 @@ class Robot:
             },
         )
 
-    def check_line(self, arm: str, waypoints: Iterable[Any], *, avoid_collisions: bool = True) -> dict:
+    def check_line(
+        self,
+        arm: str,
+        waypoints: Iterable[Any],
+        *,
+        avoid_collisions: bool = True,
+        start_joint_positions: Sequence[float] | None = None,
+    ) -> dict:
         """Whether `arm`'s grasp point can follow straight lines from where it
         stands through `waypoints`, without moving: the planner computes the
         Cartesian path. Each waypoint is a dict `{"position": [x, y, z],
@@ -414,8 +438,19 @@ class Robot:
         `avoid_collisions` False only reach and precision are checked (no
         obstacle), which tells whether an obstacle is what blocks a line.
 
+        `start_joint_positions` (rad, in the order of `robot.info()` joint
+        names, one per joint of the arm) starts the lines from that arm
+        configuration instead of where the arm stands, such as the
+        `final_joint_positions` of a `plan_arm_move`; the lines then start at
+        the grasp-point pose of that configuration, and every waypoint must
+        name its orientation.
+
         Use it before a straight approach or retreat (a descent onto an item,
-        a lift) to learn whether `move_arm` can do it.
+        a lift) to learn whether `move_arm` can do it. For a descent after a
+        planned move, check the line from each candidate plan's end joints
+        and move with `move_arm_planned_joints` to the one whose line is
+        reachable: the same pose reached in another arm configuration can
+        leave the joint limits partway down.
 
         Returns a dict with `fraction` (0 to 1, the share of the lines the
         arm can follow), `reachable` (bool, fraction >= 0.999), `failure_kind`
@@ -424,7 +459,12 @@ class Robot:
         poses = [_pose(point, "waypoint") for point in waypoints]
         if not poses:
             raise ValueError("waypoints must hold at least one pose")
-        return _call("robot.check_line", {"arm": str(arm), "waypoints": poses, "avoid_collisions": bool(avoid_collisions)})
+        args: dict[str, Any] = {"arm": str(arm), "waypoints": poses, "avoid_collisions": bool(avoid_collisions)}
+        if start_joint_positions is not None:
+            args["start_joint_positions"] = _joints(start_joint_positions, "start_joint_positions")
+            if any("orientation" not in pose for pose in poses):
+                raise ValueError("with start_joint_positions every waypoint needs an 'orientation'")
+        return _call("robot.check_line", args)
 
     def check_joint_path(
         self, arm: str, waypoints: Iterable[Sequence[float]], *, start_joint_positions: Sequence[float] | None = None
@@ -537,6 +577,52 @@ class Robot:
                 "position_tolerance_m": _nonnegative(position_tolerance_m, "position_tolerance_m"),
                 "orientation_tolerance_rad": _nonnegative(orientation_tolerance_rad, "orientation_tolerance_rad"),
                 "free_axis": str(free_axis),
+                "planning_time_s": _nonnegative(planning_time_s, "planning_time_s"),
+                "duration_s": _nonnegative(duration_s, "duration_s"),
+            },
+        )
+
+    def move_arm_planned_joints(
+        self,
+        arm: str,
+        joint_positions: Sequence[float],
+        *,
+        tolerance_rad: float = 0.01,
+        planning_time_s: float = 3.0,
+        duration_s: float = 0.0,
+    ) -> dict:
+        """Move `arm` to the joint configuration `joint_positions` (rad, in the
+        order of `robot.info()` joint names, one per joint of the arm) along a
+        collision-free joint path: the planner plans around the planning
+        scene (`robot.planner`), what the depth camera has seen and the robot
+        itself, and the robot executes the path. A robot action.
+
+        Use it to reach a pose in one chosen arm configuration: plan the pose
+        with `plan_arm_move` (several times if needed), check the next line
+        with `check_line(..., start_joint_positions=...)` from each plan's
+        `final_joint_positions`, then pass the chosen ones here.
+        `move_arm_planned` to the same pose may end in another configuration.
+
+        `tolerance_rad`: how far each joint may end from its target, either
+        side. `planning_time_s`: the planner's time. `duration_s`: the
+        execution (0 for the fastest).
+
+        Returns a dict with `final_joint_positions` (the measured joints at
+        the end), `final_pose` (the measured grasp-point `position` and
+        `orientation`), `planned_pose` (the grasp-point pose at the path's
+        end), `waypoints`, `planning_s` and `ended_on_contact`. Raises
+        `RobotError`: `refused` with failure_kind "rejected", before anything
+        moves, for a target more than 0.001 rad outside a joint limit or of
+        the wrong length; `failed` with the planner's failure_kind (such as
+        "no_path" or "start_in_collision") and message when no path was
+        found; `failed` when execution did not settle.
+        """
+        return _call(
+            "robot.move_arm_planned_joints",
+            {
+                "arm": str(arm),
+                "joint_positions": _joints(joint_positions, "joint_positions"),
+                "tolerance_rad": _nonnegative(tolerance_rad, "tolerance_rad"),
                 "planning_time_s": _nonnegative(planning_time_s, "planning_time_s"),
                 "duration_s": _nonnegative(duration_s, "duration_s"),
             },

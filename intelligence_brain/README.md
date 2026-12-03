@@ -54,8 +54,12 @@ The worker may name only these operations. The gateway fixes the robot: no opera
 | `robot.describe_workspace` | surface_height | the endpoint's answer |
 | `robot.check_positions` | points | the endpoint's answer |
 | `robot.check_arm_move` | arm, position, orientation, duration_s | reachable, reason, duration_s |
+| `robot.plan_arm_move` | arm, position, orientation, tolerances, free_axis, planning time | reachable, failure_kind, message, waypoints, planning_s, final_pose, final_joint_positions (a dry run of `robot.move_arm_planned`: plans, never moves, not a robot action) |
+| `robot.check_line` | arm, waypoints, avoid_collisions, start_joint_positions (optional, else where the arm stands) | fraction, reachable, failure_kind, message, waypoints, final_pose (`planner.plan_cartesian_path`, never moves) |
+| `robot.check_joint_path` | arm, waypoints (joint positions), start_joint_positions (optional) | clear, clear_waypoints, reason (`planner.check_joint_path`, never moves) |
 | `robot.move_arm` | arm, position, orientation, duration_s, contact_gap_m, settle tolerances | final_pose, ended_on_contact (a straight line) |
 | `robot.move_arm_planned` | arm, position, orientation, tolerances, planning time, duration_s | final_pose (collision-aware: `planner.plan_joint_path` then `robot.execute_joint_path`) |
+| `robot.move_arm_planned_joints` | arm, joint_positions, tolerance_rad, planning time, duration_s | final_joint_positions, final_pose (collision-aware to a joint goal: `planner.plan_joint_path` with a constraint per joint, then `robot.execute_joint_path`; targets more than 0.001 rad past a limit are refused before anything moves) |
 | `robot.move_arm_joints` | arm, joint_positions, duration_s | final joints |
 | `robot.move_gripper` | gripper, opening (0 closed, 1 open), max_effort | final_opening, settled |
 | `robot.move_to_ready`, `robot.move_to_home` | duration_s | |
