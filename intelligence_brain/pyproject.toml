@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "intelligence_brain"
+version = "0.1.0"
+description = "The Real-time Intelligence Brain: a Director model that observes a robot through its robot_control MCP endpoint, writes and runs Python code-as-policy in an isolated worker, acts through a governed gateway, verifies the outcome from fresh observations and reports it."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    # The Director's model provider.
+    "anthropic>=2.16",
+    # The MCP client of the trusted gateway (Streamable HTTP).
+    "httpx>=0.28",
+    # The local task service (127.0.0.1 only) and its event stream.
+    "aiohttp>=3.11",
+    # Frames, geometry and perception, on the host and in the worker.
+    "numpy>=2.0",
+    "scipy>=1.13",
+    "opencv-python-headless>=4.10",
+    "pillow>=10",
+]
+
+[project.scripts]
+intelligence-brain = "intelligence_brain.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/intelligence_brain", "src/brainlib"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.25"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Live tests drive the running stack (Waldo, robot_control on 127.0.0.1:8900);
+# they run only with `-m live`.
+markers = ["live: needs the running simulation stack and robot_control endpoint"]
+addopts = "-m 'not live'"

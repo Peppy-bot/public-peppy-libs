@@ -1,0 +1,14 @@
+{
+  simulation_schema: "world/v1",
+  manifest: { name: "intelligence_fixture_b", revision: 1 },
+  catalogue: "CATALOGUE",
+  scene: { asset: "scene/default" },
+  robots: { alpha: { join: { option: "openarm_sim" }, stand: { object: "table", landmark: "top", side: "-x", raise_m: 0.47 } } },
+  objects: {
+    table: { asset: "object/polyhaven_wooden_table_02", pose: { position: [1.5, 0, 0], yaw: 0 }, physics: "static" },
+    tuna: { asset: "object/ycb_tuna_fish_can", pose: { position: [1.06, -0.16, 0.80], yaw: 0 }, physics: "dynamic" },
+    soup: { asset: "object/ycb_tomato_soup_can", pose: { position: [1.22, -0.06, 0.80], yaw: 1.0 }, physics: "dynamic" },
+    beans: { asset: "object/polyhaven_long_life_food_beans", pose: { position: [1.10, 0.04, 0.80], yaw: 0 }, physics: "dynamic" },
+    bowl: { asset: "object/ycb_bowl", pose: { position: [1.20, 0.17, 0.80], yaw: 0 }, physics: "dynamic", mass: 0.147 },
+  },
+}
