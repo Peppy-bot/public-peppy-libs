@@ -1,0 +1,273 @@
+"""The Director: one model in a bounded observe, act, verify loop.
+
+Each round the model answers with one tool call: `python` runs a cell of
+code-as-policy in the isolated worker, `finish` ends the task with an outcome
+and the evidence for it. The conversation is append-only (the provider keeps
+earlier rounds cached and validates its own reasoning blocks against them),
+so images are bounded per round instead of pruned afterwards.
+
+The Director does not move the robot itself: every action is an operation that
+a cell asks the gateway for. It decides, the cells act, the observations come
+back as cell results.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Protocol
+
+import numpy as np
+from PIL import Image
+
+from .model import ModelClient, ModelError, ModelTurn, Usage
+
+OUTCOMES = ("success", "partial", "failed", "infeasible", "uncertain", "cancelled")
+FINISH_OUTCOMES = ("success", "partial", "failed", "infeasible", "uncertain")
+
+PYTHON_TOOL = {
+    "name": "python",
+    "description": (
+        "Run one cell of Python in the robot's code worker and get its result: stdout, the error "
+        "with its traceback, the value of the last expression, the robot operations the cell made "
+        "(each with its outcome) and the images it showed with show(). Variables persist between "
+        "cells of this task. The cell blocks while the robot moves. Keep a cell to one coherent "
+        "step (observe, or pick, or place, or verify) so you can look at its result before the next."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {"code": {"type": "string", "description": "Python source of the cell."}},
+        "required": ["code"],
+        "additionalProperties": False,
+    },
+    "strict": True,
+}
+
+FINISH_TOOL = {
+    "name": "finish",
+    "description": (
+        "End the task and tell the user the outcome. outcome is success (the task is done and a "
+        "fresh observation after your last motion shows it), partial (some of it is done; say "
+        "what), failed (you tried and could not do it), infeasible (it cannot be done here: the "
+        "object is missing, out of reach, or the request is impossible; say why) or uncertain "
+        "(you cannot tell from your observations). summary is two or three plain sentences for "
+        "the user. evidence names the observations that show the outcome (what you measured, "
+        "from which capture)."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "outcome": {"type": "string", "enum": list(FINISH_OUTCOMES)},
+            "summary": {"type": "string"},
+            "evidence": {"type": "string"},
+        },
+        "required": ["outcome", "summary", "evidence"],
+        "additionalProperties": False,
+    },
+    "strict": True,
+}
+
+
+@dataclass
+class CellView:
+    """What the Director sees of one executed cell."""
+
+    text: str
+    images: list[tuple[np.ndarray, str]] = field(default_factory=list)
+    # The cell sent a motion to the robot.
+    moved_robot: bool = False
+    # The cell captured a camera frame after its last motion (or captured one
+    # and did not move).
+    observed_after_motion: bool = False
+    ok: bool = True
+
+
+class CellRunner(Protocol):
+    async def __call__(self, code: str) -> CellView: ...
+
+
+@dataclass
+class DirectorConfig:
+    max_rounds: int = 40
+    max_images_per_round: int = 4
+    image_max_side: int = 1024
+    max_tokens: int = 16000
+    # Reject a first `success` that no observation after the last motion supports.
+    require_post_motion_observation: bool = True
+
+
+@dataclass
+class DirectorResult:
+    outcome: str
+    summary: str
+    evidence: str
+    rounds: int
+    usage: Usage
+    model: str
+    reason: str = ""
+    round_seconds: list[float] = field(default_factory=list)
+
+
+def image_block(image: np.ndarray, max_side: int) -> dict:
+    """An RGB uint8 array as a base64 JPEG image block, longest side at most `max_side`."""
+    picture = Image.fromarray(np.asarray(image, dtype=np.uint8))
+    scale = max_side / max(picture.size)
+    if scale < 1.0:
+        picture = picture.resize((round(picture.width * scale), round(picture.height * scale)), Image.LANCZOS)
+    buffer = io.BytesIO()
+    picture.convert("RGB").save(buffer, format="JPEG", quality=85)
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(buffer.getvalue()).decode("ascii")},
+    }
+
+
+def view_blocks(view: CellView, config: DirectorConfig) -> list[dict]:
+    blocks: list[dict] = [{"type": "text", "text": view.text or "(no output)"}]
+    images = view.images[-config.max_images_per_round :]
+    if len(view.images) > len(images):
+        blocks.append({"type": "text", "text": f"({len(view.images) - len(images)} earlier images of this cell not shown)"})
+    for image, caption in images:
+        if caption:
+            blocks.append({"type": "text", "text": f"Image: {caption}"})
+        blocks.append(image_block(image, config.image_max_side))
+    return blocks
+
+
+class Director:
+    def __init__(
+        self,
+        model: ModelClient,
+        config: DirectorConfig,
+        *,
+        on_event: Callable[[str, dict], None] | None = None,
+    ):
+        self.model = model
+        self.config = config
+        self.on_event = on_event or (lambda kind, fields: None)
+
+    async def run(
+        self,
+        *,
+        system: str,
+        first_message: list[dict],
+        run_cell: Callable[[str], Awaitable[CellView]],
+        cancel: asyncio.Event,
+        budget_left: Callable[[], str | None],
+    ) -> DirectorResult:
+        """Drive the loop until `finish`, a spent budget, a cancel or a model failure.
+
+        `budget_left` returns None while the task may go on, else the reason it
+        must stop (wall time, robot actions, model calls).
+        """
+        usage = Usage()
+        messages: list[dict] = [{"role": "user", "content": first_message}]
+        tools = [PYTHON_TOOL, FINISH_TOOL]
+        moved_since_observation = False
+        rejected_success = False
+        round_seconds: list[float] = []
+        for round_index in range(1, self.config.max_rounds + 1):
+            if cancel.is_set():
+                return DirectorResult("cancelled", "The task was stopped.", "", round_index - 1, usage, self.model.model, "cancelled", round_seconds)
+            stop_reason = budget_left()
+            if stop_reason:
+                return DirectorResult(
+                    "failed", f"The task ran out of its budget ({stop_reason}) before it finished.", "", round_index - 1, usage, self.model.model, f"budget: {stop_reason}", round_seconds
+                )
+            started = time.monotonic()
+            try:
+                turn = await self._complete(system, messages, tools, cancel)
+            except ModelError as error:
+                return DirectorResult("failed", "The model behind the Brain could not answer.", "", round_index - 1, usage, self.model.model, f"model: {error}", round_seconds)
+            if turn is None:
+                return DirectorResult("cancelled", "The task was stopped.", "", round_index - 1, usage, self.model.model, "cancelled", round_seconds)
+            usage.add(turn.usage)
+            self.on_event("model_round", {"round": round_index, "usage": turn.usage.to_dict(), "stop_reason": turn.stop_reason, "text": turn.text[:2000], "tool_calls": [{"name": call.name, "input": call.input} for call in turn.tool_calls]})
+            if turn.refusal is not None:
+                return DirectorResult("failed", "The model declined to continue this task.", "", round_index, usage, turn.model, f"refusal: {turn.refusal}", round_seconds)
+            messages.append({"role": "assistant", "content": turn.content})
+            if not turn.tool_calls:
+                if turn.stop_reason == "max_tokens":
+                    messages.append({"role": "user", "content": [{"type": "text", "text": "Your answer was cut off. Continue with one tool call."}]})
+                else:
+                    messages.append({"role": "user", "content": [{"type": "text", "text": "Act with one tool call: python to continue, or finish to end the task."}]})
+                round_seconds.append(time.monotonic() - started)
+                continue
+            results: list[dict] = []
+            finished: DirectorResult | None = None
+            for call in turn.tool_calls:
+                if finished is not None or cancel.is_set():
+                    results.append({"type": "tool_result", "tool_use_id": call.id, "content": "Not run: the task ended.", "is_error": True})
+                    continue
+                if call.name == "finish":
+                    outcome = call.input.get("outcome", "")
+                    if outcome not in FINISH_OUTCOMES:
+                        results.append({"type": "tool_result", "tool_use_id": call.id, "content": f"outcome must be one of {', '.join(FINISH_OUTCOMES)}.", "is_error": True})
+                        continue
+                    if (
+                        outcome == "success"
+                        and moved_since_observation
+                        and self.config.require_post_motion_observation
+                        and not rejected_success
+                    ):
+                        rejected_success = True
+                        self.on_event("finish_rejected", {"round": round_index, "reason": "no observation after the last motion"})
+                        results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": call.id,
+                                "content": "Not accepted yet: the robot moved after your last observation. Capture a fresh observation, check the goal holds, then finish.",
+                                "is_error": True,
+                            }
+                        )
+                        continue
+                    finished = DirectorResult(
+                        outcome=outcome,
+                        summary=str(call.input.get("summary", "")),
+                        evidence=str(call.input.get("evidence", "")),
+                        rounds=round_index,
+                        usage=usage,
+                        model=turn.model,
+                        reason="finish",
+                        round_seconds=round_seconds,
+                    )
+                    if outcome == "success" and moved_since_observation:
+                        finished.reason = "finish without an observation after the last motion"
+                    results.append({"type": "tool_result", "tool_use_id": call.id, "content": "Finished."})
+                    continue
+                if call.name == "python":
+                    code = call.input.get("code", "")
+                    self.on_event("cell_start", {"round": round_index, "code": code})
+                    view = await run_cell(code)
+                    if view.observed_after_motion:
+                        moved_since_observation = False
+                    elif view.moved_robot:
+                        moved_since_observation = True
+                    results.append({"type": "tool_result", "tool_use_id": call.id, "content": view_blocks(view, self.config), "is_error": not view.ok})
+                    continue
+                results.append({"type": "tool_result", "tool_use_id": call.id, "content": f"Unknown tool {call.name}.", "is_error": True})
+            messages.append({"role": "user", "content": results})
+            round_seconds.append(time.monotonic() - started)
+            if finished is not None:
+                return finished
+        return DirectorResult("failed", "The task reached its round limit before it finished.", "", self.config.max_rounds, usage, self.model.model, "round limit", round_seconds)
+
+    async def _complete(self, system: str, messages: list[dict], tools: list[dict], cancel: asyncio.Event) -> ModelTurn | None:
+        """One model call that a cancel interrupts (None when cancelled)."""
+        request = asyncio.ensure_future(self.model.complete(system=system, messages=messages, tools=tools, max_tokens=self.config.max_tokens))
+        waiter = asyncio.ensure_future(cancel.wait())
+        done, _ = await asyncio.wait({request, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        if request in done:
+            waiter.cancel()
+            return request.result()
+        request.cancel()
+        return None
+
+
+def json_compact(value: Any, limit: int = 4000) -> str:
+    text = json.dumps(value, default=str, separators=(",", ":"))
+    return text if len(text) <= limit else text[: limit - 20] + "...(truncated)"
