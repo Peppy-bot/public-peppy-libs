@@ -3,7 +3,7 @@ import json
 from fakes import FakeRobot, FakeSim
 
 from intelligence_eval import runner
-from intelligence_eval.baseline import StudioConfig, quota_failures, read_secrets, scenario_id_of, studio_scenario
+from intelligence_eval.baseline import StudioConfig, quota_failures, read_conversations, read_secrets, scenario_id_of, studio_scenario
 from intelligence_eval.report import write_summary
 from intelligence_eval.runner import EpisodeConfig, run_episode
 from intelligence_eval.tasks import generate
@@ -56,8 +56,18 @@ def fake_studio(sim, scenario, ending, *, report=True, log=""):
             sim.place(item, cx, cy, sim.objects[container].top_z - 0.012)
         body = None
         if report:
-            body = {"model": "claude-sonnet-5-5", "scenarios": [{"id": entry["id"], "runs": [{"run": 1, "counters": {"model_rounds": 4, "tool_calls": 9, "prompt_tokens": 1000, "completion_tokens": 200}, "scores": {}, "judgement": {"calls": [{"ending": ending}]}}]}]}
-        return {"command": [], "log": str(work_dir / "eval.log"), "report_dir": str(work_dir / "report"), "timed_out": False, "exit_code": 0, "wall_s": 12.0, "report": body}
+            # The judgement repeats the expected ending: it must not be read as the run's.
+            body = {"header": {"model": "claude-sonnet-5-5"}, "scenarios": [{"id": entry["id"], "runs": [{"run": 1, "counters": {"model_rounds": 4, "tool_calls": 9, "prompt_tokens": 1000, "completion_tokens": 200}, "scores": {}, "judgement": {"kind": "workflow", "expectation": {"ending": "completed"}, "outcome": {}}}]}]}
+        conversations = work_dir / "report" / "conversations"
+        conversations.mkdir(parents=True, exist_ok=True)
+        events = [{"at_ms": 1, "event": {"type": "run_progress", "run": 0, "director_run": "r9", "step": "pick", "message": ""}}]
+        events.append({"at_ms": 2, "event": {"type": "run_end", "run": 0, "workflow": "move_item", "revision": 1, "state": "ended", "result": {"ending": ending}}})
+        (conversations / "c1.json").write_text(json.dumps({"turns": [{"message": entry["message"], "events": events}]}))
+        (conversations / "c1" / "workflows").mkdir(parents=True)
+        (conversations / "c1" / "workflows" / "workflow_0.json5").write_text("{ manifest: { name: 'move_item' } }")
+        record = {"command": [], "log": str(work_dir / "eval.log"), "report_dir": str(work_dir / "report"), "timed_out": False, "exit_code": 0, "wall_s": 12.0, "report": body}
+        record["conversation"] = read_conversations(work_dir / "report")
+        return record
 
     return run
 
@@ -74,6 +84,8 @@ async def test_studio_episode_is_judged_by_the_evaluator(tmp_path, monkeypatch):
     assert record["status"] == "completed", record["infrastructure_failure"]
     assert record["system"] == "studio_workflow" and record["brain_url"] is None
     assert record["brain"]["result"]["outcome"] == "success"
+    assert record["brain"]["result"]["studio"]["first_run"]["workflow"] == "move_item"
+    assert record["baseline"]["conversation"]["workflows"] == {"c1/workflows/workflow_0.json5": "{ manifest: { name: 'move_item' } }"}
     assert record["judgement"]["success"]
     assert sim.paused is False
     summary = write_summary(tmp_path, {"label": "studio"})
@@ -163,3 +175,14 @@ def test_open_runs_leaves_ended_ones_out():
 
     runs = [{"run": "r1", "state": "refused"}, {"run": "r3", "state": "suspended"}, {"run": "r4", "state": "started"}]
     assert [run["run"] for run in open_runs(runs)] == ["r3", "r4"]
+
+
+def test_the_expected_ending_is_not_read_as_the_run_ending(tmp_path):
+    from intelligence_eval.baseline import studio_result
+
+    log = tmp_path / "eval.log"
+    log.write_text("")
+    report = {"header": {"model": "m"}, "scenarios": [{"id": "x", "runs": [{"run": 1, "counters": {}, "judgement": {"kind": "workflow", "expectation": {"ending": "completed"}}}]}]}
+    result, infra = studio_result({"log": str(log), "report": report, "timed_out": False, "exit_code": 0, "wall_s": 3.0, "conversation": {"run_ends": [{"run": 0, "state": "not_started", "reason": "no robot"}]}})
+    assert result["outcome"] == "failed" and result["workflow_ending"] is None
+    assert "not_started" in result["reason"] and infra is None

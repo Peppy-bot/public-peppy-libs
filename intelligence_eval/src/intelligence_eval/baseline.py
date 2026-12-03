@@ -187,6 +187,7 @@ async def run_studio(studio: StudioConfig, scenario: dict, work_dir: Path, timeo
     record["wall_s"] = round(time.monotonic() - started, 2)
     report_path = out / "report.json"
     record["report"] = json.loads(report_path.read_text()) if report_path.exists() else None
+    record["conversation"] = read_conversations(out)
     return record
 
 
@@ -215,29 +216,94 @@ def _first_run(report: dict) -> dict | None:
     return None
 
 
-def summarize_run(report: dict | None) -> dict:
-    """What the baseline record keeps of the eval program's report: the
-    workflows the session proposed, how the director's first run ended, the
-    model counters and the eval program's own scores."""
-    if not report:
-        return {}
-    run = _first_run(report) or {}
-    summary: dict = {"model": report.get("model"), "reasoning_effort": report.get("reasoning_effort"), "chat_commit": report.get("chat_commit")}
-    summary["counters"] = run.get("counters")
-    summary["scores"] = run.get("scores")
-    summary["early_end"] = run.get("early_end")
-    summary["workflows"] = run.get("workflows")
-    endings = [item for item in _walk(run) if isinstance(item.get("ending"), str) and (item.get("ending") in ENDING_OUTCOME)]
-    summary["run_ending"] = endings[-1].get("ending") if endings else None
-    summary["judge_found"] = (run.get("judgement") or {}).get("found") if isinstance(run.get("judgement"), dict) else None
+WORKFLOW_TEXT_CHARS = 20000
+
+
+def read_conversations(report_dir: Path) -> dict:
+    """What the eval program saved of the conversation next to its report
+    (`conversations/<id>.json`, and `conversations/<id>/workflows/*.json5`):
+    every `run_end` event of its turns, and the text of each workflow the
+    session wrote."""
+    directory = Path(report_dir) / "conversations"
+    found: dict = {"run_ends": [], "workflows": {}, "files": []}
+    if not directory.is_dir():
+        return found
+    for path in sorted(directory.glob("*.json")):
+        found["files"].append(path.name)
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            found.setdefault("errors", []).append(f"{path.name}: {error}")
+            continue
+        for item in _walk(record):
+            if item.get("type") != "run_end":
+                continue
+            result = item.get("result") if isinstance(item.get("result"), dict) else {}
+            found["run_ends"].append(
+                {
+                    "run": item.get("run"),
+                    "workflow": item.get("workflow"),
+                    "revision": item.get("revision"),
+                    "state": item.get("state"),
+                    "ending": result.get("ending"),
+                    "failed": result.get("failed"),
+                    "refusal": result.get("refusal"),
+                    "incidents": [{key: incident.get(key) for key in ("step", "lane", "failure_kind", "message")} for incident in result.get("incidents") or [] if isinstance(incident, dict)],
+                    "reason": item.get("reason"),
+                }
+            )
+    for path in sorted(directory.glob("*/workflows/*.json5")):
+        found["workflows"][str(path.relative_to(directory))] = path.read_text(errors="replace")[:WORKFLOW_TEXT_CHARS]
+    return found
+
+
+def first_run_end(conversation: dict | None) -> dict | None:
+    """How the first run of the session (run 0) stands at its last
+    `run_end` event, as the eval program's own `first_run_result` reads it."""
+    ends = [end for end in (conversation or {}).get("run_ends") or [] if end.get("run") == 0]
+    return ends[-1] if ends else None
+
+
+def summarize_run(report: dict | None, conversation: dict | None = None) -> dict:
+    """What the baseline record keeps of the eval program's report and saved
+    conversation: the workflows the session wrote, how its first run ended,
+    the model counters and the eval program's own scores."""
+    summary: dict = {}
+    if report:
+        run = _first_run(report) or {}
+        header = report.get("header") if isinstance(report.get("header"), dict) else report
+        summary.update(model=header.get("model"), reasoning_effort=header.get("reasoning_effort"), chat_commit=header.get("chat_commit"))
+        summary["counters"] = run.get("counters")
+        summary["scores"] = run.get("scores")
+        summary["early_end"] = run.get("early_end")
+        judgement = run.get("judgement") if isinstance(run.get("judgement"), dict) else {}
+        outcome = judgement.get("outcome") if isinstance(judgement.get("outcome"), dict) else None
+        summary["studio_judgement"] = outcome
+    end = first_run_end(conversation)
+    summary["first_run"] = end
+    summary["run_ending"] = end.get("ending") if end and end.get("state") == "ended" else None
+    summary["run_state"] = end.get("state") if end else None
+    summary["workflows"] = (conversation or {}).get("workflows") or {}
+    summary["runs_seen"] = len((conversation or {}).get("run_ends") or [])
     return summary
+
+
+def _reason(summary: dict) -> str:
+    end = summary.get("first_run")
+    if summary.get("run_ending"):
+        text = f"the session's first run ended {summary['run_ending']}"
+        failed = (end or {}).get("failed") or (end or {}).get("refusal")
+        return f"{text}: {json.dumps(failed)[:300]}" if failed else text
+    if end:
+        return f"the session's first run stands {end.get('state')}" + (f": {end.get('reason')}" if end.get("reason") else "")
+    return "the session started no run"
 
 
 def studio_result(record: dict, model_name: str | None = None) -> tuple[dict, dict | None]:
     """A result of the shape of a Brain task's result, and the
     infrastructure failure (None when the baseline itself ran)."""
     report = record.get("report")
-    summary = summarize_run(report)
+    summary = summarize_run(report, record.get("conversation"))
     log_text = Path(record["log"]).read_text(errors="replace") if record.get("log") and Path(record["log"]).exists() else ""
     report_text = json.dumps(report) if report else ""
     quota = quota_failures(log_text) + quota_failures(report_text)
@@ -246,7 +312,7 @@ def studio_result(record: dict, model_name: str | None = None) -> tuple[dict, di
     calls = counters.get("model_rounds") if isinstance(counters, dict) else None
     result = {
         "outcome": ENDING_OUTCOME.get(ending or "", "failed"),
-        "reason": f"the director's first run ended {ending}" if ending else "no run of the director ended",
+        "reason": _reason(summary),
         "wall_s": record.get("wall_s"),
         "time_to_first_motion_s": None,
         "model": {
@@ -259,6 +325,7 @@ def studio_result(record: dict, model_name: str | None = None) -> tuple[dict, di
         },
         "gateway": {},
         "workflow_ending": ending,
+        "studio": {key: summary.get(key) for key in ("run_state", "first_run", "runs_seen", "scores", "early_end", "studio_judgement", "reasoning_effort", "chat_commit")},
     }
     infra = None
     claimed = [line.strip()[:300] for line in log_text.splitlines() if "(claimed)" in line or "holds the setup claim" in line]
