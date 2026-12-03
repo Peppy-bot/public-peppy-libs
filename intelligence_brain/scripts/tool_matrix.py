@@ -1,8 +1,11 @@
 """The tool matrix: each capability the Brain exposes, the live tests that
-exercise it, and their results from a JUnit report of the live suite.
+exercise it, and their results from JUnit reports: the live suite against
+the running simulation, and the code worker's tests, which run the real
+Apptainer worker on this host (they need no simulation).
 
     flock <sim.lock> uv run pytest -m live tests/live -v --junitxml=live.xml
-    uv run python scripts/tool_matrix.py live.xml --markdown tool_matrix.md --json tool_matrix.json
+    uv run pytest tests/test_sandbox.py -v --junitxml=sandbox.xml
+    uv run python scripts/tool_matrix.py live.xml sandbox.xml --markdown tool_matrix.md --json tool_matrix.json
 
 A capability is PASS only when every test listed for it passed in the
 report; a test missing from the report makes it NOT RUN, a failed or
@@ -23,6 +26,17 @@ B = "test_brainlib_live"
 J = "test_joint_goal_live"
 L = "test_lease_live"
 K = "test_brain_backend_live"
+S = "test_sandbox"
+
+# Operations of the existing Peppy brain backend (vlm_router_brain): optional
+# (01_BRAIN_AND_TOOLS: not ready means clearly unavailable, not stubbed). A
+# skip of theirs is shown as such, next to the row of the withheld backend.
+OPTIONAL = {
+    "brain.scan_items / brain.identify_item",
+    "brain.grab_item / brain.place_item (success flag kept)",
+    "brain.drop_item",
+    "policies.run('peppy_brain.pick_place') (existing Peppy backend)",
+}
 
 # (capability group of handoff 01, operation or function, implementation path, tests)
 MATRIX: list[tuple[str, str, str, list[str]]] = [
@@ -60,6 +74,10 @@ MATRIX: list[tuple[str, str, str, list[str]]] = [
     ("Verification", "fresh observation after an action (policy evidence)", "brainlib.policies + skills.observe", [f"{B}::test_skills_pick_place_policy"]),
     ("Policies", "policies.run('skills.pick_place')", "brainlib.policies", [f"{B}::test_skills_pick_place_policy"]),
     ("Policies", "policies.run('peppy_brain.pick_place') (existing Peppy backend)", "brainlib.policies -> brain.*", [f"{B}::test_peppy_brain_pick_place_policy"]),
+    ("Code-as-Policy runtime", "cells in the worker: persistent variables, the last expression's value, tracebacks, robot errors with their Peppy fields", "sandbox.Worker (Apptainer) <-> gateway over pipes", [f"{S}::test_variables_persist_and_the_last_expression_is_the_value", f"{S}::test_an_exception_comes_back_with_the_cells_traceback", f"{S}::test_a_robot_error_surfaces_with_its_fields"]),
+    ("Code-as-Policy runtime", "isolation: no route to the host's loopback (MCP, simulation), no DNS or internet, no host environment, home or source tree, read-only brainlib, no capabilities", "apptainer --containall --no-home --cleanenv --network none", [f"{S}::test_no_tcp_to_the_hosts_loopback", f"{S}::test_no_dns_no_internet_no_host_address", f"{S}::test_subprocesses_have_no_network_and_no_capabilities", f"{S}::test_host_environment_is_not_visible", f"{S}::test_no_host_home_and_no_source_tree", f"{S}::test_brainlib_is_read_only", f"{S}::test_worker_command_isolation_flags"]),
+    ("Code-as-Policy runtime", "bounds: scratch space, process count, memory, cell deadline (killed, next cell in a fresh worker)", "sandbox limits", [f"{S}::test_scratch_space_is_bounded", f"{S}::test_the_process_limit_stops_a_fork_flood", f"{S}::test_the_memory_limit_stops_a_huge_allocation", f"{S}::test_a_cell_past_its_deadline_is_killed_and_the_next_cell_restarts"]),
+    ("Code-as-Policy runtime", "cancellation in the worker: an interrupt or deadline cancels the in-flight robot request, stop kills every worker process", "sandbox.Worker interrupt/stop", [f"{S}::test_interrupt_cancels_the_handler_call_and_ends_the_cell", f"{S}::test_a_deadline_during_a_handler_call_cancels_it", f"{S}::test_stop_kills_every_process_of_the_worker"]),
     ("Runtime & control", "stop during a cell's motion (worker + robot goal)", "runner.TaskRun.stop -> gateway.cancel, worker interrupt, robot.stop, reconcile", [f"{B}::test_stop_during_a_cell_motion"]),
     ("Runtime & control", "halted robot refuses motion", "daemon check_move via MCP", [f"{T}::test_halted_robot_refuses_motion"]),
     ("Runtime & control", "refusals surfaced with Peppy outcome and failure kind", "gateway error convention", [f"{T}::test_halted_robot_refuses_motion", f"{J}::test_joint_target_beyond_a_limit_is_rejected", f"{L}::test_a_task_is_refused_while_another_holder_has_the_lease"]),
@@ -105,12 +123,15 @@ def main(argv: list[str] | None = None) -> int:
     results = read_reports(args.reports)
     rows = []
     for group, operation, path, tests in MATRIX:
+        result = verdict(tests, results)
+        if result == "SKIPPED" and operation in OPTIONAL:
+            result = "SKIPPED (optional backend)"
         rows.append(
             {
                 "group": group,
                 "operation": operation,
                 "implementation": path,
-                "verdict": verdict(tests, results),
+                "verdict": result,
                 "tests": [{"test": test, **results.get(test, {"status": "not run"})} for test in tests],
             }
         )
@@ -118,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     for row in rows:
         tests = "<br>".join(f"`{item['test'].split('::')[1]}` {item['status']} ({item.get('seconds', '-')})" for item in row["tests"])
         lines.append(f"| {row['group']} | {row['operation']} | {row['implementation']} | {tests} | {row['verdict']} |")
-    counts = {name: sum(1 for row in rows if row["verdict"] == name) for name in ("PASS", "FAIL", "SKIPPED", "NOT RUN")}
+    counts = {name: sum(1 for row in rows if row["verdict"] == name) for name in ("PASS", "FAIL", "SKIPPED", "SKIPPED (optional backend)", "NOT RUN")}
     lines.append("")
     lines.append(", ".join(f"{name} {count}" for name, count in counts.items()) + f" of {len(rows)} capabilities")
     text = "\n".join(lines)
