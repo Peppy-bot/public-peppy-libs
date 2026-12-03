@@ -1,7 +1,8 @@
 //! `workflow_bundle/v1`: a workflow carried out of the chat as a directory,
 //! with the digest of each of its files and the lock of the versions it ran
 //! with. The bundle names every other document, such as a world, only as a
-//! file with a digest: nothing here reads a field of it.
+//! file with a digest: nothing here reads a field of it. A `.workflow`
+//! archive is that directory as one zip file ([`crate::archive`]).
 //!
 //! The bundle of a signed-off sweep also gives the thresholds, the work cell
 //! parameters and the envelope of the sweep ([`Validation`]), and lists the
@@ -13,6 +14,7 @@ use documents_core::{Digest, Document, Kind, Revision};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::archive::{self, ARCHIVE_LIMITS};
 use crate::lock::Lock;
 use crate::names::Name;
 use crate::refusal::{At, Refusal, Refusals};
@@ -307,6 +309,30 @@ impl Bundle {
         )
     }
 
+    /// The files of the `.workflow` archive `archive`, each by its path from
+    /// the root of the bundle, within [`ARCHIVE_LIMITS`]: the archive is read
+    /// in memory. Refuses bytes that are no zip archive, an entry that is a
+    /// symbolic link or no UTF-8 text, and an entry whose path is absolute or
+    /// leaves the archive. An archive whose files all stand in one directory
+    /// that holds the bundle document gives the files of that directory.
+    pub fn files_of_archive(archive: &[u8]) -> Result<Vec<BundleFile>, Refusals> {
+        archive::unpack(archive, &ARCHIVE_LIMITS)
+    }
+
+    /// Opens the `.workflow` archive `archive`: the bundle of its files
+    /// ([`Bundle::files_of_archive`]), as [`Bundle::open`] opens them.
+    pub fn open_archive(archive: &[u8]) -> Result<Bundle, Refusals> {
+        Bundle::open(Bundle::files_of_archive(archive)?)
+    }
+
+    /// The `.workflow` archive of `files`, the files of a bundle as
+    /// [`Bundle::write`] and [`Bundle::write_signed_off`] give them, within
+    /// [`ARCHIVE_LIMITS`]: the same files give the same bytes, in any order.
+    /// Refuses a path that is no file of a bundle, and a path given twice.
+    pub fn write_archive(files: &[BundleFile]) -> Result<Vec<u8>, Refusals> {
+        archive::pack(files, &ARCHIVE_LIMITS)
+    }
+
     /// The files of the bundle of `workflow` with `files` (each path under
     /// `files/`) and `lock`: the bundle that the chat exports.
     pub fn write(
@@ -434,10 +460,10 @@ fn missing(path: &str) -> Refusals {
     Refusals::one(Refusal::new(At::field(path), "is missing from the bundle"))
 }
 
-/// Why `path` is no path of a bundle: absolute, not written with `/`, out of
-/// the directory, or neither the bundle document, the workflow nor a file of
-/// `files/`.
-fn path_refusal(path: &str) -> Option<String> {
+/// Why `path` leaves the directory it is relative to, or names no file in it:
+/// absolute, not written with `/`, out of the directory, or with a control
+/// character.
+pub(crate) fn unsafe_path_refusal(path: &str) -> Option<String> {
     if path.starts_with('/') || path.contains('\\') {
         return Some("is no relative path written with `/`".to_owned());
     }
@@ -446,6 +472,18 @@ fn path_refusal(path: &str) -> Option<String> {
         .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return Some("is no path inside the bundle directory".to_owned());
+    }
+    path.chars()
+        .any(char::is_control)
+        .then(|| "holds a control character".to_owned())
+}
+
+/// Why `path` is no path of a bundle: one that leaves the bundle directory
+/// ([`unsafe_path_refusal`]), or neither the bundle document, the workflow, a
+/// file of `files/` nor a report of `trials/`.
+pub(crate) fn path_refusal(path: &str) -> Option<String> {
+    if let Some(reason) = unsafe_path_refusal(path) {
+        return Some(reason);
     }
     let known = path == BUNDLE_PATH
         || path == WORKFLOW_PATH
@@ -472,7 +510,11 @@ mod tests {
             "contracts": { "postures": "postures:v1" },
             "roles": { "arm": {} },
             "success": "true",
-            "actions": { "arm": { "tree": { "id": "home", "timeout_s": 30, "call": { "member": "postures.move_to_home" } } } },
+            "stages": [{
+                "id": "home",
+                "label": "Move the arm to its home posture",
+                "actions": { "arm": { "tree": { "id": "home", "timeout_s": 30, "call": { "member": "postures.move_to_home" } } } },
+            }],
         });
         Workflow::parse(&text.to_string()).unwrap()
     }

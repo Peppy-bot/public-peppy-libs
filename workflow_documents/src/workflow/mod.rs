@@ -1,9 +1,11 @@
 //! `workflow/v1`: the program of the robots. A workflow names roles and the
-//! contracts of their skills, never a robot, a world or an object of one; its
-//! steps form one lane per role, which a run binds to a robot.
+//! contracts of their skills, never a robot, a world or an object of one. Its
+//! steps form stages, which a run runs in order; a stage holds one lane per
+//! role that takes part in it, and a run binds each role to a robot.
 
 mod object;
 mod rules;
+mod stage;
 mod step;
 #[cfg(test)]
 mod tests;
@@ -19,6 +21,7 @@ use crate::refusal::{At, Refusal, Refusals};
 use object::{Fields, read_value};
 use step::{SAFE_STEP_FIELDS, StepReader};
 
+pub use stage::{Stage, StageLabel};
 pub use step::{Arg, Call, Param, Policy, SafeCall, Step, StepKind};
 
 /// The kind of a workflow document.
@@ -89,12 +92,10 @@ pub enum LaneOrigin {
     Group(Name),
 }
 
-/// The tree of steps of one role, with the calls that bring its robot to a
-/// safe state when the lane suspends, fails or is aborted.
+/// The tree of steps of one role in one stage.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lane {
     pub tree: Step,
-    pub safe_state: Vec<SafeCall>,
     pub origin: LaneOrigin,
 }
 
@@ -120,8 +121,11 @@ pub struct Workflow {
     pub minimum: Option<Expression>,
     /// The preparation tree of each role that has one.
     pub initialization: BTreeMap<Name, Step>,
-    /// The lane of each role, lane groups expanded.
-    pub lanes: BTreeMap<Name, Lane>,
+    /// The stages, in the order a run runs them: at least one.
+    pub stages: Vec<Stage>,
+    /// The calls that bring the robot of each role that has some to a safe
+    /// state when its lane suspends, fails or is aborted, in any stage.
+    pub safe_state: BTreeMap<Name, Vec<SafeCall>>,
     document: Document,
 }
 
@@ -147,7 +151,9 @@ struct TopFields {
     minimum: Option<Expression>,
     #[serde(default)]
     initialization: BTreeMap<Name, Value>,
-    actions: BTreeMap<Name, Value>,
+    #[serde(default)]
+    safe_state: BTreeMap<Name, Value>,
+    stages: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -230,7 +236,20 @@ impl Workflow {
                     .map(|step| (role.clone(), step))
             })
             .collect();
-        let lanes = lanes(&top.actions, &observations, &mut refusals);
+        let safe_state = top
+            .safe_state
+            .iter()
+            .filter_map(|(role, value)| {
+                let mut reader = StepReader {
+                    role,
+                    params: None,
+                    refusals: &mut refusals,
+                };
+                safe_calls(&mut reader, value, &format!("safe_state.{role}"))
+                    .map(|calls| (role.clone(), calls))
+            })
+            .collect();
+        let stages = stage::stages(&top.stages, &observations, &mut refusals);
         let workflow = Workflow {
             manifest: top.manifest,
             task: top.task,
@@ -243,7 +262,8 @@ impl Workflow {
             success: top.success,
             minimum: top.minimum,
             initialization,
-            lanes,
+            stages,
+            safe_state,
             document,
         };
         if !refusals.is_empty() {
@@ -257,15 +277,31 @@ impl Workflow {
     }
 
     /// The trees of the role `role`: its initialization, when it has one,
-    /// then the tree of its lane, when it has one.
+    /// then the tree of its lane in each stage that has one, in the order of
+    /// the stages.
     pub fn trees_of(&self, role: &Name) -> impl Iterator<Item = &Step> {
         self.initialization
             .get(role)
             .into_iter()
-            .chain(self.lanes.get(role).map(|lane| &lane.tree))
+            .chain(self.lane_trees_of(role))
     }
 
-    /// The step `id` of the role `role`, in its initialization or its lane.
+    /// The tree of the lane of the role `role` in each stage that has one,
+    /// in the order of the stages.
+    pub fn lane_trees_of(&self, role: &Name) -> impl Iterator<Item = &Step> {
+        self.stages
+            .iter()
+            .filter_map(move |stage| stage.lanes.get(role).map(|lane| &lane.tree))
+    }
+
+    /// The calls of the `safe_state` of the role `role`: none for a role
+    /// without one.
+    pub fn safe_state_of(&self, role: &Name) -> &[SafeCall] {
+        self.safe_state.get(role).map_or(&[], Vec::as_slice)
+    }
+
+    /// The step `id` of the role `role`, in its initialization or in its
+    /// lane of a stage.
     pub fn step(&self, role: &Name, id: &StepId) -> Option<&Step> {
         let mut found = None;
         for tree in self.trees_of(role) {
@@ -278,19 +314,10 @@ impl Workflow {
         found
     }
 
-    /// Whether the role `role` has a step `id`, in its initialization or its
-    /// lane.
+    /// Whether the role `role` has a step `id`, in its initialization or in
+    /// its lane of a stage.
     pub fn has_step(&self, role: &Name, id: &StepId) -> bool {
         self.step(role, id).is_some()
-    }
-
-    /// The names that each call of the role `role` may read as a result or
-    /// a loop element, by the id of its step: the results that the steps
-    /// before it name on every path, in the initialization of the role and
-    /// in its lane, and the elements of the loops around it. A role without
-    /// a lane gives none.
-    pub fn names_before_calls(&self, role: &Name) -> BTreeMap<StepId, BTreeSet<Name>> {
-        rules::names_before_calls(self, role)
     }
 
     pub fn digest(&self) -> Digest {
@@ -418,212 +445,8 @@ fn observation(name: &Name, value: &Value, refusals: &mut Vec<Refusal>) -> Optio
     })
 }
 
-/// A role that a lane of `actions` gives a lane, with the parameters of its
-/// lane group and where the lane comes from.
-type LaneOfRole = (Name, Option<BTreeMap<Name, Param>>, LaneOrigin);
-
-/// The lane of each role: each lane of `actions` keyed by its role, and one
-/// lane per role of each lane group, its parameters put in.
-fn lanes(
-    actions: &BTreeMap<Name, Value>,
-    observations: &BTreeMap<Name, Observation>,
-    refusals: &mut Vec<Refusal>,
-) -> BTreeMap<Name, Lane> {
-    let mut lanes = BTreeMap::new();
-    for (key, value) in actions {
-        let path = format!("actions.{key}");
-        let fields = match Fields::of(value, &path) {
-            Ok(fields) => fields,
-            Err(refusal) => {
-                refusals.push(refusal);
-                continue;
-            }
-        };
-        let tree = match fields.require("tree") {
-            Ok(tree) => tree,
-            Err(refusal) => {
-                refusals.push(refusal);
-                continue;
-            }
-        };
-        let safe_state = fields.get("safe_state");
-        let members: Vec<LaneOfRole> = match fields.get("roles") {
-            None => vec![(key.clone(), None, LaneOrigin::Role)],
-            Some(roles) => {
-                match group_roles(roles, fields.get("params"), observations, &fields, refusals) {
-                    Some(members) => members
-                        .into_iter()
-                        .map(|(role, params)| (role, Some(params), LaneOrigin::Group(key.clone())))
-                        .collect(),
-                    None => continue,
-                }
-            }
-        };
-        refusals.extend(fields.unknown());
-        for (role, params, origin) in members {
-            let mut reader = StepReader {
-                role: &role,
-                params: params.as_ref(),
-                refusals,
-            };
-            let lane_tree = reader.step(tree, &fields.at("tree"));
-            let lane_safe_state = safe_calls(&mut reader, safe_state, &fields.at("safe_state"));
-            let (Some(tree), Some(safe_state)) = (lane_tree, lane_safe_state) else {
-                continue;
-            };
-            if lanes.contains_key(&role) {
-                refusals.push(Refusal::new(
-                    At::field("actions"),
-                    format!("the role `{role}` has two lanes; give each role one lane"),
-                ));
-                continue;
-            }
-            lanes.insert(
-                role,
-                Lane {
-                    tree,
-                    safe_state,
-                    origin,
-                },
-            );
-        }
-    }
-    lanes
-}
-
-/// The roles of a lane group, each with the values of its parameters; every
-/// role gives the same parameters.
-fn group_roles(
-    roles: &Value,
-    params: Option<&Value>,
-    observations: &BTreeMap<Name, Observation>,
-    fields: &Fields,
-    refusals: &mut Vec<Refusal>,
-) -> Option<Vec<(Name, BTreeMap<Name, Param>)>> {
-    let roles: Vec<Name> = match read_value(roles, &fields.at("roles")) {
-        Ok(roles) => roles,
-        Err(refusal) => {
-            refusals.push(refusal);
-            return None;
-        }
-    };
-    if roles.is_empty() {
-        refusals.push(Refusal::new(
-            At::field(fields.at("roles")),
-            "names at least one role",
-        ));
-        return None;
-    }
-    let given: BTreeMap<Name, BTreeMap<Name, Value>> = match params {
-        None => BTreeMap::new(),
-        Some(params) => match read_value(params, &fields.at("params")) {
-            Ok(params) => params,
-            Err(refusal) => {
-                refusals.push(refusal);
-                return None;
-            }
-        },
-    };
-    let names_of = |role: &Name| -> Vec<&Name> {
-        given
-            .get(role)
-            .map(|params| params.keys().collect())
-            .unwrap_or_default()
-    };
-    let first = names_of(&roles[0]);
-    let mut members = Vec::new();
-    for role in &roles {
-        if names_of(role) != first {
-            refusals.push(Refusal::new(
-                At::field(fields.at("params")),
-                format!(
-                    "the role `{role}` gives other parameters than `{}`; give each role the same",
-                    roles[0]
-                ),
-            ));
-            return None;
-        }
-        let values = given.get(role).cloned().unwrap_or_default();
-        let mut params = BTreeMap::new();
-        for (name, value) in values {
-            let at = format!("{}.{role}.{name}", fields.at("params"));
-            let param = match value {
-                Value::Object(ref map) if map.len() == 1 && map.contains_key("$observation") => {
-                    let observation = match read_value::<Name>(&map["$observation"], &at) {
-                        Ok(observation) => observation,
-                        Err(refusal) => {
-                            refusals.push(refusal);
-                            return None;
-                        }
-                    };
-                    // A lane of the group reads the observations of its own role.
-                    let refusal = match observations.get(&observation) {
-                        None => Some(format!("`{observation}` is no observation of the workflow")),
-                        Some(read) if read.role != *role => Some(format!(
-                            "`{observation}` is an observation of the role `{}`; a parameter of `{role}` names one of `{role}`",
-                            read.role
-                        )),
-                        Some(_) => None,
-                    };
-                    if let Some(message) = refusal {
-                        refusals.push(Refusal::new(At::field(at), message));
-                        return None;
-                    }
-                    Param::Observation(observation)
-                }
-                Value::Object(ref map) if map.len() == 1 && map.contains_key("$location") => {
-                    match read_value::<Name>(&map["$location"], &at) {
-                        Ok(location) => Param::Location(location),
-                        Err(refusal) => {
-                            refusals.push(refusal);
-                            return None;
-                        }
-                    }
-                }
-                Value::Object(ref map) if map.len() == 1 && map.contains_key("$signal") => {
-                    match read_value::<Name>(&map["$signal"], &at) {
-                        Ok(signal) => Param::Signal(signal),
-                        Err(refusal) => {
-                            refusals.push(refusal);
-                            return None;
-                        }
-                    }
-                }
-                Value::Object(ref map) if map.keys().any(|key| key.starts_with('$')) => {
-                    refusals.push(Refusal::new(
-                        At::field(at),
-                        "a parameter is a literal, `{ $observation }`, `{ $location }` or `{ $signal }`",
-                    ));
-                    return None;
-                }
-                Value::Null => {
-                    refusals.push(Refusal::new(
-                        At::field(at),
-                        "is null; give the parameter a value",
-                    ));
-                    return None;
-                }
-                literal => Param::Literal(literal),
-            };
-            params.insert(name, param);
-        }
-        members.push((role.clone(), params));
-    }
-    let unknown: Vec<&Name> = given.keys().filter(|role| !roles.contains(role)).collect();
-    if let Some(role) = unknown.first() {
-        refusals.push(Refusal::new(
-            At::field(fields.at("params")),
-            format!("gives parameters to `{role}`, which is no role of the group"),
-        ));
-        return None;
-    }
-    Some(members)
-}
-
-fn safe_calls(reader: &mut StepReader, value: Option<&Value>, path: &str) -> Option<Vec<SafeCall>> {
-    let Some(value) = value else {
-        return Some(Vec::new());
-    };
+/// The calls of the `safe_state` of one role, at `path`.
+fn safe_calls(reader: &mut StepReader, value: &Value, path: &str) -> Option<Vec<SafeCall>> {
     let Value::Array(items) = value else {
         reader
             .refusals

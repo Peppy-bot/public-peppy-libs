@@ -2,7 +2,7 @@
 name = "workflow_documents"
 version = "0.1.0"
 edition = "2024"
-description = "The documents of the workflow side: workflow/v1, the program of the robots; run/v1, one run of it with its roles bound to robots; workflow_bundle/v1, a workflow carried out of the chat with the digest of each file and the lock of the versions it ran with, and after a signed-off sweep its thresholds, work cell parameters and envelope; and trial/v1, the judged runs that sign off a bundle on one physical stack. Each carries the root key, the manifest and the digest of documents_core. Parses the expressions of a workflow, a subset of CEL, types them and evaluates them; holds the structural rules of a workflow that need no contract, the marks that the checker of the workflow director reads, and the JSON texts of the events and the results of a run. Pure Rust, no hardware or messaging deps."
+description = "The documents of the workflow side: workflow/v1, the program of the robots in stages; and workflow_bundle/v1, a workflow carried out of the chat with the digest of each file and the lock of the versions it ran with, and after a signed-off sweep its thresholds, work cell parameters and envelope. Each carries the root key, the manifest and the digest of documents_core. Reads and writes a bundle as a .workflow zip archive, in memory and within limits. Holds the settings of a run, with its roles bound to robots, and of a trial, the judged runs that sign off a bundle on one physical stack, as plain records. Parses the expressions of a workflow, a subset of CEL, types them and evaluates them; holds the structural rules of a workflow that need no contract, the marks that the workflow director reads, and the JSON texts of the events and the results of a run. Pure Rust, no hardware or messaging deps."
 
 [workspace]
 
@@ -10,10 +10,13 @@ description = "The documents of the workflow side: workflow/v1, the program of t
 cel = { version = "0.15", default-features = false }
 documents_core = { path = "../documents_core" }
 frame_tree = { path = "../frame_tree" }
+json5 = "1.3.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_path_to_error = "0.1"
 thiserror = "2"
+# The .workflow archive of a bundle: a zip file. Deflate alone.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 hegeltest = { version = "0.51", features = ["static-engine"] }
