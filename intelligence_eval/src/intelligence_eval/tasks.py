@@ -305,8 +305,11 @@ def gen_t4(rng: random.Random) -> Scenario:
     return Scenario("T4", 0, 0, instruction, layout.placements, check)
 
 
-# The bean can is too tall to stand beside the ready arms (see T3_TRIPLES).
-T5_OCCLUDERS = ("box", "soup_can")
+# The occluder must be one the robot can pick and move: the hidden item
+# stands closer to it than the motion planner's clearance (see
+# `runner.t5_reach`). The bean can is too tall to stand beside the ready arms
+# (see T3_TRIPLES), and the cardboard box is not graspable.
+T5_OCCLUDERS = ("soup_can",)
 
 
 def _half_depth_x(footprint: Footprint) -> float:

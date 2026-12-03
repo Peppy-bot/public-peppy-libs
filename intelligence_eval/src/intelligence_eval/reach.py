@@ -16,11 +16,14 @@ object itself stands in its way in the planner's depth map. Each place
 target needs a plan to a point 12 cm over its top. Nothing moves the robot.
 
 A positive scenario whose required pick or place no arm reaches is rejected
-(see `runner.prepare`).
+(see `runner.prepare`). T5's hidden item stands closer to its occluder than
+the planner's clearance, so `runner.t5_reach` probes the occluder's pick in
+place and the item's pick with the occluder parked away.
 """
 
 from __future__ import annotations
 
+import asyncio
 import math
 import uuid
 
@@ -44,6 +47,9 @@ ARMS = ("left_arm", "right_arm")
 # arm on the object's side first; its preferred headings per arm (degrees).
 MAX_PICK_TRIES = 6
 PREFERRED_HEADINGS_DEG = {"left": (0, 315), "right": (0, 180)}
+# Tries and wait while the planner's depth map fills again after a refresh.
+MAP_FILL_TRIES = 12
+MAP_FILL_WAIT_S = 0.5
 # Ids of the boxes the probe adds to the planner's scene start with this.
 SCENE_PREFIX = "intelligence_eval/"
 
@@ -142,15 +148,25 @@ class ReachProbe:
         except RobotError:
             pass
 
+    async def refresh_map(self) -> None:
+        """Empty the planner's depth map so that it fills again from fresh
+        depth frames (after the evaluator moved an object)."""
+        await self.gateway.clear_occupancy_map()
+
     async def plan(self, arm: str, position: list[float], heading: float | None = None) -> dict:
         """A dry-run plan pointing down: any jaw heading (`heading` None, the
-        planner's free z axis) or that heading."""
+        planner's free z axis) or that heading. A planner whose depth map is
+        filling again (`precondition_failed`) is asked again."""
         orientation = list(gripper_down_quaternion(0.0 if heading is None else heading))
-        try:
-            answer = await self.gateway.plan_arm_move(arm, position, orientation, free_axis="z" if heading is None else "none", planning_time_s=PLANNING_TIME_S)
-        except RobotError as error:
-            return {"reachable": False, "failure_kind": error.failure_kind, "message": error.message[:300]}
-        return answer
+        for _ in range(MAP_FILL_TRIES):
+            try:
+                return await self.gateway.plan_arm_move(arm, position, orientation, free_axis="z" if heading is None else "none", planning_time_s=PLANNING_TIME_S)
+            except RobotError as error:
+                if error.failure_kind == "precondition_failed":
+                    await asyncio.sleep(MAP_FILL_WAIT_S)
+                    continue
+                return {"reachable": False, "failure_kind": error.failure_kind, "message": error.message[:300]}
+        return {"reachable": False, "failure_kind": "precondition_failed", "message": "the planner's depth map did not fill again"}
 
     async def line(self, arm: str, start_joints: list[float], position: list[float], orientation: list[float]) -> dict:
         request = {

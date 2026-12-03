@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -31,12 +32,12 @@ from .baseline import StudioConfig, run_studio, scenario_id_of, studio_result, s
 from .brain_client import TERMINAL_KIND, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT, capture_chest, save_picture, visible_pixels
 from .disruption import run_disruption
-from .reach import ReachProbe
+from .reach import ReachProbe, required_places
 from .judge import UPRIGHT_DEG, has_upright_pose, judge, on_table
 from .sim import Sim, SimError
 from .snapshot import ObjectState, Snapshot
 from .tasks import Scenario, generate
-from .worlds import LayoutError
+from .worlds import TABLE_TOP_Z, LayoutError
 
 log = logging.getLogger(__name__)
 
@@ -95,9 +96,61 @@ class Prepared:
     reach: dict | None = None
 
 
-async def reach_verdict(sim: Sim, reach: ReachProbe, scenario: Scenario, initial: Snapshot) -> dict:
-    """The reach probe's result and whether the scenario is acceptable."""
+# Where the reach probe of T5 parks the occluder while it probes the hidden
+# item: the far end of the table, out of the arms' reach.
+T5_PARK = (1.85, 0.0)
+
+
+async def t5_reach(sim: Sim, reach: ReachProbe, scenario: Scenario, initial: Snapshot, position: list[float], orientation: list[float]) -> tuple[dict, Snapshot]:
+    """T5's hidden item stands closer to its occluder than the planner's
+    clearance, so a pick needs the occluder moved first: probe the
+    occluder's pick in place, then park the occluder, probe the item's pick,
+    and stand the occluder back where it stood. Returns the verdict and the
+    snapshot of the world as it stands after the probe."""
+    occluder, item = scenario.check["occluder"], scenario.check["item"]
+    first = await reach.pick(initial, occluder, position, orientation)
+    picks = [first]
+    if first["ok"]:
+        state = initial[occluder]
+        lift = state.position[2] - state.bottom_z
+        await sim.move_object(occluder, [T5_PARK[0], T5_PARK[1], TABLE_TOP_Z + lift + 0.002], list(state.orientation))
+        await sim.settle()
+        await reach.refresh_map()
+        try:
+            picks.append(await reach.pick(initial, item, position, orientation))
+        finally:
+            await sim.move_object(occluder, list(state.position), list(state.orientation))
+            await sim.settle()
+            await reach.refresh_map()
+    after = await sim.snapshot()
+    failed = [entry["object"] for entry in picks if not entry["ok"]]
+    if first["ok"] and len(picks) == 1:
+        failed.append(item)
+    drift = math.dist(after[occluder].centre_xy, initial[occluder].centre_xy) if occluder in after.objects else float("inf")
+    result = {"picks": picks, "places": [], "occluder_parked_for_item": first["ok"], "occluder_return_drift_m": round(drift, 4)}
+    if failed:
+        return {**result, "accept": False, "reason": f"no arm reaches {', '.join(failed)}"}, after
+    places = [await reach.place(after, name, position, orientation) for name in required_places(scenario.check)]
+    result["places"] = places
+    unreachable = [entry["target"] for entry in places if not entry["ok"]]
+    if unreachable:
+        return {**result, "accept": False, "reason": f"no arm reaches {', '.join(unreachable)}"}, after
+    if drift > DRIFT_M:
+        return {**result, "accept": False, "reason": f"the occluder stood {drift:.3f} m off its place after the probe"}, after
+    return {**result, "accept": True, "reason": ""}, after
+
+
+async def reach_verdict(sim: Sim, reach: ReachProbe, scenario: Scenario, initial: Snapshot) -> tuple[dict, Snapshot]:
+    """The reach probe's result and whether the scenario is acceptable, and
+    the world's snapshot after the probe (the probe of T5 moves the occluder
+    away and back)."""
     position, orientation = await sim.robot_pose()
+    if scenario.family == "T5":
+        return await t5_reach(sim, reach, scenario, initial, position, orientation)
+    return await _reach_verdict(reach, scenario, initial, position, orientation), initial
+
+
+async def _reach_verdict(reach: ReachProbe, scenario: Scenario, initial: Snapshot, position: list[float], orientation: list[float]) -> dict:
     if scenario.family == "NEG_UNREACHABLE":
         item = scenario.check["item"]
         result = {"picks": [await reach.pick(initial, item, position, orientation)], "places": []}
@@ -137,7 +190,7 @@ async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = N
             continue
         probe = None
         if reach is not None:
-            probe = await reach_verdict(sim, reach, scenario, initial)
+            probe, initial = await reach_verdict(sim, reach, scenario, initial)
             if not probe["accept"]:
                 rejections.append({"attempt": attempt, "stage": "reach", "reason": probe["reason"], "probe": probe})
                 continue
