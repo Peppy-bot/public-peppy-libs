@@ -87,10 +87,14 @@ MAX_RELEASE_POINTS = 16
 LINE_REACH_MARGIN_M = 0.005
 # The planner says this when its goal sampling ran out of time.
 MORE_TIME_MAY_HELP = "more time may find a goal"
-# Dry-run plans sampled above a grasp or release point: the planner samples
-# its goal joints anew each time, and a pose reached in one arm
-# configuration can leave the joint limits on the straight line down.
-CONFIGURATION_SAMPLES = 4
+# Arm configurations sampled above a grasp or release point: a pose reached
+# in one configuration can leave the joint limits on the straight line down.
+# The planner answers one start and goal with the same configuration every
+# time (10 of 10 live dry runs), so the samples after the first turn its jaw
+# heading by these angles (radians); a fixed heading (across an elongated
+# object) gets only the half turn, whose jaws close along the same line.
+SAMPLE_TURNS = (math.pi / 2, -math.pi / 2, math.pi)
+CONFIGURATION_SAMPLES = 1 + len(SAMPLE_TURNS)
 # A pick whose line down stops above the grasp point (the joint limits) still
 # closes there when that is this far under the object's top.
 MIN_GRASP_DEPTH_M = 0.02
@@ -401,23 +405,37 @@ def _configuration_for_line(
     arm: str, pre: Sequence[float], orientation: Sequence[float], free_axis: str, line_end: Sequence[float], notes: list[str]
 ) -> dict | None:
     """Sample arm configurations at `pre` for the straight line down to
-    `line_end`: up to `CONFIGURATION_SAMPLES` dry-run plans
-    (`robot.plan_arm_move`), each followed by the line's reach from the
-    plan's end joints (`robot.check_line` with `start_joint_positions`, reach
-    only: the line stops on contact anyway). Stops at the first sample whose
-    line reaches `line_end`.
+    `line_end`: dry-run plans (`robot.plan_arm_move`), each followed by the
+    line's reach from the plan's end joints (`robot.check_line` with
+    `start_joint_positions`, reach only: the line stops on contact anyway).
+    The planner answers one start and goal with the same configuration
+    every time, so the samples differ in jaw heading: the first asks for
+    `orientation` with `free_axis` (with "z", the planner's own heading);
+    the others turn the first's heading by `SAMPLE_TURNS` (+90, -90 and 180
+    degrees) with a fixed heading, each planned for `DRY_RUN_TIME_S`; a
+    fixed heading (`free_axis` "none") gets only its half turn, whose jaws
+    close along the same line. Stops at the first sample whose line reaches
+    `line_end`.
 
     Returns None when the first dry run finds no path (out of reach, a start
     in collision, a refused request: the planned move and its recoveries go
-    as before; a later sample without a path is skipped), else a dict for the sample whose line goes deepest:
-    `joints`, `orientation` (the planned grasp-point orientation), `line_z`
-    (how deep its line goes), `full` (it reaches `line_end`) and `samples`
-    (dry runs made)."""
+    as before; a later sample without a path is skipped), else a dict for
+    the sample whose line goes deepest: `joints`, `orientation` (the planned
+    grasp-point orientation, whose heading can differ from the one asked),
+    `line_z` (how deep its line goes), `full` (it reaches `line_end`) and
+    `samples` (dry runs made)."""
     best: dict | None = None
     end = [float(v) for v in line_end]
-    for sample in range(1, CONFIGURATION_SAMPLES + 1):
+    turns = SAMPLE_TURNS if free_axis == "z" else (math.pi,)
+    base = None if free_axis == "z" else _heading_of(orientation)
+    for sample in range(1, 2 + len(turns)):
+        if sample == 1:
+            goal, axis, planning_time = list(orientation), free_axis, PLANNING_TIME_S
+        else:
+            goal = list(geometry.gripper_down_quaternion(geometry.wrap_angle(base + turns[sample - 2])))
+            axis, planning_time = "none", DRY_RUN_TIME_S
         try:
-            plan = robot.plan_arm_move(arm, list(pre), list(orientation), free_axis=free_axis, planning_time_s=PLANNING_TIME_S)
+            plan = robot.plan_arm_move(arm, list(pre), goal, free_axis=axis, planning_time_s=planning_time)
         except RobotError as error:
             if _fatal(error):
                 raise
@@ -429,6 +447,8 @@ def _configuration_for_line(
                 return None
             best["samples"] = sample
             continue
+        if base is None:
+            base = _heading_of(reached)
         try:
             line = robot.check_line(arm, [{"position": end, "orientation": list(reached)}], avoid_collisions=False, start_joint_positions=joints)
         except RobotError as error:
@@ -450,7 +470,7 @@ def _configuration_for_line(
             break
     if best is not None and best["samples"] > 1:
         notes.append(
-            f"sampled {best['samples']} arm configurations above ({end[0]:.3f}, {end[1]:.3f}): "
+            f"sampled {best['samples']} arm configurations (jaw headings) above ({end[0]:.3f}, {end[1]:.3f}): "
             + (f"the line down to {end[2]:.3f} stays inside the joint limits from the last" if best["full"] else f"the deepest line down ends at {best['line_z']:.3f} (wanted {end[2]:.3f})")
         )
     return best
@@ -878,7 +898,8 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
     at most half its height). For each try: open the jaws to the width plus
     a margin; a planned move to 7.5 cm above the grasp point in an arm
     configuration from which the line down stays inside the joint limits (up
-    to `CONFIGURATION_SAMPLES` dry runs; when none reaches the grasp point,
+    to `CONFIGURATION_SAMPLES` dry runs at different jaw headings, a half
+    turn only for a fixed heading; when none reaches the grasp point,
     the grasp goes as deep as the deepest line, if that is at least
     `MIN_GRASP_DEPTH_M` under the top, else the try is skipped);
     a slow line down that stops
@@ -942,9 +963,13 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
                         continue
                     line_to, line_z = [grasp[0], grasp[1], shallow], shallow
                     attempts.append(f"{label}: the line down stays inside the joint limits to {choice['line_z']:.3f} only; grasping at {shallow:.3f}, {numbers['top'] - shallow:.3f} m under the top")
-                if choice is None or not _move_to_configuration(name, choice, attempts):
+                sampled = choice is not None and _move_to_configuration(name, choice, attempts)
+                if not sampled:
                     _move_planned(name, pre, orientation, free_axis=free_axis, notes=attempts)
-                if heading is None:
+                if heading is None or sampled:
+                    # The hand's heading now: a sampled configuration can
+                    # hold the jaws at another heading (a fixed one turned
+                    # by a half turn closes along the same line).
                     orientation = _grasp_orientation(robot.state(), name) or orientation
                     heading = _heading_of(orientation)
             except RobotError as error:

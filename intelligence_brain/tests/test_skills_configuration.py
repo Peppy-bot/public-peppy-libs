@@ -1,7 +1,9 @@
 """Offline checks of how the skills choose the arm configuration above a
 grasp or release point (scripted planner answers, no robot)."""
 
-from brainlib import api, skills
+import math
+
+from brainlib import api, geometry, skills
 
 DOWN = [1.0, 0.0, 0.0, 0.0]
 
@@ -80,6 +82,43 @@ def test_a_later_sample_without_a_path_is_skipped() -> None:
     lines = [_line(0.5, 0.41), _line(1.0, 0.36)]
     choice = _choose(_ScriptedTransport(plans, lines), [])
     assert choice is not None and choice["full"] and choice["joints"] == [0.3] * 7 and choice["samples"] == 3
+
+
+def _heading_error(orientation, heading: float) -> float:
+    return abs(geometry.wrap_angle(skills._heading_of(orientation) - heading))
+
+
+def test_further_samples_turn_the_jaw_heading_of_the_first() -> None:
+    """The planner answers one start and goal with the same configuration,
+    so the samples after the first ask for other jaw headings: the first
+    plan's heading turned by +90, -90 and 180 degrees, each fixed."""
+    plans = [_plan([0.1 * k] * 7) for k in range(1, 5)]
+    lines = [_line(0.3, 0.43), _line(0.4, 0.42), _line(0.5, 0.41), _line(0.6, 0.40)]
+    transport = _ScriptedTransport(plans, lines)
+    assert _choose(transport, [])["samples"] == skills.CONFIGURATION_SAMPLES == 4
+    asked = [args for op, args in transport.calls if op == "robot.plan_arm_move"]
+    assert asked[0]["free_axis"] == "z" and asked[0]["orientation"] == DOWN and asked[0]["planning_time_s"] == skills.PLANNING_TIME_S
+    first = skills._heading_of(DOWN)  # the first plan's reached heading
+    for args, turn in zip(asked[1:], (math.pi / 2, -math.pi / 2, math.pi), strict=True):
+        assert args["free_axis"] == "none" and args["planning_time_s"] == skills.DRY_RUN_TIME_S
+        assert _heading_error(args["orientation"], first + turn) < 1e-6
+
+
+def test_a_fixed_heading_samples_only_its_half_turn() -> None:
+    heading = 0.3
+    orientation = list(geometry.gripper_down_quaternion(heading))
+    transport = _ScriptedTransport([_plan([0.1] * 7), _plan([0.2] * 7)], [_line(0.3, 0.43), _line(0.5, 0.41)])
+    api.set_transport(transport)
+    try:
+        choice = skills._configuration_for_line("right_arm", [0.3, 0.0, 0.45], orientation, "none", [0.3, 0.0, 0.36], [])
+    finally:
+        api.set_transport(None)
+    assert choice is not None and choice["samples"] == 2 and not choice["full"] and choice["joints"] == [0.2] * 7
+    asked = [args for op, args in transport.calls if op == "robot.plan_arm_move"]
+    assert len(asked) == 2 and all(args["free_axis"] == "none" for args in asked)
+    assert _heading_error(asked[0]["orientation"], heading) < 1e-6
+    # The half turn of the asked heading (the jaws close along the same line).
+    assert _heading_error(asked[1]["orientation"], heading + math.pi) < 1e-6
 
 
 class _CarryTransport(_ScriptedTransport):
