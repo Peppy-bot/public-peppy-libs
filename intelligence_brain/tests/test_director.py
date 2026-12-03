@@ -129,7 +129,83 @@ async def test_refusal_ends_the_task_failed():
 
 
 async def test_round_limit():
-    model = ScriptedModel([[cell("a")]] * 3)
+    # The final report turn answers with another cell, which does not run.
+    model = ScriptedModel([[cell("a")]] * 4)
     result = await run(model, [CellView("a")] * 3, config=DirectorConfig(max_rounds=3))
     assert result.outcome == "failed"
     assert result.reason == "round limit"
+    assert result.rounds == 3
+    assert result.usage.calls == 4
+
+
+def texts(message):
+    return [block["text"] for block in message["content"] if block.get("type") == "text"]
+
+
+async def test_the_last_rounds_say_how_many_are_left():
+    model = ScriptedModel([[cell("a")]] * 4 + [[finish("failed")]])
+    await run(model, [CellView("a")] * 4, config=DirectorConfig(max_rounds=4, rounds_notice_from=2))
+    # seen[i] is the last message before call i+1: the results of round i.
+    assert texts(model.seen[1]) == []
+    assert texts(model.seen[2]) == ["2 rounds left. Make sure your last observation shows the state you will report, then finish."]
+    assert texts(model.seen[3])[0].startswith("1 round left.")
+    assert texts(model.seen[4])[-1].startswith("Stop: the task reached its round limit.")
+
+
+async def test_round_limit_final_report_keeps_an_observed_outcome():
+    model = ScriptedModel([[cell("move")], [cell("look")], [finish("partial")]])
+    views = [CellView("moved", moved_robot=True), CellView("looked", observed_after_motion=True)]
+    result = await run(model, views, config=DirectorConfig(max_rounds=2))
+    assert result.outcome == "partial"
+    assert result.reason == "round limit (final report)"
+    assert (result.summary, result.evidence) == ("done", "measured")
+    assert result.rounds == 2 and result.usage.calls == 3
+
+
+async def test_round_limit_final_report_success_needs_an_observation_after_motion():
+    model = ScriptedModel([[cell("look")], [cell("move")], [finish("success")]])
+    views = [CellView("looked", observed_after_motion=True), CellView("moved", moved_robot=True)]
+    result = await run(model, views, config=DirectorConfig(max_rounds=2))
+    assert result.outcome == "uncertain"
+    assert result.reason == "round limit (final report: success without an observation after the last motion)"
+
+
+async def test_round_limit_final_report_runs_no_action():
+    ran = []
+    model = ScriptedModel([[cell("a")], [cell("b"), finish("failed")]])
+
+    async def run_cell(code):
+        ran.append(code)
+        return CellView(code)
+
+    director = Director(model, DirectorConfig(max_rounds=1))
+    result = await director.run(system="s", first_message=[{"type": "text", "text": "t"}], run_cell=run_cell, cancel=asyncio.Event(), budget_left=lambda: None)
+    assert ran == ["a"]
+    assert result.outcome == "failed" and result.reason == "round limit (final report)"
+
+
+async def test_a_spent_budget_gets_a_final_report_but_not_a_spent_model_call_budget():
+    spent = {"value": None}
+
+    def budget():
+        return spent["value"]
+
+    async def go(reason):
+        spent["value"] = None
+        model = ScriptedModel([[cell("a")], [finish("partial")]])
+        queue = [CellView("a", observed_after_motion=True)]
+
+        async def run_cell(code):
+            spent["value"] = reason
+            return queue.pop(0)
+
+        director = Director(model, DirectorConfig(max_rounds=6))
+        result = await director.run(system="s", first_message=[{"type": "text", "text": "t"}], run_cell=run_cell, cancel=asyncio.Event(), budget_left=budget)
+        return result, model
+
+    result, model = await go("wall time")
+    assert result.outcome == "partial" and result.reason == "budget: wall time (final report)"
+    assert texts(model.seen[-1])[-1].startswith("Stop: the task's wall time budget is spent.")
+    result, model = await go("model calls")
+    assert result.outcome == "failed" and result.reason == "budget: model calls"
+    assert len(model.seen) == 1

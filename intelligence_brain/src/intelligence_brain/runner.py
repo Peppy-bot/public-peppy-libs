@@ -90,8 +90,8 @@ class TaskOptions:
     vlm_effort: str = "low"
     max_wall_s: float = 900.0
     max_robot_actions: int = 150
-    max_model_calls: int = 50
-    max_rounds: int = 40
+    max_model_calls: int = 70
+    max_rounds: int = 60
     cell_timeout_s: float = 240.0
     memory_limit_mb: int = 4096
     final_capture: bool = True

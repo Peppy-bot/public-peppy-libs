@@ -92,7 +92,9 @@ class CellRunner(Protocol):
 
 @dataclass
 class DirectorConfig:
-    max_rounds: int = 40
+    max_rounds: int = 60
+    # From this many rounds left, every round's results say how many are left.
+    rounds_notice_from: int = 5
     max_images_per_round: int = 4
     image_max_side: int = 1024
     max_tokens: int = 16000
@@ -183,9 +185,12 @@ class Director:
                 return DirectorResult("cancelled", "The task was stopped.", "", round_index - 1, usage, self.model.model, "cancelled", round_seconds)
             stop_reason = budget_left()
             if stop_reason:
-                return DirectorResult(
+                ended = DirectorResult(
                     "failed", f"The task ran out of its budget ({stop_reason}) before it finished.", "", round_index - 1, usage, self.model.model, f"budget: {stop_reason}", round_seconds
                 )
+                if stop_reason == "model calls":
+                    return ended
+                return await self._final_report(system, messages, tools, cancel, ended, moved_since_observation, f"the task's {stop_reason} budget is spent")
             started = time.monotonic()
             try:
                 turn = await self._complete(system, messages, tools, cancel)
@@ -265,11 +270,60 @@ class Director:
                     results.append({"type": "tool_result", "tool_use_id": call.id, "content": view_blocks(view, self.config), "is_error": not view.ok})
                     continue
                 results.append({"type": "tool_result", "tool_use_id": call.id, "content": f"Unknown tool {call.name}.", "is_error": True})
+            left = self.config.max_rounds - round_index
+            if finished is None and 0 < left <= self.config.rounds_notice_from:
+                results.append({"type": "text", "text": f"{left} round{'s' if left != 1 else ''} left. Make sure your last observation shows the state you will report, then finish."})
             messages.append({"role": "user", "content": results})
             round_seconds.append(time.monotonic() - started)
             if finished is not None:
                 return finished
-        return DirectorResult("failed", "The task reached its round limit before it finished.", "", self.config.max_rounds, usage, self.model.model, "round limit", round_seconds)
+        ended = DirectorResult("failed", "The task reached its round limit before it finished.", "", self.config.max_rounds, usage, self.model.model, "round limit", round_seconds)
+        return await self._final_report(system, messages, tools, cancel, ended, moved_since_observation, "the task reached its round limit")
+
+    async def _final_report(
+        self, system: str, messages: list[dict], tools: list[dict], cancel: asyncio.Event, ended: DirectorResult, moved_since_observation: bool, why: str
+    ) -> DirectorResult:
+        """One more model call, after a round limit or a spent budget, in which
+        the Director may only report: its `finish` keeps the outcome, summary
+        and evidence, no other tool runs. A `success` that no observation after
+        the last motion supports becomes `uncertain`. Without a usable `finish`
+        the task ends as `ended`."""
+        if cancel.is_set():
+            return ended
+        note = {"type": "text", "text": f"Stop: {why}. No more actions run. Call finish now with the outcome, summary and evidence that your observations so far support."}
+        if messages and messages[-1]["role"] == "user":
+            messages[-1] = {"role": "user", "content": [*messages[-1]["content"], note]}
+        else:
+            messages.append({"role": "user", "content": [note]})
+        try:
+            turn = await self._complete(system, messages, tools, cancel)
+        except ModelError as error:
+            self.on_event("final_report", {"ok": False, "reason": f"model: {error}"})
+            return ended
+        if turn is None:
+            return ended
+        ended.usage.add(turn.usage)
+        self.on_event("model_round", {"round": ended.rounds + 1, "final_report": True, "usage": turn.usage.to_dict(), "stop_reason": turn.stop_reason, "text": turn.text[:2000], "tool_calls": [{"name": call.name, "input": call.input} for call in turn.tool_calls]})
+        report = next((call for call in turn.tool_calls if call.name == "finish" and call.input.get("outcome") in FINISH_OUTCOMES), None)
+        if turn.refusal is not None or report is None:
+            self.on_event("final_report", {"ok": False, "reason": "no finish call"})
+            return ended
+        outcome = report.input["outcome"]
+        reason = f"{ended.reason} (final report)"
+        if outcome == "success" and moved_since_observation:
+            outcome = "uncertain"
+            reason = f"{ended.reason} (final report: success without an observation after the last motion)"
+        self.on_event("final_report", {"ok": True, "outcome": outcome, "reported": report.input["outcome"]})
+        return DirectorResult(
+            outcome=outcome,
+            summary=str(report.input.get("summary", "")),
+            evidence=str(report.input.get("evidence", "")),
+            rounds=ended.rounds,
+            usage=ended.usage,
+            model=turn.model,
+            reason=reason,
+            round_seconds=ended.round_seconds,
+        )
 
     async def _complete(self, system: str, messages: list[dict], tools: list[dict], cancel: asyncio.Event) -> ModelTurn | None:
         """One model call that a cancel interrupts (None when cancelled)."""
