@@ -3,7 +3,7 @@
     intelligence-eval run --suite dev|final|negative|unseen|all [--families T1,T2] [--seeds 0,1]
         --out DIR [--system brain|studio_workflow] [--brain URL] [--options key=value ...]
         [--label NAME] [--batch N] [--studio-eval-bin PATH] [--studio-config PATH]
-    intelligence-eval validate --suite dev [--families ...] [--seeds ...] [--out DIR]
+    intelligence-eval validate --suite dev [--families ...] [--seeds ...] [--out DIR] [--resume [--redo T2-s1,...]]
     intelligence-eval report --out DIR
     intelligence-eval compare RUN_DIR RUN_DIR ... [--out FILE.md]
     intelligence-eval full --batch N [--suite all] [--label L] [--families ...] [--seeds ...]
@@ -23,8 +23,8 @@ Brain, the Studio Chat workflow baseline, and the direct-tools ablation
 and summary.md under `<eval root>/<label>/`, each run in its own directory.
 
 `run` and `full` hold the simulation lock (`--sim-lock` or
-`$INTELLIGENCE_EVAL_SIM_LOCK`) for each episode; `validate` holds it for the
-whole pass.
+`$INTELLIGENCE_EVAL_SIM_LOCK`) for each episode, `validate` for each scenario
+(it saves its report after each; `--resume` runs only what is missing).
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from contextlib import AsyncExitStack
 from .baseline import StudioConfig
 from .brain_client import BRAIN_URL, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT
-from .lock import lock_path, sim_lock
+from .lock import lock_path
 from .report import compare_markdown, full_markdown, full_summary, git_commit, write_summary
 from .runner import DEFAULT_MAX_WALL_S, EpisodeConfig, now_iso, open_clients, run_suite
 from .sim import SIM_ENDPOINT
@@ -109,6 +109,8 @@ def build_parser() -> argparse.ArgumentParser:
     _common(validate)
     _live(validate)
     validate.add_argument("--out", type=Path, help="report directory (default: <eval root>/validation/<suite>)")
+    validate.add_argument("--resume", action="store_true", help="keep the scenarios that validation.json holds and run the rest")
+    validate.add_argument("--redo", help="with --resume, scenarios to run again, e.g. T2-s1,T2-s2")
 
     report = commands.add_parser("report", help="re-aggregate a run's episodes into summary.json and summary.md")
     report.add_argument("--out", type=Path, required=True)
@@ -292,7 +294,9 @@ async def _validate(args: argparse.Namespace) -> int:
     try:
         catalogue = await sim.catalogue()
         final_world = generate("T1", 0).world_text(catalogue)
-        report = await validate(sim, robot, episodes, out, args.suite, final_world=final_world)
+        report = await validate(
+            sim, robot, episodes, out, args.suite, final_world=final_world, lock_file=lock_path(args.sim_lock), resume=args.resume, redo=set(_list(args.redo) or [])
+        )
     finally:
         await sim.aclose()
         await robot.aclose()
@@ -336,9 +340,7 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_run(args))
     if args.command == "full":
         return asyncio.run(_full(args))
-    # A validation pass holds the simulation lock from start to end.
-    with sim_lock(lock_path(args.sim_lock)):
-        return asyncio.run(_validate(args))
+    return asyncio.run(_validate(args))
 
 
 if __name__ == "__main__":

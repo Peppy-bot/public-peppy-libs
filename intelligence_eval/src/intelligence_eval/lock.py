@@ -1,10 +1,11 @@
 """An exclusive lock on the shared simulation.
 
 Other clients (live robot tests, other evaluators) use the same Waldo
-simulation. A validation pass holds an exclusive `flock` on a lock file for
-its whole duration (`sim_lock`); `run` and `full` hold it for each episode
-(`episode_lock`), from the world's apply to the judge's last snapshot, so
-other clients can work between episodes but never inside one. The path comes
+simulation. `run` and `full` hold an exclusive `flock` on a lock file for
+each episode (`episode_lock`), from the world's apply to the judge's last
+snapshot, and `validate` for each scenario, so other clients can work between
+episodes but never inside one. `sim_lock` holds it around a block of
+synchronous code (one-off scripts). The path comes
 from `--sim-lock` or `$INTELLIGENCE_EVAL_SIM_LOCK`; without either, no lock is
 taken.
 """

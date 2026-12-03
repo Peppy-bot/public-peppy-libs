@@ -31,6 +31,7 @@ from intelligence_brain.mcp import McpClient
 from .assets import asset_by_id
 from .camera import capture_chest, save_picture, visible_pixels
 from .disruption import inject
+from .lock import episode_lock
 from .judge import UPRIGHT_DEG, Judgement, has_upright_pose, judge, on_table, table_top_z
 from .reach import ReachProbe
 from .runner import Prepared, judged_state, now_iso, prepare
@@ -372,24 +373,54 @@ def totals_of(scenarios: list[dict]) -> dict:
     }
 
 
-async def validate(sim: Sim, robot: McpClient, episodes: list[tuple[str, int]], out_dir: Path, suite: str, final_world: str | None = None) -> dict:
+async def validate(
+    sim: Sim,
+    robot: McpClient,
+    episodes: list[tuple[str, int]],
+    out_dir: Path,
+    suite: str,
+    final_world: str | None = None,
+    *,
+    lock_file: str | None = None,
+    resume: bool = False,
+    redo: set[str] | None = None,
+) -> dict:
+    """Validate each scenario, holding the simulation lock for one scenario
+    at a time, and save the report after each. With `resume`, the scenarios
+    that `validation.json` holds already are kept and not run again, except
+    those named in `redo` ("T2-s1")."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    report_path = out_dir / "validation.json"
     report: dict = {"suite": suite, "started_at": now_iso(), "scenarios": []}
+    redo = redo or set()
+    if resume and report_path.exists():
+        earlier = json.loads(report_path.read_text())
+        report["started_at"] = earlier.get("started_at", report["started_at"])
+        report["scenarios"] = [item for item in earlier.get("scenarios", []) if f"{item['family']}-s{item['seed']}" not in redo]
+        report.setdefault("resumed_at", []).extend(earlier.get("resumed_at", []))
+        report["resumed_at"].append(now_iso())
+    done = {(item["family"], item["seed"]) for item in report["scenarios"]}
+    order = {episode: index for index, episode in enumerate(episodes)}
     for family, seed in episodes:
-        try:
-            item = await validate_scenario(sim, robot, family, seed, out_dir)
-        except Exception as error:
-            item = {"family": family, "seed": seed, "error": f"{type(error).__name__}: {error}"}
+        if (family, seed) in done:
+            continue
+        async with episode_lock(lock_file):
+            try:
+                item = await validate_scenario(sim, robot, family, seed, out_dir)
+            except Exception as error:
+                item = {"family": family, "seed": seed, "error": f"{type(error).__name__}: {error}"}
         report["scenarios"].append(item)
+        report["scenarios"].sort(key=lambda entry: order.get((entry["family"], entry["seed"]), len(order)))
         report["totals"] = totals_of(report["scenarios"])
-        (out_dir / "validation.json").write_text(json.dumps(report, indent=1, default=str))
+        report_path.write_text(json.dumps(report, indent=1, default=str))
         print(f"{family}-s{seed}: accepted={item.get('accepted')} tests={[(test['case'], test['ok']) for test in item.get('judge_tests', [])]} {item.get('error', '')}", flush=True)
     if final_world is not None:
-        await sim.apply_world(final_world)
-        await sim.settle()
+        async with episode_lock(lock_file):
+            await sim.apply_world(final_world)
+            await sim.settle()
         report["final_world"] = "applied"
     report["ended_at"] = now_iso()
     report["totals"] = totals_of(report["scenarios"])
-    (out_dir / "validation.json").write_text(json.dumps(report, indent=1, default=str))
+    report_path.write_text(json.dumps(report, indent=1, default=str))
     (out_dir / "validation.md").write_text(markdown(report))
     return report
