@@ -1,50 +1,50 @@
 {
-  "catalog_version": "1.0.0",
+  "catalog_version": "1.1.0",
   "skills": [
     {
       "name": "observe",
-      "version": "1.0.0",
-      "description": "Arms out of the chest camera's view, a fresh synchronized chest RGB-D frame after the last motion, the table plane and the objects on it with numbered marks.",
+      "version": "1.1.0",
+      "description": "Arms out of the chest camera's view, a fresh synchronized chest RGB-D frame after the last motion, the table plane and the objects on it with numbered marks. Keeps the measured objects for the carrying skills' obstacle boxes.",
       "applies_when": "At the start of a step, after any motion, and to verify a goal.",
       "not_for": "Objects hidden from the chest camera (use look_from_above); objects that touch each other merge into one instance.",
       "evidence": "Recorded scenes a, b, c: instance counts exact, XY error 0.7 to 10 mm, heights within 1.1 mm; live chest captures."
     },
     {
       "name": "look_from_above",
-      "version": "1.0.0",
-      "description": "A wrist camera above a table point looking down (any jaw heading first, then preferred headings), and its colour picture.",
+      "version": "1.1.0",
+      "description": "A wrist camera above a table point looking down (any jaw heading first, then preferred headings), and its colour picture. A start in collision with the depth map empties the map and plans again.",
       "applies_when": "Searching for an object the chest camera cannot see, checking a placement from above.",
       "not_for": "Measuring positions (the wrist cameras have no depth).",
       "evidence": "Live wrist captures after motion (gateway live tests)."
     },
     {
       "name": "pick",
-      "version": "1.1.0",
-      "description": "Top-down pick of a measured object: the object's box in the planner scene, a planned move to 7.5 cm above the grasp point (any jaw heading for round objects, across the narrow side for elongated ones), a 5 cm/s line down that stops on contact, a close that must stop above 0.05 opening, the box attached to the hand, a lift and a slip check.",
+      "version": "1.2.0",
+      "description": "Top-down pick of a measured object: the object's box in the planner scene, a planned move to 7.5 cm above the grasp point (any jaw heading for round objects, across the narrow side for elongated ones), a 5 cm/s line down that stops on contact, a close that must stop above 0.05 opening, the box attached to the hand, a lift and a slip check. While the object is carried, boxes of the other objects of the last observation are in the planner's scene (the held box is exempt only from the depth map), so plans keep the carried object clear of them.",
       "applies_when": "Graspable objects up to about 0.10 m across their narrow side standing on the table, both arms, the arm on the object's side first.",
       "not_for": "Flat objects under about 1 cm high, objects wider than the jaws, objects stacked inside a container.",
       "evidence": "Live scene a: apple picked by the right arm on the first try (2 runs)."
     },
     {
       "name": "place_on",
-      "version": "1.1.0",
-      "description": "Put the held object on or into a measured target: a planned move above the release point (target centre, then points inside the target nearer the arm), a line down that stops on contact, open, back up.",
+      "version": "1.2.0",
+      "description": "Put the held object on or into a measured target: a planned move above the release point (target centre, then points inside the target nearer the arm), a line down that stops on contact, open, back up. The carried object keeps clear of the other observed objects' boxes; a release point blocked only by the 4 cm clearance to a neighbour's box is planned again without the boxes within 0.15 m.",
       "applies_when": "Plates, bowls, trays, boxes and the tops of other objects.",
       "not_for": "Exact placement (use place_at), targets smaller than the held object.",
       "evidence": "Live scene a: apple onto the plate with the right arm, released 6.8 cm off the plate centre where the centre was out of reach; ground truth on the plate."
     },
     {
       "name": "place_at",
-      "version": "1.1.0",
-      "description": "Set the held object down at a robot-frame table point on the measured plane.",
+      "version": "1.2.0",
+      "description": "Set the held object down at a robot-frame table point on the measured plane. The carried object keeps clear of the other observed objects' boxes; a release point blocked only by the 4 cm clearance to a neighbour's box is planned again without the boxes within 0.15 m.",
       "applies_when": "Arranging objects at computed positions (rows, spacing, ordering, clearing space).",
       "not_for": "Points the holding arm cannot reach (it raises unreachable; choose another point or arm).",
       "evidence": "Shares its motion with place_on (live)."
     },
     {
       "name": "release",
-      "version": "1.0.0",
-      "description": "Open a gripper where it stands and forget the held object.",
+      "version": "1.1.0",
+      "description": "Open a gripper where it stands and forget the held object. Removes the carried object's obstacle boxes.",
       "applies_when": "Recovering from a held object that cannot be placed, or dropping into a container from above.",
       "not_for": "Placing with care.",
       "evidence": "Gripper open/close live tests."

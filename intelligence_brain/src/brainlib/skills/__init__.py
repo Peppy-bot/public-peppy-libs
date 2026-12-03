@@ -15,29 +15,30 @@ from __future__ import annotations
 import math
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
 from brainlib import geometry
-from brainlib.api import RobotError, progress, robot, show
+from brainlib.api import RobotError, robot, show
 from brainlib.errors import BLOCKED, CANCELLED, FAILED, UNAVAILABLE
 
 __all__ = [
-    "Observation",
-    "observe",
-    "look_from_above",
-    "pick",
-    "place_on",
-    "place_at",
-    "release",
-    "arms_to_ready",
-    "clear_planning_scene",
-    "catalog",
-    "holding",
-    "arm_names",
     "JAW_TRAVEL_M",
+    "Observation",
+    "arm_names",
+    "arms_to_ready",
+    "catalog",
+    "clear_planning_scene",
+    "holding",
+    "look_from_above",
+    "observe",
+    "pick",
+    "place_at",
+    "place_on",
+    "release",
 ]
 
 # The OpenArm v2 jaws span 0.148 m fully open (opening 1.0).
@@ -55,11 +56,17 @@ HOLD_DROP_MAX = 0.05
 # Lines down stop on contact at this lag and go at this speed.
 CONTACT_GAP_M = 0.02
 LINE_DOWN_SPEED_M_S = 0.05
-LIFT_M = 0.09
+LIFT_M = 0.12
 # The planner's name of its voxel map, for allowed collision pairs.
 OCCUPANCY_MAP = "occupancy_map"
 # A released object falls at most this far.
 RELEASE_GAP_M = 0.015
+# A target lower than this (a plate, a tray) or one whose middle is lower
+# than its rim (a bowl) takes the object down to FLOOR_GAP_M above its bottom.
+LOW_TARGET_M = 0.035
+# How far a hand that starts a plan in collision goes straight up first.
+CLEAR_LIFT_M = 0.06
+FLOOR_GAP_M = 0.015
 
 
 @dataclass
@@ -75,9 +82,16 @@ class _Held:
     label: str = ""
     object_id: str | None = None
     map_exempt: bool = False
+    # Boxes of the other objects of the last observation, in the planner's
+    # scene while this object is carried (see `_add_obstacles`).
+    obstacles: list[str] = field(default_factory=list)
 
 
 _held: dict[str, _Held] = {}
+# The scene of the last `observe()`: the objects a carried object must not hit.
+_last_scene: Any = None
+# Robot-frame XY of each obstacle box (`_add_obstacles`).
+_obstacle_xy: dict[str, tuple[float, float]] = {}
 _arms: list[dict] | None = None
 _ready_points: dict[str, np.ndarray] = {}
 
@@ -128,15 +142,15 @@ def clear_planning_scene() -> list[str]:
     return removed
 
 
-def _scene_object(numbers: dict) -> str | None:
-    """Add a box for the object to the planner's scene (which clears the
-    object's cubes from the planner's depth map) and return its id; None when
-    the planner refused it (the pick goes on without it)."""
+def _new_object_id(kind: str = "") -> str:
     global _object_count
     _object_count += 1
-    object_id = f"{SCENE_PREFIX}{_SESSION}-{_object_count}"
+    return f"{SCENE_PREFIX}{_SESSION}-{kind}{_object_count}"
+
+
+def _box(object_id: str, numbers: dict) -> dict:
     height = max(numbers["top"] - numbers["bottom"], 0.01)
-    box = {
+    return {
         "id": object_id,
         "operation": "add",
         "position": [numbers["x"], numbers["y"], numbers["bottom"] + height / 2],
@@ -152,13 +166,131 @@ def _scene_object(numbers: dict) -> str | None:
             }
         ],
     }
+
+
+def _scene_object(numbers: dict) -> str | None:
+    """Add a box for the object to the planner's scene (which clears the
+    object's cubes from the planner's depth map) and return its id; None when
+    the planner refused it (the pick goes on without it)."""
+    object_id = _new_object_id()
     try:
-        robot.planner.apply_collision_objects([box])
+        robot.planner.apply_collision_objects([_box(object_id, numbers)])
     except RobotError as error:
         if _fatal(error):
             raise
         return None
     return object_id
+
+
+def _add_obstacles(exclude_xy: Sequence[float], exclude_radius: float) -> list[str]:
+    """Boxes for the objects of the last observation, except the one within
+    `exclude_radius` of `exclude_xy` (the object being carried), in the
+    planner's scene; returns their ids.
+
+    The held object's box is exempted from the depth map while carried (the
+    map sees the object in the hand); these boxes keep the carried object
+    clear of the other objects all the same."""
+    if _last_scene is None:
+        return []
+    boxes = []
+    for instance in _last_scene.instances:
+        numbers = _target_numbers(instance)
+        if math.hypot(numbers["x"] - float(exclude_xy[0]), numbers["y"] - float(exclude_xy[1])) <= exclude_radius:
+            continue
+        box = _box(_new_object_id("obstacle-"), numbers)
+        _obstacle_xy[box["id"]] = (numbers["x"], numbers["y"])
+        boxes.append(box)
+    if not boxes:
+        return []
+    try:
+        robot.planner.apply_collision_objects(boxes)
+    except RobotError as error:
+        if _fatal(error):
+            raise
+        return []
+    return [box["id"] for box in boxes]
+
+
+def _remove_objects(object_ids: Sequence[str]) -> None:
+    if not object_ids:
+        return
+    try:
+        robot.planner.apply_collision_objects([{"id": object_id, "operation": "remove", "shapes": []} for object_id in object_ids])
+    except RobotError as error:
+        if _fatal(error):
+            raise
+
+
+def _remove_obstacles_near(held: _Held, x: float, y: float, radius: float) -> None:
+    """Drop the obstacle boxes of `held` whose objects stand within `radius`
+    of (`x`, `y`): the target the held object goes onto."""
+    drop = [object_id for object_id in held.obstacles if object_id in _obstacle_xy and math.hypot(_obstacle_xy[object_id][0] - x, _obstacle_xy[object_id][1] - y) <= radius]
+    _remove_objects(drop)
+    held.obstacles = [object_id for object_id in held.obstacles if object_id not in drop]
+
+
+def _refresh_map() -> None:
+    """Empty the planner's depth map so that it fills again from the next
+    depth frames: cubes it kept where the arm carried an object (the object
+    seen in the hand) go away."""
+    robot.planner.clear_occupancy_map()
+
+
+def _move_planned(arm: str, point: Sequence[float], orientation: Sequence[float], *, free_axis: str, held: _Held | None = None, notes: list[str] | None = None) -> dict:
+    """`robot.move_arm_planned` with the recoveries for a start in collision.
+
+    In order: when carrying, exempt the held object's box from the depth map
+    (the map sees the object in the hand); lift the hand straight up by
+    `CLEAR_LIFT_M` (a hand left low over an object after a failed try starts
+    next to its cubes); when carrying, drop only the other objects' boxes
+    the start still touches; last, empty the depth map (cubes left where the
+    hand carried an object) and plan again once it has filled from fresh
+    depth frames."""
+    notes = notes if notes is not None else []
+    attempt = 0
+    lifted = False
+    while True:
+        try:
+            return robot.move_arm_planned(arm, list(point), list(orientation), free_axis=free_axis, planning_time_s=PLANNING_TIME_S)
+        except RobotError as error:
+            if error.failure_kind == "precondition_failed" and attempt in range(1, 12):
+                # The depth map is filling again after `_refresh_map`.
+                attempt += 1
+                time.sleep(0.5)
+                continue
+            if error.failure_kind != "start_in_collision":
+                raise
+            if held is not None and held.object_id is not None and not held.map_exempt:
+                robot.planner.set_allowed_collision(held.object_id, [OCCUPANCY_MAP], True)
+                held.map_exempt = True
+                notes.append("the held object's box was exempted from the depth map (the map sees the object in the hand)")
+                continue
+            if not lifted:
+                lifted = True
+                state = robot.state()
+                start = _grasp_point(state, arm)
+                if start is not None:
+                    try:
+                        _line(arm, [float(start[0]), float(start[1]), float(start[2]) + CLEAR_LIFT_M], _grasp_orientation(state, arm), contact=False)
+                        notes.append(f"the start was in collision ({error.message[:100]}); lifted the hand {CLEAR_LIFT_M} m and planned again")
+                        continue
+                    except RobotError as lift_error:
+                        if _fatal(lift_error):
+                            raise
+            touched = [object_id for object_id in (held.obstacles if held is not None else []) if object_id in error.message]
+            if touched:
+                # Plan without only the boxes the start touches; the others
+                # still keep the carried object clear.
+                _remove_objects(touched)
+                held.obstacles = [object_id for object_id in held.obstacles if object_id not in touched]
+                notes.append(f"the start stayed within the clearance of {len(touched)} other object box(es) ({error.message[:120]}); planned without them")
+                continue
+            if attempt > 0:
+                raise
+            _refresh_map()
+            notes.append(f"the start was in collision with the depth map ({error.message[:120]}); emptied the map and planned again")
+            attempt = 1
+            time.sleep(0.5)
 
 
 def _allow_gripper(object_id: str | None, arm: str) -> None:
@@ -374,11 +506,33 @@ def observe(*, clear_view: bool = True, show_picture: bool = True, caption: str 
     notes: list[str] = []
     scene = perception.segment_tabletop(frame, **segment_options)
     picture = perception.annotate(frame, scene)
+    global _last_scene
+    _last_scene = scene
     _note_observation(scene)
     if show_picture:
         show(picture, caption)
         print(scene.describe())
     return Observation(frame, scene, picture, notes)
+
+
+# Where a table point should appear in a wrist picture taken pointing down:
+# the middle of the band above the jaws (fractions of the picture's width and
+# height). The hand and the jaws cover the lower part of the picture, so a
+# point straight under the grasp point is hidden.
+WRIST_VIEW_PIXEL = (0.5, 0.15)
+
+
+def _view_shift(frame: Any, x: float, y: float, z: float) -> np.ndarray:
+    """The XY shift of the hand that brings table point (`x`, `y`, `z`) to
+    `WRIST_VIEW_PIXEL` in a wrist picture taken with the same height and
+    orientation as `frame` (a translation of the camera moves the point its
+    ray meets on the table by the same amount)."""
+    intrinsics = frame.color_intrinsics
+    origin, direction = geometry.camera_ray_base(frame, WRIST_VIEW_PIXEL[0] * intrinsics.width, WRIST_VIEW_PIXEL[1] * intrinsics.height)
+    if direction[2] > -1e-3:
+        return np.zeros(2)
+    ground = origin + (z - origin[2]) / direction[2] * direction
+    return np.array([x - ground[0], y - ground[1]])
 
 
 def look_from_above(x: float, y: float, *, height_m: float = 0.22, arm: str | None = None, surface_z: float | None = None, yaw: float | None = None) -> Any:
@@ -387,8 +541,11 @@ def look_from_above(x: float, y: float, *, height_m: float = 0.22, arm: str | No
 
     `height_m` is the grasp point's height above `surface_z` (the table plane z;
     measured from a chest frame when None). `arm` chooses the arm (default: the
-    arm on the point's side). The wrist cameras have no depth: use the picture
-    to see what the chest camera cannot, then measure with the chest camera."""
+    arm on the point's side). After the first move the hand shifts so that the
+    point appears above the jaws in the picture (near `WRIST_VIEW_PIXEL`),
+    not under them; the pixel where the point projects is printed. The wrist
+    cameras have no depth: use the picture to see what the chest camera
+    cannot, then measure with the chest camera."""
     if surface_z is None:
         surface_z = observe(clear_view=False, show_picture=False).scene.plane.height_z
     last_error: RobotError | None = None
@@ -396,12 +553,11 @@ def look_from_above(x: float, y: float, *, height_m: float = 0.22, arm: str | No
         reached = False
         for heading in ([yaw] if yaw is not None else [None] + _preferred(name)[:2]):
             try:
-                robot.move_arm_planned(
+                _move_planned(
                     name,
                     [x, y, surface_z + height_m],
                     geometry.gripper_down_quaternion(0.0 if heading is None else heading),
                     free_axis="z" if heading is None else "none",
-                    planning_time_s=PLANNING_TIME_S,
                 )
             except RobotError as error:
                 if _fatal(error):
@@ -415,6 +571,22 @@ def look_from_above(x: float, y: float, *, height_m: float = 0.22, arm: str | No
         camera = _camera_of(name)
         stamp = robot.state().get("timestamp")
         frame = robot.capture(camera, after=stamp)
+        shift = _view_shift(frame, x, y, surface_z)
+        if float(np.linalg.norm(shift)) > 0.01:
+            state = robot.state()
+            point, orientation = _grasp_point(state, name), _grasp_orientation(state, name)
+            if point is not None and orientation is not None:
+                try:
+                    _move_planned(name, [float(point[0] + shift[0]), float(point[1] + shift[1]), float(point[2])], orientation, free_axis="none")
+                    stamp = robot.state().get("timestamp")
+                    frame = robot.capture(camera, after=stamp)
+                except RobotError as error:
+                    if _fatal(error):
+                        raise
+                    print(f"look_from_above: the hand could not shift by ({shift[0]:.3f}, {shift[1]:.3f}) m to bring the point above the jaws ({error.failure_kind}); the jaws may hide it")
+        uv, _, visible = geometry.project(frame.color_intrinsics, frame.T_base_camera, [x, y, surface_z])
+        where = f"({uv[0][0]:.0f}, {uv[0][1]:.0f})" if visible[0] else "outside the picture"
+        print(f"{camera}: table point ({x:.3f}, {y:.3f}) projects at pixel {where} of {frame.color_intrinsics.width}x{frame.color_intrinsics.height}")
         show(frame, f"{camera} from above ({x:.2f}, {y:.2f})")
         return frame
     raise RobotError("skills.look_from_above", FAILED, "unreachable", f"no arm reached above ({x:.3f}, {y:.3f}): {last_error}")
@@ -541,7 +713,7 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
             label = f"{name} jaw heading {'free' if heading is None else f'{math.degrees(heading):.0f} deg'}"
             try:
                 robot.move_gripper(gripper, opening)
-                robot.move_arm_planned(name, pre, orientation, free_axis="none" if heading is not None else "z", planning_time_s=PLANNING_TIME_S)
+                _move_planned(name, pre, orientation, free_axis="none" if heading is not None else "z", notes=attempts)
                 if heading is None:
                     orientation = _grasp_orientation(robot.state(), name) or orientation
                     heading = _heading_of(orientation)
@@ -587,7 +759,8 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
                 object_id = None
                 attempts.append(f"{label}: the object slipped during the lift (opening {closed_opening:.3f} then {lifted})")
                 raise RobotError("skills.pick", FAILED, "slipped", "; ".join(attempts) + "; the object moved: observe again before another try")
-            _held[gripper] = _Held(name, gripper, orientation, float(reached[2] - numbers["bottom"]), height, width, closed_opening, numbers["label"], object_id)
+            obstacles = _add_obstacles((numbers["x"], numbers["y"]), max(0.04, 0.5 * numbers["length"]))
+            _held[gripper] = _Held(name, gripper, orientation, float(reached[2] - numbers["bottom"]), height, width, closed_opening, numbers["label"], object_id, obstacles=obstacles)
             attempts.append(f"{label}: holding (opening {closed_opening:.3f} closed, {lifted:.3f} lifted)")
             return {
                 "arm": name,
@@ -649,18 +822,7 @@ def _plan_above(held: _Held, pre: list[float]) -> tuple[list[float] | None, list
         candidate = list(geometry.gripper_down_quaternion(held_heading if heading is None else heading))
         free_axis = "z" if heading is None else "none"
         try:
-            try:
-                robot.move_arm_planned(held.arm, pre, candidate, free_axis=free_axis, planning_time_s=PLANNING_TIME_S)
-            except RobotError as error:
-                if error.failure_kind != "start_in_collision" or held.object_id is None or held.map_exempt:
-                    raise
-                # The depth map sees the held object itself (in the hand) next
-                # to its box. Exempt the box from the map while it is carried;
-                # the arm's links stay checked against the map.
-                robot.planner.set_allowed_collision(held.object_id, [OCCUPANCY_MAP], True)
-                held.map_exempt = True
-                failures.append("the held object's box was exempted from the depth map (the map sees the object in the hand)")
-                robot.move_arm_planned(held.arm, pre, candidate, free_axis=free_axis, planning_time_s=PLANNING_TIME_S)
+            _move_planned(held.arm, pre, candidate, free_axis=free_axis, held=held, notes=failures)
         except RobotError as error:
             if _fatal(error) or error.failure_kind == "start_in_collision":
                 raise
@@ -681,12 +843,24 @@ def _lower_and_open(held: _Held, points: list[tuple[float, float]], release_z: f
         failures.extend(tried)
         if orientation is not None:
             break
+    if orientation is None and held.obstacles:
+        # The planner keeps 4 cm from every box: a release point next to
+        # another object can be out of reach only for that. Plan once more
+        # without the boxes of the objects next to the first release point.
+        x, y = points[0]
+        before = len(held.obstacles)
+        _remove_obstacles_near(held, x, y, 0.15)
+        if len(held.obstacles) < before:
+            failures.append(f"planned again without the boxes of {before - len(held.obstacles)} object(s) within 0.15 m of the release point")
+            orientation, tried = _plan_above(held, [x, y, release_z + approach_m])
+            failures.extend(tried)
     if orientation is None:
         raise RobotError("skills.place", FAILED, "unreachable", "no way above the release point with the held object: " + "; ".join(failures))
     down = _line(held.arm, [x, y, release_z], orientation, contact=True)
     released = robot.move_gripper(held.gripper, min(1.0, held.opening + 0.35))
     _held.pop(held.gripper, None)
     _drop_scene_object(held.object_id, held.arm)
+    _remove_objects(held.obstacles)
     reached = (down.get("final_pose") or {}).get("position", [x, y, release_z])
     up = [float(reached[0]), float(reached[1]), float(reached[2]) + approach_m]
     _back_up(held.arm, up, orientation)
@@ -701,13 +875,14 @@ def _lower_and_open(held: _Held, points: list[tuple[float, float]], release_z: f
 
 def _plan_free_only(held: _Held, pre: list[float]) -> tuple[list[float] | None, list[str]]:
     candidate = list(geometry.gripper_down_quaternion(_heading_of(held.orientation)))
+    notes: list[str] = []
     try:
-        robot.move_arm_planned(held.arm, pre, candidate, free_axis="z", planning_time_s=PLANNING_TIME_S)
+        _move_planned(held.arm, pre, candidate, free_axis="z", held=held, notes=notes)
     except RobotError as error:
         if _fatal(error) or error.failure_kind == "start_in_collision":
             raise
-        return None, [f"above ({pre[0]:.3f}, {pre[1]:.3f}) heading free: {error.failure_kind}"]
-    return _grasp_orientation(robot.state(), held.arm) or candidate, []
+        return None, notes + [f"above ({pre[0]:.3f}, {pre[1]:.3f}) heading free: {error.failure_kind}"]
+    return _grasp_orientation(robot.state(), held.arm) or candidate, notes
 
 
 def place_on(target: Any, *, arm: str | None = None, offset_xy: Sequence[float] = (0.0, 0.0), approach_m: float = 0.06, margin_m: float = 0.015) -> dict:
@@ -717,8 +892,9 @@ def place_on(target: Any, *, arm: str | None = None, offset_xy: Sequence[float] 
 
     The release point stands over the target's footprint centre plus
     `offset_xy`, with the held object's bottom `RELEASE_GAP_M` above the
-    target's top (the rim of a container), so the object drops in or sets
-    down. When the arm cannot reach above the centre, release points nearer
+    target's top; for a low target (under `LOW_TARGET_M`, a plate) or a
+    container-like one (a bowl) the bottom goes down to near the target's
+    floor instead, so that the object does not roll off. When the arm cannot reach above the centre, release points nearer
     the holding arm's side are tried, inside the target's footprint by the
     held object's half width and `margin_m`. The line down stops early on
     contact. Then the jaws open and the arm backs up. Check the result with a
@@ -732,14 +908,25 @@ def place_on(target: Any, *, arm: str | None = None, offset_xy: Sequence[float] 
         numbers = {"x": float(target["center"][0]), "y": float(target["center"][1]), "top": float(target["top_z"]), "width": float(target.get("size_minor", 0.0))}
     else:
         numbers = _target_numbers(target)
+    container = bool(getattr(target, "is_container_like", False)) or (isinstance(target, dict) and bool(target.get("is_container_like")))
     x = numbers["x"] + float(offset_xy[0])
     y = numbers["y"] + float(offset_xy[1])
-    release_z = numbers["top"] + held.grasp_above_bottom_m + RELEASE_GAP_M
+    # The target's own obstacle box goes: the held object sets down on it.
+    _remove_obstacles_near(held, numbers["x"], numbers["y"], 0.03)
+    height = numbers["top"] - numbers.get("bottom", numbers["top"])
+    if "bottom" in numbers and (container or height < LOW_TARGET_M):
+        # A plate, a tray or a bowl: its floor is lower than its rim. Set
+        # the object down near the floor (the line stops on contact first)
+        # instead of dropping it from above the rim, from where it can roll.
+        bottom_at = max(numbers["bottom"] + FLOOR_GAP_M, min(numbers["top"] + RELEASE_GAP_M, numbers["bottom"] + 0.6 * height))
+    else:
+        bottom_at = numbers["top"] + RELEASE_GAP_M
+    release_z = bottom_at + held.grasp_above_bottom_m
     room = max(0.0, numbers.get("width", 0.0) / 2 - held.width_m / 2 - margin_m)
     side = 1.0 if "left" in held.arm else -1.0
     points = [(x, y)]
     if room > 0.01:
-        points += [(x, y + side * room / 2), (x, y + side * room), (x - room * 0.7, y + side * room * 0.7)]
+        points += [(x, y + side * room * f) for f in (0.25, 0.5, 0.75, 1.0)] + [(x - room * 0.7, y + side * room * 0.7)]
     return _lower_and_open(held, points, release_z, approach_m=approach_m)
 
 
@@ -766,4 +953,5 @@ def release(arm: str | None = None) -> dict:
     held = _held.pop(gripper, None)
     if held is not None:
         _drop_scene_object(held.object_id, held.arm)
+        _remove_objects(held.obstacles)
     return result
