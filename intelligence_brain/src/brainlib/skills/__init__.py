@@ -679,6 +679,10 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
     open, back up, next try), the box attached to the hand, a lift by
     `lift_m`, and a slip check of the opening after the lift.
 
+    Pass `arm` when the object then goes where only one arm reaches: the arm
+    on the object's side often cannot reach the other side of the table
+    (check both points with `robot.plan_arm_move` first).
+
     Returns a dict: `arm`, `gripper`, `grasp_point`, `yaw`, `opening_closed`,
     `opening_lifted`, `attempts` (what each try did). Raises `RobotError`
     (operation `skills.pick`, outcome `failed`) when no try holds the object
@@ -728,7 +732,9 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
                 if _fatal(error):
                     raise
                 attempts.append(f"{label}: the line down failed ({error.failure_kind}: {error.message[:160]})")
-                _back_up(name, pre, orientation)
+                # The planned move ended in a configuration from which the
+                # line cannot be tracked; the next try plans from ready.
+                _clear_arm(name)
                 continue
             reached = np.asarray((down.get("final_pose") or {}).get("position", grasp), dtype=float)
             if down.get("ended_on_contact") and reached[2] > grasp_z + 0.02:
@@ -788,6 +794,20 @@ def _fatal(error: RobotError) -> bool:
     return error.outcome in (CANCELLED, BLOCKED, UNAVAILABLE) or error.failure_kind in ("leased", "halted")
 
 
+def _clear_arm(arm: str) -> None:
+    """Lift the hand of `arm` straight up by `CLEAR_LIFT_M`, then move the
+    arms to the ready pose."""
+    state = robot.state()
+    start = _grasp_point(state, arm)
+    if start is not None:
+        _back_up(arm, [float(start[0]), float(start[1]), float(start[2]) + CLEAR_LIFT_M], _grasp_orientation(state, arm))
+    try:
+        arms_to_ready(force=True)
+    except RobotError as error:
+        if _fatal(error):
+            raise
+
+
 def _back_up(arm: str, point: Sequence[float], orientation: Sequence[float]) -> None:
     try:
         _line(arm, point, orientation, contact=False)
@@ -811,57 +831,71 @@ def _heading_of(orientation: Sequence[float]) -> float:
     return math.atan2(float(closing[1]), float(closing[0]))
 
 
-def _plan_above(held: _Held, pre: list[float]) -> tuple[list[float] | None, list[str]]:
-    """A planned move of the held object above `pre`: any jaw heading first,
-    then the held heading and the arm's preferred ones. Returns the reached
-    orientation (None when no plan) and what each try met."""
-    held_heading = _heading_of(held.orientation)
-    headings: list[float | None] = [None, held_heading]
-    failures: list[str] = []
-    for heading in headings:
-        candidate = list(geometry.gripper_down_quaternion(held_heading if heading is None else heading))
-        free_axis = "z" if heading is None else "none"
-        try:
-            _move_planned(held.arm, pre, candidate, free_axis=free_axis, held=held, notes=failures)
-        except RobotError as error:
-            if _fatal(error) or error.failure_kind == "start_in_collision":
-                raise
-            failures.append(f"above ({pre[0]:.3f}, {pre[1]:.3f}) heading {'free' if heading is None else f'{math.degrees(heading):.0f} deg'}: {error.failure_kind}")
-            continue
-        return _grasp_orientation(robot.state(), held.arm) or candidate, failures
-    return None, failures
+def _lower_and_open(held: _Held, points: list[tuple[float, float]], line_ends: Sequence[float], *, approach_m: float) -> dict:
+    """Set the held object down at the first release point of `points` that
+    works, then open and back up.
 
-
-def _lower_and_open(held: _Held, points: list[tuple[float, float]], release_z: float, *, approach_m: float) -> dict:
-    """A planned move above the first release point of `points` the arm
-    reaches, a slow line down, open, back up."""
+    The approach stands `approach_m` above the highest of `line_ends` (the
+    grasp point heights to descend to, deepest first). For each release
+    point: planned moves above it (any jaw heading first; at the first
+    point also the held heading), then a slow line down to each of
+    `line_ends` in turn, stopping on contact. A line the arm cannot track
+    inside its joint limits leads to the next height, heading or point."""
     failures: list[str] = []
-    orientation = None
-    x = y = 0.0
-    for index, (x, y) in enumerate(points):
-        orientation, tried = _plan_above(held, [x, y, release_z + approach_m]) if index == 0 else _plan_free_only(held, [x, y, release_z + approach_m])
-        failures.extend(tried)
-        if orientation is not None:
+    approach_z = max(line_ends) + approach_m
+    neighbours_dropped = False
+    while True:
+        for index, (x, y) in enumerate(points):
+            pre = [x, y, approach_z]
+            headings: list[float | None] = [None, _heading_of(held.orientation)] if index == 0 else [None]
+            for heading in headings:
+                orientation = _plan_carried(held, pre, heading, failures)
+                if orientation is None:
+                    continue
+                for z in line_ends:
+                    try:
+                        down = _line(held.arm, [x, y, z], orientation, contact=True)
+                    except RobotError as error:
+                        if _fatal(error) or error.failure_kind != "unreachable":
+                            raise
+                        failures.append(f"line down to ({x:.3f}, {y:.3f}, {z:.3f}): {error.message[:90]}")
+                        continue
+                    return _open_and_back_up(held, down, [x, y, z], orientation, approach_m, failures)
+        if neighbours_dropped or not held.obstacles:
             break
-    if orientation is None and held.obstacles:
         # The planner keeps 4 cm from every box: a release point next to
-        # another object can be out of reach only for that. Plan once more
+        # another object can be out of reach only for that. Try once more
         # without the boxes of the objects next to the first release point.
-        x, y = points[0]
+        neighbours_dropped = True
         before = len(held.obstacles)
-        _remove_obstacles_near(held, x, y, 0.15)
-        if len(held.obstacles) < before:
-            failures.append(f"planned again without the boxes of {before - len(held.obstacles)} object(s) within 0.15 m of the release point")
-            orientation, tried = _plan_above(held, [x, y, release_z + approach_m])
-            failures.extend(tried)
-    if orientation is None:
-        raise RobotError("skills.place", FAILED, "unreachable", "no way above the release point with the held object: " + "; ".join(failures))
-    down = _line(held.arm, [x, y, release_z], orientation, contact=True)
+        _remove_obstacles_near(held, points[0][0], points[0][1], 0.15)
+        if len(held.obstacles) == before:
+            break
+        failures.append(f"planned again without the boxes of {before - len(held.obstacles)} object(s) within 0.15 m of the release point")
+        points = points[:1]
+    raise RobotError("skills.place", FAILED, "unreachable", "no release point worked with the held object: " + "; ".join(failures))
+
+
+def _plan_carried(held: _Held, pre: list[float], heading: float | None, failures: list[str]) -> list[float] | None:
+    """A planned move of the held object to `pre` pointing down (`heading`
+    None: any jaw heading); the reached orientation, or None."""
+    candidate = list(geometry.gripper_down_quaternion(_heading_of(held.orientation) if heading is None else heading))
+    try:
+        _move_planned(held.arm, pre, candidate, free_axis="z" if heading is None else "none", held=held, notes=failures)
+    except RobotError as error:
+        if _fatal(error) or error.failure_kind == "start_in_collision":
+            raise
+        failures.append(f"above ({pre[0]:.3f}, {pre[1]:.3f}) heading {'free' if heading is None else f'{math.degrees(heading):.0f} deg'}: {error.failure_kind}")
+        return None
+    return _grasp_orientation(robot.state(), held.arm) or candidate
+
+
+def _open_and_back_up(held: _Held, down: dict, aim: list[float], orientation: list[float], approach_m: float, failures: list[str]) -> dict:
     released = robot.move_gripper(held.gripper, min(1.0, held.opening + 0.35))
     _held.pop(held.gripper, None)
     _drop_scene_object(held.object_id, held.arm)
     _remove_objects(held.obstacles)
-    reached = (down.get("final_pose") or {}).get("position", [x, y, release_z])
+    reached = (down.get("final_pose") or {}).get("position", aim)
     up = [float(reached[0]), float(reached[1]), float(reached[2]) + approach_m]
     _back_up(held.arm, up, orientation)
     return {
@@ -871,18 +905,6 @@ def _lower_and_open(held: _Held, points: list[tuple[float, float]], release_z: f
         "opening_after_release": released.get("final_opening"),
         "tries": failures,
     }
-
-
-def _plan_free_only(held: _Held, pre: list[float]) -> tuple[list[float] | None, list[str]]:
-    candidate = list(geometry.gripper_down_quaternion(_heading_of(held.orientation)))
-    notes: list[str] = []
-    try:
-        _move_planned(held.arm, pre, candidate, free_axis="z", held=held, notes=notes)
-    except RobotError as error:
-        if _fatal(error) or error.failure_kind == "start_in_collision":
-            raise
-        return None, notes + [f"above ({pre[0]:.3f}, {pre[1]:.3f}) heading free: {error.failure_kind}"]
-    return _grasp_orientation(robot.state(), held.arm) or candidate, notes
 
 
 def place_on(target: Any, *, arm: str | None = None, offset_xy: Sequence[float] = (0.0, 0.0), approach_m: float = 0.06, margin_m: float = 0.015) -> dict:
@@ -918,16 +940,16 @@ def place_on(target: Any, *, arm: str | None = None, offset_xy: Sequence[float] 
         # A plate, a tray or a bowl: its floor is lower than its rim. Set
         # the object down near the floor (the line stops on contact first)
         # instead of dropping it from above the rim, from where it can roll.
-        bottom_at = max(numbers["bottom"] + FLOOR_GAP_M, min(numbers["top"] + RELEASE_GAP_M, numbers["bottom"] + 0.6 * height))
+        bottoms = [max(numbers["bottom"] + FLOOR_GAP_M, min(numbers["top"] + RELEASE_GAP_M, numbers["bottom"] + 0.6 * height)), numbers["top"] + RELEASE_GAP_M]
     else:
-        bottom_at = numbers["top"] + RELEASE_GAP_M
-    release_z = bottom_at + held.grasp_above_bottom_m
+        bottoms = [numbers["top"] + RELEASE_GAP_M]
+    line_ends = [bottom + held.grasp_above_bottom_m for bottom in dict.fromkeys(bottoms)]
     room = max(0.0, numbers.get("width", 0.0) / 2 - held.width_m / 2 - margin_m)
     side = 1.0 if "left" in held.arm else -1.0
     points = [(x, y)]
     if room > 0.01:
         points += [(x, y + side * room * f) for f in (0.25, 0.5, 0.75, 1.0)] + [(x - room * 0.7, y + side * room * 0.7)]
-    return _lower_and_open(held, points, release_z, approach_m=approach_m)
+    return _lower_and_open(held, points, line_ends, approach_m=approach_m)
 
 
 def place_at(x: float, y: float, *, surface_z: float, arm: str | None = None, approach_m: float = 0.06) -> dict:
@@ -938,7 +960,7 @@ def place_at(x: float, y: float, *, surface_z: float, arm: str | None = None, ap
     Returns a dict like `place_on`."""
     held = _held_by(arm)
     release_z = float(surface_z) + held.grasp_above_bottom_m + RELEASE_GAP_M * 0.5
-    return _lower_and_open(held, [(float(x), float(y))], release_z, approach_m=approach_m)
+    return _lower_and_open(held, [(float(x), float(y))], [release_z, release_z + RELEASE_GAP_M], approach_m=approach_m)
 
 
 def release(arm: str | None = None) -> dict:
