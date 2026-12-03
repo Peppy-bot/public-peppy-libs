@@ -87,13 +87,14 @@ T3_TEMPLATES = {
         "Line up the three objects by height: the tallest on the robot's left, the shortest on its right.",
     ),
 }
-# Triples whose heights differ by at least 2.5 cm from one to the next.
+# Triples whose heights differ by at least T3_MIN_STEP_M from one to the
+# next. The bean can (14.8 cm) is left out: world.apply refuses it anywhere off
+# the table's centre line, where the ready arms would sink into it.
+T3_MIN_STEP_M = 0.018
 T3_TRIPLES = (
-    ("tuna_can", "soup_can", "bean_can"),
-    ("tuna_can", "meat_can", "bean_can"),
-    ("cube", "soup_can", "bean_can"),
-    ("cube", "meat_can", "bean_can"),
-    ("tuna_can", "cube", "soup_can"),
+    ("tuna_can", "apple", "soup_can"),
+    ("cube", "apple", "soup_can"),
+    ("tuna_can", "lemon", "meat_can"),
 )
 T4_TEMPLATES = (
     "Arrange the three red blocks in a row with equal spacing, leaving the other objects where they are.",
@@ -304,7 +305,8 @@ def gen_t4(rng: random.Random) -> Scenario:
     return Scenario("T4", 0, 0, instruction, layout.placements, check)
 
 
-T5_OCCLUDERS = ("bean_can", "box", "soup_can")
+# The bean can is too tall to stand beside the ready arms (see T3_TRIPLES).
+T5_OCCLUDERS = ("box", "soup_can")
 
 
 def _half_depth_x(footprint: Footprint) -> float:
@@ -403,7 +405,7 @@ def gen_u_swap(rng: random.Random) -> Scenario:
 
 
 def gen_u_between(rng: random.Random) -> Scenario:
-    ends = rng.choice((("plate", "bowl"), ("bowl", "mug"), ("plate", "bean_can"), ("bowl", "bean_can")))
+    ends = rng.choice((("plate", "bowl"), ("bowl", "mug"), ("plate", "mug"), ("tray", "bowl")))
     item_key = rng.choice(("lemon", "apple", "cube", "tuna_can"))
     layout = Layout(rng)
     first = layout.add(ends[0], ends[0], Region(1.10, 1.24, 0.10, 0.20))

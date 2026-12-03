@@ -118,3 +118,14 @@ def test_suites(tmp_path):
     assert picked == [("T3", 5), ("T3", 6)]
     with pytest.raises(ValueError):
         suite_episodes("dev", families=["T9"])
+
+
+def test_t3_heights_step_and_no_bean_can_in_any_family():
+    from intelligence_eval.tasks import T3_MIN_STEP_M, T3_TRIPLES
+
+    for triple in T3_TRIPLES:
+        heights = [asset(key).height for key in triple]
+        assert all(b - a >= T3_MIN_STEP_M for a, b in zip(heights, heights[1:]))
+    for family in FAMILIES:
+        for seed in range(15):
+            assert all(placement.asset_key != "bean_can" for placement in generate(family, seed).placements)
