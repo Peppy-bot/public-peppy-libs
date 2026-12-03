@@ -186,3 +186,15 @@ def test_the_expected_ending_is_not_read_as_the_run_ending(tmp_path):
     result, infra = studio_result({"log": str(log), "report": report, "timed_out": False, "exit_code": 0, "wall_s": 3.0, "conversation": {"run_ends": [{"run": 0, "state": "not_started", "reason": "no robot"}]}})
     assert result["outcome"] == "failed" and result["workflow_ending"] is None
     assert "not_started" in result["reason"] and infra is None
+
+
+def test_quota_in_the_run_incidents_is_an_infrastructure_failure(tmp_path):
+    from intelligence_eval.baseline import studio_result
+
+    log = tmp_path / "eval.log"
+    log.write_text("")
+    incident = {"step": "alpha.find_apple", "lane": "alpha", "failure_kind": "attempt_failed", "message": "gemini-robotics-er-2-preview failed: RateLimitError: [gemini] 429 RESOURCE_EXHAUSTED. {...}"}
+    conversation = {"run_ends": [{"run": 0, "state": "ended", "ending": "aborted", "incidents": [incident]}]}
+    result, infra = studio_result({"log": str(log), "report": None, "timed_out": False, "exit_code": 0, "wall_s": 30.0, "conversation": conversation})
+    assert result["workflow_ending"] == "aborted"
+    assert infra["stage"] == "robot_brain_quota" and "429" in infra["lines"][0]

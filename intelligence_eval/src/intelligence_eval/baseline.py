@@ -278,7 +278,8 @@ def summarize_run(report: dict | None, conversation: dict | None = None) -> dict
         summary["early_end"] = run.get("early_end")
         judgement = run.get("judgement") if isinstance(run.get("judgement"), dict) else {}
         outcome = judgement.get("outcome") if isinstance(judgement.get("outcome"), dict) else None
-        summary["studio_judgement"] = outcome
+        # The judge's calls stay in the report directory.
+        summary["studio_judgement"] = {key: value for key, value in outcome.items() if key not in ("calls", "belt_module_assets")} if outcome else None
     end = first_run_end(conversation)
     summary["first_run"] = end
     summary["run_ending"] = end.get("ending") if end and end.get("state") == "ended" else None
@@ -306,7 +307,10 @@ def studio_result(record: dict, model_name: str | None = None) -> tuple[dict, di
     summary = summarize_run(report, record.get("conversation"))
     log_text = Path(record["log"]).read_text(errors="replace") if record.get("log") and Path(record["log"]).exists() else ""
     report_text = json.dumps(report) if report else ""
-    quota = quota_failures(log_text) + quota_failures(report_text)
+    # The robot brain's 429 shows in the incidents of the run (the saved
+    # conversation), not in the eval program's log.
+    incidents = [incident.get("message") or "" for end in (record.get("conversation") or {}).get("run_ends") or [] for incident in end.get("incidents") or []]
+    quota = quota_failures(log_text) + quota_failures(report_text) + quota_failures("\n".join(incidents))
     ending = summary.get("run_ending")
     counters = summary.get("counters") or {}
     calls = counters.get("model_rounds") if isinstance(counters, dict) else None
