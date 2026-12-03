@@ -499,6 +499,10 @@ class TaskRun:
             self.events.emit("internal_error", message=failure)
         finally:
             watchdog.cancel()
+            # A stop that the lease watch or the watchdog started runs to its
+            # end before the lease is released.
+            if self._stop_task is not None:
+                await asyncio.gather(self._stop_task, return_exceptions=True)
             if self.stop_reason is not None:
                 await self._stopped.wait()
             await self._release_lease()
