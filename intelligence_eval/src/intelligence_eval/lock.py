@@ -22,6 +22,7 @@ from typing import AsyncIterator, Iterator
 
 log = logging.getLogger(__name__)
 LOCK_ENV = "INTELLIGENCE_EVAL_SIM_LOCK"
+HANDOVER_S = 3.0
 
 
 def lock_path(explicit: str | None) -> str | None:
@@ -63,3 +64,6 @@ async def episode_lock(path: str | None) -> AsyncIterator[str | None]:
             yield path
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+    # Give a client that waits for the lock the time to take it before this
+    # process asks for it again.
+    await asyncio.sleep(HANDOVER_S)
