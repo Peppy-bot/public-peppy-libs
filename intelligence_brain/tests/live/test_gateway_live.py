@@ -216,7 +216,13 @@ async def test_cancel_during_long_move(gateway, raw_mcp) -> None:
 async def test_brain_scan_items(gateway) -> None:
     await gateway.move_to_ready(2.0)
     started = time.monotonic()
-    scan = await gateway.execute("brain.scan_items", {})
+    try:
+        scan = await gateway.execute("brain.scan_items", {})
+    except RobotError as error:
+        if "RESOURCE_EXHAUSTED" in error.message or "RateLimitError" in error.message:
+            assert error.outcome == FAILED
+            pytest.skip(f"the brain backend's model provider is rate limited: {error.outcome} ({error.failure_kind})")
+        raise
     print(f"scan in {time.monotonic() - started:.2f} s: {list(zip(scan['item_ids'], scan['labels']))}")
     assert scan["item_ids"] and len(scan["points"]) == len(scan["item_ids"])
     assert scan["frame"] == "base_link"
