@@ -1,6 +1,9 @@
 """Live tests against the running stack: robot_control on 127.0.0.1:8900.
 
-Run with `uv run pytest -m live tests/live`. Before the first test the
+Run with `uv run pytest -m live tests/live`. Other clients share the Waldo
+simulation, so take the shared lock around the run:
+`flock /tmp/claude-1000/s/640017825447/scratchpad/sim.lock uv run pytest -m live tests/live`.
+Before the first test the
 session applies the recorded world `tests/fixtures/scene_a/world.json5`
 through the simulation endpoint. That endpoint is privileged: only this
 test helper uses it, never the gateway or the Brain.
