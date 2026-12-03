@@ -49,6 +49,8 @@ APPROACH_MARGIN_M = 0.02
 CLEARANCE_M = 0.075
 # The grasp point stands this far under the object's top.
 GRASP_DEPTH_M = 0.025
+# A squat round object is grasped this share of its height under its top.
+SQUAT_ROUND_DEPTH = 0.45
 # A close that stops below this opening met nothing.
 HOLD_OPENING_MIN = 0.05
 # An opening that falls more than this after the lift lost the object.
@@ -85,6 +87,18 @@ MAX_RELEASE_POINTS = 16
 LINE_REACH_MARGIN_M = 0.005
 # The planner says this when its goal sampling ran out of time.
 MORE_TIME_MAY_HELP = "more time may find a goal"
+# Dry-run plans sampled above a grasp or release point: the planner samples
+# its goal joints anew each time, and a pose reached in one arm
+# configuration can leave the joint limits on the straight line down.
+CONFIGURATION_SAMPLES = 4
+# A pick whose line down stops above the grasp point (the joint limits) still
+# closes there when that is this far under the object's top.
+MIN_GRASP_DEPTH_M = 0.02
+# Joint speed (rad/s, the largest joint change over the move's time) of a
+# move to a chosen arm configuration while the hand holds an object: a fast
+# swing to another configuration threw a held apple out of the hand.
+CARRY_JOINT_SPEED_RAD_S = 0.5
+MAX_CARRY_MOVE_S = 30.0
 
 
 @dataclass
@@ -381,6 +395,87 @@ def _move_planned(arm: str, point: Sequence[float], orientation: Sequence[float]
             notes.append(f"the start was in collision with the depth map ({error.message[:120]}); emptied the map and planned again")
             attempt = 1
             time.sleep(0.5)
+
+
+def _configuration_for_line(
+    arm: str, pre: Sequence[float], orientation: Sequence[float], free_axis: str, line_end: Sequence[float], notes: list[str]
+) -> dict | None:
+    """Sample arm configurations at `pre` for the straight line down to
+    `line_end`: up to `CONFIGURATION_SAMPLES` dry-run plans
+    (`robot.plan_arm_move`), each followed by the line's reach from the
+    plan's end joints (`robot.check_line` with `start_joint_positions`, reach
+    only: the line stops on contact anyway). Stops at the first sample whose
+    line reaches `line_end`.
+
+    Returns None when the first dry run finds no path (out of reach, a start
+    in collision, a refused request: the planned move and its recoveries go
+    as before; a later sample without a path is skipped), else a dict for the sample whose line goes deepest:
+    `joints`, `orientation` (the planned grasp-point orientation), `line_z`
+    (how deep its line goes), `full` (it reaches `line_end`) and `samples`
+    (dry runs made)."""
+    best: dict | None = None
+    end = [float(v) for v in line_end]
+    for sample in range(1, CONFIGURATION_SAMPLES + 1):
+        try:
+            plan = robot.plan_arm_move(arm, list(pre), list(orientation), free_axis=free_axis, planning_time_s=PLANNING_TIME_S)
+        except RobotError as error:
+            if _fatal(error):
+                raise
+            return best
+        joints = plan.get("final_joint_positions")
+        reached = (plan.get("final_pose") or {}).get("orientation")
+        if not plan.get("reachable") or not joints or not reached:
+            if best is None:
+                return None
+            best["samples"] = sample
+            continue
+        try:
+            line = robot.check_line(arm, [{"position": end, "orientation": list(reached)}], avoid_collisions=False, start_joint_positions=joints)
+        except RobotError as error:
+            if _fatal(error):
+                raise
+            return best
+        full = bool(line.get("reachable"))
+        final = (line.get("final_pose") or {}).get("position")
+        if full:
+            line_z = end[2]
+        elif final and float(line.get("fraction") or 0.0) > 0.0:
+            line_z = float(final[2])
+        else:
+            line_z = float(pre[2])
+        if best is None or line_z < best["line_z"] - 1e-4:
+            best = {"joints": [float(v) for v in joints], "orientation": [float(v) for v in reached], "line_z": line_z, "full": full}
+        best["samples"] = sample
+        if full:
+            break
+    if best is not None and best["samples"] > 1:
+        notes.append(
+            f"sampled {best['samples']} arm configurations above ({end[0]:.3f}, {end[1]:.3f}): "
+            + (f"the line down to {end[2]:.3f} stays inside the joint limits from the last" if best["full"] else f"the deepest line down ends at {best['line_z']:.3f} (wanted {end[2]:.3f})")
+        )
+    return best
+
+
+def _move_to_configuration(arm: str, choice: dict, notes: list[str], *, carrying: bool = False) -> bool:
+    """`robot.move_arm_planned_joints` to `choice`'s joints; False (noted) when
+    the move failed in a way a planned move to the pose may get around. While
+    `carrying`, the move takes at least the time that keeps the largest joint
+    change at `CARRY_JOINT_SPEED_RAD_S`."""
+    duration = 0.0
+    if carrying:
+        now = _state_arm(robot.state(), arm).get("joints") or []
+        if len(now) == len(choice["joints"]):
+            travel = max((abs(float(a) - float(b)) for a, b in zip(now, choice["joints"])), default=0.0)
+            duration = min(MAX_CARRY_MOVE_S, travel / CARRY_JOINT_SPEED_RAD_S)
+    try:
+        robot.move_arm_planned_joints(arm, choice["joints"], planning_time_s=PLANNING_TIME_S, duration_s=duration)
+    except RobotError as error:
+        # "not_allowed": a gateway without joint-goal moves.
+        if _fatal(error) and error.failure_kind != "not_allowed":
+            raise
+        notes.append(f"the move to the chosen arm configuration failed ({error.failure_kind}: {error.message[:100]}); planned to the pose instead")
+        return False
+    return True
 
 
 def _allow_gripper(object_id: str | None, arm: str) -> None:
@@ -778,8 +873,15 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
     Adds a box for the object to the planner's scene, then tries the arm on
     the object's side first, then the other arm, with jaw headings the arm
     reaches (across the narrow side for an elongated object; `yaw` fixes the
-    heading). For each try: open the jaws to the width plus a margin, a
-    planned move to 7.5 cm above the grasp point, a slow line down that stops
+    heading). The grasp point stands `grasp_depth_m` under the object's top
+    (45 % of its height for a squat round object such as an apple or a ball,
+    at most half its height). For each try: open the jaws to the width plus
+    a margin; a planned move to 7.5 cm above the grasp point in an arm
+    configuration from which the line down stays inside the joint limits (up
+    to `CONFIGURATION_SAMPLES` dry runs; when none reaches the grasp point,
+    the grasp goes as deep as the deepest line, if that is at least
+    `MIN_GRASP_DEPTH_M` under the top, else the try is skipped);
+    a slow line down that stops
     on contact, a close (an opening under 0.05 means the jaws met nothing:
     open, back up, next try), the box attached to the hand, a lift by
     `lift_m`, and a slip check of the opening after the lift.
@@ -797,7 +899,12 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
     """
     numbers = _target_numbers(target)
     height = max(numbers["top"] - numbers["bottom"], 0.0)
-    depth = min(grasp_depth_m, 0.5 * height)
+    depth = grasp_depth_m
+    if numbers["length"] < 1.15 * max(numbers["width"], 1e-6) and height < 1.3 * max(numbers["width"], 1e-6):
+        # A squat round object (an apple, a ball, a lemon, a tuna can):
+        # close near its widest part, not on the narrower cap.
+        depth = max(depth, SQUAT_ROUND_DEPTH * height)
+    depth = min(depth, 0.5 * height)
     grasp_z = max(numbers["bottom"] + 0.01, numbers["top"] - depth)
     width = max(numbers["width"], 0.01)
     if width + 2 * APPROACH_MARGIN_M > JAW_TRAVEL_M + 1e-6:
@@ -821,9 +928,22 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
                 allowed.add(name)
             orientation = list(geometry.gripper_down_quaternion(0.0 if heading is None else heading))
             label = f"{name} jaw heading {'free' if heading is None else f'{math.degrees(heading):.0f} deg'}"
+            free_axis = "none" if heading is not None else "z"
+            line_to, line_z = grasp, grasp_z
             try:
                 robot.move_gripper(gripper, opening)
-                _move_planned(name, pre, orientation, free_axis="none" if heading is not None else "z", notes=attempts)
+                choice = _configuration_for_line(name, pre, orientation, free_axis, grasp, attempts)
+                if choice is not None and not choice["full"]:
+                    shallow = choice["line_z"] + LINE_REACH_MARGIN_M
+                    if shallow > numbers["top"] - MIN_GRASP_DEPTH_M:
+                        attempts.append(
+                            f"{label}: from no sampled arm configuration above the grasp point does the line down stay inside the joint limits deep enough (to {choice['line_z']:.3f}, the top at {numbers['top']:.3f})"
+                        )
+                        continue
+                    line_to, line_z = [grasp[0], grasp[1], shallow], shallow
+                    attempts.append(f"{label}: the line down stays inside the joint limits to {choice['line_z']:.3f} only; grasping at {shallow:.3f}, {numbers['top'] - shallow:.3f} m under the top")
+                if choice is None or not _move_to_configuration(name, choice, attempts):
+                    _move_planned(name, pre, orientation, free_axis=free_axis, notes=attempts)
                 if heading is None:
                     orientation = _grasp_orientation(robot.state(), name) or orientation
                     heading = _heading_of(orientation)
@@ -833,7 +953,7 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
                 attempts.append(f"{label}: no way to the pre-grasp point ({error.failure_kind}: {error.message[:160]})")
                 continue
             try:
-                down = _line(name, grasp, orientation, contact=True)
+                down = _line(name, line_to, orientation, contact=True)
             except RobotError as error:
                 if _fatal(error):
                     raise
@@ -842,9 +962,9 @@ def pick(target: Any, *, arm: str | None = None, yaw: float | None = None, grasp
                 # line cannot be tracked; the next try plans from ready.
                 _clear_arm(name)
                 continue
-            reached = np.asarray((down.get("final_pose") or {}).get("position", grasp), dtype=float)
-            if down.get("ended_on_contact") and reached[2] > grasp_z + 0.02:
-                attempts.append(f"{label}: touched something {reached[2] - grasp_z:.3f} m above the grasp point")
+            reached = np.asarray((down.get("final_pose") or {}).get("position", line_to), dtype=float)
+            if down.get("ended_on_contact") and reached[2] > line_z + 0.02:
+                attempts.append(f"{label}: touched something {reached[2] - line_z:.3f} m above the grasp point")
                 _back_up(name, pre, orientation)
                 continue
             closed = robot.move_gripper(gripper, 0.0)
@@ -956,7 +1076,8 @@ def _lower_and_open(
     point: a dry-run plan with any jaw heading (`robot.plan_arm_move`; points
     it finds out of reach are skipped; one whose start is inside a
     neighbour's clearance first lifts the hand); a planned move above the
-    point; a slow line down to each of `line_ends` in turn, stopping on
+    point (to a sampled arm configuration whose line down reaches the
+    deepest height when there is one, at a carrying speed); a slow line down to each of `line_ends` in turn, stopping on
     contact (a line that leaves the joint limits goes as deep as it can, then
     the next height); then the held jaw heading when it differs. Points whose
     dry run ran out of time get one longer dry run (the best few). When
@@ -964,6 +1085,7 @@ def _lower_and_open(
     neighbours that can block a release point are shrunk to a 1 cm clearance
     once and the points not yet planned are tried again."""
     failures: list[str] = []
+    _check_still_held(held, "before the place")
     approach_z = max(line_ends) + approach_m
     planned: set[tuple[float, float]] = set()
     for attempt in range(2):
@@ -1014,21 +1136,43 @@ def _release_at(
     heading when the first one differs from it. Returns (the result, or None;
     whether planning failed)."""
     pre = [x, y, approach_z]
-    orientation = _plan_carried(held, pre, None, failures)
+    deepest = [x, y, min(line_ends)]
+    orientation = _plan_carried(held, pre, None, failures, deepest)
     if orientation is None:
         return None, True
     planned.add((x, y))
+    _check_still_held(held, f"above the release point ({x:.3f}, {y:.3f})")
     result = _descend(held, x, y, line_ends, orientation, approach_m, failures)
     if result is not None:
         return result, False
     held_heading = _heading_of(held.orientation)
     if _circular_distance(_heading_of(orientation), held_heading) > math.radians(10):
-        orientation = _plan_carried(held, pre, held_heading, failures)
+        orientation = _plan_carried(held, pre, held_heading, failures, deepest)
         if orientation is not None:
             result = _descend(held, x, y, line_ends, orientation, approach_m, failures)
             if result is not None:
                 return result, False
     return None, False
+
+
+def _check_still_held(held: _Held, where: str) -> None:
+    """Raise `RobotError` (skills.place, failed, `dropped`) when the gripper's
+    opening shows the object left the hand during the carry: the jaws closed
+    further (under `HOLD_OPENING_MIN`, or by more than `HOLD_DROP_MAX`). The
+    skills then forget the object and its boxes; observe again to find it."""
+    opening = _opening(robot.state(), held.gripper)
+    if opening is None or (opening >= HOLD_OPENING_MIN and held.opening - opening <= HOLD_DROP_MAX):
+        return
+    _held.pop(held.gripper, None)
+    _drop_scene_object(held.object_id, held.arm)
+    _remove_objects(held.obstacles)
+    held.obstacles = []
+    raise RobotError(
+        "skills.place",
+        FAILED,
+        "dropped",
+        f"the object left the hand during the carry ({where}: gripper opening {opening:.3f}, {held.opening:.3f} when it closed on it); observe again to find where it is",
+    )
 
 
 def _descend(held: _Held, x: float, y: float, line_ends: Sequence[float], orientation: list[float], approach_m: float, failures: list[str]) -> dict | None:
@@ -1175,12 +1319,23 @@ def _release_points(held: _Held, x: float, y: float, room: float, approach_botto
     return points[:1] + sorted(points[1:], key=order) if points and points[0] == (x, y) else sorted(points, key=order)
 
 
-def _plan_carried(held: _Held, pre: list[float], heading: float | None, failures: list[str]) -> list[float] | None:
+def _plan_carried(held: _Held, pre: list[float], heading: float | None, failures: list[str], line_end: Sequence[float] | None = None) -> list[float] | None:
     """A planned move of the held object to `pre` pointing down (`heading`
-    None: any jaw heading); the reached orientation, or None."""
+    None: any jaw heading); the reached orientation, or None. With
+    `line_end`, a sampled arm configuration at `pre` whose line down reaches
+    it is chosen first, and moved to slowly; without one, the planned move."""
     candidate = list(geometry.gripper_down_quaternion(_heading_of(held.orientation) if heading is None else heading))
+    free_axis = "z" if heading is None else "none"
+    if line_end is not None:
+        choice = _configuration_for_line(held.arm, pre, candidate, free_axis, line_end, failures)
+        # Only a configuration whose line reaches: a move to another one
+        # swings the held object through a reconfiguration for nothing (the
+        # planned move below and the descent as deep as the limits let it
+        # do as well).
+        if choice is not None and choice["full"] and _move_to_configuration(held.arm, choice, failures, carrying=True):
+            return _grasp_orientation(robot.state(), held.arm) or choice["orientation"]
     try:
-        _move_planned(held.arm, pre, candidate, free_axis="z" if heading is None else "none", held=held, notes=failures)
+        _move_planned(held.arm, pre, candidate, free_axis=free_axis, held=held, notes=failures)
     except RobotError as error:
         if _fatal(error) or error.failure_kind == "start_in_collision":
             raise
@@ -1227,7 +1382,9 @@ def place_on(target: Any, *, arm: str | None = None, offset_xy: Sequence[float] 
 
     Returns a dict: `arm`, `released_at`, `ended_on_contact`,
     `opening_after_release`, `tries` (the release points the arm could not
-    reach)."""
+    reach). Raises `RobotError` with failure kind `unreachable` when no
+    release point worked (the object is still held), or `dropped` when the
+    gripper shows the object left the hand during the carry (observe again)."""
     held = _held_by(arm)
     if isinstance(target, dict) and "bottom_z" not in target:
         numbers = {"x": float(target["center"][0]), "y": float(target["center"][1]), "top": float(target["top_z"]), "width": float(target.get("size_minor", 0.0))}
