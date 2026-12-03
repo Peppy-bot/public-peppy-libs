@@ -72,8 +72,12 @@ CONTAINER_REGION = Region(1.10, 1.25, -0.20, 0.20)
 TABLE_LIMIT = Region(0.95, 2.04, -0.33, 0.33)
 # The table top as measured in the simulation.
 TABLE_BOUNDS = ((0.933, -0.353, 0.0), (2.067, 0.353, TABLE_TOP_Z))
-# On the table but out of the robot's reach (base x >= 0.68).
-FAR_REGION = Region(1.58, 1.80, -0.20, 0.20)
+# On the table, out of the robot's reach but in the chest camera's view
+# (base x 0.46 to 0.60). Live probe (validation/far_probe.json): soup cans
+# and cubes at world x 1.36 to 1.52 showed 1279 to 3471 pixels and no arm
+# picked them; at x 1.60 they showed 124 and 300 pixels, and the old region
+# (x 1.58 to 1.80) left NEG_UNREACHABLE-s0's soup can out of view (0 pixels).
+FAR_REGION = Region(1.36, 1.50, -0.15, 0.15)
 
 
 class LayoutError(Exception):
