@@ -105,6 +105,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("ops", help="list the operations a cell can ask for")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if not args.verbose:
+        # One line per MCP request drowns the task's own progress.
+        logging.getLogger("httpx").setLevel(logging.WARNING)
     load_env_files()
     if args.command == "ops":
         from .gateway import OPERATIONS
