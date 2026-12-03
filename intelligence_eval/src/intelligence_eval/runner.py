@@ -45,6 +45,8 @@ log = logging.getLogger(__name__)
 # The reach probe plans with a stochastic planner, so a borderline layout can
 # fail one probe and pass the next: several attempts keep a seed usable.
 MAX_LAYOUT_ATTEMPTS = 6
+# Apply failures that mean another client holds the setup or the robot.
+HELD_SETUP_KINDS = ("claimed", "leased", "halted")
 DRIFT_M = 0.03
 FEASIBLE_TILT_DEG = 10.0
 # The Brain's own default wall budget; the evaluator stops a task this much
@@ -209,7 +211,11 @@ async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = N
         try:
             applied = await sim.apply_world(world_text)
         except SimError as error:
-            rejections.append({"attempt": attempt, "stage": "apply", "reason": str(error)})
+            rejections.append({"attempt": attempt, "stage": "apply", "reason": str(error), "failure_kind": error.failure_kind})
+            if error.failure_kind in HELD_SETUP_KINDS:
+                # Another client holds the simulation's setup: no layout
+                # attempt can apply until it lets go.
+                break
             continue
         settle = await sim.settle()
         initial = await sim.snapshot()
@@ -395,7 +401,11 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, fam
         record["timings"]["prepare_s"] = round(time.monotonic() - started, 2)
         if prepared is None:
             record["status"] = "infrastructure_failure"
-            record["infrastructure_failure"] = {"stage": "world", "message": f"every one of {MAX_LAYOUT_ATTEMPTS} layout attempts was rejected"}
+            held = [rejection for rejection in rejections if rejection.get("failure_kind") in HELD_SETUP_KINDS]
+            if held:
+                record["infrastructure_failure"] = {"stage": "setup_claimed", "message": held[-1]["reason"][:400]}
+            else:
+                record["infrastructure_failure"] = {"stage": "world", "message": f"every one of {MAX_LAYOUT_ATTEMPTS} layout attempts was rejected"}
             return record
         scenario = prepared.scenario
         record.update(

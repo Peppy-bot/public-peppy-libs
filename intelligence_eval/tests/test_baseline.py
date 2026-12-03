@@ -146,3 +146,20 @@ async def test_full_summary_reports_each_run(tmp_path, monkeypatch):
     assert "| manipulation success (T1-T6) | 1/1 | 0/1 |" in text
     assert "direct_tools: not run (no episodes)" in text
     assert "robot_brain_quota" in text and "## Per family" in text
+
+
+def test_a_foreign_setup_claim_is_an_infrastructure_failure(tmp_path):
+    from intelligence_eval.baseline import studio_result
+
+    log = tmp_path / "eval.log"
+    log.write_text("eval: world.apply: failed (claimed): the applier holds the setup claim for the run of 'Set up a tabletop'\n")
+    result, infra = studio_result({"log": str(log), "report": None, "timed_out": False, "exit_code": 1, "wall_s": 3.0, "foreign_open_runs": [{"run": "r3"}]})
+    assert infra["stage"] == "setup_claimed" and infra["foreign_open_runs"] == [{"run": "r3"}]
+    assert result["outcome"] == "failed"
+
+
+def test_open_runs_leaves_ended_ones_out():
+    from intelligence_eval.baseline import open_runs
+
+    runs = [{"run": "r1", "state": "refused"}, {"run": "r3", "state": "suspended"}, {"run": "r4", "state": "started"}]
+    assert [run["run"] for run in open_runs(runs)] == ["r3", "r4"]

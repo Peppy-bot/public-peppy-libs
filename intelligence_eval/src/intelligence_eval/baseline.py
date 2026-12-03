@@ -56,6 +56,7 @@ ENDING_OUTCOME = {
     "interrupted": "failed",
 }
 KILL_WAIT_S = 20.0
+ENDED_STATES = ("completed", "degraded", "failed", "refused", "aborted", "halted", "interrupted")
 
 
 @dataclass
@@ -114,21 +115,34 @@ def read_secrets(path: Path) -> dict:
     return values
 
 
-async def abort_open_runs(endpoint: str) -> list[dict]:
-    """Abort each run of the director that has not ended; the answers."""
+async def list_runs(endpoint: str) -> list[dict]:
+    """The director's runs (`workflow.runs`); empty when it does not answer."""
+    from intelligence_brain.mcp import McpClient
+
+    try:
+        listing = await McpClient(endpoint, timeout_s=30.0).run_tool("workflow.runs", {}, deadline_s=30.0)
+    except Exception:
+        return []
+    return list(listing.get("runs") or [])
+
+
+def open_runs(runs: list[dict]) -> list[dict]:
+    """The runs that have not ended (started or suspended)."""
+    return [run for run in runs if str(run.get("state") or "") not in ENDED_STATES]
+
+
+async def abort_own_runs(endpoint: str, before: set[str]) -> list[dict]:
+    """Abort each run of the director that has not ended and that the
+    episode started (not in `before`, the run ids listed before the eval
+    program started); other clients' runs are never touched."""
     from intelligence_brain.mcp import McpClient
 
     client = McpClient(endpoint, timeout_s=30.0)
     answers = []
-    try:
-        listing = await client.run_tool("workflow.runs", {}, deadline_s=30.0)
-    except Exception as error:
-        return [{"error": f"{type(error).__name__}: {error}"}]
-    for run in listing.get("runs") or []:
-        state = str(run.get("state") or run.get("status") or "")
-        if state in ("completed", "degraded", "failed", "refused", "aborted", "halted", "interrupted", "ended"):
+    for run in open_runs(await list_runs(endpoint)):
+        run_id = str(run.get("run") or "")
+        if not run_id or run_id in before:
             continue
-        run_id = run.get("run") or run.get("id")
         try:
             answers.append({"run": run_id, "answer": await client.run_tool("workflow.abort", {"run": run_id}, deadline_s=60.0)})
         except Exception as error:
@@ -150,6 +164,11 @@ async def run_studio(studio: StudioConfig, scenario: dict, work_dir: Path, timeo
     env.pop("STUDIO_CHAT_INTELLIGENCE_BRAIN_URL", None)
     command = [str(studio.eval_bin), "--config", str(studio.config), "--scenarios", str(scenarios_path), "--only", scenario["id"], "--runs", "1", "--out", str(out)]
     record: dict = {"command": command[1:], "log": str(log_path), "report_dir": str(out), "timed_out": False}
+    runs_before = await list_runs(studio.workflow_endpoint)
+    # A run of another client that holds the setup claim makes every apply
+    # of the eval program fail (`claimed`): an infrastructure failure.
+    record["foreign_open_runs"] = [{key: run.get(key) for key in ("run", "workflow", "state", "started_by")} for run in open_runs(runs_before)]
+    before = {str(run.get("run")) for run in runs_before}
     started = time.monotonic()
     with log_path.open("w") as log:
         process = await asyncio.create_subprocess_exec(*command, stdout=log, stderr=asyncio.subprocess.STDOUT, env=env, start_new_session=True)
@@ -164,7 +183,7 @@ async def run_studio(studio: StudioConfig, scenario: dict, work_dir: Path, timeo
                 os.killpg(process.pid, signal.SIGKILL)
                 await process.wait()
             record["exit_code"] = process.returncode
-            record["aborted_runs"] = await abort_open_runs(studio.workflow_endpoint)
+            record["aborted_runs"] = await abort_own_runs(studio.workflow_endpoint, before)
     record["wall_s"] = round(time.monotonic() - started, 2)
     report_path = out / "report.json"
     record["report"] = json.loads(report_path.read_text()) if report_path.exists() else None
@@ -242,7 +261,10 @@ def studio_result(record: dict, model_name: str | None = None) -> tuple[dict, di
         "workflow_ending": ending,
     }
     infra = None
-    if quota:
+    claimed = [line.strip()[:300] for line in log_text.splitlines() if "(claimed)" in line or "holds the setup claim" in line]
+    if claimed and summary.get("run_ending") is None:
+        infra = {"stage": "setup_claimed", "message": "another client's workflow run holds the simulation's setup claim", "lines": claimed[:5], "foreign_open_runs": record.get("foreign_open_runs")}
+    elif quota:
         infra = {"stage": "robot_brain_quota", "message": "the robot brain's model provider refused for quota (429 RESOURCE_EXHAUSTED)", "lines": quota[:10]}
     elif record.get("timed_out"):
         infra = None

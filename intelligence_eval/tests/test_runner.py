@@ -237,3 +237,17 @@ async def test_a_stop_request_ends_the_suite_between_episodes(tmp_path, monkeypa
     async with BrainClient("http://brain", transport=brain.transport()) as client:
         records = await runner.run_suite([("T1", 0), ("T1", 1)], config(tmp_path), sim=sim, robot=FakeRobot(), brain=client, on_episode=stop_after_first)
     assert [record["episode_id"] for record in records] == ["T1-s0"]
+
+
+async def test_a_held_setup_stops_the_layout_attempts(tmp_path):
+    from intelligence_eval.sim import SimError
+
+    class ClaimedSim(FakeSim):
+        async def apply_world(self, text):
+            raise SimError("world.apply", "failed", "claimed", "the applier holds the setup claim for the run of 'Set up a tabletop'")
+
+    brain = FakeBrain()
+    async with BrainClient("http://brain", transport=brain.transport()) as client:
+        record = await run_episode(ClaimedSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
+    assert record["infrastructure_failure"]["stage"] == "setup_claimed"
+    assert len(record["layout_rejections"]) == 1 and not brain.started
