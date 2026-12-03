@@ -278,10 +278,10 @@ def gen_t2(rng: random.Random) -> Scenario:
 # T2 keeps the two containers on opposite sides and the items between them.
 CONTAINER_REGION_LEFT = Region(1.10, 1.22, 0.13, 0.20)
 CONTAINER_REGION_RIGHT = Region(1.10, 1.22, -0.20, -0.13)
-# Sorting needs room for up to four items besides the two containers: its
-# items may stand out to |y| 0.20 (the pick grid found |y| 0.16 good and
-# |y| 0.24 poor; the reach probe rejects a layout it cannot pick).
-T2_ITEM_REGION = Region(1.17, 1.26, -0.20, 0.20)
+# Sorting's items stand in the item band too (pick grid v3: |y| 0.20 was
+# pickable at 3 of 16 points); with the containers at the sides most sorts
+# draw one item per class.
+T2_ITEM_REGION = Region(1.17, 1.26, -0.16, 0.16)
 
 
 def gen_t3(rng: random.Random) -> Scenario:

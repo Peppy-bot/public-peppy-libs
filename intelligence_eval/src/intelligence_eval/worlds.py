@@ -7,10 +7,11 @@ at the table's -x side on a 0.47 m riser (its base_link at world
 
 - items (things the robot picks) with their centre in `ITEM_REGION`, the part
   of the top where both the chest camera sees and an arm grasps top-down
-  (base x 0.27 to 0.36, |y| <= 0.16). The pick grid of the reach probe
-  (evaluation/validation/pick_grid_v2.json, cube and tuna can on a 8 cm grid)
-  found 23 of 30 points pickable there, against 8 of 28 at base x 0.20 to
-  0.24 and 4 of 20 at |y| 0.24;
+  (base x 0.27 to 0.36, |y| <= 0.16). The pick grids of the reach probe
+  (evaluation/validation/pick_grid_v2.json and, with the final skills.pick
+  rules, pick_grid_v3.json; cube and tuna can) found 22 of 30 points
+  pickable there (v3), against 4 of 14 at base x 0.24, 3 of 16 at |y| 0.20
+  (v3) and 4 of 20 at |y| 0.24 (v2);
 - distractors (never picked) with their centre in the wider
   `DISTRACTOR_REGION`;
 - containers with their centre in `CONTAINER_REGION` (the same band, so the
