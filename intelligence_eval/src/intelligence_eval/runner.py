@@ -44,6 +44,7 @@ OUTER_GRACE_S = 120.0
 STOP_WAIT_S = 90.0
 SETTLE_AFTER_END_S = 2.0
 STABILITY_WINDOW_S = 1.0
+RESULT_POLL_S = 1.0
 
 
 def now_iso() -> str:
@@ -201,16 +202,33 @@ async def follow_task(brain: BrainClient, task_id: str, events_path: Path, timeo
     return record
 
 
-async def wait_result(brain: BrainClient, task_id: str, timeout_s: float = 60.0) -> dict:
-    """The task's record once it finished (the event stream can end first)."""
-    deadline = time.monotonic() + timeout_s
+async def wait_result(brain: BrainClient, task_id: str, timeout_s: float) -> dict:
+    """The task's record once it finished, or as it stands after `timeout_s`."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
     while True:
         answer = await brain.get(task_id)
         if answer.get("status") == "finished" and "result" in answer:
             return answer
         if time.monotonic() > deadline:
             return answer
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(RESULT_POLL_S)
+
+
+async def finished_task(brain: BrainClient, task_id: str, follow: dict, remaining_s: float) -> dict:
+    """The task's final record. When the event stream ended without
+    `task_end`, the task may still run: wait for it until the evaluator's
+    time limit and stop it then, so the world is never judged mid-task."""
+    if follow["saw_task_end"] or follow["stopped_by_evaluator"]:
+        return await wait_result(brain, task_id, STOP_WAIT_S)
+    answer = await wait_result(brain, task_id, remaining_s)
+    if answer.get("status") == "finished":
+        return answer
+    follow["stopped_by_evaluator"] = True
+    try:
+        follow["stop_answer"] = await brain.stop(task_id, "the evaluator's time limit passed")
+    except BrainError as error:
+        follow["stop_error"] = str(error)
+    return await wait_result(brain, task_id, STOP_WAIT_S)
 
 
 async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: str, seed: int, config: EpisodeConfig) -> dict:
@@ -279,9 +297,10 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
         record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
         if disruption_task is not None:
             record["disruption"] = await disruption_task
-        task_record = await wait_result(brain, task_id)
+        task_record = await finished_task(brain, task_id, follow, config.outer_timeout_s - (time.monotonic() - brain_started))
         record["brain"]["result"] = task_record.get("result")
         record["brain"]["status"] = task_record.get("status")
+        unfinished = task_record.get("status") != "finished"
 
         stage = "judge"
         judge_started = time.monotonic()
@@ -302,6 +321,9 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
         except Exception as error:
             record["collision_status"] = {"error": f"{type(error).__name__}: {error}"}
         record["status"] = "completed"
+        if unfinished:
+            record["status"] = "infrastructure_failure"
+            record["infrastructure_failure"] = {"stage": "brain_task", "message": f"the task did not finish (status {task_record.get('status')})"}
     except Exception as error:
         record["status"] = "infrastructure_failure"
         record["infrastructure_failure"] = {"stage": stage, "message": f"{type(error).__name__}: {error}", "traceback": traceback.format_exc()[-4000:]}

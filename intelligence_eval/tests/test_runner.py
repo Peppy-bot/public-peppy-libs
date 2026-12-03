@@ -174,3 +174,31 @@ def test_feasibility_flags_drift_and_toppling():
     assert not verdict["ok"]
     text = " ".join(verdict["problems"])
     assert "did not settle" in text and "planned spot" in text and "tilted" in text
+
+
+async def test_broken_event_stream_waits_for_the_task_to_finish(tmp_path, monkeypatch):
+    import httpx
+
+    from intelligence_eval import runner
+
+    monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
+    sim = FakeSim()
+    brain = FakeBrain(on_start=finish_t1(sim))
+    polls = {"count": 0}
+    inner = brain.handler
+
+    def handler(request):
+        if request.url.path.endswith("/events"):
+            return httpx.Response(500, text="boom")
+        if request.url.path == "/v1/tasks/task-1":
+            polls["count"] += 1
+            if polls["count"] < 3:
+                return httpx.Response(200, json={"task_id": "task-1", "status": "running"})
+        return inner(request)
+
+    async with BrainClient("http://brain", transport=httpx.MockTransport(handler)) as client:
+        record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=600))
+    assert "HTTP 500" in record["brain"]["stream_error"]
+    assert polls["count"] == 3
+    assert record["status"] == "completed"
+    assert record["judgement"]["success"]
