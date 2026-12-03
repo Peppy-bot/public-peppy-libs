@@ -8,6 +8,10 @@ The model key is read from the environment (`STUDIO_CHAT_ANTHROPIC_API_KEY` or
 `ANTHROPIC_API_KEY`); when it is not set, the `KEY=value` lines of
 `~/.config/peppy/*.env` fill the environment of this process only. No key is
 printed or written.
+
+With `--lease-url` or `BRAIN_LEASE_URL` (the stack's `brain_lease` node, for
+example `http://127.0.0.1:8911`), each task holds the robot's lease for its
+whole run; `--no-lease` runs without it.
 """
 
 from __future__ import annotations
@@ -61,11 +65,19 @@ def parse_options(pairs: list[str]) -> dict:
     return options
 
 
+def lease_url_of(args: argparse.Namespace) -> str | None:
+    """The URL of the lease node: `--lease-url`, else BRAIN_LEASE_URL, none
+    with `--no-lease`."""
+    if args.no_lease:
+        return None
+    return args.lease_url or os.environ.get("BRAIN_LEASE_URL") or None
+
+
 async def run_one(args: argparse.Namespace) -> int:
     from .runner import TaskOptions, TaskRun, TaskSpec
 
     spec = TaskSpec(task=args.task, robot=args.robot, context=args.context or [], options=TaskOptions.from_dict(parse_options(args.option)), origin="cli")
-    run = TaskRun(spec, runs_root=args.runs, robot_endpoint=args.endpoint)
+    run = TaskRun(spec, runs_root=args.runs, robot_endpoint=args.endpoint, lease_url=lease_url_of(args), lease_token=os.environ.get("BRAIN_LEASE_TOKEN"))
     loop = asyncio.get_running_loop()
     stopping: list[asyncio.Task] = []
     for signum in (signal.SIGINT, signal.SIGTERM):
@@ -92,6 +104,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="intelligence-brain", description=__doc__.split("\n\n")[0])
     parser.add_argument("--endpoint", default=os.environ.get("BRAIN_ROBOT_ENDPOINT", "http://127.0.0.1:8900/robot_control/v1/mcp"))
     parser.add_argument("--runs", type=Path, default=DEFAULT_RUNS)
+    parser.add_argument("--lease-url", default=None, help="the stack's brain_lease node (default: BRAIN_LEASE_URL)")
+    parser.add_argument("--no-lease", action="store_true", help="hold no robot lease, even with BRAIN_LEASE_URL set")
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
     serve_parser = sub.add_parser("serve", help="run the local Brain service on 127.0.0.1")
@@ -107,7 +121,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if not args.verbose:
         # One line per MCP request drowns the task's own progress.
-        logging.getLogger("httpx").setLevel(logging.WARNING)
+        for name in ("httpx", "httpx2"):
+            logging.getLogger(name).setLevel(logging.WARNING)
     load_env_files()
     if args.command == "ops":
         from .gateway import OPERATIONS
@@ -120,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         from .service import serve
 
-        serve(port=args.port, runs_root=args.runs, robot_endpoint=args.endpoint, default_options=parse_options(args.option))
+        serve(port=args.port, runs_root=args.runs, robot_endpoint=args.endpoint, default_options=parse_options(args.option), lease_url=lease_url_of(args))
         return 0
     return asyncio.run(run_one(args))
 
