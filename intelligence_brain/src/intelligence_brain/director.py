@@ -145,10 +145,17 @@ class Director:
         config: DirectorConfig,
         *,
         on_event: Callable[[str, dict], None] | None = None,
+        tools: list[dict] | None = None,
+        translate: Callable[[str, dict], str] | None = None,
     ):
+        """`tools` replaces the `python` tool (`finish` is always offered);
+        `translate(name, input)` turns a call of one of them into the code of
+        a cell, or raises ValueError with what is wrong with the call."""
         self.model = model
         self.config = config
         self.on_event = on_event or (lambda kind, fields: None)
+        self.action_tools = tools
+        self.translate = translate
 
     async def run(
         self,
@@ -166,7 +173,8 @@ class Director:
         """
         usage = Usage()
         messages: list[dict] = [{"role": "user", "content": first_message}]
-        tools = [PYTHON_TOOL, FINISH_TOOL]
+        tools = [*(self.action_tools or [PYTHON_TOOL]), FINISH_TOOL]
+        action_names = {tool["name"] for tool in tools} - {"finish"}
         moved_since_observation = False
         rejected_success = False
         round_seconds: list[float] = []
@@ -239,8 +247,15 @@ class Director:
                         finished.reason = "finish without an observation after the last motion"
                     results.append({"type": "tool_result", "tool_use_id": call.id, "content": "Finished."})
                     continue
-                if call.name == "python":
-                    code = call.input.get("code", "")
+                if call.name in action_names:
+                    if self.translate is not None:
+                        try:
+                            code = self.translate(call.name, call.input)
+                        except ValueError as problem:
+                            results.append({"type": "tool_result", "tool_use_id": call.id, "content": f"Not run: {problem}", "is_error": True})
+                            continue
+                    else:
+                        code = call.input.get("code", "")
                     self.on_event("cell_start", {"round": round_index, "code": code})
                     view = await run_cell(code)
                     if view.observed_after_motion:
