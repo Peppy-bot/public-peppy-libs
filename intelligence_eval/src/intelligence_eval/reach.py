@@ -1,7 +1,10 @@
 """Dry-run reach probe of a scenario: can an arm grasp each object the task
 must pick, and reach above each place target?
 
-For each object to pick, for one arm and then the other: plan the
+Each pick is probed the way the Brain's `skills.pick` works: a box for the
+object in the planner's scene (which clears the object's cubes from the
+planner's depth map) with the grippers allowed to touch it; the box is
+removed after the probe. Then, for one arm and then the other: plan the
 collision-aware path to the pre-grasp pose (the grasp point 7.5 cm over the
 grasp height, pointing down, free to turn about the vertical) with
 `planner.plan_joint_path` through the Brain's own `RobotGateway`
@@ -18,6 +21,7 @@ A positive scenario whose required pick or place no arm reaches is rejected
 from __future__ import annotations
 
 import math
+import uuid
 
 import numpy as np
 from brainlib.errors import RobotError
@@ -35,6 +39,8 @@ PLACE_CLEARANCE_M = 0.12
 PLANNING_TIME_S = 3.0
 LINE_REACHED = 0.999
 ARMS = ("left_arm", "right_arm")
+# Ids of the boxes the probe adds to the planner's scene start with this.
+SCENE_PREFIX = "intelligence_eval/"
 
 
 def required_picks(check: dict) -> list[str]:
@@ -78,9 +84,51 @@ class ReachProbe:
         self.robot_name = robot_name
         self.gateway = RobotGateway(robot, robot_name, EventLog(None))
 
-    async def _grasp_link(self, arm: str) -> str:
+    async def _arm(self, arm: str) -> dict:
         info = await self.gateway.info()
-        return next(item["grasp_link"] for item in info["arms"] if item["name"] == arm)
+        return next(item for item in info["arms"] if item["name"] == arm)
+
+    async def _grasp_link(self, arm: str) -> str:
+        return (await self._arm(arm))["grasp_link"]
+
+    async def _add_box(self, name: str, state, base_position: list[float], base_orientation: list[float]) -> str | None:
+        """A box for the object in the planner's scene, grippers allowed to
+        touch it; its id, or None when the planner refused it."""
+        object_id = f"{SCENE_PREFIX}{uuid.uuid4().hex[:8]}-{name}"
+        low = np.asarray(state.bounds_min, dtype=float)
+        high = np.asarray(state.bounds_max, dtype=float)
+        box = {
+            "id": object_id,
+            "operation": "add",
+            "position": to_base(tuple((low + high) / 2.0), base_position, base_orientation),
+            "orientation": [0.0, 0.0, 0.0, 1.0],
+            "shapes": [
+                {
+                    "kind": "box",
+                    "dimensions": [max(float(v), 0.01) for v in high - low],
+                    "position": [0.0, 0.0, 0.0],
+                    "orientation": [0.0, 0.0, 0.0, 1.0],
+                    "mesh_vertices": [],
+                    "mesh_triangles": [],
+                }
+            ],
+        }
+        try:
+            await self.gateway.apply_collision_objects([box])
+            for arm in ARMS:
+                await self.gateway.set_allowed_collision(object_id, list((await self._arm(arm)).get("gripper_links") or []), True)
+        except RobotError:
+            await self._remove_box(object_id)
+            return None
+        return object_id
+
+    async def _remove_box(self, object_id: str | None) -> None:
+        if object_id is None:
+            return
+        try:
+            await self.gateway.apply_collision_objects([{"id": object_id, "operation": "remove", "shapes": []}])
+        except RobotError:
+            pass
 
     async def plan(self, arm: str, position: list[float]) -> dict:
         try:
@@ -111,6 +159,13 @@ class ReachProbe:
         depth = min(GRASP_DEPTH_M, 0.5 * state.height)
         grasp = to_base((x, y, state.top_z - depth), base_position, base_orientation)
         pre = [grasp[0], grasp[1], grasp[2] + PRE_GRASP_M]
+        box = await self._add_box(name, state, base_position, base_orientation)
+        try:
+            return await self._pick_tries(name, grasp, pre, box is not None)
+        finally:
+            await self._remove_box(box)
+
+    async def _pick_tries(self, name: str, grasp: list[float], pre: list[float], boxed: bool) -> dict:
         tries = []
         for arm in sorted(ARMS, key=lambda arm: (arm == "left_arm") != (grasp[1] >= 0)):
             planned = await self.plan(arm, pre)
@@ -121,8 +176,8 @@ class ReachProbe:
             orientation = (planned.get("final_pose") or {}).get("orientation") or list(gripper_down_quaternion(math.pi / 2))
             attempt["line"] = await self.line(arm, planned.get("final_joint_positions") or [], grasp, orientation)
             if attempt["line"]["reachable"]:
-                return {"object": name, "ok": True, "arm": arm, "grasp": [round(v, 4) for v in grasp], "tries": tries}
-        return {"object": name, "ok": False, "grasp": [round(v, 4) for v in grasp], "tries": tries}
+                return {"object": name, "ok": True, "arm": arm, "grasp": [round(v, 4) for v in grasp], "scene_box": boxed, "tries": tries}
+        return {"object": name, "ok": False, "grasp": [round(v, 4) for v in grasp], "scene_box": boxed, "tries": tries}
 
     async def place(self, snapshot: Snapshot, name: str, base_position: list[float], base_orientation: list[float]) -> dict:
         state = snapshot[name]
