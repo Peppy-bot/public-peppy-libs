@@ -6,7 +6,7 @@ from helpers import TOP
 
 from intelligence_eval.brain_client import BrainClient, BrainError, parse_sse
 from intelligence_eval.report import write_summary
-from intelligence_eval.runner import EpisodeConfig, feasibility, run_episode
+from intelligence_eval.runner import MAX_LAYOUT_ATTEMPTS, EpisodeConfig, feasibility, run_episode
 from intelligence_eval.tasks import generate
 from intelligence_eval.worlds import planned_snapshot
 
@@ -102,12 +102,13 @@ async def test_rejected_layouts_are_recorded_and_the_next_attempt_runs(tmp_path)
 
 
 async def test_every_layout_rejected_is_an_infrastructure_failure(tmp_path):
-    sim = FakeSim(refuse_applies=5)
+    sim = FakeSim(refuse_applies=MAX_LAYOUT_ATTEMPTS)
     brain = FakeBrain()
     async with BrainClient("http://brain", transport=brain.transport()) as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["status"] == "infrastructure_failure"
     assert record["infrastructure_failure"]["stage"] == "world"
+    assert len(record["layout_rejections"]) == MAX_LAYOUT_ATTEMPTS
     assert not brain.started
 
 

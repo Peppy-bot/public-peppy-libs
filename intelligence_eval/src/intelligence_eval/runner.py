@@ -42,7 +42,9 @@ from .worlds import TABLE_TOP_Z, LayoutError
 
 log = logging.getLogger(__name__)
 
-MAX_LAYOUT_ATTEMPTS = 3
+# The reach probe plans with a stochastic planner, so a borderline layout can
+# fail one probe and pass the next: several attempts keep a seed usable.
+MAX_LAYOUT_ATTEMPTS = 6
 DRIFT_M = 0.03
 FEASIBLE_TILT_DEG = 10.0
 # The Brain's own default wall budget; the evaluator stops a task this much
