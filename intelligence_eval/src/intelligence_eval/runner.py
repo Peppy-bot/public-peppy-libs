@@ -57,6 +57,32 @@ STABILITY_WINDOW_S = 1.0
 RESULT_POLL_S = 1.0
 
 
+class GracefulStop:
+    """A request to stop after the episode or scenario in progress: the
+    first SIGTERM or SIGINT sets it (`install`), a second one interrupts at
+    once. Stopping between episodes keeps every change of the simulation
+    inside the lock of its episode: a process killed during a call would
+    release the lock while the simulation still runs the call."""
+
+    def __init__(self) -> None:
+        self.requested = False
+
+    def request(self, *_args) -> None:
+        if self.requested:
+            raise KeyboardInterrupt
+        self.requested = True
+        log.warning("stopping after the episode in progress (send the signal again to stop at once)")
+
+    def install(self) -> None:
+        import signal
+
+        signal.signal(signal.SIGTERM, self.request)
+        signal.signal(signal.SIGINT, self.request)
+
+
+STOP = GracefulStop()
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -446,6 +472,17 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, fam
     return record
 
 
+def lease_refusal(result: dict | None) -> str | None:
+    """Why the Brain could not hold the robot's lease, when its task ended
+    `refused` for that; else None."""
+    if not result or result.get("outcome") != "refused":
+        return None
+    refusal = (result.get("lease") or {}).get("refusal")
+    if refusal:
+        return f"{refusal.get('kind') or refusal.get('code')}: {refusal.get('message', '')}"[:400]
+    return None
+
+
 async def run_brain_task(sim: Sim, brain: BrainClient, scenario: Scenario, episode_id: str, config: EpisodeConfig, record: dict, stop_watch: asyncio.Event, disruption_task, brain_started: float, sim_started: float) -> bool | None:
     """Run the episode through the Brain's task service; fills
     `record["brain"]`. Returns whether the task did not finish, or None when
@@ -473,6 +510,12 @@ async def run_brain_task(sim: Sim, brain: BrainClient, scenario: Scenario, episo
     task_record = await finished_task(brain, task_id, follow, config.outer_timeout_s - (time.monotonic() - brain_started))
     record["brain"]["result"] = task_record.get("result")
     record["brain"]["status"] = task_record.get("status")
+    refusal = lease_refusal(task_record.get("result"))
+    if refusal is not None:
+        # The robot's lease was held by another client: the Brain never
+        # moved the robot. An infrastructure failure, not the Brain's.
+        record["status"] = "infrastructure_failure"
+        record["infrastructure_failure"] = {"stage": "robot_lease", "message": refusal}
     return task_record.get("status") != "finished"
 
 
@@ -487,6 +530,9 @@ async def run_suite(
 ) -> list[dict]:
     records = []
     for family, seed in episodes:
+        if STOP.requested:
+            log.warning("stopped before %s-s%s", family, seed)
+            break
         async with episode_lock(config.lock_file):
             record = await run_episode(sim, robot, brain, family, seed, config)
         records.append(record)

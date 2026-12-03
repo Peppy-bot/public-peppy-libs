@@ -34,7 +34,7 @@ from .disruption import inject
 from .lock import episode_lock
 from .judge import UPRIGHT_DEG, Judgement, has_upright_pose, judge, on_table, table_top_z
 from .reach import ReachProbe
-from .runner import Prepared, judged_state, now_iso, prepare
+from .runner import STOP, Prepared, judged_state, now_iso, prepare
 from .sim import Sim
 from .snapshot import ObjectState, Snapshot
 from .tasks import Scenario
@@ -404,6 +404,8 @@ async def validate(
     for family, seed in episodes:
         if (family, seed) in done:
             continue
+        if STOP.requested:
+            break
         async with episode_lock(lock_file):
             try:
                 item = await validate_scenario(sim, robot, family, seed, out_dir)
@@ -414,7 +416,7 @@ async def validate(
         report["totals"] = totals_of(report["scenarios"])
         report_path.write_text(json.dumps(report, indent=1, default=str))
         print(f"{family}-s{seed}: accepted={item.get('accepted')} tests={[(test['case'], test['ok']) for test in item.get('judge_tests', [])]} {item.get('error', '')}", flush=True)
-    if final_world is not None:
+    if final_world is not None and not STOP.requested:
         async with episode_lock(lock_file):
             await sim.apply_world(final_world)
             await sim.settle()

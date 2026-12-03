@@ -45,7 +45,7 @@ from .brain_client import BRAIN_URL, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT
 from .lock import lock_path
 from .report import compare_markdown, full_markdown, full_summary, git_commit, write_summary
-from .runner import DEFAULT_MAX_WALL_S, EpisodeConfig, now_iso, open_clients, run_suite
+from .runner import DEFAULT_MAX_WALL_S, STOP, EpisodeConfig, now_iso, open_clients, run_suite
 from .sim import SIM_ENDPOINT
 from .suites import SUITES, default_eval_root, suite_episodes
 from .tasks import MANIPULATION_FAMILIES, generate
@@ -336,6 +336,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(text)
         return 0
+    # The first SIGTERM or SIGINT stops a live command after the episode in progress.
+    STOP.install()
     if args.command == "run":
         return asyncio.run(_run(args))
     if args.command == "full":

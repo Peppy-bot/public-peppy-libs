@@ -203,3 +203,37 @@ async def test_broken_event_stream_waits_for_the_task_to_finish(tmp_path, monkey
     assert polls["count"] == 3
     assert record["status"] == "completed"
     assert record["judgement"]["success"]
+
+
+async def test_lease_refusal_is_an_infrastructure_failure(tmp_path):
+    sim = FakeSim()
+    brain = FakeBrain(outcome="refused")
+    original = brain.result
+
+    def refused():
+        result = original()
+        result["lease"] = {"refusal": {"code": "refused", "kind": "leased", "message": "robot alpha is leased by sim_harness_inst"}}
+        return result
+
+    brain.result = refused
+    async with BrainClient("http://brain", transport=brain.transport()) as client:
+        record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
+    assert record["status"] == "infrastructure_failure"
+    assert record["infrastructure_failure"]["stage"] == "robot_lease"
+    summary = write_summary(tmp_path, {"label": "test"})
+    assert summary["families"]["T1"]["infrastructure_by_stage"] == {"robot_lease": 1}
+
+
+async def test_a_stop_request_ends_the_suite_between_episodes(tmp_path, monkeypatch):
+    from intelligence_eval import runner
+
+    sim = FakeSim()
+    brain = FakeBrain()
+    monkeypatch.setattr(runner.STOP, "requested", False)
+
+    async def stop_after_first(record):
+        runner.STOP.requested = True
+
+    async with BrainClient("http://brain", transport=brain.transport()) as client:
+        records = await runner.run_suite([("T1", 0), ("T1", 1)], config(tmp_path), sim=sim, robot=FakeRobot(), brain=client, on_episode=stop_after_first)
+    assert [record["episode_id"] for record in records] == ["T1-s0"]
