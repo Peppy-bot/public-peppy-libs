@@ -65,6 +65,10 @@ class FakeSim:
     async def now(self) -> float:
         return self.clock
 
+    async def set_paused(self, paused: bool) -> dict:
+        self.paused = paused
+        return {"paused": paused}
+
     async def robot_pose(self, robot: str = "alpha"):
         raise SimError("scene.get_robots_list", "failed", "offline", "no robot in the fake")
 

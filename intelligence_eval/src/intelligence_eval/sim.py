@@ -150,6 +150,9 @@ class Sim:
 
     # --- Clock -----------------------------------------------------------------------
 
+    async def set_paused(self, paused: bool) -> dict:
+        return await self.tool("clock.set_paused", {"paused": paused})
+
     async def now(self) -> float:
         answer = await self.tool("clock.get_clock", {})
         if answer.get("paused"):

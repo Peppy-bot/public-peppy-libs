@@ -1,5 +1,9 @@
-"""Episodes: stand a scenario's world up, give the Brain its instruction
-through the task service, judge the outcome from ground truth, keep a record.
+"""Episodes: stand a scenario's world up, give the system under test its
+instruction, judge the outcome from ground truth, keep a record.
+
+The system is the Brain, through its task service (`system` "brain"), or the
+Studio Chat workflow baseline, through the platform's eval program
+(`system` "studio_workflow", see `baseline`).
 
 One rollout per scenario. A world whose layout the simulation does not stand
 up as planned (the apply fails, or objects do not settle upright on the table
@@ -23,6 +27,7 @@ from typing import Any, Awaitable, Callable
 
 from intelligence_brain.mcp import McpClient
 
+from .baseline import StudioConfig, run_studio, scenario_id_of, studio_result, studio_scenario
 from .brain_client import TERMINAL_KIND, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT, capture_chest, save_picture, visible_pixels
 from .disruption import run_disruption
@@ -184,6 +189,9 @@ class EpisodeConfig:
     grace_s: float = OUTER_GRACE_S
     # Reject layouts that no arm can work (dry-run plans, see `reach`).
     reach_probe: bool = True
+    # "brain" or "studio_workflow"; the latter needs `studio`.
+    system: str = "brain"
+    studio: StudioConfig | None = None
 
     @property
     def outer_timeout_s(self) -> float:
@@ -257,7 +265,29 @@ async def finished_task(brain: BrainClient, task_id: str, follow: dict, remainin
     return await wait_result(brain, task_id, STOP_WAIT_S)
 
 
-async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: str, seed: int, config: EpisodeConfig) -> dict:
+async def run_studio_task(sim: Sim, scenario: Scenario, world_text: str, episode_id: str, config: EpisodeConfig, record: dict) -> bool:
+    """Run the episode through the Studio Chat workflow path; fills
+    `record["brain"]` with a result of the Brain's shape and the baseline's
+    own record. True when the run finished (not killed for time)."""
+    assert config.studio is not None
+    work_dir = config.out / "episodes" / f"{episode_id}.studio"
+    studio = await run_studio(config.studio, studio_scenario(scenario, world_text, scenario_id_of(episode_id), config.robot), work_dir, config.outer_timeout_s)
+    result, infra = studio_result(studio)
+    report = studio.pop("report", None)
+    record["baseline"] = {**studio, "report_present": report is not None}
+    record["brain"] = {"system": "studio_workflow", "result": result, "status": "finished" if not studio["timed_out"] else "stopped", "stopped_by_evaluator": studio["timed_out"]}
+    if infra is not None:
+        record["status"] = "infrastructure_failure"
+        record["infrastructure_failure"] = infra
+    # The eval program's judge pauses the clock after the run.
+    try:
+        await sim.set_paused(False)
+    except SimError as error:
+        record["baseline"]["unpause_error"] = str(error)
+    return not studio["timed_out"]
+
+
+async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, family: str, seed: int, config: EpisodeConfig) -> dict:
     episode_id = f"{family}-s{seed}"
     episode_dir = config.out / "episodes"
     record: dict = {
@@ -265,7 +295,8 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
         "family": family,
         "seed": seed,
         "label": config.label,
-        "brain_url": brain.base_url,
+        "system": config.system,
+        "brain_url": brain.base_url if brain is not None else None,
         "options": config.options,
         "started_at": now_iso(),
         "status": "running",
@@ -298,36 +329,31 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
         target = scenario.check.get("item") if scenario.family == "T5" else None
         record["chest_initial"] = await chest_record(sim, robot, episode_dir / f"{episode_id}.initial.jpg", target, prepared.initial)
 
-        stage = "brain_start"
+        stage = "brain_start" if config.system == "brain" else "studio_workflow"
+        if config.system == "studio_workflow" and config.studio is None:
+            raise ValueError("the studio_workflow system needs a StudioConfig")
         brain_started = time.monotonic()
         sim_started = await sim.now()
-        try:
-            answer = await brain.start(scenario.instruction, robot=config.robot, options=config.options)
-        except BrainError as error:
-            record["status"] = "infrastructure_failure"
-            record["infrastructure_failure"] = {"stage": stage, "message": str(error), "status": error.status, "body": error.body}
-            return record
-        task_id = str(answer.get("task_id"))
-        record["brain"] = {"task_id": task_id, "start_answer": answer}
-
-        stage = "brain_task"
         stop_watch = asyncio.Event()
         disruption_task = None
         if scenario.disruption is not None:
             asset_keys = {placement.name: placement.asset_key for placement in scenario.placements}
             disruption_task = asyncio.create_task(run_disruption(sim, scenario.disruption, prepared.initial, asset_keys, stop_watch))
-        follow = await follow_task(brain, task_id, episode_dir / f"{episode_id}.events.jsonl", config.outer_timeout_s)
-        stop_watch.set()
-        record["brain"].update(follow)
-        record["brain"]["events_file"] = str(episode_dir / f"{episode_id}.events.jsonl")
-        record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
-        record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
-        if disruption_task is not None:
-            record["disruption"] = await disruption_task
-        task_record = await finished_task(brain, task_id, follow, config.outer_timeout_s - (time.monotonic() - brain_started))
-        record["brain"]["result"] = task_record.get("result")
-        record["brain"]["status"] = task_record.get("status")
-        unfinished = task_record.get("status") != "finished"
+        if config.system == "studio_workflow":
+            finished = await run_studio_task(sim, scenario, prepared.world_text, episode_id, config, record)
+            stop_watch.set()
+            record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
+            record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
+            if disruption_task is not None:
+                record["disruption"] = await disruption_task
+            # A run killed for time is an evaluator timeout, judged as it stands.
+            record["brain"]["stopped_by_evaluator"] = not finished
+            unfinished = False
+        else:
+            stage = "brain_task"
+            unfinished = await run_brain_task(sim, brain, scenario, episode_id, config, record, stop_watch, disruption_task, brain_started, sim_started)
+            if unfinished is None:
+                return record
 
         stage = "judge"
         judge_started = time.monotonic()
@@ -347,10 +373,11 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
             record["collision_status"] = metadata
         except Exception as error:
             record["collision_status"] = {"error": f"{type(error).__name__}: {error}"}
-        record["status"] = "completed"
+        if record.get("status") != "infrastructure_failure":
+            record["status"] = "completed"
         if unfinished:
             record["status"] = "infrastructure_failure"
-            record["infrastructure_failure"] = {"stage": "brain_task", "message": f"the task did not finish (status {task_record.get('status')})"}
+            record["infrastructure_failure"] = {"stage": "brain_task", "message": f"the task did not finish (status {record['brain'].get('status')})"}
     except Exception as error:
         record["status"] = "infrastructure_failure"
         record["infrastructure_failure"] = {"stage": stage, "message": f"{type(error).__name__}: {error}", "traceback": traceback.format_exc()[-4000:]}
@@ -361,13 +388,43 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient, family: st
     return record
 
 
+async def run_brain_task(sim: Sim, brain: BrainClient, scenario: Scenario, episode_id: str, config: EpisodeConfig, record: dict, stop_watch: asyncio.Event, disruption_task, brain_started: float, sim_started: float) -> bool | None:
+    """Run the episode through the Brain's task service; fills
+    `record["brain"]`. Returns whether the task did not finish, or None when
+    it could not start (the record then holds the infrastructure failure)."""
+    episode_dir = config.out / "episodes"
+    try:
+        answer = await brain.start(scenario.instruction, robot=config.robot, options=config.options)
+    except BrainError as error:
+        stop_watch.set()
+        if disruption_task is not None:
+            disruption_task.cancel()
+        record["status"] = "infrastructure_failure"
+        record["infrastructure_failure"] = {"stage": "brain_start", "message": str(error), "status": error.status, "body": error.body}
+        return None
+    task_id = str(answer.get("task_id"))
+    record["brain"] = {"task_id": task_id, "start_answer": answer}
+    follow = await follow_task(brain, task_id, episode_dir / f"{episode_id}.events.jsonl", config.outer_timeout_s)
+    stop_watch.set()
+    record["brain"].update(follow)
+    record["brain"]["events_file"] = str(episode_dir / f"{episode_id}.events.jsonl")
+    record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
+    record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
+    if disruption_task is not None:
+        record["disruption"] = await disruption_task
+    task_record = await finished_task(brain, task_id, follow, config.outer_timeout_s - (time.monotonic() - brain_started))
+    record["brain"]["result"] = task_record.get("result")
+    record["brain"]["status"] = task_record.get("status")
+    return task_record.get("status") != "finished"
+
+
 async def run_suite(
     episodes: list[tuple[str, int]],
     config: EpisodeConfig,
     *,
     sim: Sim,
     robot: McpClient,
-    brain: BrainClient,
+    brain: BrainClient | None,
     on_episode: Callable[[dict], Awaitable[None] | None] | None = None,
 ) -> list[dict]:
     records = []
