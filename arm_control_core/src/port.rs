@@ -74,7 +74,7 @@ pub struct ArmPort<M: Messaging> {
 
 /// The slots of the output each arm sends on, `output` naming each: the left
 /// arm's publisher declared by its future with its build, then the right
-/// arm's, in the place order of [`LIMB_NAMES`](crate::robot::LIMB_NAMES).
+/// arm's, in the place order of [`TWO_ARM_LIMBS`](robot_description::TWO_ARM_LIMBS).
 pub async fn declare_arms<M: Messaging, B>(
     output: fn(ArmId) -> Output,
     left: (impl Future<Output = Result<M::Publisher, M::Error>>, B),

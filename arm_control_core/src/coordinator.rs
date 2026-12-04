@@ -2045,8 +2045,8 @@ mod tests {
         standing_at, test_guard, test_settle,
     };
     use arm_fixtures::{
-        BOTH_HELD, LEFT, PLATFORM, RIGHT, bundled_arm, description, driven, measured_at,
-        platform_lift, platform_meshes,
+        BOTH_HELD, LEFT, PLATFORM, RIGHT, bundled_arm, description, driven, measured_at, meshes,
+        platform_lift,
     };
     use control_core::loop_time::Instants;
     use control_core::move_seconds::MAX_MOVE_DURATION_S;
@@ -5131,7 +5131,7 @@ mod tests {
     fn the_parts_flag_goes_false_once_an_arm_stays_stale_past_its_span() {
         let mut governor = Governor::build(
             description(PLATFORM),
-            platform_meshes(),
+            meshes(PLATFORM),
             arm_launch().governor,
         )
         .expect("the platform's governor");

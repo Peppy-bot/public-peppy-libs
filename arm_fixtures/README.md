@@ -23,7 +23,7 @@ arm_fixtures = { git = "https://github.com/Peppy-bot/public-peppy-libs", package
 | `description(model)` | the model's bundled description |
 | `bundled_arm(model, arm)` | an arm of the model, built from its bundled description |
 | `fixed_base(arm)` | where an OpenArm arm's base stands, on fixed joints alone |
-| `platform_meshes()` | the directory the platform's collision meshes are written to, once per test binary |
+| `meshes(model)` | the directory the model's collision meshes are written to, once per test binary |
 | `platform_lift()` | the platform's lift |
 | `POSE_TEST_Q`, `BOTH_HELD` | an in-limit pose of v1's left arm, and where both arms stand in the path tests |
 | `measured_at()` | when the tests measure the arms: a time of its own, apart from a node's clock |

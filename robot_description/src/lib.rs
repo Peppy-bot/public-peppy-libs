@@ -113,7 +113,7 @@ pub use error::{
     UnknownState,
 };
 pub use lift::{Lift, LiftError, NamedState, NamedStates};
-pub use shape::{Body, NodeArms, OnShape, UnsupportedShape, on_shape};
+pub use shape::{Body, NodeArms, OnShape, TWO_ARM_LIMBS, UnsupportedShape, on_shape};
 pub use transforms::{LinkTransform, LinkTransformError};
 
 /// The URDF crate of [`RobotDescription::robot`], so a caller uses the same version.

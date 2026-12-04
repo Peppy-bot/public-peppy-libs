@@ -169,7 +169,9 @@ shape no code is compiled for is refused ([`UnsupportedShape`]). A node compiled
 for its own arms holds the table of them, [`NodeArms`]: each arm's name and its
 gripper's name, the names its pairing slots carry, in place order, and the
 bodies it runs them on ([`Body`]): a fixed body, of no wheels and no lift, or a
-lift on a differential base. It names an arm by its [`ArmId`] and gives the
+lift on a differential base. The names of a two-arm robot's arms and grippers
+are [`TWO_ARM_LIMBS`]: `left_arm` and `left_gripper`, then `right_arm` and
+`right_gripper`. A [`NodeArms`] names an arm by its [`ArmId`] and gives the
 bundled model a launcher names as a [`Driven`]: the model, its description, and
 each arm's joint limits and states, one value per joint. A model whose arms are
 not these, or that stands on another body, is refused ([`UndrivenModel`]),
