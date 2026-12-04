@@ -35,6 +35,7 @@ class FakeUpstream:
         self.status = 200
         self.content_type = "application/json"
         self.delay_s = 0.0
+        self.location = None
         self.answer = {"id": "x", "choices": [{"message": {"role": "assistant", "content": "{}"}}], "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}}
         fake = self
 
@@ -48,6 +49,8 @@ class FakeUpstream:
                 fake.calls.append({"path": self.path, "authorization": self.headers.get("Authorization"), "body": json.loads(body)})
                 raw = fake.answer if isinstance(fake.answer, bytes) else json.dumps(fake.answer).encode()
                 self.send_response(fake.status)
+                if fake.location:
+                    self.send_header("Location", fake.location)
                 self.send_header("Content-Type", fake.content_type)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -204,7 +207,7 @@ def test_upstream_status_body_and_type_pass_through(proxy, upstream, log_path, s
     assert json.loads(raw) == upstream.answer
     [line] = log_lines(log_path)
     assert line["status"] == status
-    assert line["error"] == f"HTTP {status}: slow down"
+    assert line["error"] == f"HTTP {status} rate_limit_error: slow down"
 
 
 def test_non_json_upstream_body_passes_through(proxy, upstream):
@@ -430,3 +433,159 @@ def test_proxy_sends_the_adapted_schema_and_logs_it(proxy, upstream, log_path):
     assert sent[0]["response_format"]["json_schema"]["schema"]["required"] == ["action"]
     assert sent[1] == request_body(model="claude-opus-5-5", response_format=already)
     assert [line["schema_adapted"] for line in log_lines(log_path)] == [True, False]
+
+
+def test_upstream_redirect_is_not_followed_and_is_502(log_path):
+    first, second = FakeUpstream(), FakeUpstream()
+    first.status, first.location, first.answer = 307, second.url, {"moved": True}
+    server = start(first.url, log_path)
+    try:
+        status, _, raw = post(server, request_body())
+        assert status == 502
+        error = json.loads(raw)["error"]
+        assert error["type"] == "upstream_redirect"
+        assert error["message"] == cbp.REDIRECT_MESSAGE
+        assert len(first.calls) == 1
+        # The key never reached the host the redirect named.
+        assert second.calls == []
+        assert log_lines(log_path)[0]["status"] == 502
+    finally:
+        server.shutdown()
+        server.server_close()
+        first.close()
+        second.close()
+
+
+def test_environment_proxies_are_not_used(upstream, log_path, monkeypatch):
+    for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    server = start(upstream.url, log_path)
+    try:
+        assert post(server, request_body())[0] == 200
+        assert len(upstream.calls) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class BrokenProxy(cbp.Proxy):
+    def forward(self, body):
+        raise ValueError(f"something broke near {KEY} and {PROMPT}")
+
+
+def test_unexpected_exception_is_500_with_the_class_only_in_the_log(log_path):
+    proxy = BrokenProxy(cbp.DEFAULT_MODELS, TOKEN, KEY, "http://127.0.0.1:9/v1/chat/completions", str(log_path))
+    server = cbp.make_server(0, proxy)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        status, _, raw = post(server, request_body())
+        assert status == 500
+        assert json.loads(raw)["error"]["message"] == cbp.INTERNAL_MESSAGE
+        [line] = log_lines(log_path)
+        assert line["status"] == 500
+        assert line["error"] == "internal error: ValueError"
+        assert KEY not in log_path.read_text() and "secret-prompt-text" not in log_path.read_text()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_upstream_error_text_in_the_log_is_type_and_100_chars(proxy, upstream, log_path):
+    upstream.status = 400
+    upstream.answer = {"error": {"type": "invalid_request_error", "message": "x" * 150 + PROMPT}}
+    assert post(proxy, request_body())[0] == 400
+    [line] = log_lines(log_path)
+    assert line["error"] == "HTTP 400 invalid_request_error: " + "x" * 100
+    assert "secret-prompt-text" not in log_path.read_text()
+
+
+def test_model_asked_is_truncated_in_the_log(proxy, log_path):
+    assert post(proxy, request_body(model="m" * 500))[0] == 404
+    assert log_lines(log_path)[0]["model_asked"] == "m" * 64
+
+
+def raw_request(server, head: bytes) -> tuple[int, bytes]:
+    with socket.create_connection(server.server_address[:2], timeout=10) as conn:
+        conn.sendall(head)
+        data = b""
+        while True:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    status = int(data.split(b" ", 2)[1])
+    return status, data
+
+
+AUTH = f"Authorization: Bearer {TOKEN}\r\n".encode()
+
+
+def test_transfer_encoding_is_refused(proxy, upstream):
+    body = json.dumps(request_body()).encode()
+    chunked = hex(len(body))[2:].encode() + b"\r\n" + body + b"\r\n0\r\n\r\n"
+    status, _ = raw_request(proxy, b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n" + AUTH + b"Transfer-Encoding: chunked\r\n\r\n" + chunked)
+    assert status == 400
+    assert upstream.calls == []
+
+
+@pytest.mark.parametrize("value", [b"+12", b"-1", b"1e3", b"1 2", b"0x10", b"\xd9\xa1"])
+def test_content_length_must_be_plain_digits(proxy, upstream, value):
+    status, _ = raw_request(proxy, b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n" + AUTH + b"Content-Length: " + value + b"\r\nConnection: close\r\n\r\n")
+    assert status == 400
+    assert upstream.calls == []
+
+
+def test_missing_content_length_is_411(proxy, upstream):
+    status, _ = raw_request(proxy, b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n" + AUTH + b"Connection: close\r\n\r\n")
+    assert status == 411
+
+
+def test_request_line_control_characters_are_escaped_on_stderr(proxy, capfd):
+    raw_request(proxy, b"GET /health\x1b[31m HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    err = capfd.readouterr().err
+    assert "\x1b" not in err
+    assert "\\x1b" in err
+
+
+def test_handler_waits_on_a_client_for_a_bounded_time():
+    assert cbp.Handler.timeout == cbp.CLIENT_TIMEOUT_S
+    assert cbp.UPSTREAM_TIMEOUT_S <= 120
+
+
+@pytest.mark.parametrize("bad", ["sk ant key with spaces", "sk-ant-\u00e9t\u00e9-0123456789", "sk-ant-tab\tkey-0123456789"])
+def test_refuses_a_key_that_cannot_stand_in_a_header(tmp_path, bad):
+    done = run_script({"CLAUDE_BACKEND_PROXY_TOKEN": TOKEN, "ANTHROPIC_API_KEY": bad}, "--log", str(tmp_path / "log.jsonl"))
+    assert done.returncode == 2
+    assert "printable ASCII" in done.stderr
+    assert bad not in done.stderr
+
+
+def test_started_proxy_closes_inherited_descriptors_and_holds_no_flock(tmp_path, upstream):
+    """A proxy started under `flock` must not keep the lock: the started
+    process closes every inherited descriptor above 2."""
+    import fcntl
+
+    lock_path = tmp_path / "sim.lock"
+    holder = open(lock_path, "w")  # noqa: SIM115
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    env = {k: v for k, v in os.environ.items() if k not in (cbp.TOKEN_VARIABLE, *cbp.KEY_VARIABLES, cbp.UPSTREAM_VARIABLE)}
+    env.update({"CLAUDE_BACKEND_PROXY_TOKEN": TOKEN, "ANTHROPIC_API_KEY": KEY, "CLAUDE_BACKEND_PROXY_UPSTREAM": upstream.url})
+    child = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "--port", "0", "--log", str(tmp_path / "log.jsonl")],
+        env=env, stderr=subprocess.PIPE, text=True, pass_fds=(holder.fileno(),),
+    )
+    try:
+        line = child.stderr.readline()
+        assert "listening on 127.0.0.1:" in line, line
+        # The proxy runs; the test lets the lock go, as flock does when its command ends.
+        holder.close()
+        fds = sorted(int(fd) for fd in os.listdir(f"/proc/{child.pid}/fd"))
+        assert all(fd <= 2 or os.readlink(f"/proc/{child.pid}/fd/{fd}").startswith("socket:") for fd in fds), fds
+        with open(lock_path, "w") as again:
+            fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if the proxy held it
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+        child.stderr.close()

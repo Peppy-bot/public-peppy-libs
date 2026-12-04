@@ -25,8 +25,12 @@ POST /v1/chat/completions (or /chat/completions) needs
 the map gets 404 naming it: a model that is not Claude (a Gemini name, say)
 fails visibly and is never served by another. A streaming call gets 400.
 The upstream status, body and content type come back unchanged; an
-upstream that cannot be reached gives 502, one that does not answer in
-time 504. GET /health needs no token and gives {"ok": true, "models": map}.
+upstream that cannot be reached, or that answers with a redirect (never
+followed: it would carry the key to another host), gives 502, one that
+does not answer in time 504. Environment proxies (*_proxy) are not used. GET /health needs no token and gives {"ok": true, "models": map}.
+
+At its start the proxy closes every inherited descriptor above 2, so it
+never holds a lock (such as `flock`'s) of the process that started it.
 
 Each call adds one JSON line to the log: ts, model_asked, model_sent,
 schema_adapted, status, latency_s, usage (prompt_tokens, completion_tokens)
@@ -40,6 +44,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -60,9 +65,37 @@ KEY_VARIABLES = ("STUDIO_CHAT_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY")
 UPSTREAM_VARIABLE = "CLAUDE_BACKEND_PROXY_UPSTREAM"
 CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
 MAX_BODY_BYTES = 20 * 1024 * 1024
-UPSTREAM_TIMEOUT_S = 120.0
+UPSTREAM_TIMEOUT_S = 65.0
+# How long the proxy waits on a client's socket.
+CLIENT_TIMEOUT_S = 300.0
 MIN_TOKEN_LENGTH = 16
 ERROR_TEXT_LIMIT = 200
+UPSTREAM_MESSAGE_LIMIT = 100
+MODEL_LOG_LIMIT = 64
+CONTENT_LENGTH = re.compile(r"[0-9]{1,12}")
+REDIRECT_MESSAGE = "the upstream answered with a redirect, which this proxy does not follow"
+INTERNAL_MESSAGE = "internal error of claude_backend_proxy"
+
+
+class UpstreamRedirect(Exception):
+    """The upstream answered with a 3xx."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect: the 3xx comes back as an HTTPError."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# No redirect is followed and no proxy of the environment is used: the
+# request, and the key in it, go to the upstream and nowhere else.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def is_header_safe(value: str) -> bool:
+    """Printable ASCII without spaces: a value that can stand in a header."""
+    return bool(value) and all(33 <= ord(c) <= 126 for c in value)
 
 
 def error_body(message: str, kind: str, code: str | None = None) -> bytes:
@@ -103,10 +136,13 @@ class Proxy:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
-                return response.status, response.headers.get("Content-Type", "application/json"), response.read()
+            with _OPENER.open(request, timeout=self.timeout_s) as response:
+                status, content_type, answer = response.status, response.headers.get("Content-Type", "application/json"), response.read()
         except urllib.error.HTTPError as error:
-            return error.code, error.headers.get("Content-Type", "application/json"), error.read()
+            status, content_type, answer = error.code, error.headers.get("Content-Type", "application/json"), error.read()
+        if 300 <= status < 400:
+            raise UpstreamRedirect(status)
+        return status, content_type, answer
 
     def scrub(self, text: str) -> str:
         """`text`, short, with neither secret in it."""
@@ -129,14 +165,21 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "claude-backend-proxy/1"
     sys_version = ""
+    # The socket timeout on a client's connection.
+    timeout = CLIENT_TIMEOUT_S
 
     @property
     def proxy(self) -> Proxy:
         return self.server.proxy  # type: ignore[attr-defined]
 
     def log_message(self, format: str, *args) -> None:
-        # The JSON log says what each call did; the request line is enough here.
-        sys.stderr.write(f"{self.log_date_time_string()} {format % args}\n")
+        # The JSON log says what each call did; the request line is enough
+        # here, with its control characters escaped as the base class does.
+        message = format % args
+        table = getattr(self, "_control_char_table", None)
+        if table is not None:
+            message = message.translate(table)
+        sys.stderr.write(f"{self.log_date_time_string()} {message}\n")
 
     def _send(self, status: int, body: bytes, content_type: str = "application/json", close: bool = False) -> None:
         self.send_response(status)
@@ -157,7 +200,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         started = time.monotonic()
         record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "model_asked": None, "model_sent": None, "schema_adapted": False, "status": None, "latency_s": None, "usage": None, "error": None}
-        status, body, content_type, close = self._chat(record)
+        try:
+            status, body, content_type, close = self._chat(record)
+        except Exception as error:  # noqa: BLE001
+            # Whatever went wrong, the client gets a fixed message and the
+            # log the class of the exception only.
+            record["error"] = f"internal error: {type(error).__name__}"
+            status, body, content_type, close = 500, error_body(INTERNAL_MESSAGE, "internal_error"), "application/json", True
         record["status"] = status
         record["latency_s"] = round(time.monotonic() - started, 3)
         # The line is in the log before the client has the answer.
@@ -178,11 +227,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._refusal(record, 404, f"no such path: {path}", "invalid_request_error", "not_found", close=True)
         if not self.proxy.authorized(self.headers.get("Authorization")):
             return self._refusal(record, 401, "missing or wrong proxy token", "authentication_error", "invalid_api_key", close=True)
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
+        if self.headers.get("Transfer-Encoding") is not None:
+            return self._refusal(record, 400, "Transfer-Encoding is not supported: send Content-Length", "invalid_request_error", None, close=True)
+        lengths = self.headers.get_all("Content-Length") or []
+        if not lengths:
             return self._refusal(record, 411, "Content-Length is required", "invalid_request_error", None, close=True)
-        if length < 0 or length > MAX_BODY_BYTES:
+        if len(lengths) != 1 or not CONTENT_LENGTH.fullmatch(lengths[0].strip()):
+            return self._refusal(record, 400, "Content-Length must be one number", "invalid_request_error", None, close=True)
+        length = int(lengths[0].strip())
+        if length > MAX_BODY_BYTES:
             return self._refusal(record, 413, f"the body is over {MAX_BODY_BYTES} bytes", "invalid_request_error", None, close=True)
         raw = self.rfile.read(length)
         try:
@@ -192,7 +245,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return self._refusal(record, 400, "the body is not a JSON object", "invalid_request_error", None)
         asked = body.get("model")
-        record["model_asked"] = asked if isinstance(asked, str) else None
+        record["model_asked"] = asked[:MODEL_LOG_LIMIT] if isinstance(asked, str) else None
         if not isinstance(asked, str) or asked not in self.proxy.models:
             served = ", ".join(sorted(self.proxy.models))
             return self._refusal(record, 404, f"The model `{str(asked)[:100]}` is not served by this proxy (claude_backend_proxy serves: {served})", "invalid_request_error", "model_not_found")
@@ -202,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
         record["schema_adapted"] = adapt_response_format(body)
         try:
             status, content_type, answer = self.proxy.forward(json.dumps(body).encode())
+        except UpstreamRedirect:
+            return self._refusal(record, 502, REDIRECT_MESSAGE, "upstream_redirect", None)
         except TimeoutError:
             return self._refusal(record, 504, f"the upstream did not answer in {self.proxy.timeout_s:g} s", "upstream_timeout", None)
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
@@ -226,9 +281,12 @@ class Handler(BaseHTTPRequestHandler):
             tokens = {k: usage.get(k) for k in ("prompt_tokens", "completion_tokens") if isinstance(usage.get(k), int)} or None
         error = None
         if status >= 400:
+            # The error's type and the start of its message only: an
+            # upstream message may quote the request.
             detail = parsed.get("error")
+            kind = detail.get("type") if isinstance(detail, dict) else None
             message = detail.get("message") if isinstance(detail, dict) else detail
-            error = self.proxy.scrub(f"HTTP {status}: {message}")
+            error = self.proxy.scrub(f"HTTP {status} {kind}: {str(message)[:UPSTREAM_MESSAGE_LIMIT]}")
         return tokens, error
 
 
@@ -329,9 +387,15 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] = os.environ)
     if len(token) < MIN_TOKEN_LENGTH:
         print(f"claude_backend_proxy: set {TOKEN_VARIABLE} to a token of at least {MIN_TOKEN_LENGTH} characters", file=sys.stderr)
         return 2
+    if not is_header_safe(token):
+        print(f"claude_backend_proxy: {TOKEN_VARIABLE} must be printable ASCII without spaces", file=sys.stderr)
+        return 2
     key = next((environ[v].strip() for v in KEY_VARIABLES if environ.get(v, "").strip()), "")
     if not key:
         print(f"claude_backend_proxy: set {' or '.join(KEY_VARIABLES)} to the Anthropic API key", file=sys.stderr)
+        return 2
+    if not is_header_safe(key):
+        print(f"claude_backend_proxy: the Anthropic key ({' or '.join(KEY_VARIABLES)}) must be printable ASCII without spaces", file=sys.stderr)
         return 2
     upstream = environ.get(UPSTREAM_VARIABLE, "").strip() or ANTHROPIC_CHAT_COMPLETIONS
     if upstream != ANTHROPIC_CHAT_COMPLETIONS and not loopback_upstream(upstream):
@@ -357,5 +421,17 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] = os.environ)
     return 0
 
 
+def close_inherited_descriptors() -> None:
+    """Close every descriptor above 2 the proxy inherited, such as the one
+    `flock` holds its lock on, so the long-lived proxy never keeps a lock
+    of the process that started it."""
+    try:
+        limit = os.sysconf("SC_OPEN_MAX")
+    except (ValueError, OSError):
+        limit = 65536
+    os.closerange(3, limit if limit > 0 else 65536)
+
+
 if __name__ == "__main__":
+    close_inherited_descriptors()
     sys.exit(main())
