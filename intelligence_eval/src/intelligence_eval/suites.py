@@ -89,12 +89,16 @@ def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def suite_episodes(suite: str, *, root: Path | None = None, batch: int = 1, families: list[str] | None = None, seeds: list[int] | None = None) -> tuple[list[tuple[str, int]], dict]:
+def suite_episodes(
+    suite: str, *, root: Path | None = None, batch: int = 1, families: list[str] | None = None, seeds: list[int] | None = None, episodes: list[str] | None = None
+) -> tuple[list[tuple[str, int]], dict]:
     """The (family, seed) episodes of a suite, and what the report needs to
     name them: the seeds file and its hash for held-out suites.
 
     `families` narrows the suite; `seeds` replaces the suite's seeds for
-    every family it runs (for debugging)."""
+    every family it runs (for debugging); `episodes` keeps only those
+    episode ids (`T2-s783084801`), each of which must be in the suite (for
+    rerunning some episodes of a held-out batch)."""
     if suite not in SUITES:
         raise ValueError(f"unknown suite {suite!r}; one of {', '.join(SUITES)}")
     chosen = list(SUITE_FAMILIES[suite])
@@ -115,4 +119,13 @@ def suite_episodes(suite: str, *, root: Path | None = None, batch: int = 1, fami
         all_seeds = json.loads(path.read_text())["seeds"]
         table = {family: all_seeds[family] for family in chosen}
         source.update(seeds="held-out", batch=batch, seeds_file=str(path), seeds_file_sha256=file_sha256(path))
-    return [(family, seed) for family in chosen for seed in table[family]], source
+    selected = [(family, seed) for family in chosen for seed in table[family]]
+    if episodes is not None:
+        known = {f"{family}-s{seed}" for family, seed in selected}
+        missing = [episode for episode in episodes if episode not in known]
+        if missing:
+            raise ValueError(f"episodes not in the suite: {', '.join(missing)}")
+        wanted = set(episodes)
+        selected = [(family, seed) for family, seed in selected if f"{family}-s{seed}" in wanted]
+        source["episodes"] = [f"{family}-s{seed}" for family, seed in selected]
+    return selected, source

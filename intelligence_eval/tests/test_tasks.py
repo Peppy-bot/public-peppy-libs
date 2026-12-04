@@ -122,6 +122,12 @@ def test_suites(tmp_path):
     assert picked == [("T3", 5), ("T3", 6)]
     with pytest.raises(ValueError):
         suite_episodes("dev", families=["T9"])
+    held = [f"{family}-s{seed}" for family, seed in final if family in ("T2", "T5")][1:4]
+    kept, source = suite_episodes("all", root=tmp_path, episodes=held)
+    assert [f"{family}-s{seed}" for family, seed in kept] == held and source["episodes"] == held
+    assert source["seeds"] == "held-out" and len(source["seeds_file_sha256"]) == 64
+    with pytest.raises(ValueError):
+        suite_episodes("all", root=tmp_path, episodes=["T2-s1"])
 
 
 def test_t3_heights_step_and_no_bean_can_in_any_family():

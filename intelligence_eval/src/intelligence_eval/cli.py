@@ -80,6 +80,7 @@ def _common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--suite", choices=SUITES, default="dev")
     parser.add_argument("--families", help="comma-separated families, e.g. T1,T2")
     parser.add_argument("--seeds", help="comma-separated seeds that replace the suite's seeds")
+    parser.add_argument("--episodes", help="comma-separated episode ids of the suite to keep, e.g. T2-s783084801 (the others are skipped)")
     parser.add_argument("--batch", type=int, default=1, help="held-out batch (final, negative, unseen, all)")
     parser.add_argument("--eval-root", type=Path, help="evaluation directory (default: intelligence-workspace/evaluation)")
 
@@ -221,7 +222,7 @@ async def run_system(
 
 async def _run(args: argparse.Namespace) -> int:
     root = args.eval_root or default_eval_root()
-    episodes, source = suite_episodes(args.suite, root=root, batch=args.batch, families=_list(args.families), seeds=_seeds(args.seeds))
+    episodes, source = suite_episodes(args.suite, root=root, batch=args.batch, families=_list(args.families), seeds=_seeds(args.seeds), episodes=_list(args.episodes))
     summary = await run_system(
         out=args.out,
         episodes=episodes,
@@ -242,7 +243,7 @@ async def _run(args: argparse.Namespace) -> int:
 
 async def _full(args: argparse.Namespace) -> int:
     root = args.eval_root or default_eval_root()
-    episodes, source = suite_episodes(args.suite, root=root, batch=args.batch, families=_list(args.families), seeds=_seeds(args.seeds))
+    episodes, source = suite_episodes(args.suite, root=root, batch=args.batch, families=_list(args.families), seeds=_seeds(args.seeds), episodes=_list(args.episodes))
     label = args.label or f"full-{args.suite}-batch{args.batch}-{now_iso().replace(':', '').replace('+0000', 'Z')}"
     base = root / label
     if base.exists() and any(base.iterdir()):
@@ -288,7 +289,7 @@ async def _validate(args: argparse.Namespace) -> int:
     from .validate import validate
 
     root = args.eval_root or default_eval_root()
-    episodes, _ = suite_episodes(args.suite, root=root, batch=args.batch, families=_list(args.families), seeds=_seeds(args.seeds))
+    episodes, _ = suite_episodes(args.suite, root=root, batch=args.batch, families=_list(args.families), seeds=_seeds(args.seeds), episodes=_list(args.episodes))
     out = args.out or root / "validation" / args.suite
     sim, robot = open_clients(args.sim, args.robot_endpoint)
     try:
@@ -309,7 +310,7 @@ def _scenarios(args: argparse.Namespace) -> int:
     if args.suite != "dev" and args.seeds is None:
         print("scenarios prints development scenarios only; held-out scenarios stay in the evaluator's records", file=sys.stderr)
         return 2
-    episodes, _ = suite_episodes(args.suite, families=_list(args.families), seeds=_seeds(args.seeds))
+    episodes, _ = suite_episodes(args.suite, families=_list(args.families), seeds=_seeds(args.seeds), episodes=_list(args.episodes))
     for family, seed in episodes:
         scenario = generate(family, seed)
         print(json.dumps({"id": scenario.scenario_id, "instruction": scenario.instruction, "placements": [p.to_dict() for p in scenario.placements], "check": scenario.check, "disruption": scenario.disruption}))
