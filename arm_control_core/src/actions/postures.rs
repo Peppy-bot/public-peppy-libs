@@ -888,6 +888,16 @@ mod tests {
         }
     }
 
+    /// Assert that `share`, a share of a goal whose caller raised no cancel,
+    /// reads no cancel.
+    fn assert_uncancelled(share: &PostureShare) {
+        assert_eq!(
+            share.cancel_reason(),
+            None,
+            "a share read a cancel its caller never raised"
+        );
+    }
+
     /// Whether no goal waits on either queue.
     fn both_empty<G>(queues: &mut PerArm<mpsc::Receiver<G>, ARMS>) -> bool {
         PerArm::<(), ARMS>::ids().all(|arm| {
@@ -912,7 +922,8 @@ mod tests {
     }
 
     /// A goal that closes the grippers gives the arms their moves only once
-    /// both closes completed, and completes once both arms did.
+    /// both closes completed, and completes once both arms did; with no
+    /// cancel from its caller, no share of it reads one.
     #[tokio::test]
     async fn a_goal_that_closes_the_grippers_moves_the_arms_after_both_closes() {
         let (arms, mut arm_queues) = limbs();
@@ -926,6 +937,8 @@ mod tests {
             assert_eq!(arm, LEFT);
             let (arm, right_close) = next_close(&mut gripper_queues[RIGHT]).await;
             assert_eq!(arm, RIGHT);
+            assert_uncancelled(&left_close);
+            assert_uncancelled(&right_close);
             left_close.report("left_gripper", Outcome::Complete).await;
             tokio::task::yield_now().await;
             assert!(both_empty(&mut arm_queues), "an arm moved ahead of a close");
@@ -936,6 +949,7 @@ mod tests {
                     target,
                     postures_of(driven(V2), states::HOME).expect("each arm's posture")[arm]
                 );
+                assert_uncancelled(&share);
                 share.report(arm_name(arm), Outcome::Complete).await;
             }
         };
@@ -943,7 +957,8 @@ mod tests {
         assert_eq!(end, PostureEnd::Completed);
     }
 
-    /// A goal that closes no gripper gives the arms their moves at once.
+    /// A goal that closes no gripper gives the arms their moves at once; with
+    /// no cancel from its caller, no share of it reads one.
     #[tokio::test]
     async fn a_goal_that_closes_no_gripper_moves_the_arms_at_once() {
         let (arms, mut arm_queues) = limbs();
@@ -958,6 +973,7 @@ mod tests {
                     target,
                     postures_of(driven(V2), states::READY).expect("each arm's posture")[arm]
                 );
+                assert_uncancelled(&share);
                 share.report(arm_name(arm), Outcome::Complete).await;
             }
         };
