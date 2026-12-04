@@ -396,10 +396,9 @@ def skip_if_rate_limited(text: str, where: str) -> None:
         pytest.skip(f"the brain backend's model provider is rate limited ({where}): external quota")
 
 
-async def test_peppy_brain_pick_place_policy(tmp_path) -> None:
-    """The existing Peppy brain backend behind the policy interface; its claimed
-    outcome must agree with the ground truth."""
-    truth = await fresh_scene_a()
+async def _peppy_brain_pick_place(tmp_path, truth: dict[str, np.ndarray]) -> None:
+    """Apple onto the plate through the existing Peppy brain backend behind the
+    policy interface; its claimed outcome must agree with the ground truth."""
     cell = """\
 import json
 r = policies.run("peppy_brain.pick_place", item="red apple", target="plate")
@@ -417,6 +416,21 @@ print("RESULT " + json.dumps({"policy": r.policy, "outcome": r.outcome, "evidenc
     skip_if_rate_limited(json.dumps(measured, default=str), "peppy_brain.pick_place")
     assert (measured["outcome"] == "success") == on_plate, "the policy's outcome disagrees with the ground truth"
     assert measured["outcome"] == "success"
+
+
+async def test_peppy_brain_pick_place_policy(tmp_path) -> None:
+    """Scene A. The backend's place aims at the plate's centre. In the run of
+    2026-12-04 the left arm found no plan to the apple's pre-grasp point, the
+    right arm grabbed it and found no plan above the plate's centre, and the
+    policy put the apple back and reported `failed`, as ground truth agreed:
+    the test fails on its last assertion when the backend cannot reach."""
+    await _peppy_brain_pick_place(tmp_path, await fresh_scene_a())
+
+
+async def test_peppy_brain_pick_place_policy_in_reach(tmp_path) -> None:
+    """Scene D: the apple and a plate whose centre the arm that grabs the apple
+    reaches, so the backend can do the whole task with one arm."""
+    await _peppy_brain_pick_place(tmp_path, await fresh_scene("d"))
 
 
 # --- Stop -------------------------------------------------------------------------------------
