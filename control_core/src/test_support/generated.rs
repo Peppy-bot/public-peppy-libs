@@ -1,10 +1,10 @@
-//! What a node's generated crates hold that the macros of the crates on this
-//! one name, as the tests that expand those macros stand them in: the
-//! generated crate's error and result, the processor of the instance the
-//! runtime bound the node to, the node's stop, the cause of a goal's cancel,
-//! how an action's handler decided a goal, and the constants those tests
-//! share. Each test names these at its root, where the macros reach them by
-//! the paths `::peppygen` and `::peppylib`.
+//! What a node's generated crates hold that the macros of this crate and of
+//! the crates on it name, as the tests that expand those macros stand them
+//! in: the generated crate's error and result, the processor of the instance
+//! the runtime bound the node to, the node's stop, the cause of a goal's
+//! cancel, how an action's handler decided a goal, and the constants those
+//! tests share. Each test names these at its root, where the macros reach them
+//! by the paths `::peppygen` and `::peppylib`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -47,8 +47,9 @@ impl Processor {
     }
 }
 
-/// The node's stop: a test raises it, or a service of the test's node once it
-/// has answered every request queued on it. Clones share it.
+/// The node's stop: a test raises it, or the test's node: a service of it once
+/// it has answered every request queued on it, or the end of its clock's ticks.
+/// Clones share it.
 #[derive(Clone)]
 pub struct CancellationToken(Arc<watch::Sender<bool>>);
 
