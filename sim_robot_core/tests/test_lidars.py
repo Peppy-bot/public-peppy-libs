@@ -8,7 +8,15 @@ import math
 from dataclasses import dataclass, field
 
 import pytest
-from control_core_py.geometry import Placement, UnitQuaternion, quaternion_of_yaw
+from control_core_py.geometry import (
+    IDENTITY,
+    Placement,
+    UnitQuaternion,
+    normalized,
+    product,
+    quaternion_of_yaw,
+    slerp,
+)
 from robot_description_py import model
 
 from sim_robot_core.errors import ModelEntryError
@@ -131,6 +139,23 @@ class TestSweeps:
     def test_lidars_that_are_not_a_map_are_refused(self):
         with pytest.raises(ModelEntryError, match="'lidars' must map lidar names"):
             parse_sweeps("entry", [sweep()])
+
+    # Fourteen rays 0.5 rad apart span past a turn.
+    @pytest.mark.parametrize(
+        "bounds",
+        [
+            {"min_angle_rad": math.inf},
+            {"angle_increment_rad": -0.5},
+            {"angle_increment_rad": math.nan},
+            {"rays": 0},
+            {"rays": 14},
+            {"scan_rate_hz": 0},
+            {"scan_rate_hz": 101},
+        ],
+    )
+    def test_a_sweep_built_outside_its_bounds_is_refused(self, bounds):
+        with pytest.raises(ValueError, match="is not a sweep the engines take: read a model entry's sweeps"):
+            LidarSweep(**sweep(**bounds))
 
 
 class TestConfigs:
@@ -317,13 +342,15 @@ class TestWhenRaysAreDue:
 
 
 class TestWhereRaysPoint:
-    def test_each_ray_leaves_the_frame_along_its_angle_turned_into_world(self):
+    # The scan's rays are cast by one step, or by two steps that split it after its second ray.
+    @pytest.mark.parametrize("steps_s", [(0.0, 0.2), (0.0, 0.13, 0.2)])
+    def test_each_ray_leaves_the_frame_along_its_angle_turned_into_world(self, steps_s):
         # The frame stands at (1, 2.3, 0.1) facing +y.
         sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
         frame = at(1.0, 2.3, 0.1, yaw=math.pi / 2)
 
-        sweeper.step(0.0, frame, cast)
-        sweeper.step(0.2, frame, cast)
+        for now_s in steps_s:
+            sweeper.step(now_s, frame, cast)
 
         # The first ray points at -pi in the frame, the ones after it a quarter turn
         # counterclockwise each.
@@ -335,19 +362,61 @@ class TestWhereRaysPoint:
             pytest.approx((-1.0, 0.0, 0.0), abs=1e-12),
         ]
 
-    def test_a_ray_takes_the_turn_of_the_frame_at_its_own_time(self):
+    # The quarter turn's end is written as q and as -q, one orientation: the ray takes the
+    # shorter turn either way.
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    def test_a_ray_takes_the_turn_of_the_frame_at_its_own_time(self, sign):
         # One ray a scan, along the frame's +x, while the frame turns a quarter turn
         # counterclockwise from 0.0 s to 0.2 s.
         sweeper, cast = LidarSweeper(quarter_turns(rays=1, min_angle=0.0), Pairs()), Caster()
+        quarter = tuple(sign * c for c in quaternion_of_yaw(math.pi / 2))
 
         sweeper.step(0.0, at(), cast)
-        sweeper.step(0.2, at(yaw=math.pi / 2), cast)
+        sweeper.step(0.2, Placement((0.0, 0.0, 0.0), UnitQuaternion(quarter)), cast)
 
         # Rays due at 0.1 s and 0.2 s: halfway through the turn and at its end.
         half = math.sqrt(0.5)
         assert [direction for _, direction, _ in cast.casts] == [
             pytest.approx((half, half, 0.0)),
             pytest.approx((0.0, 1.0, 0.0), abs=1e-12),
+        ]
+
+    def test_each_ray_points_along_a_unit_vector_from_a_frame_of_a_near_unit_quaternion(self):
+        # The frame stands still, facing +y, its quaternion 1e-7 longer than a unit, within
+        # UnitQuaternion's tolerance.
+        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        longer = tuple((1.0 + 1e-7) * c for c in quaternion_of_yaw(math.pi / 2))
+        frame = Placement((0.0, 0.0, 0.0), UnitQuaternion(longer))
+
+        sweeper.step(0.0, frame, cast)
+        sweeper.step(0.2, frame, cast)
+
+        assert [math.hypot(*direction) for _, direction, _ in cast.casts] == pytest.approx(
+            [1.0] * (_RAYS + 1), abs=1e-15
+        )
+
+    def test_each_ray_of_a_step_stands_as_control_core_pys_slerp_and_rotate_place_it(self):
+        # One step casts the four rays of the scan of 0.1 s and the first of the next while the
+        # frame moves and turns about a tilted axis from 0.0 s to 0.2 s.
+        lidar = quarter_turns()
+        sweeper, cast = LidarSweeper(lidar, Pairs()), Caster()
+        start = at()
+        tilted = product(quaternion_of_yaw(1.1), (math.sin(0.15), 0.0, 0.0, math.cos(0.15)))
+        end = Placement((1.0, -0.4, 0.2), UnitQuaternion(tilted))
+
+        sweeper.step(0.0, start, cast)
+        sweeper.step(0.2, end, cast)
+
+        # Each ray at its own share of the step, to rounding.
+        due = [(0.1, 0), (0.125, 1), (0.15, 2), (0.175, 3), (0.2, 0)]
+        shares = [at_s / 0.2 for at_s, _ in due]
+        turns = [UnitQuaternion(normalized(slerp(IDENTITY, tilted, share))) for share in shares]
+        assert [origin for origin, _, _ in cast.casts] == [
+            pytest.approx(tuple(share * c for c in end.position), abs=1e-15) for share in shares
+        ]
+        assert [direction for _, direction, _ in cast.casts] == [
+            pytest.approx(turn.rotate(lidar.ray_direction(ray)), abs=1e-14)
+            for turn, (_, ray) in zip(turns, due, strict=True)
         ]
 
     def test_each_ray_reaches_as_far_as_the_lidar_measures(self):
