@@ -1,6 +1,6 @@
-//! Properties on drawn expressions, run documents and bundles: an expression
-//! survives its text and evaluates as cel's interpreter does, a run document
-//! survives its text, a bundle opens as it was written while any corrupted
+//! Properties on drawn expressions, run settings and bundles: an expression
+//! survives its text and evaluates as cel's interpreter does, the settings of
+//! a run survive their text, a bundle opens as it was written while any corrupted
 //! file is refused, and the digest of a bundle stays with its trials and
 //! changes with any other field.
 
@@ -18,7 +18,7 @@ use workflow_documents::work_cell::{
 };
 use workflow_documents::{
     Bundle, BundleFile, Expression, Lock, LockedNode, Name, NameTag, Rate, Revision, RobotName,
-    RunDocument, Sha256, Thresholds, Validation, WorkCell, Workflow,
+    RunConfig, Sha256, Thresholds, Validation, WorkCell, Workflow,
 };
 
 fn int_literal(tc: &TestCase) -> Expr {
@@ -117,7 +117,7 @@ fn work_cell(tc: &TestCase, roles: &[Name]) -> WorkCell {
 }
 
 #[hegel::test]
-fn a_run_document_survives_its_text(tc: TestCase) {
+fn the_settings_of_a_run_survive_their_text(tc: TestCase) {
     let roles: BTreeMap<Name, RoleBinding> = (0..tc
         .draw(gs::integers::<usize>().min_value(1).max_value(3)))
         .map(|index| {
@@ -129,7 +129,7 @@ fn a_run_document_survives_its_text(tc: TestCase) {
         })
         .collect();
     let role_names: Vec<Name> = roles.keys().cloned().collect();
-    let document = RunDocument {
+    let config = RunConfig {
         workflow: WorkflowRef {
             name: "clear_table".into(),
             revision: Revision::new(tc.draw(gs::integers::<u32>().min_value(1).max_value(9)))
@@ -158,8 +158,8 @@ fn a_run_document_survives_its_text(tc: TestCase) {
             )]),
         },
     };
-    let text = document.document().to_json5();
-    assert_eq!(RunDocument::parse(&text).unwrap(), document, "{text}");
+    let text = config.to_json5();
+    assert_eq!(RunConfig::parse(&text).unwrap(), config, "{text}");
 }
 
 fn a_workflow() -> Workflow {
@@ -170,7 +170,11 @@ fn a_workflow() -> Workflow {
         "contracts": { "postures": "postures:v1" },
         "roles": { "arm": {} },
         "success": "true",
-        "actions": { "arm": { "tree": { "id": "home", "timeout_s": 30, "call": { "member": "postures.move_to_home" } } } },
+        "stages": [{
+            "id": "home",
+            "label": "Go home",
+            "actions": { "arm": { "tree": { "id": "home", "timeout_s": 30, "call": { "member": "postures.move_to_home" } } } },
+        }],
     });
     Workflow::parse(&text.to_string()).unwrap()
 }
