@@ -32,8 +32,10 @@ A `Workflow` (`workflow/v1`) says what robots do: its roles and the contracts
 of their skills, its tables, observations and assumptions, the expressions
 `success` and `minimum`, a step of initialization per role, the `safe_state`
 of each role, which a lane of the role runs when it suspends, fails or is
-aborted, and its `stages`. A `Stage` has an id, the `StageLabel` that a person
-reads, and one lane of steps for each role that takes part in it. The stages
+aborted and which the role runs when the run fails or is aborted while it
+waits for a later stage, and its `stages`. A `Stage` has an id, the
+`StageLabel` that a person reads, and one lane of steps for each role that
+takes part in it. The stages
 run in their order, and each one is complete in itself: it reads no result
 and takes no signal of another stage or of the initialization. Its
 `locations` name the places of the world that the skills of its roles know

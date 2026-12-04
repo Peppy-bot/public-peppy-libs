@@ -36,7 +36,8 @@ fields are optional.
   degraded when `minimum` holds.
 - `initialization`: role to one step, run before the first stage.
 - `safe_state`: role to a list of `{ id, timeout_s, call: { member, instance?, args? } }`,
-  run when a lane of the role suspends, fails or is aborted, in any stage.
+  run when a lane of the role suspends, fails or is aborted, in any stage, and when the run
+  fails or is aborted while the role waits for a later stage.
 - `stages`: a list of at least one stage `{ id, label, actions }`, run in its order: a stage
   starts when every lane of the stage before it completed.
   - `id`: the name of the stage, its own among the stages.
