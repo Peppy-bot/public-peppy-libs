@@ -278,7 +278,9 @@ class FakeCtx:
     carries and that a failure's kind is one the action declares, records
     each feedback message in `feedback`, and lets a test send the goal its
     cancel signal, with the cause a caller's cancel or a sender that is
-    gone gives and the reason peppy gives for that cause.
+    gone gives and the reason peppy gives for that cause. `ending` is set
+    once the brain begins to end the goal, and `hold_end` keeps that end
+    from being recorded until the test sets `arrives`.
 
     A feedback message is one the action can give when its action has a
     feedback topic, its goal has not ended, its fields are the ones the
@@ -299,6 +301,8 @@ class FakeCtx:
         self.failed = None
         self.feedback: list[dict] = []
         self.feedback_faults: list[str] = []
+        self.ending = asyncio.Event()
+        self._end_arrives: Optional[asyncio.Event] = None
         _GOAL_CONTEXTS.append(self)
 
     def request(self):
@@ -371,18 +375,29 @@ class FakeCtx:
         """Each feedback message's sentence, in order."""
         return [fields["activity"] for fields in self.feedback]
 
+    def hold_end(self, arrives: asyncio.Event) -> None:
+        self._end_arrives = arrives
+
     async def complete(self, **fields) -> None:
+        await self._end_begins()
         self._check_end(fields)
         self.completed = fields
 
     async def complete_cancelled(self, reason: str, **fields) -> None:
+        await self._end_begins()
         self._check_end(fields)
         self.cancelled = fields
         self.cancelled_reason = reason
 
     async def fail(self, kind, message: str) -> None:
+        await self._end_begins()
         assert not self.ended, "ended twice"
         self.failed = self.action.Failure(kind, message)
+
+    async def _end_begins(self) -> None:
+        self.ending.set()
+        if self._end_arrives is not None:
+            await self._end_arrives.wait()
 
     def _check_end(self, fields: dict) -> None:
         assert not self.ended, "ended twice"
