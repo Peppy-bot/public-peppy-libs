@@ -7,10 +7,11 @@
 //! receive and ask loops, the fault that ends a node, the tasks a node runs
 //! for its life, whose first to end ends it, the model a component is
 //! configured for, latched failure logging, a node's wall or simulation clock,
-//! a robot's tree of frames with the lookups that wait on that clock, waiting,
-//! locking and reading a watch from synchronous code, the reason a robot stop
-//! gives each move it ends, drive_link's window and follow_state, the mapping
-//! of a person's drive controls to drive_link's setpoints, the arms a request
+//! a robot's tree of frames with the lookups that wait on that clock and the
+//! two frames base_state names on it, waiting, locking and reading a watch
+//! from synchronous code, the reason a robot stop gives each move it ends,
+//! drive_link's window and follow_state, the mapping of a person's drive
+//! controls to drive_link's setpoints, the arms a request
 //! names, and the messaging a node's port sends through with its outbound
 //! slots, for robot nodes and the kinematics crates that plan their moves; and
 //! the glue a robot node expands over its generated crate: its messaging, its
@@ -55,8 +56,10 @@
 //!   chain ([`place_in_root`](robot_tree::RobotTree::place_in_root)), refused
 //!   with a [`PlaceError`](robot_tree::PlaceError), the failure of a command
 //!   the tree cannot place in a node's own failure kinds
-//!   ([`TargetFailure`](robot_tree::TargetFailure)), and the
-//!   [`Placer`](robot_tree::Placer) of a node's commands.
+//!   ([`TargetFailure`](robot_tree::TargetFailure)), the
+//!   [`Placer`](robot_tree::Placer) of a node's commands, and the two frames
+//!   base_state names on transforms ([`ODOMETRY_FRAME`](robot_tree::ODOMETRY_FRAME),
+//!   [`MOBILE_ROBOT_FRAME`](robot_tree::MOBILE_ROBOT_FRAME)).
 //! - [`motor_health`]: judging one motor's load, temperature and condition
 //!   against its ratings.
 //! - [`move_slot`]: the single-flight move slot a goal claims on its admission and

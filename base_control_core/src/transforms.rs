@@ -1,36 +1,20 @@
-//! The odometry frame and the robot frame, and the transforms the base
-//! measures, as it publishes them on transforms, each set in a message of its
-//! own: with each base_states, the transform odom to base_footprint where the
-//! odometry places the robot frame, under the state's timestamp and started at
-//! its odometry_start_timestamp; and at each wheel measurement the odometry
-//! takes, the transforms of the two wheel joints at their measured angles,
-//! from the model's URDF, under the measurement's timestamp and started when
-//! the node started. The model's fixed joints are the robot initializer's.
+//! The transforms the base measures, as it publishes them on transforms, each
+//! set in a message of its own: with each base_states, the transform odom to
+//! base_footprint where the odometry places the robot frame, under the state's
+//! timestamp and started at its odometry_start_timestamp; and at each wheel
+//! measurement the odometry takes, the transforms of the two wheel joints at
+//! their measured angles, from the model's URDF, under the measurement's
+//! timestamp and started when the node started. The model's fixed joints are
+//! the robot initializer's.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
 
 use control_core::planar_pose::PlanarPose;
+use control_core::robot_tree::{MOBILE_ROBOT_FRAME, ODOMETRY_FRAME};
 use frame_tree::arithmetic::quaternion_of_yaw;
-use frame_tree::{FrameName, FrameTransform, MessageError, MovingMessage};
+use frame_tree::{FrameTransform, MessageError, MovingMessage};
 use robot_description::{LinkTransform, LinkTransformError, RobotDescription};
-
-/// The odometry frame, as base_state names it on transforms.
-pub const ODOMETRY_FRAME: &str = "odom";
-
-/// The robot frame of a mobile base, the root link of its URDF, as
-/// transforms names it.
-pub const ROBOT_FRAME: &str = "base_footprint";
-
-/// The odometry frame, as the robot's tree names it.
-pub fn odometry_frame() -> FrameName {
-    FrameName::parse(ODOMETRY_FRAME).expect("odom is a frame name")
-}
-
-/// The robot frame, as the robot's tree names it.
-pub fn robot_frame() -> FrameName {
-    FrameName::parse(ROBOT_FRAME).expect("base_footprint is a frame name")
-}
 
 /// Why a set of the base's transforms makes no message.
 #[derive(Debug, thiserror::Error)]
@@ -105,8 +89,9 @@ pub fn odometry_message(
     odometry_start: SystemTime,
 ) -> Result<MovingMessage, TransformsError> {
     let (position, orientation) = position_and_orientation(pose);
-    let transform = FrameTransform::parse(ODOMETRY_FRAME, ROBOT_FRAME, position, orientation)
-        .expect("a planar pose is finite, its quaternion a unit one");
+    let transform =
+        FrameTransform::parse(ODOMETRY_FRAME, MOBILE_ROBOT_FRAME, position, orientation)
+            .expect("a planar pose is finite, its quaternion a unit one");
     Ok(MovingMessage::from_transforms(
         timestamp,
         &[transform],

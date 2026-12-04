@@ -30,7 +30,7 @@ use control_core::node_clock::{RuntimeClock, wire_from_ns};
 use control_core::odometry::{Odometry, WheelSetpoint};
 use control_core::planar_pose::PlanarPose;
 use control_core::port::Slot;
-use control_core::robot_tree::RobotTree;
+use control_core::robot_tree::{MOBILE_ROBOT_FRAME, ODOMETRY_FRAME, RobotTree};
 use control_core::stop_reason::stop_reason;
 use control_core::stream_window::fresh_at;
 use control_core::time::{nanoseconds, seconds};
@@ -350,7 +350,7 @@ impl<P: BasePort> RunningGoal<P> {
         let end = GoalEnd {
             outcome,
             final_pose: FinalPose {
-                frame: transforms::ODOMETRY_FRAME,
+                frame: ODOMETRY_FRAME,
                 timestamp,
                 position,
                 orientation,
@@ -1205,8 +1205,8 @@ impl<P: BasePort> Base<P> {
         let state = BaseState {
             timestamp,
             odometry_start,
-            frame: transforms::ODOMETRY_FRAME,
-            child_frame: transforms::ROBOT_FRAME,
+            frame: ODOMETRY_FRAME,
+            child_frame: MOBILE_ROBOT_FRAME,
             position,
             orientation,
             linear_velocity: [linear, 0.0, 0.0],

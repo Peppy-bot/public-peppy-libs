@@ -20,7 +20,7 @@ use control_core::move_slot::MoveSlot;
 use control_core::node_clock::RuntimeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
-use control_core::robot_tree::{Placer, Unplaced};
+use control_core::robot_tree::{ODOMETRY_FRAME, Placer, Unplaced, odometry_frame};
 use control_core::serving::hand_over;
 use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
@@ -32,7 +32,6 @@ use crate::failure::{Failure, FailureKind, TargetFailure};
 use crate::move_control::{DriveSteering, MoveAxes, MovePlan, Tolerances, plan_move};
 use crate::port::BasePort;
 use crate::status::{Admitted, BaseStatus};
-use crate::transforms::{ODOMETRY_FRAME, odometry_frame};
 
 /// What to send in place of a velocity off the floor plane, or along y on a
 /// differential base, as base_motion says.
@@ -602,6 +601,7 @@ mod tests {
 
     use std::f64::consts::{FRAC_PI_2, PI};
 
+    use control_core::robot_tree::MOBILE_ROBOT_FRAME;
     use control_core::test_support::Logged;
     use frame_tree::TransformRecord;
     use frame_tree::arithmetic::{quaternion_of_yaw, rotate};
@@ -613,7 +613,6 @@ mod tests {
         ROTATE_TO_HEADING_MIN_ANGLE_RAD, SMOOTHING_FREQUENCY_HZ, Unsent, at_one_second,
         botshare_sim_move_axes, move_axes, params, placer, placer_holding,
     };
-    use crate::transforms::ROBOT_FRAME;
 
     const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -1044,7 +1043,7 @@ mod tests {
     fn placer_at_odometry_origin() -> Placer {
         placer_holding(vec![TransformRecord::new(
             ODOMETRY_FRAME,
-            ROBOT_FRAME,
+            MOBILE_ROBOT_FRAME,
             [0.0; 3],
             IDENTITY,
         )])
@@ -1066,7 +1065,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_drive_in_a_turned_frame_is_admitted_placed_in_the_robot_frame() {
         let placer = placer_holding(vec![TransformRecord::new(
-            ROBOT_FRAME,
+            MOBILE_ROBOT_FRAME,
             "turned",
             [0.2, 0.0, 0.3],
             quaternion_of_yaw(FRAC_PI_2),
