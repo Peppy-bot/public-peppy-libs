@@ -99,6 +99,13 @@ class TestSweeps:
         with pytest.raises(ModelEntryError, match="spans more than one turn"):
             parse_sweeps("entry", {"scanner": {**turn, "rays": 10}})
 
+    # A whole turn of 26 rays whose increment is written as 2 pi / 25, which the rounding puts
+    # one unit past a turn, is taken.
+    def test_a_whole_turn_written_as_two_pi_over_its_gaps_is_taken(self):
+        whole = sweep(min_angle_rad=-math.pi, angle_increment_rad=2 * math.pi / 25, rays=26)
+        assert 25 * (2 * math.pi / 25) > 2 * math.pi
+        assert parse_sweeps("entry", {"scanner": whole})["scanner"].rays == 26
+
     @pytest.mark.parametrize(
         ("field", "value", "says"),
         [

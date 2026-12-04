@@ -27,6 +27,7 @@ its interruptions.
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -43,6 +44,12 @@ NO_RETURN_MARK_M = 10000.0
 # The most scans a second a sweep takes, as Waldo bounds it.
 MAX_SCAN_RATE_HZ = 100
 
+# The widest a lidar's fan spans, in radians: one turn times 1 + 2 epsilon, past the one
+# unit in the last place by which a whole turn's increment written as 2 pi / (rays - 1)
+# spans past a turn, at most, for 2 to 200000 rays; Waldo's sim_core holds the same
+# bound, MAX_FAN_SPAN_RAD.
+MAX_FAN_SPAN_RAD = 2.0 * math.pi * (1.0 + 2.0 * sys.float_info.epsilon)
+
 _SWEEP_KEYS = frozenset({"min_angle_rad", "angle_increment_rad", "rays", "scan_rate_hz"})
 
 
@@ -51,8 +58,9 @@ class LidarSweep:
     """How the engines sweep one lidar of a model, in lidar_2d's terms: the
     angle of its first ray, the angle from one ray to the next, above 0, the
     rays of one scan, at least 1, and its scans a second. The fan spans at
-    most one turn, `(rays - 1) x angle_increment_rad <= 2 pi`: at one turn its
-    last ray points where its first does, one scan later."""
+    most one turn, `(rays - 1) x angle_increment_rad <= 2 pi`, within
+    MAX_FAN_SPAN_RAD: at one turn its last ray points where its first does, one
+    scan later."""
 
     min_angle_rad: float
     angle_increment_rad: float
@@ -321,7 +329,7 @@ def _parse_sweep(source: str, name: str, entry) -> LidarSweep:
     if not is_number(increment) or not (math.isfinite(increment) and increment > 0.0):
         raise fail(f"angle_increment_rad {increment!r} must be a finite number above 0")
     rays = positive_int(entry.get("rays"), fail, "rays")
-    if (rays - 1) * increment > 2.0 * math.pi:
+    if (rays - 1) * increment > MAX_FAN_SPAN_RAD:
         raise fail(
             f"its fan of {rays} rays {increment} rad apart spans more than one turn: "
             "(rays - 1) x angle_increment_rad must be at most 2 pi"
