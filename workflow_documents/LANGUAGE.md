@@ -90,6 +90,13 @@ never inside the object of the kind key.
 Each call step has its own `timeout_s`, or an enclosing step has one; each loop has its
 bound; each wait has `timeout_s`.
 
+A failure of a call is retryable when its kind is `attempt_failed`, `timeout`, `unverified`,
+`provider_failed` or `not_found`. After such a failure, the call goes again while its `retry`
+lasts, and so does a step around it that has a `retry`: that step runs again from its start,
+and each `as` in it takes the result of the new attempt. So a `sequence` with `retry` of a
+look and a grab looks again after a grab that failed, and the grab goes to the place that the
+new look gives. A step whose `timeout_s` passed fails, and no `retry` runs it again.
+
 ## Arguments
 
 The `args` of a call give each field of the request of its member that the contract does
