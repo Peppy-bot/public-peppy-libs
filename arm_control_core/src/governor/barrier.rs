@@ -10,14 +10,14 @@
 //! enough of the gap-closing component that the clearance loses no more than
 //! `allowed_closing(d) * dt`, and leaves tangential and separating motion at
 //! full speed. That cannot be expressed as a per-DOF fraction, so it cannot be
-//! a limiter. It runs after the limiters so its guarantee holds on the step that is
-//! actually published rather than on an intermediate one.
+//! a limiter. It runs after the limiters, so its guarantee holds on the step that is
+//! published.
 //!
 //! [`Governor::clip_to_floor_along`] is the exact backstop, and it runs last. Surface
 //! distance is not monotone along a joint-space segment, so no upstream stage
 //! can prove the realized path stays clear; this one walks the segment and
 //! retracts to the furthest point that does. It is what makes the limiters'
-//! order-independence safe rather than merely convenient.
+//! order-independence safe.
 
 use robot_description::{ArmId, PerArm};
 
@@ -89,10 +89,10 @@ impl Governor {
     /// under `d_stop`, ramping linearly to the full approach at `d_safe`, and
     /// unbounded beyond it, where the barrier is not an active constraint.
     ///
-    /// Inside an actual overlap this is a recovery budget rather than an
-    /// approach one. Leaving it at zero there makes the projection itself the
-    /// trap: an escape whose first move goes deeper is a closing step, so it
-    /// would be projected away and the arms could never leave the collision.
+    /// Inside an actual overlap this is a recovery budget,
+    /// [`RECOVERY_LOSS_M_PER_S`]: an escape whose first move goes deeper is a
+    /// closing step, and the budget lets the projection pass it, so the arms
+    /// can leave the collision.
     pub(super) fn allowed_closing(&self, d: f64) -> f64 {
         if d < 0.0 {
             RECOVERY_LOSS_M_PER_S
@@ -167,9 +167,8 @@ impl Governor {
     /// straight line from `prev` to whatever is published. So the exemption's
     /// result is re-scanned on that line: the point that goes out is always one
     /// this stage proved on the path the arms will actually take, and the
-    /// exemption survives as the endpoint it aims for rather than as an
-    /// unverified shortcut. When the exemption changes nothing, the strict
-    /// clip stands.
+    /// exemption survives only as the endpoint it aims for. When the exemption
+    /// changes nothing, the strict clip stands.
     ///
     /// The arms of each path in `paths` step along their path: the hold
     /// never parts the joints of a path of both arms ([`holdable`]), since
@@ -219,11 +218,9 @@ impl Governor {
     /// model-rejected configuration is never returned), retracting
     /// conservatively.
     ///
-    /// The retraction is to a proven point, never an interpolated one, so
-    /// refining the breach any further would only recover motion the next tick
-    /// takes anyway: the chase re-issues its command every cycle, so a step cut
-    /// a fraction of a probe short is made up immediately, and the arms park in
-    /// the same place either way.
+    /// The retraction is to a proven point, never an interpolated one, and
+    /// stops at probe resolution: the chase re-issues its command every cycle,
+    /// so a step cut a fraction of a probe short is made up on the next tick.
     ///
     /// The model's Lipschitz step bound caps how fast the clearance can change
     /// along the segment, so a clear probe vouches for the span its margin
@@ -289,7 +286,7 @@ impl Governor {
     /// lift measured at `measured`: the span from `measured` to `to`, which
     /// holds `from` while the lift lags its command. A prismatic mount moves
     /// every point it carries by its travel, so along the span the clearance
-    /// changes by at most the distance travelled.
+    /// changes by at most the distance traveled.
     ///
     /// 1. The clearance at the measured lift. Below the safe distance, the
     ///    clearance at `to` too: a step that loses more of it than

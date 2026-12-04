@@ -14,8 +14,8 @@
 //! control-rate step and absorbed by the exact line-search backstop: each tick the
 //! realized clearance is held at or above the step floor, so an approach never
 //! crosses `d_stop`. Inside an actual overlap the floor instead decays at a
-//! bounded rate, so a recovery whose path sweeps deeper before it separates is
-//! throttled rather than refused outright.
+//! bounded rate, so a recovery whose path sweeps deeper before it separates
+//! runs, throttled.
 //!
 //! The barrier above shapes only the commanded stream and is blind to how well the
 //! arms track it. A second, independent measured-state monitor (defense in depth)
@@ -189,8 +189,8 @@ impl Step {
 const APPROACH_VELOCITY_AT_SAFE_M_S: f64 = 0.15;
 
 /// Smallest opening rate worth accepting (fraction per second): below this a
-/// full stroke takes over a minute, which is a misconfiguration rather than a
-/// slow gripper.
+/// full stroke takes over a minute, and the governor refuses the rate as a
+/// misconfiguration.
 const MIN_GRIPPER_RATE_FRAC_S: f64 = 0.01;
 
 /// Probe resolution of the floor scan on an opening DOF (fraction), the opening
@@ -215,22 +215,22 @@ const RECOVERY_LOSS_M_PER_S: f64 = 0.2;
 
 /// A squared gradient norm at or below this (m/rad)² means the clearance is locally
 /// insensitive to motion (no closing direction exists), so the step passes
-/// unconstrained instead of dividing by a near-zero norm.
+/// unconstrained and the projection never divides by a near-zero norm.
 const MIN_GRADIENT_NORM_SQ: f64 = 1e-18;
 
 /// Floor-scan resolution: the backstop walks a per-tick segment and probes at least
 /// once every `MAX_PROBE_ARC_RAD` of joint motion, so the spatial resolution is
 /// bounded regardless of how large the step is. Bimanual surface distance is not
-/// monotone along a joint-space segment, so a fixed grid would step over a thin
-/// pocket on a large jump; scaling the probe count to the segment length keeps the
-/// resolution fixed. Tied to the smallest hull feature the scan must resolve (a few
-/// mm of surface motion).
+/// monotone along a joint-space segment, so a thin pocket on a large jump needs
+/// probes as dense as a small step's; scaling the probe count to the segment
+/// length keeps the resolution fixed. Tied to the smallest hull feature the scan
+/// must resolve (a few mm of surface motion).
 const MAX_PROBE_ARC_RAD: f64 = 0.01;
 /// Probe-count floor for near-zero steps, where the `MAX_PROBE_ARC_RAD` count
 /// rounds down to almost nothing. The spacing guarantee itself comes from the
 /// per-arc count (a full-speed step still gets `excursion / MAX_PROBE_ARC_RAD`
 /// probes); this floor only keeps a handful of probes on the smallest steps, so
-/// it is sized for per-tick cost at high control rates rather than density.
+/// it is sized for per-tick cost at high control rates.
 /// There is no fixed ceiling; the count scales with the step, and the
 /// `DofSpeed` limiter clamps every step to its velocity-limited bound, which
 /// is what caps the count.
@@ -357,8 +357,7 @@ pub struct Governor {
 impl Governor {
     /// Build the self-collision model of the robot `description` describes, its
     /// collision meshes in `meshes_dir`, governed by `settings`. Fails loudly on a bad
-    /// mesh dir, so a misconfigured backbone aborts at bringup instead of running
-    /// ungoverned.
+    /// mesh dir, so a misconfigured backbone aborts at bringup.
     pub fn build(
         description: &RobotDescription,
         meshes_dir: &str,
@@ -406,9 +405,9 @@ impl Governor {
         self.enabled = enabled;
         if !enabled {
             // Only the log/readout state resets. The tripwire latch is a fact
-            // about where the bodies are, not about the toggle: dropping it here
-            // would re-arm at the weaker untripped threshold and free closing
-            // commands while the measured clearance is still inside the band.
+            // about where the bodies are, not about the toggle, so it keeps its
+            // tripped threshold and holds closing commands while the measured
+            // clearance is still inside the band.
             self.guard = Guard::Clear;
         }
     }
@@ -489,7 +488,7 @@ impl Governor {
     ///
     /// Six stages, in this order, each contractive with respect to the last:
     ///
-    /// 1. **Parse.** A non-finite endpoint is an upstream fault, not a step. It
+    /// 1. **Parse.** A non-finite endpoint is an upstream fault. It
     ///    has no representation in [`Step`], so every stage below may assume
     ///    finite arithmetic.
     /// 2. **Limit (speed).** The per-DOF rate bound and the operator's
@@ -505,8 +504,7 @@ impl Governor {
     ///    unrepresentable.
     /// 4. **Limit (tripwire).** The measured-state tripwire's allowance joins
     ///    the combination. Order-free with stage 2 by construction, and the
-    ///    binding limiter falls out of the combination rather than being
-    ///    threaded out of it.
+    ///    binding limiter falls out of the combination.
     /// 5. **Project.** The closing-velocity barrier removes just enough of the
     ///    gap-closing component that the clearance loses no more than
     ///    `allowed_closing(d) * dt`, leaving tangential and separating motion
@@ -516,7 +514,7 @@ impl Governor {
     /// 6. **Clip.** The exact floor scan. Surface distance is not monotone
     ///    along a joint-space segment, so this is the only stage that can prove
     ///    the realized path stays clear, and it is what makes the limiters'
-    ///    order-independence safe rather than merely convenient.
+    ///    order-independence safe.
     ///
     /// `measured` is the real joint state and opening fractions, which only the
     /// measured-state tripwire reads. `prev`, `cand` and `measured` stand on one
@@ -685,8 +683,7 @@ impl Governor {
         self.model.distance(q, mount)
     }
 
-    /// Record and log this tick's disposition, once per transition rather than
-    /// at the control rate.
+    /// Record and log this tick's disposition, once per transition.
     ///
     /// The only place `guard` is assigned while running, so a fault taken on one
     /// path can never strand the readout on another. Every return recomputes it,
@@ -814,9 +811,9 @@ mod tests {
     /// Materialize a model's bundled collision meshes so the file-based collision
     /// builder can fit hulls; the description itself is the same model's.
     /// Written once per model into a unique tempdir held for the test process:
-    /// `cargo test` runs these in parallel, so re-writing per call would let one test
-    /// truncate a mesh mid-read of another's `build()`; a unique path also avoids
-    /// clashing with a concurrent test process on the same host.
+    /// `cargo test` runs these in parallel, and each mesh stays whole while any
+    /// test's `build()` reads it; the unique path keeps concurrent test processes
+    /// on the same host apart.
     fn fixture_meshes_dir(model: &str) -> std::path::PathBuf {
         static V1_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         static V2_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
@@ -1052,12 +1049,11 @@ mod tests {
 
     #[test]
     fn v2_finger_opening_changes_live_clearance_on_both_arms() {
-        // The real v2 assets, not a fixture: sweep the wrists inward until a
-        // finger (ee_link) is the nearest body with the grippers open, then pin
-        // that closing the grippers strictly recovers clearance. v2 mirrors its
-        // right gripper by flipping the finger joint limit range, so this fails
-        // if either arm's open/closed sense is read off the URDF limit order
-        // instead of the meshes.
+        // The real v2 assets: sweep the wrists inward until a finger (ee_link)
+        // is the nearest body with the grippers open, then pin that closing the
+        // grippers strictly recovers clearance. v2 mirrors its right gripper by
+        // flipping the finger joint limit range, so this pins each arm's
+        // open/closed sense to the meshes, whatever the URDF limit order.
         let mut g = v2_governor(true);
         let pose_at = |t: f64| {
             let mut p = home();
@@ -2098,9 +2094,9 @@ mod tests {
 
         for (scale, expect_skip) in [(0.9 * margin / bound, true), (1.1 * margin / bound, false)] {
             let target16: [f64; GOV_DOF] = std::array::from_fn(|i| prev16[i] + scale * step16[i]);
-            // The two cases must actually straddle the skip predicate
-            // (margin > bound of the scaled step), or a reshaped bound would
-            // quietly turn this into a generic floor sweep.
+            // The two cases straddle the skip predicate (margin > bound of the
+            // scaled step), which the assert below pins, so one case takes the
+            // skip and the other scans.
             let scaled_bound = g.model.step_bound(&step_change(&prev16, &target16));
             assert_eq!(
                 margin > scaled_bound,
@@ -2181,7 +2177,7 @@ mod tests {
             let cand = at(chase(&prev.arms, &target, 0.25));
             q = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
             let d = distance(&mut g, &q);
-            // What makes this a fast entry rather than a slower rerun: the tick
+            // What makes this a fast entry: the tick
             // that crosses d_safe closes faster than the in-band allowance.
             crossed_fast |=
                 d_prev > D_SAFE && d < D_SAFE && (d_prev - d) / DT > APPROACH_VELOCITY_AT_SAFE_M_S;
@@ -2415,8 +2411,8 @@ max={} us | over budget {over}/{}",
         }
         // The exemption path stacks the most queries: parked at the wall,
         // one arm escaping (its solo scan must prove itself) while the other
-        // keeps pushing (its clip bisects). Built from the live fixture
-        // rather than a synthetic pose so the hold is actually granted.
+        // keeps pushing (its clip bisects). Built from the live fixture, so the
+        // hold is granted.
         {
             let mut g = v2_governor(true);
             // Park AT the stop (not merely in-band): govern an approach until
@@ -2564,8 +2560,8 @@ max={} us | over budget {over}/{}",
         // neither. This walk commands a fresh pose every tick, so segments are
         // long enough to need their full probe density and the clip stage runs
         // its exemption machinery, which is where the tick's real tail lives.
-        // Percentiles, not a mean: the deadline is missed by the tail, and the
-        // tail is what a mean hides.
+        // Percentiles: the deadline is missed by the tail, and percentiles
+        // measure the tail.
         //
         // Speeds are stated in rad/s and turned into a per-tick excursion here,
         // because that is the rate-independent quantity: the probe count a tick
@@ -2698,9 +2694,9 @@ max={} us | over budget {over}/{}",
     /// 3. a commanded step is never frozen outright while its own endpoint is
     ///    admissible, so no jog can be refused with somewhere to go.
     ///
-    /// Invariant 2 is what caught the separating-arm exemption scanning a
-    /// two-leg path the arms never travel; a scalar endpoint check cannot see
-    /// that, so the path is sampled rather than assumed.
+    /// Invariant 2 samples the path the arms travel, so it catches a stage
+    /// that proves a path the arms never travel, such as a two-leg path of the
+    /// separating-arm exemption, which a scalar endpoint check cannot see.
     #[test]
     fn the_realized_path_holds_the_floor_under_a_random_walk() {
         for model in [V1, V2] {
@@ -2712,8 +2708,7 @@ max={} us | over budget {over}/{}",
             let mut in_band = 0u32;
             let mut worst_dip = 0.0_f64;
             for k in 0..5_000 {
-                // Re-aim periodically, so the walk both approaches and retreats
-                // rather than parking on one wall.
+                // Re-aim periodically, so the walk both approaches and retreats.
                 if k % 60 == 0 {
                     target = GovState::new(
                         rng.pose(),
@@ -2781,12 +2776,11 @@ max={} us | over budget {over}/{}",
     /// fully-splayed finger into the torso proxy. What must hold is that the
     /// governor never makes that overlap a trap: two independent escapes work.
     ///
-    /// The overlap is *constructed* rather than read off a fixed pose. How deep
-    /// any given configuration sits inside the proxy depends on how tightly the
-    /// collision meshes are fitted, which is a property of the model and not of
-    /// this invariant, so the test bisects to a definite overlap and proves the
-    /// escapes from there. Pinning a pose instead makes this test silently stop
-    /// exercising its own escapes the day the fit changes.
+    /// The overlap is *constructed*. How deep any given configuration sits
+    /// inside the proxy depends on how tightly the collision meshes are fitted,
+    /// which is a property of the model and not of this invariant, so the test
+    /// bisects to a definite overlap and proves the escapes from there, whatever
+    /// the fit.
     #[test]
     fn a_wide_gripper_overlapping_the_torso_is_never_a_trap() {
         let mut g = v2_governor(true);
@@ -2897,7 +2891,7 @@ max={} us | over budget {over}/{}",
         let prev = at(home());
         let mut bad = at(wrists_inward(0.2));
         bad.arms[LEFT][0] = f64::NAN;
-        // Enabled: the up-front guard holds prev rather than steering on NaN.
+        // Enabled: the up-front guard holds prev.
         assert_eq!(
             g.govern_along(&prev, &bad, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             prev
@@ -2961,12 +2955,8 @@ max={} us | over budget {over}/{}",
     /// Searching is a scan, and only the refinement is a bisection. Clearance
     /// along a joint-space segment is not monotone (a finger sweeps through the
     /// other arm and back out, so both endpoints can sit above a target an
-    /// interior stretch dips below), and a bisection handed the whole segment
-    /// is not a search at all: it only converges on a crossing when the
-    /// midpoints it happens to pick straddle one, and it steps over anything
-    /// narrower. The scan states its resolution instead of leaving it to that
-    /// accident, and the bisection then runs inside a bracket it was given
-    /// rather than one it assumed.
+    /// interior stretch dips below), so the scan walks the segment at a stated
+    /// resolution and the bisection runs inside the bracket the scan finds.
     const CROSSING_SCAN_STEPS: usize = 256;
 
     fn config_at_distance(
@@ -3011,8 +3001,8 @@ max={} us | over budget {over}/{}",
 
     /// The fixture builder's own guard, both ways round. Every collision
     /// scenario's setup rests on it, so it has to find an interior crossing its
-    /// endpoints do not reveal, and it has to fail loudly rather than hand back
-    /// an endpoint at some unrelated clearance when there is none to find.
+    /// endpoints do not reveal, and it has to fail loudly when there is none to
+    /// find.
     #[test]
     fn config_at_distance_finds_a_crossing_neither_endpoint_reveals() {
         let mut g = v2_governor(true);
@@ -3149,7 +3139,7 @@ max={} us | over budget {over}/{}",
                 distance(&mut g, &governed) >= D_STOP - 1e-6,
                 "the governed step breached the stop floor, {retreating_name} retreating"
             );
-            // The shared clip alone would cut the retreat with the push.
+            // The retreat keeps at least 0.9 of what it opens alone.
             let opened = distance(&mut g, &with(retreating, governed.arms[retreating]));
             assert!(
                 opened >= d_wall + 0.9 * (solo_retreat - d_wall),
@@ -3164,13 +3154,12 @@ max={} us | over budget {over}/{}",
         // The field scenario: with the monitor tripped, one operator keeps
         // pushing arm A into the breach while the other retreats arm B. The
         // joint candidate closes (A dominates), but B's own motion opens the
-        // real gap, so the per-arm gate must hold A and let B escape; a
-        // whole-candidate hold would freeze B for as long as A pushes.
+        // real gap, so the per-arm gate must hold A and let B escape.
         let mut g = governor(true);
         // A shallow breach (positive clearance under the trip floor) keeps the
         // distance field smooth, and this asymmetric converging pose binds a
-        // CROSS-ARM pair, so both arms' motion genuinely moves the gap (a
-        // torso-bound pair would make the retreating arm irrelevant).
+        // CROSS-ARM pair, a link of each arm, so both arms' motion genuinely
+        // moves the gap.
         let deep = at(PerArm::new([
             [0.0, 0.0, 1.15, 0.4, 0.1, 0.0, 0.2],
             [0.0, 0.0, -1.25, 0.4, -0.1, 0.1, 0.0],
@@ -3268,10 +3257,9 @@ max={} us | over budget {over}/{}",
     fn monitor_judges_closing_in_the_commanded_space_under_a_tracking_offset() {
         let mut g = governor(true);
         // A systematic tracking offset: the measured arms breach the monitor
-        // floor while the commanded setpoints still read ~15 mm clear. Judged
-        // against the measured clearance (across spaces), every
-        // velocity-limited closing candidate would read as "opening" (~15 mm vs
-        // ~2 mm) and pass; judged in the commanded space, a candidate that
+        // floor at ~2 mm while the commanded setpoints still read ~15 mm clear,
+        // so every velocity-limited closing candidate stands farther apart than
+        // the measured arms. Judged in the commanded space, a candidate that
         // closes on the held setpoint is held.
         let deep = deep_collision();
         let measured = config_at_distance(
@@ -3317,7 +3305,7 @@ max={} us | over budget {over}/{}",
     fn monitor_inert_under_good_tracking() {
         let mut g = governor(true);
         // Measured == commanded (perfect tracking), far apart: the monitor never
-        // trips and the commanded step passes as it would without it.
+        // trips and the commanded step passes unchanged.
         let prev = at(home());
         let cand = at(wrists_inward(0.2));
         assert!(
@@ -3335,7 +3323,7 @@ max={} us | over budget {over}/{}",
     fn monitor_hysteresis_holds_a_closing_command_until_recovered_past_d_stop() {
         let mut g = governor(true);
         // `deep` is a closing command vs every measured pose below, so the monitor's
-        // hold, not a separation pass, is what is under test.
+        // hold is what is under test.
         let deep = deep_collision();
         let prev = at(home());
         let breaching = config_at_distance(
@@ -3396,8 +3384,7 @@ max={} us | over budget {over}/{}",
         );
         // The release must actually clear the LATCH, not just pass this call: a
         // later in-band measurement (inside the hysteresis band) must be judged
-        // from the untripped threshold and not re-hold. A latch stuck set would
-        // force-hold here forever.
+        // from the untripped threshold and not re-hold.
         assert_ne!(
             g.govern_along(&prev, &deep, &in_band, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT),
             prev,
@@ -3429,9 +3416,9 @@ max={} us | over budget {over}/{}",
     #[test]
     fn monitor_defers_when_the_measured_query_fails_so_separation_is_never_blocked() {
         let mut g = governor(true);
-        // A non-finite measured state makes the distance query fail. The monitor must
-        // not hold (which would block escape); it defers to the main governing, so the
-        // command is never force-held at prev.
+        // A non-finite measured state makes the distance query fail. The monitor
+        // defers to the main governing, so the command is never force-held at prev
+        // and escape stays open.
         let prev = at(home());
         let cand = at(wrists_inward(0.2));
         let mut measured = at(home());
@@ -3602,8 +3589,8 @@ max={} us | over budget {over}/{}",
             "the segment dips below the stop"
         );
 
-        // Trusting the (clear) endpoints would pass `cand` through; the segment scan
-        // must clip it to a setpoint that is itself clear of the stop.
+        // Both endpoints are clear; the segment scan must clip `cand` to a setpoint
+        // that is itself clear of the stop.
         let governed = g.govern_along(&prev, &cand, &prev, NO_HANDS, NO_PATHS, FIXED_MOUNT, DT);
         assert_ne!(
             governed, cand,
@@ -3740,8 +3727,7 @@ max={} us | over budget {over}/{}",
         );
         // Command BOTH grippers fully open at once. One shared barrier budgets the
         // joint motion, so the combined opening still holds the floor on every
-        // tick (asserted inside drive); two independent barriers would each
-        // spend the full budget and jointly breach it.
+        // tick (asserted inside drive).
         let settled = drive(
             &mut g,
             start,

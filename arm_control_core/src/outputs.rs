@@ -44,7 +44,7 @@ pub struct LimbStateSnapshot {
 }
 
 impl LimbStateSnapshot {
-    /// The snapshot as limb_states carries it: the name tables labelling every
+    /// The snapshot as limb_states carries it: the name tables labeling every
     /// index, the joint vectors concatenated in arm order, one grasp point per
     /// arm and each gripper's opening.
     pub fn wire(&self) -> LimbStatesWire {

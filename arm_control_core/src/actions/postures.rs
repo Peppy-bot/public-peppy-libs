@@ -71,8 +71,7 @@ pub struct Limbs<G> {
     pub activity: Activity,
 }
 
-// Written by hand: a derive would ask for goals that clone, and each field
-// clones whatever the goal.
+// Each field clones whatever the goal, so `Limbs<G>` clones with no `G: Clone` bound.
 impl<G> Clone for Limbs<G> {
     fn clone(&self) -> Self {
         Self {
@@ -90,7 +89,7 @@ impl<G> Limbs<G> {
     }
 
     /// Claim the move slots of both limbs, giving each claim in the order of
-    /// the arms, or the refusal of [`claim_slots`], labelled with the busy
+    /// the arms, or the refusal of [`claim_slots`], labeled with the busy
     /// limb's name in `words`. A failure on the second claim drops the first,
     /// so a refusal never leaves a slot held.
     fn claim_both(&self, words: &LimbWords) -> std::result::Result<Vec<Admitted>, Failure> {
@@ -1455,12 +1454,12 @@ mod tests {
 
     // A goal ends through its context as its arms end: completed or
     // cancelled for the stop's reason with the grasp poses the coordinator
-    // measures then, or failed with the failure of an arm, labelled with the
+    // measures then, or failed with the failure of an arm, labeled with the
     // arm.
     #[tokio::test]
     async fn a_goal_ends_through_its_context_as_its_arms_end() {
         let unsettled = Failure::new(FailureKind::Timeout, "unsettled");
-        let labelled = unsettled.clone().labelled("left_arm");
+        let labeled = unsettled.clone().labelled("left_arm");
         let [stopped, _] = stopped_outcomes();
         let Outcome::Cancelled(reason) = &stopped else {
             panic!("a stopped share ends cancelled");
@@ -1474,7 +1473,7 @@ mod tests {
                 stopped.clone(),
                 format!("cancelled for {reason} in base_link: [\"left_arm\", \"right_arm\"]"),
             ),
-            (Outcome::Failed(unsettled), format!("failed: {labelled:?}")),
+            (Outcome::Failed(unsettled), format!("failed: {labeled:?}")),
         ];
         for (outcome, end) in cases {
             let (arms, mut arm_queues) = limbs();

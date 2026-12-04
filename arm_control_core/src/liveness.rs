@@ -8,9 +8,8 @@
 //! tick: the larger the divergence, the larger the torque.
 //!
 //! Two rules close that. A limb whose deliveries have stopped is frozen and its
-//! wire goes silent, so the follower holds its own last setpoint (which is
-//! about where it actually is) rather than tracking one the backbone can no
-//! longer vouch for. And the first delivery after any gap is flagged for
+//! wire goes silent, so the follower holds its own last setpoint, which is
+//! about where it actually is. And the first delivery after any gap is flagged for
 //! re-anchoring, so the held setpoint is reset to the measured pose before the
 //! limb moves again, leaving the ordinary per-joint velocity limit to walk it
 //! back to the operator's command.
@@ -30,7 +29,7 @@ use crate::robot::ARMS;
 /// How many follower state periods of silence before a limb is declared
 /// stale. A healthy follower delivers every period, so this tolerates four
 /// consecutive missed deliveries plus scheduler jitter; a stream that quiet is
-/// broken rather than jittery.
+/// broken.
 const STALE_PERIODS: u32 = 4;
 
 /// The longest silence any follower rate may buy. Past this the watchdog no
@@ -47,7 +46,7 @@ const CADENCE_WINDOW: Duration = Duration::from_secs(1);
 const MIN_DELIVERY_FRACTION: f64 = 0.75;
 
 /// A `follower_state_rate_hz` whose four-period window the backbone cannot
-/// honour.
+/// honor.
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[error(
     "four deliveries at {rate_hz} Hz span {window_s} s, outside \
@@ -341,9 +340,9 @@ mod tests {
 
     #[test]
     fn a_one_tick_gap_never_re_anchors() {
-        // Re-anchoring mid-motion would discard the governed setpoint and
-        // restart from the measured pose, which under normal tracking lag is a
-        // step backwards. Only a real gap may trigger it.
+        // Re-anchoring discards the governed setpoint and restarts from the
+        // measured pose, which mid-motion under normal tracking lag is a step
+        // backwards, so only a real gap triggers it.
         let start = Instant::now();
         let mut l = Liveness::seeded(start);
         assert_eq!(l.admit(false, start + PERIOD, limit()), Admission::Live);
