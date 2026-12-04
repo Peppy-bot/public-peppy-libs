@@ -31,7 +31,8 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from control_core_py.geometry import Placement, UnitQuaternion, normalized, slerp
+import numpy as np
+from control_core_py.geometry import Placement, angle_shortest_path
 
 from sim_robot_core.cameras import CaptureIndexCounter
 from sim_robot_core.entry_values import is_number, positive_int, reject_unknown_keys
@@ -154,16 +155,43 @@ class _FramePose:
     at_ns: int
     placement: Placement
 
-    def toward(self, later: _FramePose, at_ns: int) -> Placement:
-        """The frame's placement at `at_ns`, between this pose and `later`:
-        linear in position, spherical in orientation."""
+    def rays_toward(
+        self, later: _FramePose, at_ns: np.ndarray, directions: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Where each ray leaves the frame and the unit vector it points along
+        in world, the frame placed at each instant of `at_ns` between this pose
+        and `later`, linear in position and spherical in orientation as
+        control_core_py's slerp turns, and each ray pointing along its row of
+        `directions` in the frame."""
         share = (at_ns - self.at_ns) / (later.at_ns - self.at_ns)
         start, end = self.placement, later.placement
-        position = tuple(
-            a + share * (b - a) for a, b in zip(start.position, end.position, strict=True)
-        )
-        turn = slerp(start.orientation.xyzw, end.orientation.xyzw, share)
-        return Placement(position, UnitQuaternion(normalized(turn)))
+        first = np.asarray(start.position, dtype=float)
+        origins = first + share[:, None] * (np.asarray(end.position, dtype=float) - first)
+        turns = _slerp_rows(start.orientation.xyzw, end.orientation.xyzw, share)
+        return origins, _rotate_rows(turns, directions)
+
+
+def _slerp_rows(q1, q2, shares: np.ndarray) -> np.ndarray:
+    """control_core_py's `slerp` of `q1` toward `q2` at each of `shares`, one
+    normalized quaternion (x, y, z, w) a row."""
+    first = np.asarray(q1, dtype=float)
+    theta = angle_shortest_path(q1, q2) / 2.0
+    if theta == 0.0:
+        return np.tile(first, (len(shares), 1))
+    second = np.asarray(q2, dtype=float)
+    toward = -second if float(first @ second) < 0.0 else second
+    turns = (
+        np.outer(np.sin((1.0 - shares) * theta), first) + np.outer(np.sin(shares * theta), toward)
+    ) / np.sin(theta)
+    return turns / np.linalg.norm(turns, axis=1)[:, None]
+
+
+def _rotate_rows(turns: np.ndarray, vectors: np.ndarray) -> np.ndarray:
+    """Each row of `vectors` turned by the unit quaternion (x, y, z, w) of the
+    same row of `turns`, as tf2's quatRotate turns it."""
+    axis, scalar = turns[:, :3], turns[:, 3:]
+    twice = 2.0 * np.cross(axis, vectors)
+    return vectors + scalar * twice + np.cross(axis, twice)
 
 
 @dataclass
@@ -186,11 +214,12 @@ class LidarSweeper:
     def __init__(self, lidar: LidarConfig, viewed: Callable[[], bool]) -> None:
         self._lidar = lidar
         self._viewed = viewed
-        # Each ray: when it is due after its scan starts (ns), and the unit
-        # vector it points along in the lidar's frame.
-        self._rays = tuple(
-            (lidar.ray_due_ns(ray), lidar.ray_direction(ray)) for ray in range(lidar.sweep.rays)
-        )
+        # When each ray is due after its scan starts (ns), in ray order, which
+        # is the order they fall due in, and the unit vector each points along
+        # in the lidar's frame.
+        rays = range(lidar.sweep.rays)
+        self._due_ns = np.array([lidar.ray_due_ns(ray) for ray in rays], dtype=np.int64)
+        self._directions = np.array([lidar.ray_direction(ray) for ray in rays], dtype=float)
         self._capture_indices = CaptureIndexCounter()
         self._previous: _FramePose | None = None
         self._scan: _ScanInProgress | None = None
@@ -241,16 +270,20 @@ class LidarSweeper:
         self, scan: _ScanInProgress, previous: _FramePose, now: _FramePose, cast: Cast
     ) -> bool:
         """Casts each ray of `scan` due by `now`, from the frame's pose at the
-        ray's time. True once every ray of the scan is cast."""
+        ray's time, the poses of the step's due rays placed together. True once
+        every ray of the scan is cast."""
         lidar = self._lidar
-        for due_ns, direction in self._rays[len(scan.ranges) :]:
-            at_ns = scan.start_ns + due_ns
-            if at_ns > now.at_ns:
-                return False
-            frame = previous.toward(now, at_ns)
-            distance = cast(frame.position, frame.orientation.rotate(direction), lidar.max_range_m)
-            scan.ranges.append(lidar.range_of(distance))
-        return True
+        cast_so_far = len(scan.ranges)
+        at_ns = scan.start_ns + self._due_ns[cast_so_far:]
+        due = int(np.searchsorted(at_ns, now.at_ns, side="right"))
+        if due:
+            origins, directions = previous.rays_toward(
+                now, at_ns[:due], self._directions[cast_so_far : cast_so_far + due]
+            )
+            for origin, direction in zip(origins.tolist(), directions.tolist(), strict=True):
+                distance = cast(tuple(origin), tuple(direction), lidar.max_range_m)
+                scan.ranges.append(lidar.range_of(distance))
+        return cast_so_far + due == len(self._due_ns)
 
 
 def parse_sweeps(source: str, entries) -> dict[str, LidarSweep]:
