@@ -5,8 +5,8 @@ use std::f64::consts::PI;
 use control_core::odometry::WheelGeometry;
 
 use crate::test_rig::{
-    ANGULAR_DEADBAND_RAD_S, BOTSHARE_SIM_AXES, BOTSHARE_SIM_SLOWEST, LINEAR_DEADBAND_M_S,
-    REST_LINEAR_M_S, SMOOTHING_FREQUENCY_HZ, params as parameters, params_with,
+    ANGULAR_DEADBAND_RAD_S, LINEAR_DEADBAND_M_S, PLATFORM_AXES, PLATFORM_SLOWEST, REST_LINEAR_M_S,
+    SMOOTHING_FREQUENCY_HZ, params as parameters, params_with,
 };
 
 /// What spoils one parameter of a base the node takes.
@@ -191,7 +191,7 @@ fn a_rotate_to_heading_angle_below_twice_the_finest_yaw_is_refused() {
     let platform = |angle: f64| {
         BaseParameters::parse(&BaseParams {
             rotate_to_heading_min_angle_rad: angle,
-            ..params_with(&BOTSHARE_SIM_AXES, BOTSHARE_SIM_SLOWEST)
+            ..params_with(&PLATFORM_AXES, PLATFORM_SLOWEST)
         })
         .map(|taken| taken.rotate_to_heading_min_angle_rad)
     };

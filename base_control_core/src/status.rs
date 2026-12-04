@@ -201,7 +201,7 @@ impl BaseStatus {
 /// loop, the time it was admitted at, and the odometry it was placed by. A
 /// goal that starts on a reading of the runtime clock earlier than its
 /// admission's was admitted before a step back of that clock, and fails. On
-/// the host's time three of arm_control_core's four handler macros read no
+/// the host's time three of arm_control_core's five handler macros read no
 /// runtime clock, so the arms keep one rule for every arm and gripper goal:
 /// an arm goal's claim keeps the host's monotonic instant of its admission,
 /// which the arms' loop orders against the instant it read the step back.
