@@ -76,10 +76,20 @@ def peppy_brain_pick_place(item: str, target: str, gripper: str = "") -> PolicyR
     choice is tried when that grab fails. When the place fails, the backend
     puts the item back where it took it.
 
+    A chest observation before the grab records the instances nearest to the
+    backend's item point and target point. After the place, success needs a
+    separate instance within the target's footprint, or else a stack: objects
+    that touch merge into one instance, so the instance now at the target's
+    place counts as the item on the target only when its top rises above the
+    target's top before by at least half the item's height before, its height
+    exceeds the item's height before by at least half the target's height
+    before (the item standing beside the target and merged with it does not
+    reach that), and no instance remains at the item's starting place.
+
     Outcome infeasible when the backend finds no item matching a description,
     failed when its grab or place fails (its own message is kept), uncertain
-    when the observation cannot tell, success when an object stands within
-    the target's footprint."""
+    when the observations cannot tell, success when an object stands within
+    the target's footprint or the observations show the stack."""
     name = "peppy_brain.pick_place"
     withheld = _brain_backend_withheld()
     if withheld is not None:
@@ -95,6 +105,14 @@ def peppy_brain_pick_place(item: str, target: str, gripper: str = "") -> PolicyR
     details: dict = {"item": found, "target": goal}
     goal_point = goal.get("item_point", {}).get("position") or [0.0, 0.0, 0.0]
     chosen = gripper or ("left_gripper" if float(goal_point[1]) >= 0 else "right_gripper")
+    item_point = found.get("item_point", {}).get("position") or [0.0, 0.0, 0.0]
+    try:
+        before = skills.observe(caption="before the Peppy brain backend's grab")
+    except RobotError as error:
+        before = None
+        details["before_error"] = error.to_wire()
+    item_before = None if before is None else _nearest(before, item_point)
+    target_before = None if before is None else _nearest(before, goal_point)
     grabbed = None
     for hand in dict.fromkeys([chosen, ""]):
         try:
@@ -128,12 +146,48 @@ def peppy_brain_pick_place(item: str, target: str, gripper: str = "") -> PolicyR
     radius = target_instance.size_minor / 2
     on = on_target(observation, (float(target_instance.center[0]), float(target_instance.center[1])), radius, exclude_xy=(float(target_instance.center[0]), float(target_instance.center[1])))
     if on is None or on.id == target_instance.id:
-        return PolicyResult(name, "uncertain", f"capture {observation.scene.capture_index}: no separate object within {radius:.3f} m of the target's centre (objects that touch can merge into one instance)", details)
+        no_separate = f"capture {observation.scene.capture_index}: no separate object within {radius:.3f} m of the target's centre (objects that touch can merge into one instance)"
+        if before is None:
+            return PolicyResult(name, "uncertain", f"{no_separate}; no observation before the grab to check a stack", details)
+        stacked, why = _stack_check(before, item_before, target_before, observation, target_instance)
+        if not stacked:
+            return PolicyResult(name, "uncertain", f"{no_separate}; not a stack: {why}", details)
+        return PolicyResult(name, "success", why, details)
     return PolicyResult(
         name,
         "success",
         f"capture {observation.scene.capture_index}: instance {on.id} stands at ({on.center[0]:.3f}, {on.center[1]:.3f}), within the target's footprint (centre ({target_instance.center[0]:.3f}, {target_instance.center[1]:.3f}), radius {radius:.3f} m)",
         details,
+    )
+
+
+def _stack_check(before: Any, item: Any, target: Any, after: Any, stacked: Any) -> tuple[bool, str]:
+    """Whether the instance `stacked` of the observation `after` is the item
+    standing on the target, from the instances `item` and `target` of the
+    observation `before` the grab; the evidence or the reason it is not."""
+    first, second = before.scene.capture_index, after.scene.capture_index
+    if item is None or target is None:
+        return False, f"capture {first} before the grab shows no object where the backend saw the {'item' if item is None else 'target'}"
+    if item.id == target.id:
+        return False, f"capture {first} before the grab shows the item and the target as one instance"
+    shift = math.hypot(float(stacked.center[0]) - float(target.center[0]), float(stacked.center[1]) - float(target.center[1]))
+    if shift > target.size_major / 2:
+        return False, f"capture {second}: the instance nearest the target point has its centre {shift:.3f} m from the target's centre before (more than {target.size_major / 2:.3f} m)"
+    rise = float(stacked.top_z) - float(target.top_z)
+    if rise < 0.5 * item.height_m:
+        return False, f"capture {second}: the top at the target rose {rise:.3f} m from capture {first} (top {target.top_z:.3f} to {stacked.top_z:.3f} m), less than half the item's height {item.height_m:.3f} m"
+    above_item = float(stacked.height_m) - float(item.height_m)
+    if above_item < 0.5 * target.height_m:
+        return False, f"capture {second}: the instance at the target is {stacked.height_m:.3f} m tall, less than the item's height {item.height_m:.3f} m plus half the target's height {target.height_m:.3f} m (the item may stand beside the target)"
+    start = (float(item.center[0]), float(item.center[1]))
+    start_radius = max(item.size_major / 2, 0.02)
+    for instance in after.scene.instances:
+        if math.hypot(float(instance.center[0]) - start[0], float(instance.center[1]) - start[1]) <= start_radius:
+            return False, f"capture {second}: instance {instance.id} remains at the item's starting place ({start[0]:.3f}, {start[1]:.3f})"
+    return True, (
+        f"stack: capture {first} before the grab shows the target's top at {target.top_z:.3f} m and the item {item.height_m:.3f} m tall at ({start[0]:.3f}, {start[1]:.3f}); "
+        f"capture {second} after the place shows one instance {stacked.id} at the target with its top at {stacked.top_z:.3f} m (a rise of {rise:.3f} m, {stacked.height_m:.3f} m tall) "
+        f"and no instance within {start_radius:.3f} m of the item's starting place"
     )
 
 
