@@ -12,7 +12,9 @@ report; a test missing from the report makes it NOT RUN, a failed or
 errored one FAIL, a skipped one SKIPPED. With several reports, a test's
 result is its last one (pass reruns after the full suite), and every
 earlier failure stays in the table: such a capability is "PASS (failed in
-k of n runs)", with the failure messages in the JSON.
+k of n runs)", with the failure messages in the JSON. Each run is shown
+with the name of its report, so name a report after what differed in its
+run (for example the backend's model).
 """
 
 from __future__ import annotations
@@ -51,7 +53,7 @@ MATRIX: list[tuple[str, str, str, list[str]]] = [
     ("Camera & calibration", "robot.capture wrist (after motion)", "gateway -> camera.look on wrist cameras, after=timestamp", [f"{G}::test_capture_wrist_cameras_and_after", f"{B}::test_look_from_above_and_vlm"]),
     ("Camera & calibration", "robot.lookup_transform", "gateway -> robot.lookup_transform", [f"{G}::test_lookup_transform", f"{B}::test_observe_measures_scene_a"]),
     ("Recognition & segmentation", "perception.segment_tabletop (skills.observe)", "brainlib.perception (plane RANSAC + depth instances + colour) in the worker", [f"{B}::test_observe_measures_scene_a"]),
-    ("Recognition & segmentation", "brain.scan_items / brain.identify_item", "gateway passthrough -> brain_core detector", [f"{G}::test_brain_scan_items", f"{T}::test_brain_identify_grab_place"]),
+    ("Recognition & segmentation", "brain.scan_items / brain.identify_item", "gateway passthrough -> vlm_router_brain detector (Gemini Robotics-ER by default; Claude Opus 5.5 on the opt-in route)", [f"{G}::test_brain_scan_items", f"{T}::test_brain_identify_grab_place"]),
     ("Recognition & segmentation", "vlm.ask (pictures to the VLM)", "runner session handler -> Claude (trusted process)", [f"{B}::test_look_from_above_and_vlm"]),
     ("Spatial computation", "geometry.pixel_to_base / project / plane, heights, extents", "brainlib.geometry + perception in the worker", [f"{B}::test_observe_measures_scene_a"]),
     ("Spatial computation", "robot.check_positions", "gateway -> robot.check_positions", [f"{T}::test_workspace_and_positions"]),
@@ -153,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     for row in rows:
         tests = "<br>".join(
             f"`{item['test'].split('::')[1]}` {item['status']} ({item.get('seconds', '-')})"
-            + (f", runs: {' '.join(entry['status'] for entry in item['history'])}" if len(item.get("history", [])) > 1 else "")
+            + (f", runs: {', '.join(entry['status'] + ' (' + Path(entry['report']).stem + ')' for entry in item['history'])}" if len(item.get("history", [])) > 1 else "")
             for item in row["tests"]
         )
         lines.append(f"| {row['group']} | {row['operation']} | {row['implementation']} | {tests} | {row['verdict']} |")
