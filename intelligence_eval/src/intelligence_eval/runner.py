@@ -201,6 +201,9 @@ async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = N
     rejections."""
     rejections: list[dict] = []
     catalogue = await sim.catalogue()
+    # Planner objects that an earlier Brain task left (see
+    # `ReachProbe.clear_leftovers`) would fail every pick of the probe.
+    cleared = await reach.clear_leftovers() if reach is not None else []
     for attempt in range(MAX_LAYOUT_ATTEMPTS):
         try:
             scenario = generate(family, seed, attempt)
@@ -226,6 +229,7 @@ async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = N
         probe = None
         if reach is not None:
             probe, initial = await reach_verdict(sim, reach, scenario, initial)
+            probe["cleared_leftovers"] = cleared
             if not probe["accept"]:
                 rejections.append({"attempt": attempt, "stage": "reach", "reason": probe["reason"], "probe": probe})
                 continue
