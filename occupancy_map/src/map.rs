@@ -38,10 +38,25 @@ const REACH_M: f64 = 2.0 * TOUCH_M;
 
 /// The region a map holds, in its frame: the voxels from the one holding
 /// `min` to the one holding `max`, both included.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
     pub min: [f64; 3],
     pub max: [f64; 3],
+}
+
+impl Bounds {
+    /// The square along the frame's x and y axes centered on `center`, reaching
+    /// `half_side_m` from it along each, over the heights of `z_band`, its
+    /// lowest then its highest: the window of a map that rolls with a robot,
+    /// which keeps its size and moves its center with the robot, as Nav2's
+    /// rolling costmap moves its origin (Nav2 1.5.2, nav2_costmap_2d
+    /// layered_costmap.cpp:144-148).
+    pub fn square_around(center: [f64; 2], half_side_m: f64, z_band: [f64; 2]) -> Self {
+        Self {
+            min: [center[0] - half_side_m, center[1] - half_side_m, z_band[0]],
+            max: [center[0] + half_side_m, center[1] + half_side_m, z_band[1]],
+        }
+    }
 }
 
 /// Why a map cannot be built.
@@ -736,6 +751,19 @@ mod tests {
 
     use super::*;
     use frame_tree::UnitQuaternion;
+
+    // The square around a center reaches its half side from the center along x
+    // and along y, over the band's heights.
+    #[test]
+    fn the_square_reaches_its_half_side_each_way_over_the_band() {
+        assert_eq!(
+            Bounds::square_around([1.0, -2.0], 0.5, [0.25, 2.0]),
+            Bounds {
+                min: [0.5, -2.5, 0.25],
+                max: [1.5, -1.5, 2.0],
+            }
+        );
+    }
 
     fn map() -> VoxelMap {
         VoxelMap::new(

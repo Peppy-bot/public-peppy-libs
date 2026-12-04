@@ -78,6 +78,7 @@ fn scene<'a>(map: &'a VoxelMap, field: &'a DistanceField) -> Scene<'a> {
     Scene {
         map,
         field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     }

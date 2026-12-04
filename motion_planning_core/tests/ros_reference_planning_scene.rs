@@ -997,6 +997,7 @@ impl PathOf {
                 &Scene {
                     map: voxels,
                     field,
+                    robot_in_map: Isometry3::identity(),
                     stamp: 1,
                     objects,
                 },

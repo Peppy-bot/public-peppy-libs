@@ -19,7 +19,9 @@
 //!   comes within [`TOUCH_M`] of, `occupy_intersecting`, which marks the
 //!   same voxels occupied, the map seen from above as [`Columns`], with
 //!   `clear_columns`, which clears every voxel of a column, and the map
-//!   `recentered` over other bounds, keeping the voxels both hold.
+//!   `recentered` over other bounds, keeping the voxels both hold, such as
+//!   the square a map rolling with a robot holds about it
+//!   ([`Bounds::square_around`]).
 //! - [`depth_points`]: the points a z16 depth frame reads, from its stream's
 //!   pinhole model.
 //! - [`DistanceField`]: the distances of a map as it stands, and their

@@ -903,6 +903,7 @@ pub fn in_the_scene<const N: usize, const D: usize, const K: usize, R>(
         &Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: objects.objects(&standing_parts),
         },

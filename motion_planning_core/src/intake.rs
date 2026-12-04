@@ -1,8 +1,9 @@
 //! A depth frame's intake into the voxel map: its samples deprojected into points in the
-//! robot frame, the robot and the objects of the planning scene cut out, the robot and
+//! map's frame, the robot and the objects of the planning scene cut out, the robot and
 //! the objects its links carry where a history of its joint positions puts them at the
-//! frame's stamp, and the points inserted. A point on the robot or inside an object marks
-//! nothing, and its ray clears the space before it.
+//! frame's stamp on its root's place in the map's frame then, and the points inserted. A
+//! point on the robot or inside an object marks nothing, and its ray clears the space before
+//! it.
 
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
@@ -13,8 +14,8 @@ use collision_geometry::chain::{
     BodyMask, ChainGeometry, Mask, Padding, PlacedBody, PlacedMask, Rider, RiderBody,
 };
 use collision_geometry::shapes::PlacedShape;
-use frame_tree::Transform;
-use nalgebra::Isometry3;
+use frame_tree::{FrameName, Transform};
+use nalgebra::{Isometry3, Point3};
 use occupancy_map::{
     Cutout, DepthError, InsertError, RobotCutout, Scan, ShapeCutout, VoxelMap, depth_points,
 };
@@ -23,7 +24,7 @@ use crate::arm::rider_pose;
 
 /// The depth stream of a camera the robot carries, as the map reads its frames.
 pub struct DepthCamera {
-    /// The depth optical frame in the robot frame.
+    /// The depth optical frame in the map's frame.
     pub sensor: Transform,
     lens: Pinhole,
     /// How a sample reads as a depth.
@@ -33,17 +34,17 @@ pub struct DepthCamera {
 }
 
 impl DepthCamera {
-    /// The camera whose color optical frame stands at `color_in_robot` in the robot
-    /// frame, with its depth optical frame at `depth_in_color` in the color one.
+    /// The camera whose color optical frame stands at `color_in_map` in the map's frame,
+    /// with its depth optical frame at `depth_in_color` in the color one.
     pub fn new(
-        color_in_robot: &Transform,
+        color_in_map: &Transform,
         depth_in_color: &Transform,
         lens: Pinhole,
         depth_model: DepthModel,
         depth_unit: f32,
     ) -> Self {
         Self {
-            sensor: color_in_robot.compose(depth_in_color),
+            sensor: color_in_map.compose(depth_in_color),
             lens,
             depth_model,
             depth_unit,
@@ -143,9 +144,10 @@ pub struct RobotMask<'a, const N: usize> {
     chains: Vec<(Mask<'a, N>, BaseFrame, [f64; N])>,
     carried: BodyMask<'a>,
     body: BodyMask<'a>,
-    /// The shapes of the objects, placed in the frame of the URDF root: those the chains
-    /// carry, and those no link carries.
-    objects: Vec<PlacedShape<'a>>,
+    /// The shapes of the objects the chains carry, placed in the frame of the URDF root.
+    held: Vec<PlacedShape<'a>>,
+    /// The shapes of the objects no link carries, placed in the frame of the scan.
+    standing: Vec<PlacedShape<'a>>,
     padding: Padding,
 }
 
@@ -168,7 +170,7 @@ impl<'a, const N: usize> RobotMask<'a, N> {
             RiderBody::Part(part) => Some((rider.name, part.pieces(), *pose)),
             RiderBody::Shape(_) => None,
         });
-        let objects = riders.iter().filter_map(|(rider, pose)| match rider.body {
+        let held = riders.iter().filter_map(|(rider, pose)| match rider.body {
             RiderBody::Part(_) => None,
             RiderBody::Shape(shape) => Some(PlacedShape::new(shape, *pose)),
         });
@@ -179,15 +181,16 @@ impl<'a, const N: usize> RobotMask<'a, N> {
                 .collect(),
             carried: BodyMask::of(parts, padding),
             body: body.mask(padding),
-            objects: objects.collect(),
+            held: held.collect(),
+            standing: Vec::new(),
             padding,
         }
     }
 
     /// The mask with `standing`, the shapes of the objects no link carries placed in the
-    /// frame of the URDF root, cut out too, each grown by the robot's padding.
+    /// frame of the scan it cuts out of, cut out too, each grown by the robot's padding.
     pub fn with_objects(mut self, standing: impl IntoIterator<Item = PlacedShape<'a>>) -> Self {
-        self.objects.extend(standing);
+        self.standing.extend(standing);
         self
     }
 
@@ -202,16 +205,24 @@ impl<'a, const N: usize> RobotMask<'a, N> {
 }
 
 /// Inserts `scan` into `map` with `robot` and its objects cut out, the robot's URDF root
-/// at the origin of the scan's frame. A scan in another frame than the map's is refused.
+/// at `root` in the scan's frame: its body and the objects its chains carry where `root`
+/// places them, and the objects no link carries where they stand in the scan's frame. A
+/// scan in another frame than the map's is refused.
 pub fn insert_cut_out<const N: usize>(
     map: &mut VoxelMap,
     scan: &Scan,
     robot: &RobotMask<N>,
+    root: Transform,
 ) -> Result<(), InsertError> {
-    let root = Transform::IDENTITY;
     let body = RobotCutout::new(scan.frame, root, robot.placed());
-    let objects: Vec<ShapeCutout> = robot
-        .objects
+    let held = HeldCutout {
+        frame: scan.frame,
+        to_root: root.inverse(),
+        shapes: &robot.held,
+        padding: robot.padding,
+    };
+    let standing: Vec<ShapeCutout> = robot
+        .standing
         .iter()
         .map(|shape| ShapeCutout {
             frame: scan.frame,
@@ -219,10 +230,35 @@ pub fn insert_cut_out<const N: usize>(
             padding: robot.padding,
         })
         .collect();
-    let cutouts: Vec<&dyn Cutout> = std::iter::once(&body as &dyn Cutout)
-        .chain(objects.iter().map(|object| object as &dyn Cutout))
+    let cutouts: Vec<&dyn Cutout> = [&body as &dyn Cutout, &held as &dyn Cutout]
+        .into_iter()
+        .chain(standing.iter().map(|object| object as &dyn Cutout))
         .collect();
     map.insert(scan, &cutouts)
+}
+
+/// The shapes of the objects a robot's chains carry, placed in the frame of its URDF root,
+/// as a cutout of a scan in `frame`: a point is placed in the root's frame, as
+/// [`RobotCutout`] places it, and lies inside a shape grown by `padding`.
+struct HeldCutout<'a> {
+    frame: &'a FrameName,
+    /// The scan's frame placed in the URDF root's: the root's pose, inverted.
+    to_root: Transform,
+    shapes: &'a [PlacedShape<'a>],
+    padding: Padding,
+}
+
+impl Cutout for HeldCutout<'_> {
+    fn frame(&self) -> &FrameName {
+        self.frame
+    }
+
+    fn contains(&self, point: [f64; 3]) -> bool {
+        let in_root = Point3::from(self.to_root.apply(point));
+        self.shapes
+            .iter()
+            .any(|shape| shape.contains(&in_root, self.padding))
+    }
 }
 
 #[cfg(test)]

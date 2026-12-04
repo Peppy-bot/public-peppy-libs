@@ -187,6 +187,7 @@ fn a_plan_around_a_box_keeps_its_clearance_on_its_rounded_path() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -229,6 +230,7 @@ fn the_same_request_on_the_same_map_gives_the_same_path() {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp,
             objects: Objects::none(),
         };
@@ -273,6 +275,7 @@ fn a_short_pose_move_from_the_start_ends_on_its_branches() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -370,6 +373,7 @@ fn a_goal_inside_an_obstacle_is_unreachable() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -412,6 +416,7 @@ fn a_goal_within_the_clearance_of_its_own_body_names_the_pair() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -448,6 +453,7 @@ fn a_plan_its_iterations_end_gives_no_path() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -527,6 +533,7 @@ fn a_plan_samples_its_goals_while_its_planner_plans() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -563,6 +570,7 @@ fn a_plan_whose_sampling_takes_its_time_gives_no_path() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -748,6 +756,7 @@ fn a_goal_sampling_the_deadline_ends_says_more_time_may_help() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -839,6 +848,7 @@ fn an_attempt_with_no_goal_leaves_the_plan_no_path() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -882,6 +892,7 @@ fn a_first_corner_from_a_start_near_the_slab_gets_waypoints_until_it_clears() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -940,6 +951,7 @@ fn on_drawn_worlds_every_returned_path_clears_its_rounding(tc: hegel::TestCase) 
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1012,6 +1024,7 @@ fn a_path_keeps_its_clearance_from_the_self_model() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1044,6 +1057,7 @@ fn a_start_moves_onto_a_limit_within_its_tolerance() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1090,6 +1104,7 @@ fn a_start_inside_an_obstacle_is_refused() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1177,6 +1192,7 @@ fn a_request_without_distances_is_refused() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1241,6 +1257,7 @@ fn from_a_start_near_the_slab_and_its_own_body_both_clearances_rise() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1333,6 +1350,7 @@ fn plan_from_a_pair(stands: Stands) -> Result<Vec<[f64; JOINTS]>, PlanFailure> {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1429,6 +1447,7 @@ fn plan_from_near_the_slab(start_distance_m: f64) -> Result<Vec<[f64; JOINTS]>, 
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1464,6 +1483,7 @@ fn assert_answers_from_near_the_slab(distance: f64, planner: Planner, seed: u32)
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1519,6 +1539,7 @@ fn a_start_whose_finger_touches_the_map_is_refused_naming_it() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1571,6 +1592,7 @@ fn a_stopped_plan_says_so() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1619,6 +1641,7 @@ fn a_plan_of_several_attempts_repeats_and_keeps_its_clearance() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1680,6 +1703,7 @@ fn plan_with_a_stopping_self_model(
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1809,6 +1833,7 @@ fn a_check_answers_the_waypoints_before_the_first_fault() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1826,6 +1851,7 @@ fn a_check_answers_the_waypoints_before_the_first_fault() {
     let open_scene = Scene {
         map: &open,
         field: &open_field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1870,6 +1896,7 @@ fn a_waypoint_far_outside_a_limit_answers_promptly() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1901,6 +1928,7 @@ fn a_check_answers_the_faults_of_its_start() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1919,6 +1947,7 @@ fn a_check_answers_the_faults_of_its_start() {
     let clear = Scene {
         map: &empty,
         field: &empty_field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1968,6 +1997,7 @@ fn a_check_walks_the_run_from_its_start_by_the_start_rule() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -2016,6 +2046,7 @@ fn a_check_refuses_a_request_out_of_range_and_ends_by_its_deadline() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -2094,6 +2125,7 @@ fn among<'a>(map: &'a VoxelMap, field: &'a DistanceField, objects: Objects<'a>) 
     Scene {
         map,
         field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects,
     }
