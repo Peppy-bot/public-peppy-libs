@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from functools import partial
 from typing import Awaitable, Callable, Mapping, Optional, Protocol, Sequence
 
 from control_core_py.geometry import GeometryError, PoseTarget, Stamped, lookup_time
@@ -255,14 +256,15 @@ class Brain:
         """The shutdown hook: refuse every new goal first, so none finds a
         lane the stops below just freed, then stop what runs while the
         messenger is still connected, so in-flight moves end as cancelled
-        rather than abandoned. The manipulation lane runs the goals of
-        item_manipulation, which names a stop of the brain an abort; a
-        search and a switch end cancelled, the reason the shutdown
-        itself."""
+        rather than abandoned, and wait until the end of every admitted goal
+        has gone out. The manipulation lane runs the goals of item_manipulation,
+        which names a stop of the brain an abort; a search and a switch end
+        cancelled, the reason the shutdown itself."""
         self.sequencer.close()
         await self.sequencer.stop(Role.MANIPULATION, ABORTED_BY_SHUTDOWN)
         await self.sequencer.stop(Role.PERCEPTION, SHUTTING_DOWN)
         await self.sequencer.stop_laneless(SHUTTING_DOWN)
+        await self.sequencer.ended()
         await self.robot.stop()
 
     def check_search(self) -> None:
@@ -494,12 +496,14 @@ class Brain:
     ) -> None:
         """Admits the goal into its lane, or as a lane-less job when `lane`
         is none, runs `body` under a cancel watcher, and ends the goal the
-        way its contract wants, through `ends`. A goal with no result of its
-        own ends with the `zero` fields, and, when `stamped`, with the robot
-        frame as its `frame` and the time it ended as its `timestamp`. Before
-        it ends, the goal leaves its line in the log: the action and
-        `asked`, what the goal asked for in a few words, how the goal ended
-        and after how long, then the notes the body put on its job."""
+        way its contract wants, through `ends`, once its job has left the
+        lane (`Sequencer.leave`); the job is done once the end has gone out.
+        A goal with no result of its own ends with the `zero` fields, and,
+        when `stamped`, with the robot frame as its `frame` and the time it
+        ended as its `timestamp`. Before it ends, the goal leaves its line
+        in the log: the action and `asked`, what the goal asked for in a few
+        words, how the goal ended and after how long, then the notes the
+        body put on its job."""
         started = self.now()
         goal = f"{action} {asked}" if asked else action
 
@@ -516,26 +520,33 @@ class Brain:
             return
         watcher = asyncio.create_task(self._watch_cancel(ctx, job))
         try:
-            fields = await body(job)
-            job.cancel.check()
-        except Refusal as refusal:
-            elapsed = self._log_end(goal, started, "refused", refusal.message, job.notes)
-            await ends.fail(ctx, refusal, zero_after(elapsed))
-        except ExpectedFailure as failure:
-            elapsed = self._log_end(goal, started, "failed", failure.message, job.notes, level=logging.WARNING)
-            await ends.fail(ctx, failure, zero_after(elapsed))
-        except Cancelled as cancelled:
-            elapsed = self._log_end(goal, started, "stopped", cancelled.reason, job.notes)
-            await ends.cancel(ctx, cancelled, zero_after(elapsed))
-        except Exception as error:
-            fault = GoalFailure(FailureKind.ATTEMPT_FAILED, f"{action} failed: {error!r}")
-            elapsed = self._log_end(goal, started, "failed", repr(error), job.notes, error=error)
-            await ends.fail(ctx, fault, zero_after(elapsed))
-        else:
-            elapsed = self._log_end(goal, started, "succeeded", "", job.notes)
-            await ends.complete(ctx, {**fields, "action_time": elapsed})
+            try:
+                fields = await body(job)
+                job.cancel.check()
+            except Refusal as refusal:
+                elapsed = self._log_end(goal, started, "refused", refusal.message, job.notes)
+                end = partial(ends.fail, ctx, refusal, zero_after(elapsed))
+            except ExpectedFailure as failure:
+                elapsed = self._log_end(goal, started, "failed", failure.message, job.notes, level=logging.WARNING)
+                end = partial(ends.fail, ctx, failure, zero_after(elapsed))
+            except Cancelled as cancelled:
+                elapsed = self._log_end(goal, started, "stopped", cancelled.reason, job.notes)
+                end = partial(ends.cancel, ctx, cancelled, zero_after(elapsed))
+            except Exception as error:
+                fault = GoalFailure(FailureKind.ATTEMPT_FAILED, f"{action} failed: {error!r}")
+                elapsed = self._log_end(goal, started, "failed", repr(error), job.notes, error=error)
+                end = partial(ends.fail, ctx, fault, zero_after(elapsed))
+            else:
+                elapsed = self._log_end(goal, started, "succeeded", "", job.notes)
+                end = partial(ends.complete, ctx, {**fields, "action_time": elapsed})
+            finally:
+                watcher.cancel()
+                # item_manipulation's current_action is empty when no sequence
+                # runs, which is also when a new goal is accepted: the goal
+                # leaves its lane before its result goes out.
+                self.sequencer.leave(job)
+            await end()
         finally:
-            watcher.cancel()
             self.sequencer.finish(job)
 
     def _log_end(

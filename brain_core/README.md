@@ -206,10 +206,12 @@ classDiagram
     class Sequencer {
         check(lane_or_none)
         start(lane_or_none, action, now_ns) Job
+        leave(job)
         finish(job)
         cancel(job, reason, signalled)
         stop(lane, reason)
         stop_laneless(reason)
+        ended()
         close()
     }
     class Job {
@@ -355,12 +357,14 @@ sequenceDiagram
             T->>St: best_match, then remember
             alt no item matches
                 T-->>B: ExpectedFailure, not_found
+                B->>Q: leave(job): the goal leaves its lane before it ends
                 B-->>C: fail(not_found, "no item matches 'cup'")
             else found
                 T-->>B: result fields
+                B->>Q: leave(job): the goal leaves its lane before it ends
                 B-->>C: complete(fields, action_time)
             end
-            B->>Q: finish(job)
+            B->>Q: finish(job): the job is done once the end has gone out
         end
     end
 ```
@@ -371,6 +375,11 @@ A Refusal or an ExpectedFailure raised in the body goes up to
 result, `RESULT_ENDS` completes it with success false and the message. A
 search past its bound fails with `timeout`, and any other exception with
 `attempt_failed`. `action_time` is the elapsed time whatever the outcome.
+However a goal ended, `run_guarded` leaves its lane before it ends it: a
+get_state or a new goal that follows the end finds the lane free, as
+item_manipulation defines current_action. Its job is done once the end has
+gone out, so an abort answers after the end of the goal it stopped, and a
+shutdown returns after the end of every goal it admitted.
 
 ### The feedback of a goal
 
@@ -727,14 +736,18 @@ sequenceDiagram
     L->>Mn: stop(), manipulation lane only
     L->>R: stop(): cancel every goal in flight, and each one sent before the stop once its acceptance reaches the brain
     H->>J: check() raises Cancelled(signalled=true)
+    H->>Q: leave(job)
     H-->>C: complete_cancelled(reason, the zero fields)
+    H->>Q: finish(job)
     Note over C,H: abort, from any caller, item_manipulation
     C->>A: abort(reason)
     A->>Q: stop(MANIPULATION, "aborted: reason")
     Q->>J: cancel(reason, signalled=false)
     Q->>L: the lane's stop
     H->>J: check() raises Cancelled(signalled=false)
+    H->>Q: leave(job)
     H-->>C: the running goal completes success=false "aborted: reason"
+    H->>Q: finish(job)
     Q-->>A: returns once the job is done, with its action
     A-->>C: success=true, aborted_action
     Note over C,S: The node's shutdown hook
@@ -742,5 +755,6 @@ sequenceDiagram
     S->>Q: stop(MANIPULATION, "aborted: the node is shutting down")
     S->>Q: stop(PERCEPTION, "the node is shutting down"): a search ends cancelled
     S->>Q: stop_laneless(...): a switch_model ends cancelled, its role keeps its model
+    S->>Q: ended(): the end of every admitted goal has gone out
     S->>R: stop()
 ```
