@@ -77,9 +77,6 @@ MAP_FILL_TRIES = 12
 MAP_FILL_WAIT_S = 0.5
 # Ids of the boxes the probe adds to the planner's scene start with this.
 SCENE_PREFIX = "intelligence_eval/"
-# Planner objects of a Brain task (`brainlib.skills`) or of the probe that a
-# task or an interrupted probe left behind.
-LEFTOVER_PREFIXES = ("brainlib/", SCENE_PREFIX)
 
 
 def required_picks(check: dict) -> list[str]:
@@ -282,40 +279,6 @@ class ReachProbe:
         for object_id in stale:
             await self._remove_box(object_id)
         return stale
-
-    async def clear_leftovers(self) -> list[str]:
-        """Detach and remove the planner objects whose ids start with
-        LEFTOVER_PREFIXES; their ids. A Brain task that ends while it holds
-        an object leaves it attached to the hand, with its obstacle boxes,
-        in the planner's scene: every pick the probe plans afterwards falls
-        within the planner's clearance of them (final-batch1's ablation, 18
-        episodes). The next Brain task removes them itself when it starts;
-        the probe runs before that, so `runner.prepare` clears them first."""
-        try:
-            scene = await self.gateway.get_planning_scene()
-        except RobotError:
-            return []
-        cleared: list[str] = []
-        for entry in scene.get("attached_objects") or []:
-            object_id = str(entry.get("id", ""))
-            if not object_id.startswith(LEFTOVER_PREFIXES):
-                continue
-            try:
-                await self.gateway.apply_attached_collision_object(object_id=object_id, link_name=entry.get("frame"), touch_links=[], operation="detach")
-            except RobotError:
-                pass
-            cleared.append(object_id)
-        try:
-            scene = await self.gateway.get_planning_scene()
-        except RobotError:
-            return cleared
-        for entry in scene.get("objects") or []:
-            object_id = str(entry.get("id", ""))
-            if object_id.startswith(LEFTOVER_PREFIXES):
-                await self._remove_box(object_id)
-                if object_id not in cleared:
-                    cleared.append(object_id)
-        return cleared
 
     async def pick(self, snapshot: Snapshot, name: str, base_position: list[float], base_orientation: list[float]) -> dict:
         if not self._cleared:

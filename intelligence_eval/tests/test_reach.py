@@ -24,9 +24,6 @@ class FakeProbe:
     async def refresh_map(self):
         self.refreshes = getattr(self, "refreshes", 0) + 1
 
-    async def clear_leftovers(self):
-        return []
-
     async def scenario(self, check, snapshot, position, orientation):
         failed = [name for name in required_picks(check) + required_places(check) if name in self.unreachable]
         return {"ok": not failed, "unreachable": failed, "picks": [], "places": []}
@@ -176,35 +173,3 @@ async def test_a_partial_line_grasps_higher_when_the_object_allows():
     result = await _probe(plan, line)._pick_tries("apple", grasp, pre, {"top": 0.41, "highest": 0.374}, True)
     assert result["ok"] and result["last_resort"] and result["grasp_z"] == pytest.approx(0.388)
     assert len(result["tries"]) == 6
-
-
-async def test_leftover_brain_objects_are_detached_and_removed():
-    from intelligence_eval.reach import ReachProbe
-
-    class Gateway:
-        def __init__(self):
-            self.attached = [{"id": "brainlib/3fc9fb64-11", "frame": "openarm_right_tcp"}]
-            self.objects = [{"id": "brainlib/3fc9fb64-obstacle-12"}, {"id": "intelligence_eval/x-ball"}, {"id": "someone_else"}]
-            self.calls = []
-
-        async def get_planning_scene(self):
-            return {"objects": list(self.objects), "attached_objects": list(self.attached)}
-
-        async def apply_attached_collision_object(self, **args):
-            self.calls.append(("detach", args["object_id"], args["link_name"]))
-            self.attached = [a for a in self.attached if a["id"] != args["object_id"]]
-            self.objects.append({"id": args["object_id"]})
-            return {}
-
-        async def apply_collision_objects(self, objects):
-            for entry in objects:
-                self.calls.append(("remove", entry["id"]))
-                self.objects = [o for o in self.objects if o["id"] != entry["id"]]
-            return {}
-
-    probe = ReachProbe.__new__(ReachProbe)
-    probe.gateway = Gateway()
-    cleared = await probe.clear_leftovers()
-    assert cleared == ["brainlib/3fc9fb64-11", "brainlib/3fc9fb64-obstacle-12", "intelligence_eval/x-ball"]
-    assert probe.gateway.calls[0] == ("detach", "brainlib/3fc9fb64-11", "openarm_right_tcp")
-    assert probe.gateway.objects == [{"id": "someone_else"}] and probe.gateway.attached == []

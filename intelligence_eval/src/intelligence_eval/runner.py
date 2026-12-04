@@ -29,6 +29,7 @@ from typing import Any, Awaitable, Callable
 from intelligence_brain.mcp import McpClient
 
 from .baseline import StudioConfig, run_studio, scenario_id_of, studio_result, studio_scenario
+from .cleanup import clear_leftovers
 from .brain_client import TERMINAL_KIND, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT, capture_chest, save_picture, visible_pixels
 from .disruption import run_disruption
@@ -201,9 +202,6 @@ async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = N
     rejections."""
     rejections: list[dict] = []
     catalogue = await sim.catalogue()
-    # Planner objects that an earlier Brain task left (see
-    # `ReachProbe.clear_leftovers`) would fail every pick of the probe.
-    cleared = await reach.clear_leftovers() if reach is not None else []
     for attempt in range(MAX_LAYOUT_ATTEMPTS):
         try:
             scenario = generate(family, seed, attempt)
@@ -229,7 +227,6 @@ async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = N
         probe = None
         if reach is not None:
             probe, initial = await reach_verdict(sim, reach, scenario, initial)
-            probe["cleared_leftovers"] = cleared
             if not probe["accept"]:
                 rejections.append({"attempt": attempt, "stage": "reach", "reason": probe["reason"], "probe": probe})
                 continue
@@ -400,6 +397,9 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, fam
     started = time.monotonic()
     stage = "prepare"
     try:
+        # What earlier tasks, workflows or tests left in the planner, the
+        # robot brain backend and the grippers (`cleanup`), before setup.
+        record["leftovers"] = await clear_leftovers(robot, config.robot)
         prepared, rejections = await prepare(sim, family, seed, ReachProbe(robot, config.robot) if config.reach_probe else None)
         record["layout_rejections"] = rejections
         record["timings"]["prepare_s"] = round(time.monotonic() - started, 2)

@@ -29,6 +29,7 @@ from pathlib import Path
 from intelligence_brain.mcp import McpClient
 
 from .assets import asset_by_id
+from .cleanup import clear_leftovers
 from .camera import capture_chest, save_picture, visible_pixels
 from .disruption import inject
 from .lock import episode_lock
@@ -286,6 +287,7 @@ async def chest_visibility(sim: Sim, robot: McpClient, prepared: Prepared, out_d
 async def validate_scenario(sim: Sim, robot: McpClient, family: str, seed: int, out_dir: Path) -> dict:
     started = time.monotonic()
     record: dict = {"family": family, "seed": seed}
+    record["leftovers"] = await clear_leftovers(robot)
     prepared, rejections = await prepare(sim, family, seed, ReachProbe(robot))
     record["layout_rejections"] = rejections
     if prepared is None:
