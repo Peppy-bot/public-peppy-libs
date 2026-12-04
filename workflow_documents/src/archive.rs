@@ -133,19 +133,23 @@ fn without_top_directory(files: Vec<BundleFile>) -> Vec<BundleFile> {
     else {
         return files;
     };
-    let inside: Option<Vec<BundleFile>> = files
+    // The path of each file inside the directory, when it holds every file.
+    let inside: Option<Vec<String>> = files
         .iter()
-        .map(|file| {
-            file.path.strip_prefix(&directory).map(|path| BundleFile {
-                path: path.to_owned(),
-                content: file.content.clone(),
-            })
-        })
+        .map(|file| file.path.strip_prefix(&directory).map(str::to_owned))
         .collect();
-    match inside {
-        Some(inside) if inside.iter().any(|file| file.path == BUNDLE_PATH) => inside,
-        _ => files,
-    }
+    let Some(inside) = inside.filter(|paths| paths.iter().any(|path| path == BUNDLE_PATH)) else {
+        return files;
+    };
+    // Only the path of a file changes: its content moves, with no copy.
+    files
+        .into_iter()
+        .zip(inside)
+        .map(|(file, path)| BundleFile {
+            path,
+            content: file.content,
+        })
+        .collect()
 }
 
 /// The archive of `files`, the files of a bundle, within `limits`: the
