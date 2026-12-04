@@ -1,14 +1,14 @@
 //! The macros a node expands over its generated crate, each expanded against stand-ins of the
 //! generated items it names: the port of base_port! sends each message of the base's control
-//! loop field for field, the contexts of base_goal_contexts! end a goal and give its feedback
-//! through the generated context, its final pose and its failure kind mapped, the handlers of
-//! base_motion_handlers! answer a refused goal in its action's failure kinds, and the listeners
-//! of base_listeners! hand the control loop each wheel measurement and each leader setpoint
-//! field for field; and the port names each topic in the log of its refused declare. The macros
-//! name the node's crates by the paths `::peppygen` and `::peppylib`, so this crate stands in for
-//! both under those names, its root holding the items of each, those every such test shares from
-//! node_test_support. It needs nothing of this crate's test code, so it builds against the crate
-//! as a user does.
+//! loop on its own topic, field for field, the contexts of base_goal_contexts! end a goal and
+//! give its feedback through the generated context, its final pose and its failure kind mapped,
+//! the handlers of base_motion_handlers! answer a refused goal in its action's failure kinds,
+//! and the listeners of base_listeners! hand the control loop each wheel measurement and each
+//! leader setpoint field for field and end with their streams; and the port names each topic in
+//! the log of its refused declare. The macros name the node's crates by the paths `::peppygen`
+//! and `::peppylib`, so this crate stands in for both under those names, its root holding the
+//! items of each, those every such test shares from node_test_support. It needs nothing of this
+//! crate's test code, so it builds against the crate as a user does.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
@@ -562,12 +562,12 @@ fn peer(instance_id: &str) -> PeerInfo {
     }
 }
 
-// The port sends each message of the base's control loop field for field: the wheels' hold as
-// the wheel setpoint of the epoch's first measurement, then, once the wheels moved the base
-// ahead, base_states with the odometry's frame, the robot frame, the report's time, the
-// odometry_start_timestamp the base reports, the pose, the twist, the mode and the parts flag,
-// and drive_states with the same state, each limit describe_base answers in its field, and the
-// follow_state.
+// The port sends each message of the base's control loop on its own topic, field for field: the
+// wheels' hold as the wheel setpoint of the epoch's first measurement, then, once the wheels
+// moved the base ahead, base_states with the odometry's frame, the robot frame, the report's
+// time, the odometry_start_timestamp the base reports, the pose, the twist, the mode and the
+// parts flag, drive_states with the same state, each limit describe_base answers in its field
+// and the follow_state, and the transforms.
 #[tokio::test(start_paused = true)]
 async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
     const FIRST_NS: i64 = 1_000 * NANOS_PER_MILLI;
@@ -613,10 +613,14 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
     control_loop.await.expect("the control loop ends");
 
     let published = runner.published.lock().expect("an unpoisoned lock");
-    let payloads = || published.iter().map(|(_, payload)| payload);
-    let hold = payloads().find(|payload| matches!(payload, Payload::WheelSetpoint { .. }));
+    let on = |topic: &'static str| {
+        published
+            .iter()
+            .filter(move |(sent_on, _)| *sent_on == topic)
+            .map(|(_, payload)| payload)
+    };
     assert_eq!(
-        hold,
+        on(joint_setpoints::TOPIC).next(),
         Some(&Payload::WheelSetpoint {
             timestamp: wire_from_ns(FIRST_NS),
             positions: [FIRST_ANGLE; 2],
@@ -624,13 +628,9 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
             efforts: Vec::new(),
         })
     );
-    let state = payloads()
-        .rev()
-        .find_map(|payload| match payload {
-            Payload::BaseState(state) => Some(state),
-            _ => None,
-        })
-        .expect("a base_states");
+    let Some(Payload::BaseState(state)) = on(base_states::TOPIC).next_back() else {
+        panic!("a base_states on its topic");
+    };
     let [x, y, z] = state.pose.position;
     let elapsed_s = Duration::from_nanos((MOVED_NS - FIRST_NS) as u64).as_secs_f64();
     assert!(x > 0.0 && y == 0.0 && z == 0.0, "{state:?}");
@@ -650,15 +650,11 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
     assert_eq!(state.twist.angular_velocity, [0.0; 3]);
     assert_eq!(state.mode, "moving");
     assert!(state.parts_within_footprint);
-    let (drive_state, linear, angular, follow_state) = payloads()
-        .rev()
-        .find_map(|payload| match payload {
-            Payload::DriveState(state, linear, angular, follow_state) => {
-                Some((state, linear, angular, follow_state))
-            }
-            _ => None,
-        })
-        .expect("a drive_states");
+    let Some(Payload::DriveState(drive_state, linear, angular, follow_state)) =
+        on(drive_states::TOPIC).next_back()
+    else {
+        panic!("a drive_states on its topic");
+    };
     assert_eq!(drive_state, state);
     let limits = config.motion_limits();
     assert_eq!(
@@ -684,7 +680,10 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
         }
     );
     assert_eq!(follow_state, FollowState::Following.as_str());
-    assert!(payloads().any(|payload| matches!(payload, Payload::Transforms(_))));
+    assert!(matches!(
+        on(transforms::TOPIC).next(),
+        Some(Payload::Transforms(_))
+    ));
 }
 
 // The port declares each topic's publisher under its own output's name: a port whose declare of
@@ -1141,7 +1140,8 @@ async fn an_admitted_goal_reaches_the_control_loop_field_for_field() {
 // Each listener hands the control loop its stream's messages field for field: a wheel
 // measurement as the wheels' state at its time on the node's clock (ns), with the instance of
 // the peer that sent it, and a leader's setpoint placed from its frame in the robot frame,
-// stamped with its arrival on the node's clock.
+// stamped with its arrival on the node's clock; and each ends once its stream gives no message
+// more.
 #[tokio::test]
 async fn the_listeners_hand_each_message_to_the_control_loop_field_for_field() {
     const ARRIVAL_NS: i64 = 5_000 * NANOS_PER_MILLI;
@@ -1183,8 +1183,16 @@ async fn the_listeners_hand_each_message_to_the_control_loop_field_for_field() {
         quaternion_of_yaw(FRAC_PI_2),
     )]));
     let (events, mut receiving) = mpsc::channel(4);
-    streams::run_wheel_listener(Arc::clone(&runner), events.clone()).await;
-    streams::run_setpoint_listener(runner, placer, events).await;
+    within(
+        "the wheel listener's end once its stream gives no message more",
+        streams::run_wheel_listener(Arc::clone(&runner), events.clone()),
+    )
+    .await;
+    within(
+        "the setpoint listener's end once its stream gives no message more",
+        streams::run_setpoint_listener(runner, placer, events),
+    )
+    .await;
 
     let Some(Event::Wheels(wheels)) = within("the wheels' state", receiving.recv()).await else {
         panic!("the wheels' state");

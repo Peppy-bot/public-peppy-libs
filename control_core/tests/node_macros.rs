@@ -1,15 +1,15 @@
 //! The macros a robot node expands over its generated crate, each expanded against stand-ins
 //! of the generated items it names: the followers of a link of transforms take a message of
-//! each of its topics into the robot's tree under the publisher that sent it, and hand each
-//! message of transforms to the node's observer before the tree takes it, the payload of a
-//! message of transforms carries each record field for field and goes out on a publisher
-//! through the node's messaging, the node's clock is the wall clock or reads the ticks of its
-//! simulated domain until their end ends the node, the runtime's clock reads the runtime's
-//! reading, and the bringup gate opens once the robot's initializer reports the robot ready.
-//! The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so this crate
-//! stands in for both under those names, its root holding the items of each, those every such
-//! test shares from node_test_support. It needs nothing of this crate's test code, so it builds
-//! against the crate as a user does.
+//! each of its topics into the robot's tree under the publisher that sent it, each follower
+//! ending once its topic gives no message more, and hand each message of transforms to the
+//! node's observer before the tree takes it, the payload of a message of transforms carries
+//! each record field for field and goes out on a publisher through the node's messaging, the
+//! node's clock is the wall clock or reads the ticks of its simulated domain until their end
+//! ends the node, the runtime's clock reads the runtime's reading, and the bringup gate opens
+//! once the robot's initializer reports the robot ready. The macros name the node's crates by
+//! the paths `::peppygen` and `::peppylib`, so this crate stands in for both under those names,
+//! its root holding the items of each, those every such test shares from node_test_support. It
+//! needs nothing of this crate's test code, so it builds against the crate as a user does.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
@@ -32,16 +32,19 @@ use control_core::sync::wait_for;
 use frame_tree::{FrameName, LookupTime, MovingMessage, Stamp, TransformRecord};
 use node_test_support::generated::{Record, take_queued};
 use node_test_support::within;
+use tokio::sync::watch;
 
 /// The members of a node whose link of transforms carries the messages of `moving` on
-/// transforms and those of `fixed` on static_transforms, each once, to its one subscription;
-/// whose subscription to its clock gives the times of `ticks`, then its end; and whose
-/// robot_init, bound to the producer `robot_init`, answers each ask of is_ready, recorded in
-/// `asked`, with the next answer of `readiness`, and not ready once they run out.
+/// transforms and those of `fixed` on static_transforms, each once, to its one subscription,
+/// each subscription holding `followed` open until its follower drops it; whose subscription
+/// to its clock gives the times of `ticks`, then its end; and whose robot_init, bound to the
+/// producer `robot_init`, answers each ask of is_ready, recorded in `asked`, with the next
+/// answer of `readiness`, and not ready once they run out.
 #[derive(Default)]
 pub struct Members {
     moving: Mutex<Vec<(ProducerRef, other_transforms::transforms::Message)>>,
     fixed: Mutex<Vec<(ProducerRef, other_transforms::static_transforms::Message)>>,
+    followed: watch::Sender<()>,
     ticks: Mutex<VecDeque<u64>>,
     robot_init: ProducerRef,
     readiness: Mutex<VecDeque<bool>>,
@@ -59,13 +62,35 @@ pub struct TransformsItem {
     pub orientation: [f64; 4],
 }
 
+/// A subscription of the link: the messages queued on its topic, each with its sender, in
+/// order, then its end. It holds the node's `followed` open until its follower drops it.
+pub struct LinkSubscription<M> {
+    messages: Subscription<ProducerRef, M>,
+    _follower: watch::Receiver<()>,
+}
+
+impl<M> LinkSubscription<M> {
+    /// The subscription to the messages queued on `queue`, which it takes, holding the
+    /// `followed` of `runner` open.
+    fn of(runner: &NodeRunner, queue: &Mutex<Vec<(ProducerRef, M)>>) -> Self {
+        Self {
+            messages: Subscription::of(queue),
+            _follower: runner.members.followed.subscribe(),
+        }
+    }
+
+    pub async fn next(&mut self) -> Result<Option<(ProducerRef, M)>> {
+        self.messages.next().await
+    }
+}
+
 /// The node's generated module of its consumed link of transforms.
 pub mod other_transforms {
     pub mod transforms {
         use std::time::SystemTime;
 
         pub use crate::TransformsItem as MessageTransformsItem;
-        use crate::{NodeRunner, ProducerRef, Result, Subscription};
+        use crate::{LinkSubscription, NodeRunner, Result};
 
         pub struct Message {
             pub timestamp: SystemTime,
@@ -73,21 +98,21 @@ pub mod other_transforms {
             pub start_timestamp: SystemTime,
         }
 
-        pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<ProducerRef, Message>> {
-            Ok(Subscription::of(&runner.members.moving))
+        pub async fn subscribe(runner: &NodeRunner) -> Result<LinkSubscription<Message>> {
+            Ok(LinkSubscription::of(runner, &runner.members.moving))
         }
     }
 
     pub mod static_transforms {
         pub use crate::TransformsItem as MessageTransformsItem;
-        use crate::{NodeRunner, ProducerRef, Result, Subscription};
+        use crate::{LinkSubscription, NodeRunner, Result};
 
         pub struct Message {
             pub transforms: Vec<MessageTransformsItem>,
         }
 
-        pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<ProducerRef, Message>> {
-            Ok(Subscription::of(&runner.members.fixed))
+        pub async fn subscribe(runner: &NodeRunner) -> Result<LinkSubscription<Message>> {
+            Ok(LinkSubscription::of(runner, &runner.members.fixed))
         }
     }
 }
@@ -283,7 +308,8 @@ fn producer(instance_id: &str) -> ProducerRef {
 
 // The arm 1 m along the base link's x at 20 s on transforms and the camera fixed 1 m above the
 // arm on static_transforms, each from a publisher of its own, place the camera at (1, 0, 1) in
-// the base link at 20 s: each message reaches the tree, every record parent first.
+// the base link at 20 s: each message reaches the tree, every record parent first. Each
+// follower ends once its topic gives no message more, dropping its subscription.
 #[tokio::test(start_paused = true)]
 async fn the_followers_take_both_topics_of_the_link_into_the_tree() {
     let (clock, ticks) = NodeClock::simulation();
@@ -324,6 +350,11 @@ async fn the_followers_take_both_topics_of_the_link_into_the_tree() {
     .expect("the followers take both messages")
     .expect("the camera in the base link");
     assert_eq!(camera.placement.position(), [1.0, 0.0, 1.0]);
+    within(
+        "each follower's end once its topic gives no message more",
+        runner.members.followed.closed(),
+    )
+    .await;
 }
 
 /// Whether `tree` places the arm in the base link at `at`, looking once.
