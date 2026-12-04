@@ -48,6 +48,8 @@ log = logging.getLogger(__name__)
 MAX_LAYOUT_ATTEMPTS = 6
 # Apply failures that mean another client holds the setup or the robot.
 HELD_SETUP_KINDS = ("claimed", "leased", "halted")
+# With --layout-from, how many times the one layout attempt is applied.
+FIXED_LAYOUT_TRIES = 3
 DRIFT_M = 0.03
 FEASIBLE_TILT_DEG = 10.0
 # The Brain's own default wall budget; the evaluator stops a task this much
@@ -194,15 +196,22 @@ async def _reach_verdict(reach: ReachProbe, scenario: Scenario, initial: Snapsho
     return {**result, "accept": result["ok"], "reason": "" if result["ok"] else f"no arm reaches {', '.join(result['unreachable'])}"}
 
 
-async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = None) -> tuple[Prepared | None, list[dict]]:
+async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = None, attempt: int | None = None) -> tuple[Prepared | None, list[dict]]:
     """Draw and apply layout attempts of a seed until one stands as planned
     and, with `reach`, until an arm reaches every pick and place the task
     needs (for NEG_UNREACHABLE: until no arm reaches the named item). Returns
     the prepared world (None when every attempt was rejected) and the
-    rejections."""
+    rejections.
+
+    With `attempt` (`--layout-from`), only that layout attempt stands up:
+    applied again up to FIXED_LAYOUT_TRIES times if it does not stand as
+    planned, and the reach probe runs for the record without rejecting it,
+    so that the scene is the one another run used."""
     rejections: list[dict] = []
     catalogue = await sim.catalogue()
-    for attempt in range(MAX_LAYOUT_ATTEMPTS):
+    fixed = attempt is not None
+    attempts = [attempt] * FIXED_LAYOUT_TRIES if fixed else list(range(MAX_LAYOUT_ATTEMPTS))
+    for attempt in attempts:
         try:
             scenario = generate(family, seed, attempt)
         except LayoutError as error:
@@ -227,11 +236,32 @@ async def prepare(sim: Sim, family: str, seed: int, reach: ReachProbe | None = N
         probe = None
         if reach is not None:
             probe, initial = await reach_verdict(sim, reach, scenario, initial)
-            if not probe["accept"]:
+            if fixed:
+                probe["enforced"] = False
+            elif not probe["accept"]:
                 rejections.append({"attempt": attempt, "stage": "reach", "reason": probe["reason"], "probe": probe})
                 continue
         return Prepared(scenario, world_text, initial, applied, settle.to_dict(), verdict, rejections, probe), rejections
     return None, rejections
+
+
+def layout_source(run_dir: Path, episode_id: str) -> dict:
+    """The accepted layout attempt, instruction and placements of
+    `episode_id` in the run `run_dir`; `attempt` None (with `problem`)
+    when that run has no accepted layout for it."""
+    path = Path(run_dir) / "episodes" / f"{episode_id}.json"
+    found: dict = {"run": str(run_dir), "attempt": None}
+    if not path.exists():
+        return {**found, "problem": f"{path} does not exist"}
+    record = json.loads(path.read_text())
+    scenario = record.get("scenario") or {}
+    if scenario.get("attempt") is None:
+        return {**found, "problem": f"{path} has no accepted layout (status {record.get('status')})"}
+    return {**found, "attempt": int(scenario["attempt"]), "instruction": record.get("instruction"), "placements": scenario.get("placements")}
+
+
+def same_placements(a, b) -> bool:
+    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
 
 
 async def judged_state(sim: Sim) -> tuple[Snapshot, Snapshot, dict]:
@@ -283,6 +313,9 @@ class EpisodeConfig:
     studio: StudioConfig | None = None
     # The shared simulation lock, held for each episode (see `lock`).
     lock_file: str | None = None
+    # A run directory whose episodes' accepted layout attempts this run
+    # uses (`--layout-from`): the same scene and instruction per episode id.
+    layout_from: Path | None = None
 
     @property
     def outer_timeout_s(self) -> float:
@@ -400,7 +433,17 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, fam
         # What earlier tasks, workflows or tests left in the planner, the
         # robot brain backend and the grippers (`cleanup`), before setup.
         record["leftovers"] = await clear_leftovers(robot, config.robot)
-        prepared, rejections = await prepare(sim, family, seed, ReachProbe(robot, config.robot) if config.reach_probe else None)
+        source = None
+        if config.layout_from is not None:
+            source = layout_source(config.layout_from, episode_id)
+            record["layout_from"] = {key: value for key, value in source.items() if key not in ("placements", "instruction")}
+            if source.get("attempt") is None:
+                record["status"] = "infrastructure_failure"
+                record["infrastructure_failure"] = {"stage": "layout_from", "message": source["problem"]}
+                return record
+        prepared, rejections = await prepare(
+            sim, family, seed, ReachProbe(robot, config.robot) if config.reach_probe else None, attempt=source["attempt"] if source else None
+        )
         record["layout_rejections"] = rejections
         record["timings"]["prepare_s"] = round(time.monotonic() - started, 2)
         if prepared is None:
@@ -408,10 +451,19 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, fam
             held = [rejection for rejection in rejections if rejection.get("failure_kind") in HELD_SETUP_KINDS]
             if held:
                 record["infrastructure_failure"] = {"stage": "setup_claimed", "message": held[-1]["reason"][:400]}
+            elif source is not None:
+                record["infrastructure_failure"] = {"stage": "world", "message": f"layout attempt {source['attempt']} (from {config.layout_from}) did not stand as planned in {FIXED_LAYOUT_TRIES} tries"}
             else:
                 record["infrastructure_failure"] = {"stage": "world", "message": f"every one of {MAX_LAYOUT_ATTEMPTS} layout attempts was rejected"}
             return record
         scenario = prepared.scenario
+        if source is not None:
+            same = scenario.instruction == source["instruction"] and same_placements(scenario.to_dict().get("placements"), source["placements"])
+            record["layout_from"]["same_scene"] = same
+            if not same:
+                record["status"] = "infrastructure_failure"
+                record["infrastructure_failure"] = {"stage": "layout_from", "message": f"attempt {source['attempt']} does not draw the scene of {config.layout_from}"}
+                return record
         record.update(
             scenario=scenario.to_dict(),
             group=scenario.group,

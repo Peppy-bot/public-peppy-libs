@@ -251,3 +251,65 @@ async def test_a_held_setup_stops_the_layout_attempts(tmp_path):
         record = await run_episode(ClaimedSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["infrastructure_failure"]["stage"] == "setup_claimed"
     assert len(record["layout_rejections"]) == 1 and not brain.started
+
+
+def _source_run(tmp_path, family, seed, attempt):
+    """A run directory whose episode accepted layout `attempt`."""
+    scenario = generate(family, seed, attempt)
+    run = tmp_path / "source"
+    (run / "episodes").mkdir(parents=True)
+    record = {"episode_id": f"{family}-s{seed}", "status": "completed", "scenario": scenario.to_dict(), "instruction": scenario.instruction}
+    (run / "episodes" / f"{family}-s{seed}.json").write_text(json.dumps(record))
+    return run, scenario
+
+
+class RejectingProbe:
+    """A reach probe that rejects every layout."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def pick(self, snapshot, name, position, orientation):
+        return {"object": name, "ok": False}
+
+    async def place(self, snapshot, name, position, orientation):
+        return {"target": name, "ok": False}
+
+    async def refresh_map(self):
+        pass
+
+    async def scenario(self, check, snapshot, position, orientation):
+        return {"ok": False, "unreachable": ["everything"], "picks": [], "places": []}
+
+
+async def test_layout_from_runs_the_scene_of_another_run_without_redrawing(tmp_path, monkeypatch):
+    from intelligence_eval import runner
+
+    class PosedSim(FakeSim):
+        async def robot_pose(self, robot="alpha"):
+            return [0.89775, 0.0, 0.47], [0.0, 0.0, 0.0, 1.0]
+
+    source, scenario = _source_run(tmp_path, "T3", 0, 2)
+    monkeypatch.setattr(runner, "ReachProbe", RejectingProbe)
+    sim = PosedSim()
+    brain = FakeBrain(outcome="failed")
+    cfg = EpisodeConfig(out=tmp_path / "out", options={}, label="matched", grace_s=0.0, layout_from=source)
+    async with BrainClient("http://brain", transport=brain.transport()) as client:
+        record = await run_episode(sim, FakeRobot(), client, "T3", 0, cfg)
+    assert record["status"] == "completed", record["infrastructure_failure"]
+    assert record["scenario"]["attempt"] == 2 and record["instruction"] == scenario.instruction
+    assert record["layout_from"] == {"run": str(source), "attempt": 2, "same_scene": True}
+    # The probe ran for the record and rejected the layout, which still ran.
+    assert record["reach_probe"]["accept"] is False and record["reach_probe"]["enforced"] is False
+    assert record["layout_rejections"] == []
+
+
+async def test_layout_from_without_an_accepted_layout_is_an_infrastructure_failure(tmp_path):
+    source = tmp_path / "source"
+    (source / "episodes").mkdir(parents=True)
+    (source / "episodes" / "T1-s0.json").write_text(json.dumps({"episode_id": "T1-s0", "status": "infrastructure_failure", "scenario": None}))
+    cfg = EpisodeConfig(out=tmp_path / "out", options={}, label="matched", grace_s=0.0, reach_probe=False, layout_from=source)
+    record = await run_episode(FakeSim(), FakeRobot(), None, "T1", 0, cfg)
+    assert record["status"] == "infrastructure_failure" and record["infrastructure_failure"]["stage"] == "layout_from"
+    record = await run_episode(FakeSim(), FakeRobot(), None, "T1", 1, cfg)
+    assert record["infrastructure_failure"]["stage"] == "layout_from" and "does not exist" in record["infrastructure_failure"]["message"]

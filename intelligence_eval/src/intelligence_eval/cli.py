@@ -105,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--system", choices=("brain", "studio_workflow"), default="brain", help="the system under test")
     run.add_argument("--studio-eval-bin", type=Path, help="the studio-chat eval program (default: <workspace>/baseline/platform/target/debug/eval)")
     run.add_argument("--studio-config", type=Path, help="its configuration (default: <workspace>/baseline/studio-chat.eval.json5)")
+    run.add_argument("--layout-from", type=Path, help="a run directory: each episode uses the layout attempt that run accepted for it (same scene and instruction); the reach probe runs but does not reject")
 
     validate = commands.add_parser("validate", help="validate scenarios and judges in the simulation (no Brain)")
     _common(validate)
@@ -132,6 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     full.add_argument("--ablation-families", help="families of the ablation (default: T1-T6 of the suite)")
     full.add_argument("--studio-eval-bin", type=Path)
     full.add_argument("--studio-config", type=Path)
+    full.add_argument("--layout-from", type=Path, help="a run directory whose accepted layout attempts every system uses (see run --layout-from)")
 
     scenarios = commands.add_parser("scenarios", help="print the scenarios of a suite (instruction and layout)")
     _common(scenarios)
@@ -153,6 +155,7 @@ async def run_system(
     lock_file: str | None,
     studio_bin: Path | None = None,
     studio_config: Path | None = None,
+    layout_from: Path | None = None,
 ) -> dict | None:
     """Run `episodes` through one system, write the run's frozen config and
     summary under `out`; the summary, or None when the system is not there."""
@@ -165,6 +168,7 @@ async def run_system(
         "brain_url": brain_url,
         "options": options,
         "brain_commit": git_commit(REPOSITORY),
+        "layout_from": str(layout_from) if layout_from else None,
         "started_at": now_iso(),
     }
     studio = None
@@ -202,7 +206,14 @@ async def run_system(
         (out / "frozen_config.json").write_text(json.dumps(frozen, indent=1, default=str))
         sim, robot = open_clients(sim_endpoint, robot_endpoint)
         try:
-            config = EpisodeConfig(out=out, options=options, label=label, system=system, studio=studio, lock_file=lock_file)
+            # The robot brain backend's models (vlm_router_brain), which the
+            # Studio Chat workflows and the backend option of the Brain call.
+            try:
+                frozen["robot_brain_model"] = await robot.run_tool("brain.get_model", {"robot": "alpha"}, deadline_s=30.0)
+            except Exception as error:  # recorded, not fatal
+                frozen["robot_brain_model"] = {"error": f"{type(error).__name__}: {str(error)[:200]}"}
+            (out / "frozen_config.json").write_text(json.dumps(frozen, indent=1, default=str))
+            config = EpisodeConfig(out=out, options=options, label=label, system=system, studio=studio, lock_file=lock_file, layout_from=layout_from)
 
             def progress(record: dict) -> None:
                 judgement = record.get("judgement") or {}
@@ -237,6 +248,7 @@ async def _run(args: argparse.Namespace) -> int:
         lock_file=lock_path(args.sim_lock),
         studio_bin=args.studio_eval_bin,
         studio_config=args.studio_config,
+        layout_from=args.layout_from,
     )
     return 0 if summary is not None else 2
 
@@ -251,7 +263,7 @@ async def _full(args: argparse.Namespace) -> int:
         return 2
     base.mkdir(parents=True)
     options = parse_options(args.options)
-    common = dict(source=source, root=root, brain_url=args.brain, sim_endpoint=args.sim, robot_endpoint=args.robot_endpoint, lock_file=lock_path(args.sim_lock))
+    common = dict(source=source, root=root, brain_url=args.brain, sim_endpoint=args.sim, robot_endpoint=args.robot_endpoint, lock_file=lock_path(args.sim_lock), layout_from=args.layout_from)
     plan = [("brain", "brain", episodes, options)]
     if not args.skip_baseline:
         plan.append(("studio_workflow", "studio_workflow", episodes, {"max_wall_s": options.get("max_wall_s", DEFAULT_MAX_WALL_S)}))

@@ -82,7 +82,7 @@ async def test_every_episode_records_its_cleanup(tmp_path, monkeypatch):
     robot = LeftoverRobot()
     seen = []
 
-    async def prepare(sim, family, seed, reach=None):
+    async def prepare(sim, family, seed, reach=None, attempt=None):
         seen.append(list(robot.objects))
         return None, []
 
