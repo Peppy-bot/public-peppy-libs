@@ -576,6 +576,7 @@ fn map_of_episode(planner: &Planner, robot: &Robot, episode: &Episode) -> (Voxel
                 max_range_m: planner.max_range_m,
             },
             &robot.mask(&arms, &fingers, planner.padding),
+            Transform::IDENTITY,
         )
         .expect("the map and every scan stand in the robot frame");
         last_taken = Some(*at);

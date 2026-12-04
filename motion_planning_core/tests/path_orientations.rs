@@ -252,6 +252,7 @@ fn plan_until<const N: usize, const D: usize>(
         &Scene {
             map: &voxels,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 1,
             objects: Objects::none(),
         },

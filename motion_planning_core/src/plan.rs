@@ -119,6 +119,7 @@ use std::time::{Duration, Instant};
 
 use chain_kinematics::{Chain, Draws, Limit};
 use control_core::path_timing::{MIN_JOINT_CHANGE_RAD, RoundedPath, distinct_joint_waypoints};
+use nalgebra::Isometry3;
 use occupancy_map::{DistanceField, VoxelMap};
 use ompl_bridge::{
     CheckError, Checks, Ending, GoalSample, GoalSampling, Goals, Motion, Plan, PlanError, Planner,
@@ -183,11 +184,16 @@ const ROUNDING_SLACK_M: f64 = 1e-9;
 /// meters long to well under a nanometer.
 const BISECTIONS: usize = 48;
 
-/// What a plan keeps clear of: the map as it stood at `stamp`, and the objects of the
-/// planning scene.
+/// What a plan keeps clear of: the map as it stood at `stamp`, in its own frame, and the
+/// objects of the planning scene.
 pub struct Scene<'a> {
     pub map: &'a VoxelMap,
     pub field: &'a DistanceField,
+    /// Where the robot frame stands in the map's frame: each body of the arms, placed in the
+    /// robot frame, meets the map there, as MoveIt meets its octree where the pose its world
+    /// gives it places it (moveit2 2.15.2, planning_scene.cpp:1505-1530). The identity for a
+    /// map in the robot frame.
+    pub robot_in_map: Isometry3<f64>,
     /// The stamp of the last frame the map took in, in nanoseconds. It joins the
     /// request's seed, so the same request on the same map gives the same path.
     pub stamp: u64,
@@ -198,7 +204,9 @@ impl<'a> Scene<'a> {
     /// The surroundings of a state in the scene at the clearance of each term of
     /// `clearances`.
     fn surroundings(&self, clearances: [f64; TERMS]) -> Surroundings<'a> {
-        Surroundings::new(self.map, self.field, clearances).with_objects(self.objects)
+        Surroundings::new(self.map, self.field, clearances)
+            .with_objects(self.objects)
+            .with_robot_in_map(self.robot_in_map)
     }
 }
 
@@ -540,7 +548,10 @@ fn refined<const N: usize, const D: usize>(
     let seed = u64::from(mixed_seed(request.seed, scene.stamp).get());
     let refinement = chomp::refine(
         arms,
-        field,
+        chomp::FieldInMap {
+            field,
+            robot_in_map: scene.robot_in_map,
+        },
         &path,
         request.min_clearance_m,
         seed,
@@ -2425,6 +2436,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -2530,6 +2542,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -2597,6 +2610,7 @@ pub(crate) mod tests {
             let scene = Scene {
                 map: &map,
                 field: &field,
+                robot_in_map: Isometry3::identity(),
                 stamp: 0,
                 objects: Objects::none(),
             };
@@ -2686,6 +2700,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -2790,6 +2805,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -2891,6 +2907,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3082,6 +3099,7 @@ pub(crate) mod tests {
             &Scene {
                 map: &map,
                 field: &field,
+                robot_in_map: Isometry3::identity(),
                 stamp: 1,
                 objects: Objects::none(),
             },
@@ -3131,6 +3149,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3260,6 +3279,7 @@ pub(crate) mod tests {
             Scene {
                 map: &self.map,
                 field: &self.field,
+                robot_in_map: Isometry3::identity(),
                 stamp: 1,
                 objects: Objects::none(),
             }
@@ -3421,6 +3441,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3471,6 +3492,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3512,6 +3534,7 @@ pub(crate) mod tests {
             let scene = Scene {
                 map: &map,
                 field: &field,
+                robot_in_map: Isometry3::identity(),
                 stamp: 0,
                 objects: Objects::none(),
             };
@@ -3577,6 +3600,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3722,6 +3746,7 @@ pub(crate) mod tests {
         let met = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: objects.objects(&[]),
         };
@@ -3909,6 +3934,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3967,6 +3993,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };

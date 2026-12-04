@@ -11,7 +11,10 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
   voxels inside a box, `clear`s, clears the voxels a collision object's shape intersects
   or touches, gives its voxels seen from above as `Columns` and clears every voxel of a
   column (`clear_columns`), and gives the map `recentered` over other bounds, each voxel
-  both bounds hold keeping what it held. `Scan::readings` gives each point of a scan in
+  both bounds hold keeping what it held. `Bounds::square_around` gives the square a map
+  rolling with a robot holds about it, of a fixed half side and height band, as Nav2's
+  rolling costmap keeps its size and moves its origin (Nav2 1.5.2, nav2_costmap_2d
+  layered_costmap.cpp:144-148). `Scan::readings` gives each point of a scan in
   the map's frame as the map inserts it (`Reading`), and `insert_clearing` inserts a scan
   with more points that clear and mark nothing.
 - `RobotCutout` is the robot's body to cut out: its chains placed and the body around

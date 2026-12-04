@@ -1121,6 +1121,7 @@ mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -1193,6 +1194,7 @@ mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -1226,6 +1228,7 @@ mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };

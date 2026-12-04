@@ -241,6 +241,7 @@ fn plan<const N: usize, const D: usize>(
         &Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 1,
             objects: Objects::none(),
         },
