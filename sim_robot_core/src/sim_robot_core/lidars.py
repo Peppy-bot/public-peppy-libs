@@ -42,6 +42,9 @@ from sim_robot_core.errors import ModelEntryError
 # ray not measured and of a ray that met nothing within the lidar's range.
 UNMEASURED_MARK_M = 0.0
 NO_RETURN_MARK_M = 10000.0
+# The largest range a lidar measures, to the millimeter, that a scan's f32 carries below
+# NO_RETURN_MARK_M; Waldo's sim_core holds the same, LIDAR_LARGEST_MAX_RANGE.
+LARGEST_MAX_RANGE_M = 9999.999
 # The most scans a second a sweep takes, as Waldo bounds it.
 MAX_SCAN_RATE_HZ = 100
 
@@ -347,10 +350,12 @@ def lidar_configs(
 def _config(source: str, lidar, placed, sweep: LidarSweep) -> LidarConfig:
     """The config of `lidar`, whose frame the fixed transform in `placed`
     places in its link."""
-    if lidar.range.max >= NO_RETURN_MARK_M:
+    carried = float(np.float32(lidar.range.max))
+    if carried >= NO_RETURN_MARK_M:
         raise ModelEntryError(
-            f"{source}: lidar '{lidar.name}' measures to {lidar.range.max} m, and lidar_2d "
-            f"marks {NO_RETURN_MARK_M} m as no return: give its URDF sensor a <max> below it"
+            f"{source}: lidar '{lidar.name}' measures to {lidar.range.max} m, which a scan's f32 "
+            f"carries as {carried} m, and lidar_2d marks {NO_RETURN_MARK_M} m as no return: give "
+            f"its URDF sensor a <max> of at most {LARGEST_MAX_RANGE_M}"
         )
     mount = placed[lidar.frame]
     x, y, z = (float(coordinate) for coordinate in mount.position)

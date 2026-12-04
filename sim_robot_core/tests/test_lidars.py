@@ -21,6 +21,7 @@ from robot_description_py import model
 
 from sim_robot_core.errors import ModelEntryError
 from sim_robot_core.lidars import (
+    LARGEST_MAX_RANGE_M,
     NO_RETURN_MARK_M,
     UNMEASURED_MARK_M,
     LidarConfig,
@@ -200,6 +201,13 @@ class TestConfigs:
     def test_a_range_to_the_mark_of_no_return_is_refused(self):
         with pytest.raises(ModelEntryError, match="lidar 'scanner' measures to 10000.0 m"):
             one_lidar(Lidar(range=Range(max=NO_RETURN_MARK_M)))
+
+    # A range that a scan's f32 carries as the mark of no return is refused, as Waldo refuses
+    # 9999.9999, naming the largest range taken, which is taken.
+    def test_a_range_a_scans_f32_carries_as_the_mark_is_refused(self):
+        with pytest.raises(ModelEntryError, match="carries as 10000.0 m, .* a <max> of at most 9999.999$"):
+            one_lidar(Lidar(range=Range(max=9999.9999)))
+        assert one_lidar(Lidar(range=Range(max=LARGEST_MAX_RANGE_M))).max_range_m == LARGEST_MAX_RANGE_M
 
 
 class TestRays:
