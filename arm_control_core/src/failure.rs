@@ -135,7 +135,7 @@ mod tests {
     use super::*;
 
     use crate::robot::arm_name;
-    use crate::test_support::LEFT;
+    use arm_fixtures::LEFT;
 
     #[test]
     fn a_labeled_failure_keeps_its_kind_and_names_the_label_first() {

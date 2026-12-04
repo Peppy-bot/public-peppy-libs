@@ -37,8 +37,8 @@ pub struct GuardAt {
 impl GuardAt {
     /// A disabled guard with the limbs at `held` on a mount that fixed joints
     /// alone carry: the guard of a test whose checker judges the path alone.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn disabled(held: GovState) -> Self {
+    #[cfg(test)]
+    pub(crate) fn disabled(held: GovState) -> Self {
         Self {
             held,
             mount: Vec::new(),

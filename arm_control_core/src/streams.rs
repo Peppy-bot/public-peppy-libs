@@ -966,13 +966,14 @@ mod tests {
     use control_core::loop_time::LoopTime;
     use control_core::node_clock::NodeClock;
     use control_core::robot_tree::RobotTree;
-    use control_core::test_support::{RUNTIME_NS, runtime_clock};
     use frame_tree::{FrameName, MovingMessage, Publisher, TransformRecord};
+    use node_test_support::{RUNTIME_NS, runtime_clock};
     use srs_model::nalgebra::{Isometry3, Vector3};
 
     use std::collections::VecDeque;
 
-    use crate::test_support::{LEFT, RIGHT, measured_at, placer_waiting, pose_setpoint};
+    use crate::test_support::{placer_waiting, pose_setpoint};
+    use arm_fixtures::{LEFT, RIGHT, measured_at};
 
     /// The time on the runtime's paused clock a test grants a follower to
     /// take what its slots give. The runtime moves the paused clock only once

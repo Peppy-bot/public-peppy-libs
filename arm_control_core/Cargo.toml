@@ -6,9 +6,6 @@ description = "The control of a robot's two 7-joint arms with grippers, as a bac
 
 [workspace]
 
-[features]
-testing = []
-
 [dependencies]
 control_core = { path = "../control_core", features = ["nalgebra"] }
 frame_tree = { path = "../frame_tree" }
@@ -21,13 +18,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 tracing = "0.1"
 
 [dev-dependencies]
-control_core = { path = "../control_core", features = ["testing"] }
+arm_fixtures = { path = "../arm_fixtures" }
 hegeltest = { version = "0.51", features = ["static-engine"] }
+node_test_support = { path = "../node_test_support" }
 tokio = { version = "1", features = ["test-util"] }
-
-[[test]]
-name = "node_macros"
-required-features = ["testing"]
 
 [profile.dev.package.self_collision_model]
 opt-level = 3

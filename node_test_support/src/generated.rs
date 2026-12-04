@@ -1,4 +1,4 @@
-//! What a node's generated crates hold that the macros of this crate and of
+//! What a node's generated crates hold that the macros of control_core and of
 //! the crates on it name, as the tests that expand those macros stand them
 //! in: the generated crate's error and result, the node's runner with the
 //! processor of the instance the runtime bound the node to and the clock it
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
-use crate::sync::lock_ignoring_poison;
+use control_core::sync::lock_ignoring_poison;
 
 /// The generated crate's error.
 #[derive(Debug)]

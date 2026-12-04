@@ -7,12 +7,13 @@
 //! field for field; and the port names each topic in the log of its refused declare. The macros
 //! name the node's crates by the paths `::peppygen` and `::peppylib`, so this crate stands in for
 //! both under those names, its root holding the items of each, those every such test shares from
-//! control_core's test_support.
+//! node_test_support. It needs nothing of this crate's test code, so it builds against the crate
+//! as a user does.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
 
-pub use control_core::test_support::generated::{
+pub use node_test_support::generated::{
     CancelCause, Decisions, Error, GoalDecision, GoalRequest, IDENTITY, NANOS_PER_MILLI,
     ProducerRef, QueuedGoals, Record, Result, Seen, Subscription,
 };
@@ -34,11 +35,11 @@ use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::robot_tree::{
     MOBILE_ROBOT_FRAME, ODOMETRY_FRAME, Placer, RobotTree, mobile_robot_frame,
 };
-use control_core::test_support::{
-    Logged, RUNTIME_NS, SharedRuntimeClock, runtime_clock, shared_runtime_clock, within,
-};
 use frame_tree::arithmetic::quaternion_of_yaw;
 use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
+use node_test_support::{
+    Logged, RUNTIME_NS, SharedRuntimeClock, runtime_clock, shared_runtime_clock, within,
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// The pose of a message of base_state's topics.
@@ -109,7 +110,7 @@ pub enum Payload {
     Transforms(MovingMessage),
 }
 
-pub type TopicPublisher = control_core::test_support::generated::TopicPublisher<Payload>;
+pub type TopicPublisher = node_test_support::generated::TopicPublisher<Payload>;
 
 /// The peer that sent a message.
 pub struct PeerInfo {
@@ -128,7 +129,7 @@ pub struct Members {
     move_decisions: Decisions<move_base::FailureKind>,
 }
 
-pub type NodeRunner = control_core::test_support::generated::NodeRunner<Members, Payload>;
+pub type NodeRunner = node_test_support::generated::NodeRunner<Members, Payload>;
 
 /// A topic the base publishes on, its message built from its fields.
 macro_rules! emitted_topic {
@@ -476,7 +477,7 @@ mod actions {
     base_control_core::base_motion_handlers! {
         context: Generated,
         port: Port,
-        clock: control_core::test_support::shared_runtime_clock,
+        clock: node_test_support::shared_runtime_clock,
         drive_base: drive_base,
         move_base: move_base,
     }
@@ -489,7 +490,7 @@ mod streams {
 
     base_control_core::base_listeners! {
         port: Port,
-        clock: control_core::test_support::runtime_clock,
+        clock: node_test_support::runtime_clock,
         wheel_joint_states: joint_states,
         drive_setpoints: drive_setpoints,
     }

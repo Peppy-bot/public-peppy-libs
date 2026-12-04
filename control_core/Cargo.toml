@@ -11,7 +11,6 @@ description = "Shared control-loop and runtime primitives for the robot nodes an
 
 [features]
 nalgebra = ["dep:nalgebra", "frame_tree/nalgebra"]
-testing = ["dep:tracing-subscriber"]
 
 [dependencies]
 frame_tree = { path = "../frame_tree" }
@@ -19,14 +18,9 @@ nalgebra = { version = "0.35", optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 thiserror = "2"
-tracing-subscriber = { version = "0.3", optional = true }
 
 [dev-dependencies]
 hegeltest = { version = "0.51", features = ["static-engine"] }
+node_test_support = { path = "../node_test_support" }
 ros_reference = { path = "../ros_reference" }
 tokio = { version = "1", features = ["test-util"] }
-tracing-subscriber = "0.3"
-
-[[test]]
-name = "node_macros"
-required-features = ["testing"]

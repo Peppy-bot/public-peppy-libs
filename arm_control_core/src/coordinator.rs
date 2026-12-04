@@ -2036,24 +2036,24 @@ mod tests {
     use crate::bringup::{Bringup, NodeEnds, bringup};
     use crate::lift::{LIFT_GOAL_RUNS, LiftControl, LiftGoal, LiftStatus, LiftStep, NoLift};
     use crate::planner::{GoalEnd, Outcome, PlanConfig};
+    use crate::robot::postures_of;
     use crate::settle::{ContactGap, Settle};
     use crate::test_support::{
-        ARMS_WOULD_MEET, BOTH_HELD, OpenGuard, Refusing, distance_to_segment, measured_at,
-        measured_at_setpoints, path_goal_through, planner_holding, share_reply, standing_at,
-        test_guard, test_settle,
+        ARMS_WOULD_MEET, OpenGuard, Refusing, Witness, Witnessed, WitnessedEnd, arm_launch,
+        arm_params, claimed_move_slot, distance_to_segment, lift_at, lift_goal,
+        measured_at_setpoints, path_goal_through, plan_config, planner_holding, seen, share_reply,
+        standing_at, test_guard, test_settle,
     };
-    use crate::test_support::{LEFT, RIGHT};
-    use crate::test_support::{
-        PLATFORM, Witness, Witnessed, WitnessedEnd, arm_launch, arm_params, bundled_arm,
-        claimed_move_slot, description, driven, lift_at, lift_goal, plan_config, platform_lift,
-        platform_meshes, postures, seen,
+    use arm_fixtures::{
+        BOTH_HELD, LEFT, PLATFORM, RIGHT, bundled_arm, description, driven, measured_at,
+        platform_lift, platform_meshes,
     };
     use control_core::loop_time::Instants;
     use control_core::move_seconds::MAX_MOVE_DURATION_S;
     use control_core::node_clock::{NodeClock, TickFeed};
     use control_core::port::PortError;
     use control_core::stream_window::SILENT_AFTER_NS;
-    use control_core::test_support::{Logged, RUNTIME_NS, runtime_clock};
+    use node_test_support::{Logged, RUNTIME_NS, runtime_clock};
     use robot_description::states;
     use srs_model::JointVec;
 
@@ -5068,7 +5068,7 @@ mod tests {
     /// the arms' time, whichever frame the planners stand on this tick.
     #[test]
     fn a_snapshot_stands_on_the_frame_of_its_own_lift_value() {
-        let home = postures(PLATFORM, states::HOME);
+        let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         let at = measured_at();
         let mut planners = PerArm::from_fn(|arm| {
             let model = bundled_arm(PLATFORM, arm);
@@ -5141,7 +5141,7 @@ mod tests {
             footprint: Footprint::parse(&outline.corners()).expect("a footprint"),
             flags: StampedFlags::new(span),
         };
-        let home = postures(PLATFORM, states::HOME);
+        let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         let at = measured_at();
         let arms = PerArm::from_fn(|arm| standing_at(home[arm]));
         let grippers = PerArm::from_fn(|_| GripperState {
@@ -5294,7 +5294,7 @@ mod tests {
     /// lift.
     #[tokio::test]
     async fn the_joint_relay_goes_on_and_the_pose_relay_pauses_while_the_lift_is_silent() {
-        let home = postures(PLATFORM, states::HOME);
+        let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         let at = measured_at();
         let mut planners = PerArm::from_fn(|arm| {
             let model = bundled_arm(PLATFORM, arm);
@@ -5452,7 +5452,7 @@ mod tests {
 
         /// Both arms measure themselves standing at home, stamped `at`.
         fn arms_measure(&self, at: SystemTime) {
-            let home = postures(PLATFORM, states::HOME);
+            let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
             for arm in PerArm::<(), ARMS>::ids() {
                 self.ends.measured[arm].send_replace(Some(ArmState {
                     timestamp: at,
@@ -5722,7 +5722,7 @@ mod tests {
         .expect("the platform brings up");
         run_config.stale_limit = stale_limit;
         channels[LEFT].gripper_leader = LeaderActivity::streaming_always();
-        let home = postures(PLATFORM, states::HOME);
+        let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         let opening = |fraction| {
             Some(GripperState {
                 fraction,
@@ -5875,7 +5875,7 @@ mod tests {
             2 => scene.silence_lift(),
             3 => {
                 let arms = ArmOrder::parse(&["left_arm"]).expect("the arms of this robot");
-                let home = postures(PLATFORM, states::HOME);
+                let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
                 let to = home.map(|_, mut q| {
                     q[0] += 0.3;
                     q
@@ -5913,7 +5913,8 @@ mod tests {
             1 => scene.lift_measures(LIFT_MOVED_TO),
             2 => scene.silence_lift(),
             3 => {
-                let mut to = postures(PLATFORM, states::HOME)[LEFT];
+                let mut to =
+                    postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture")[LEFT];
                 to[0] += 0.3;
                 let claim = Admitted::claim(&scene.ends.move_slots[LEFT]).expect("the arm is free");
                 let done_tx = done_tx.take().expect("one goal");
@@ -6025,7 +6026,7 @@ mod tests {
         let ends: Arc<Mutex<EndsByTick>> = Arc::default();
         let recorded = ends.clone();
         let mut witnessed = None;
-        let home = postures(PLATFORM, states::HOME);
+        let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         let mut target = home[LEFT];
         target[0] += 0.01;
         run_scripted_on(RunTime::NodeClock, NEVER_STALE, 16, move |tick, scene| {
@@ -6083,7 +6084,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let readiness: Arc<Mutex<Vec<(u32, Readiness)>>> = Arc::default();
         let recorded = readiness.clone();
-        let home = postures(PLATFORM, states::HOME);
+        let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         run_scripted_on(RunTime::NodeClock, STALE_LIMIT, 8, move |tick, scene| {
             scene.ends.measured[LEFT].send_replace(Some(ArmState {
                 timestamp: run_now(),
@@ -6169,7 +6170,7 @@ mod tests {
     /// sent on `stop_tick`.
     async fn moves_through_a_step_back(time: RunTime, stop_tick: u32) -> ThroughAStepBack {
         const STEP_BACK: Duration = Duration::from_secs(1);
-        let home = postures(PLATFORM, states::HOME);
+        let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         let [target, share_target] = [LEFT, RIGHT].map(|arm| {
             let mut target = home[arm];
             target[0] += MOVE_OUT;
@@ -6273,7 +6274,9 @@ mod tests {
     /// on: its command never goes back toward the start of its move, and ends
     /// on the joints it measures.
     fn assert_held_where_measured(commanded: &[f64]) {
-        let measured = postures(PLATFORM, states::HOME)[LEFT][0] + MEASURED_AHEAD;
+        let measured = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture")
+            [LEFT][0]
+            + MEASURED_AHEAD;
         assert!(
             commanded.windows(2).all(|step| step[0] <= step[1]),
             "the command never goes back toward the start: {commanded:?}"
@@ -6410,10 +6413,12 @@ mod tests {
         const ADMITTED_TICK: u32 = STEP_BACK_TICK - 1;
         const SENT_TICK: u32 = STEP_BACK_TICK + 1;
         const READMITTED_TICK: u32 = SENT_TICK + 2;
-        let targets = postures(PLATFORM, states::HOME).map(|_, mut target| {
-            target[0] += MOVE_OUT;
-            target
-        });
+        let targets = postures_of(driven(PLATFORM), states::HOME)
+            .expect("each arm's posture")
+            .map(|_, mut target| {
+                target[0] += MOVE_OUT;
+                target
+            });
         let left_target = targets[LEFT];
         let (before_tx, mut before) = mpsc::channel(1);
         let (after_tx, mut after) = mpsc::channel(1);
@@ -6488,7 +6493,8 @@ mod tests {
         let recorded = tokio::time::timeout(NEVER_STALE, run)
             .await
             .expect("the loop ticks on past the step back");
-        let home = postures(PLATFORM, states::HOME)[LEFT][0];
+        let home =
+            postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture")[LEFT][0];
         let moved = |&(_, first_joint): &(u32, f64)| first_joint > home;
         let until_readmitted: Vec<(u32, bool)> = recorded
             .left_arm

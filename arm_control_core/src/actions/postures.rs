@@ -666,9 +666,9 @@ mod tests {
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::robot::gripper_name;
-    use crate::test_support::{
-        LEFT, RIGHT, V2, Witness, WitnessedEnd, limbs, postures, seen, shared,
-    };
+    use crate::robot::postures_of;
+    use crate::test_support::{Witness, WitnessedEnd, limbs, seen, shared};
+    use arm_fixtures::{LEFT, RIGHT, V2, driven};
 
     /// The followers of both arms, each delivering fresh state.
     fn fresh_arms() -> ArmReadiness {
@@ -918,7 +918,7 @@ mod tests {
         let (arms, mut arm_queues) = limbs();
         let (grippers, mut gripper_queues) = limbs();
         let claims = admitted(&arms, Some(&grippers));
-        let home = postures(V2, states::HOME);
+        let home = postures_of(driven(V2), states::HOME).expect("each arm's posture");
         let ctx = context(None);
         let run = run_posture("move_to_home", &ctx, &arms, claims, &home, Duration::ZERO);
         let robot = async {
@@ -932,7 +932,10 @@ mod tests {
             right_close.report("right_gripper", Outcome::Complete).await;
             for arm in PerArm::<(), ARMS>::ids() {
                 let (target, share) = next_arm_move(&mut arm_queues[arm]).await;
-                assert_eq!(target, postures(V2, states::HOME)[arm]);
+                assert_eq!(
+                    target,
+                    postures_of(driven(V2), states::HOME).expect("each arm's posture")[arm]
+                );
                 share.report(arm_name(arm), Outcome::Complete).await;
             }
         };
@@ -945,13 +948,16 @@ mod tests {
     async fn a_goal_that_closes_no_gripper_moves_the_arms_at_once() {
         let (arms, mut arm_queues) = limbs();
         let claims = admitted(&arms, None);
-        let ready = postures(V2, states::READY);
+        let ready = postures_of(driven(V2), states::READY).expect("each arm's posture");
         let ctx = context(None);
         let run = run_posture("move_to_ready", &ctx, &arms, claims, &ready, Duration::ZERO);
         let robot = async {
             for arm in PerArm::<(), ARMS>::ids() {
                 let (target, share) = next_arm_move(&mut arm_queues[arm]).await;
-                assert_eq!(target, postures(V2, states::READY)[arm]);
+                assert_eq!(
+                    target,
+                    postures_of(driven(V2), states::READY).expect("each arm's posture")[arm]
+                );
                 share.report(arm_name(arm), Outcome::Complete).await;
             }
         };
@@ -969,7 +975,7 @@ mod tests {
         let (arms, mut arm_queues) = limbs();
         let (grippers, mut gripper_queues) = limbs();
         let claims = admitted(&arms, Some(&grippers));
-        let home = postures(V2, states::HOME);
+        let home = postures_of(driven(V2), states::HOME).expect("each arm's posture");
         let run = run_posture("move_to_home", ctx, &arms, claims, &home, Duration::ZERO);
         let (end, ()) = tokio::join!(run, end_closes(&mut gripper_queues, outcome_of));
         assert!(both_empty(&mut arm_queues), "an arm moved");
@@ -1030,7 +1036,7 @@ mod tests {
         let (arms, _arm_queues) = limbs();
         let (grippers, mut gripper_queues) = limbs();
         let claims = admitted(&arms, Some(&grippers));
-        let home = postures(V2, states::HOME);
+        let home = postures_of(driven(V2), states::HOME).expect("each arm's posture");
         let ctx = context(Some(CALLER));
         let run = run_posture("move_to_home", &ctx, &arms, claims, &home, Duration::ZERO);
         let robot = async {
@@ -1057,7 +1063,7 @@ mod tests {
         let (grippers, gripper_queues) = limbs();
         drop(gripper_queues);
         let claims = admitted(&arms, Some(&grippers));
-        let home = postures(V2, states::HOME);
+        let home = postures_of(driven(V2), states::HOME).expect("each arm's posture");
         let end = run_posture(
             "move_to_home",
             &context(None),
@@ -1382,7 +1388,7 @@ mod tests {
         for (outcome, end) in cases {
             let (arms, mut arm_queues) = limbs();
             let claims = admitted(&arms, None);
-            let ready = postures(V2, states::READY);
+            let ready = postures_of(driven(V2), states::READY).expect("each arm's posture");
             let (requests, mut asked) = mpsc::channel(1);
             let coordinator = tokio::spawn(async move {
                 if let Some(CoordinatorRequest::MeasureGrasps { reply }) = asked.recv().await {

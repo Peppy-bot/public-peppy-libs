@@ -88,7 +88,7 @@ impl DropLog {
 mod tests {
     use super::*;
 
-    use crate::test_support::Logged;
+    use node_test_support::Logged;
 
     #[test]
     fn the_first_event_always_admits() {

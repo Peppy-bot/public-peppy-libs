@@ -800,9 +800,10 @@ mod tests {
     use super::limiters::measured_tripwire::MONITOR_TRIP_FRACTION;
     use super::*;
     use crate::robot::arm_name;
-    use crate::test_support::{
-        FIXED_MOUNT, LEFT, NO_PATHS, NO_STOP, PLATFORM, RIGHT, V1, V2, bundled_arm, description,
-        fixed_base, platform_lift, postures, standing_at,
+    use crate::robot::postures_of;
+    use crate::test_support::{FIXED_MOUNT, NO_PATHS, NO_STOP, standing_at};
+    use arm_fixtures::{
+        LEFT, PLATFORM, RIGHT, V1, V2, bundled_arm, description, driven, fixed_base, platform_lift,
     };
     use control_core::chase::{chase_step, rate_limited};
     use control_core::path_timing::RoundedPath;
@@ -858,7 +859,7 @@ mod tests {
 
     /// Both arms in the Home posture of [`V2`]'s description.
     fn home() -> PerArm<JointVec, ARMS> {
-        postures(V2, states::HOME)
+        postures_of(driven(V2), states::HOME).expect("each arm's posture")
     }
 
     /// An arm hanging straight down beside the torso, its elbow bent 0.05 rad:
@@ -901,7 +902,7 @@ mod tests {
     /// Both arms in the Ready posture of [`V2`]'s description, the resting posture
     /// a bring-up moves to.
     fn ready() -> PerArm<JointVec, ARMS> {
-        postures(V2, states::READY)
+        postures_of(driven(V2), states::READY).expect("each arm's posture")
     }
 
     /// The left wrist swung up and back over the pedestal's head, the right arm
@@ -4140,7 +4141,7 @@ max={} us | over budget {over}/{}",
 
     /// The platform's arms at home, both grippers open.
     fn platform_home() -> GovState {
-        at(postures(PLATFORM, states::HOME))
+        at(postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture"))
     }
 
     /// A left arm of the platform reaching in toward the column, its fifth
@@ -4165,7 +4166,7 @@ max={} us | over budget {over}/{}",
     /// The platform with its left arm [`REACHING_IN`], the right arm at
     /// home, both grippers shut.
     fn reaching_in() -> GovState {
-        let home = postures(PLATFORM, states::HOME);
+        let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         GovState::new(
             PerArm::new([REACHING_IN, home[RIGHT]]),
             PerArm::new([0.0, 0.0]),
@@ -4474,7 +4475,7 @@ max={} us | over budget {over}/{}",
         for (at_lift, target_arm, opening) in into_column {
             let mut g = platform_governor(true);
             let mount = [at_lift];
-            let home = postures(PLATFORM, states::HOME);
+            let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
             let target = GovState::new(
                 PerArm::new([target_arm, home[RIGHT]]),
                 PerArm::new([opening, 1.0]),
@@ -4518,7 +4519,7 @@ max={} us | over budget {over}/{}",
             .expect("the platform's outline");
         let footprint = Footprint::parse(&outline.corners()).expect("a footprint");
         let lift = platform_lift();
-        let home = postures(PLATFORM, states::HOME);
+        let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         let shut = PerArm::new([0.0, 0.0]);
         for at_lift in [lift.lower, lift.upper] {
             let parked = GovState::new(home, shut);

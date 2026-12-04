@@ -279,9 +279,9 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use control_core::robot_tree::MOBILE_ROBOT_FRAME;
-    use control_core::test_support::{Logged, unticked};
     use frame_tree::TransformRecord;
     use frame_tree::arithmetic::quaternion_of_yaw;
+    use node_test_support::{Logged, unticked};
     use tokio::sync::mpsc;
 
     use crate::test_rig::{Unsent, at_one_second, placer, placer_holding};

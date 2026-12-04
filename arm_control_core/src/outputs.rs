@@ -427,7 +427,7 @@ mod tests {
 
     use control_core::node_clock::NodeClock;
 
-    use crate::test_support::{LEFT, V2, description, measured_at};
+    use arm_fixtures::{LEFT, V2, description, measured_at};
 
     /// What a port was asked to send: the output and the message's stamp.
     type Sent = (&'static str, SystemTime);

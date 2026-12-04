@@ -207,7 +207,7 @@ mod tests {
 
     use crate::loop_time::RUNTIME_CLOCK_POLL;
     use crate::node_clock::{NodeClock, TickFeed};
-    use crate::test_support::{RUNTIME_NS, runtime_clock};
+    use node_test_support::{RUNTIME_NS, runtime_clock};
 
     const PERIOD: Duration = Duration::from_millis(10);
 

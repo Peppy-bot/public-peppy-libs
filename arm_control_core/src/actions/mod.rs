@@ -191,7 +191,7 @@ pub(crate) async fn collect_ends<T>(
 mod tests {
     use super::*;
     use crate::lift::LIFT_GOAL_RUNS;
-    use crate::test_support::{LEFT, RIGHT};
+    use arm_fixtures::{LEFT, RIGHT};
     use control_core::loop_time::Instants;
 
     /// A limb with no fresh state, and an arm held for the lift's silence,

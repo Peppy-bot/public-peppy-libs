@@ -1,26 +1,24 @@
-//! What the unit tests of this crate and of the nodes on it share, behind the
-//! `testing` feature for a node's: the arms by their places, the bundled
-//! descriptions, the arms and the postures built from them, the arms'
-//! parameters of a launch and their parse, the planner config and the planners
-//! of the tests, the poses the tests hold the arms at, an arm's joint state
-//! measured standing still at a time of its own, each arm measured where its
-//! planner holds it, how far a point stands from a segment, a placer over a
-//! tree of one fixed frame and a pose setpoint it places, a placer over a tree
-//! whose frame rises between two times, the limbs of one kind with the queues
-//! of their goals, move slots claimed as at a goal's admission, the one goal
-//! context of every goal, which sees whether its slot is free when each end is
-//! built and reads and waits for a cancel its test raises, a goal of the lift,
-//! a measurement of it and the base it stands on, the goals of joint paths and
-//! where their shares report, a path guard that lets every path through and
-//! one that holds every path short, the guard the tests judge paths against,
-//! the stop of a judgment that runs to its end, and the paths of a step no
-//! joint path moves.
+//! What the unit tests of this crate share beside arm_fixtures' robots: the
+//! arms' parameters of a launch and their parse, the planner config and the
+//! planners of the tests, an arm's joint state measured standing still at
+//! arm_fixtures' time, each arm measured where its planner holds it, how far a
+//! point stands from a segment, a placer over a tree of one fixed frame and a
+//! pose setpoint it places, a placer over a tree whose frame rises between two
+//! times, the limbs of one kind with the queues of their goals, move slots
+//! claimed as at a goal's admission, the one goal context of every goal, which
+//! sees whether its slot is free when each end is built and reads and waits for
+//! a cancel its test raises, a goal of the lift, a measurement of it and the
+//! base it stands on, the goals of joint paths and where their shares report, a
+//! path guard that lets every path through and one that holds every path short,
+//! the guard the tests judge paths against, the stop of a judgment that runs to
+//! its end, and the paths of a step no joint path moves.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use arm_fixtures::{V1, bundled_arm, description, fixed_base, measured_at};
 use control_core::loop_time::{Instants, LoopTime};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::node_clock::NodeClock;
@@ -28,8 +26,8 @@ use control_core::path_timing::RoundedPath;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, RobotTree};
 use frame_tree::{FrameName, MovingMessage, Publisher, StaticMessage, TransformRecord};
-use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, RobotDescription};
-use srs_model::{ARM_DOF, Arm, BaseFrame, JointVec, Limit};
+use robot_description::{ArmId, PerArm};
+use srs_model::{ARM_DOF, JointVec, Limit};
 use tokio::sync::{mpsc, watch};
 
 use crate::actions::MoveSlots;
@@ -46,7 +44,7 @@ use crate::planner::{
     Admitted, FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext,
     PathGoal, PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
 };
-use crate::robot::{self, ARMS, Posture};
+use crate::robot::ARMS;
 use crate::settle::{ContactGap, Settle};
 use crate::streams::{ArmState, LeaderActivity, PoseSetpoint};
 
@@ -57,94 +55,10 @@ const A_MAX: JointVec = [5.0; ARM_DOF];
 /// The control period of the test planners.
 const TEST_PERIOD: Duration = Duration::from_millis(10);
 
-/// The arms, in place order: the arm [`robot::LIMB_NAMES`] names first, then the second.
-pub const LEFT: ArmId = ArmId::new(0);
-pub const RIGHT: ArmId = ArmId::new(1);
-
-/// The models the tests drive, by their robot_identity model ids: the two
-/// OpenArms, and botshare's platform, whose lift carries an OpenArm v2.
-pub const V1: &str = "openarm_v1";
-pub const V2: &str = "openarm_v2";
-pub const PLATFORM: &str = "botshare_openarm_v2";
-
-/// The backbone's arms on a fixed body, as an OpenArm's stand.
-const FIXED_ARMS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(robot::LIMB_NAMES, &[Body::Fixed]);
-
-/// The backbone's arms on a lift on a differential base, as botshare's
-/// platform carries them.
-const LIFTED_ARMS: NodeArms<ARM_DOF, ARMS> =
-    NodeArms::new(robot::LIMB_NAMES, &[Body::LiftOnDifferentialBase]);
-
-/// [`V1`] and [`V2`] on a fixed body and [`PLATFORM`] on its lift, each held to
-/// the backbone's arms, read once per test binary.
-static DRIVEN: LazyLock<[Driven<ARM_DOF, ARMS>; 3]> = LazyLock::new(|| {
-    [
-        (V1, &FIXED_ARMS),
-        (V2, &FIXED_ARMS),
-        (PLATFORM, &LIFTED_ARMS),
-    ]
-    .map(|(model, arms)| arms.model(model).expect("the backbone drives the model"))
-});
-
-/// `model`, one of [`V1`], [`V2`] and [`PLATFORM`], held to the backbone's arms.
-pub fn driven(model: &str) -> &'static Driven<ARM_DOF, ARMS> {
-    DRIVEN
-        .iter()
-        .find(|driven| driven.model().id() == model)
-        .expect("the tests drive V1, V2 and the platform")
-}
-
-/// The collision meshes of [`PLATFORM`], written once per test binary into a
-/// directory of their own: the directory.
-pub fn platform_meshes() -> &'static str {
-    static DIR: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
-        let dir = tempfile::tempdir().expect("a scratch dir for the meshes");
-        driven(PLATFORM)
-            .model()
-            .write_meshes_to(dir.path())
-            .expect("the platform's meshes written");
-        dir
-    });
-    DIR.path().to_str().expect("a UTF-8 path")
-}
-
-/// The lift of [`PLATFORM`].
-pub fn platform_lift() -> robot_description::Lift {
-    description(PLATFORM)
-        .lift()
-        .expect("the platform's lift reads")
-        .expect("the platform has a lift")
-}
-
-/// The bundled description of `model`, one of [`V1`], [`V2`] and [`PLATFORM`].
-pub fn description(model: &str) -> &'static RobotDescription {
-    driven(model).description()
-}
-
-/// The arm `arm` of `model`, built from its bundled description.
-pub fn bundled_arm(model: &str, arm: ArmId) -> Arm {
-    let description = description(model);
-    Arm::from_description(description, &description.arms()[arm.place()])
-        .expect("build the arm from the bundled URDF")
-}
-
-/// Where an OpenArm arm's base stands: fixed joints alone carry it, so its frame takes
-/// no mount positions.
-pub fn fixed_base(model: &Arm) -> BaseFrame {
-    model
-        .base_frame_at(&[])
-        .expect("an OpenArm's arms stand on fixed joints")
-}
-
-/// Each arm's posture in the state `state` of `model`'s description.
-pub fn postures(model: &str, state: &'static str) -> Posture {
-    robot::postures_of(driven(model), state).expect("each arm's posture")
-}
-
 /// The arms' parameters of the tests: openarm_backbone's test launch, a
 /// 50 Hz loop and followers, the joint velocity caps of its manifest, and
 /// the governor's band of 5 mm to 20 mm.
-pub fn arm_params() -> ArmParams {
+pub(crate) fn arm_params() -> ArmParams {
     ArmParams {
         control_rate_hz: 50,
         follower_state_rate_hz: 50,
@@ -167,7 +81,7 @@ pub fn arm_params() -> ArmParams {
 }
 
 /// [`arm_params`], parsed.
-pub fn arm_launch() -> ArmLaunch {
+pub(crate) fn arm_launch() -> ArmLaunch {
     ArmLaunch::parse(&arm_params()).expect("the tests' launch")
 }
 
@@ -175,7 +89,7 @@ pub fn arm_launch() -> ArmLaunch {
 /// joint, [`A_MAX`], a 1 m/s stream cap, joint limits of +-10 rad, a start
 /// tolerance of 0.01 rad, and the host's time with a runtime clock that
 /// gives no time, as the tests bind none.
-pub fn plan_config() -> PlanConfig {
+pub(crate) fn plan_config() -> PlanConfig {
     PlanConfig {
         cycle_period: TEST_PERIOD,
         max_joint_velocity_rad_s: [10.0; ARM_DOF],
@@ -191,17 +105,9 @@ pub fn plan_config() -> PlanConfig {
     }
 }
 
-/// An in-limit pose of v1's left arm, its elbow bent.
-pub const POSE_TEST_Q: JointVec = [0.0, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0];
-
-/// Where both arms stand in the path tests: [`POSE_TEST_Q`], the right arm's
-/// mirrored into its limits, whose second joint runs the other way.
-pub const BOTH_HELD: PerArm<JointVec, ARMS> =
-    PerArm::new([POSE_TEST_Q, [0.0, 0.8, 0.0, 1.2, 0.0, 0.0, 0.0]]);
-
 /// A planner of the arm `arm` of [`V1`], within the arm's own joint limits,
 /// holding `held`.
-pub fn planner_holding(arm: ArmId, held: JointVec) -> Planner {
+pub(crate) fn planner_holding(arm: ArmId, held: JointVec) -> Planner {
     let model = bundled_arm(V1, arm);
     let base = fixed_base(&model);
     let cfg = PlanConfig {
@@ -213,15 +119,9 @@ pub fn planner_holding(arm: ArmId, held: JointVec) -> Planner {
     planner
 }
 
-/// When the arms of the unit tests are measured: a time of its own, apart
-/// from the node's clock.
-pub fn measured_at() -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
-}
-
 /// The joint state of an arm standing still at `positions`, measured at
 /// [`measured_at`].
-pub fn standing_at(positions: JointVec) -> ArmState {
+pub(crate) fn standing_at(positions: JointVec) -> ArmState {
     ArmState {
         positions,
         velocities: [0.0; ARM_DOF],
@@ -230,12 +130,12 @@ pub fn standing_at(positions: JointVec) -> ArmState {
 }
 
 /// Each arm measured where its planner holds it.
-pub fn measured_at_setpoints(planners: &PerArm<Planner, ARMS>) -> PerArm<Measurement, ARMS> {
+pub(crate) fn measured_at_setpoints(planners: &PerArm<Planner, ARMS>) -> PerArm<Measurement, ARMS> {
     PerArm::from_fn(|arm| Ok(standing_at(planners[arm].setpoint())))
 }
 
 /// How far `q` stands from the segment from `a` to `b`.
-pub fn distance_to_segment(q: &[f64], a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn distance_to_segment(q: &[f64], a: &[f64], b: &[f64]) -> f64 {
     let run: Vec<f64> = a.iter().zip(b).map(|(a, b)| b - a).collect();
     let length_sq: f64 = run.iter().map(|d| d * d).sum();
     let t = if length_sq == 0.0 {
@@ -259,7 +159,7 @@ pub fn distance_to_segment(q: &[f64], a: &[f64], b: &[f64]) -> f64 {
 
 /// A placer on the wall clock whose tree holds the frame `mount` fixed 1 m
 /// above the robot frame, `base_link`, and that waits `wait` for the tree.
-pub fn placer_waiting(wait: Duration) -> Placer {
+pub(crate) fn placer_waiting(wait: Duration) -> Placer {
     let tree = RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window");
     let fixed = StaticMessage {
         transforms: vec![TransformRecord {
@@ -286,7 +186,7 @@ pub fn placer_waiting(wait: Duration) -> Placer {
 /// holds the frame `mount` above the robot frame, `base_link`: 1 m above it at
 /// [`measured_at`], and 1.5 m above it at the clock's reading, the latest time
 /// it holds. It waits for nothing.
-pub fn placer_on_a_moving_mount() -> Placer {
+pub(crate) fn placer_on_a_moving_mount() -> Placer {
     let then = measured_at();
     let now = then + Duration::from_secs(1);
     let (clock, feed) = NodeClock::simulation();
@@ -323,7 +223,7 @@ pub fn placer_on_a_moving_mount() -> Placer {
 
 /// The limbs of one kind, each with no leader and a free move slot, and the
 /// queues that take their goals.
-pub fn limbs<G>() -> (Limbs<G>, PerArm<mpsc::Receiver<G>, ARMS>) {
+pub(crate) fn limbs<G>() -> (Limbs<G>, PerArm<mpsc::Receiver<G>, ARMS>) {
     let (goal_txs, queues) = PerArm::from_fn(|_| mpsc::channel(1)).unzip();
     let limbs = Limbs {
         goal_txs,
@@ -335,7 +235,7 @@ pub fn limbs<G>() -> (Limbs<G>, PerArm<mpsc::Receiver<G>, ARMS>) {
 
 /// A pose setpoint in `frame` at `timestamp`, or at the latest time for
 /// none, at `position` with `orientation`.
-pub fn pose_setpoint(
+pub(crate) fn pose_setpoint(
     frame: &str,
     timestamp: Option<SystemTime>,
     position: [f64; 3],
@@ -351,7 +251,7 @@ pub fn pose_setpoint(
 
 /// A move slot claimed as an action handler claims it when it admits a goal,
 /// and the claim, which the goal carries.
-pub fn claimed_move_slot() -> (MoveSlot, Admitted) {
+pub(crate) fn claimed_move_slot() -> (MoveSlot, Admitted) {
     let move_slot = MoveSlot::default();
     let claim = Admitted::claim(&move_slot).expect("a new slot is free");
     (move_slot, claim)
@@ -360,7 +260,7 @@ pub fn claimed_move_slot() -> (MoveSlot, Admitted) {
 /// The move slots of both arms, those of `arms` claimed as the action's
 /// admission claims them, and the claims in the order of
 /// `arms`.
-pub fn claimed(arms: &ArmOrder) -> (MoveSlots, Vec<Admitted>) {
+pub(crate) fn claimed(arms: &ArmOrder) -> (MoveSlots, Vec<Admitted>) {
     let move_slots = PerArm::from_fn(|_| MoveSlot::default());
     let claims = arms
         .ids()
@@ -374,7 +274,7 @@ pub fn claimed(arms: &ArmOrder) -> (MoveSlots, Vec<Admitted>) {
 /// the goal ended with, and an end of a goal of the postures, of a joint path
 /// or of the lift with what its result gives.
 #[derive(Clone, Debug, PartialEq)]
-pub enum WitnessedEnd {
+pub(crate) enum WitnessedEnd {
     Completed,
     Cancelled,
     Failed(PathFailure),
@@ -418,12 +318,12 @@ pub enum WitnessedEnd {
 
 /// Each end a [`Witness`] saw, in order, with whether the goal's slot was
 /// still claimed when the end was built.
-pub type Witnessed = Arc<Mutex<Vec<(WitnessedEnd, bool)>>>;
+pub(crate) type Witnessed = Arc<Mutex<Vec<(WitnessedEnd, bool)>>>;
 
 /// The cancel of a goal's caller, which a test raises at any point of the
 /// goal and the goal's [`Witness`] reads and waits for. Clones share it.
 #[derive(Clone)]
-pub struct CallerCancel(Arc<watch::Sender<Option<String>>>);
+pub(crate) struct CallerCancel(Arc<watch::Sender<Option<String>>>);
 
 impl Default for CallerCancel {
     /// A cancel the caller has not raised.
@@ -434,7 +334,7 @@ impl Default for CallerCancel {
 
 impl CallerCancel {
     /// The caller cancels the goal for `reason`.
-    pub fn raise(&self, reason: &str) {
+    pub(crate) fn raise(&self, reason: &str) {
         self.0.send_replace(Some(reason.to_owned()));
     }
 
@@ -458,7 +358,7 @@ impl CallerCancel {
 /// its goal gets, with whether `slot`, the slot the goal claimed, was still
 /// claimed when the end was built, and reads and waits for its caller's
 /// cancel on `cancel`.
-pub struct Witness {
+pub(crate) struct Witness {
     slot: MoveSlot,
     cancel: CallerCancel,
     seen: Witnessed,
@@ -467,7 +367,7 @@ pub struct Witness {
 impl Witness {
     /// The context of a goal that claimed `slot`, its caller's cancel
     /// `cancel`, and what it sees.
-    pub fn of(slot: &MoveSlot, cancel: Option<&str>) -> (Self, Witnessed) {
+    pub(crate) fn of(slot: &MoveSlot, cancel: Option<&str>) -> (Self, Witnessed) {
         let (caller, seen) = (CallerCancel::default(), Witnessed::default());
         if let Some(reason) = cancel {
             caller.raise(reason);
@@ -478,7 +378,7 @@ impl Witness {
     /// The context of a goal that claimed `slot`, which reads its caller's
     /// cancel on `cancel` and notes each end it gets on `seen`, both shared
     /// with the test and with the other goals it hands them to.
-    pub fn sharing(slot: &MoveSlot, cancel: &CallerCancel, seen: &Witnessed) -> Self {
+    pub(crate) fn sharing(slot: &MoveSlot, cancel: &CallerCancel, seen: &Witnessed) -> Self {
         Self {
             slot: slot.clone(),
             cancel: cancel.clone(),
@@ -640,7 +540,7 @@ impl JointPathContext for Witness {
 }
 
 /// A move_lift goal to `target` that `witness` sees end, holding `claims`.
-pub fn lift_goal(target: f64, witness: Witness, claims: Vec<SlotRelease>) -> LiftGoal {
+pub(crate) fn lift_goal(target: f64, witness: Witness, claims: Vec<SlotRelease>) -> LiftGoal {
     LiftGoal {
         request: LiftRequest {
             target,
@@ -656,7 +556,7 @@ pub fn lift_goal(target: f64, witness: Witness, claims: Vec<SlotRelease>) -> Lif
 }
 
 /// The lift standing still at `position`, measured at `timestamp`.
-pub fn lift_at(position: f64, timestamp: SystemTime) -> LiftState {
+pub(crate) fn lift_at(position: f64, timestamp: SystemTime) -> LiftState {
     LiftState {
         position,
         velocity: 0.0,
@@ -669,16 +569,16 @@ pub fn lift_at(position: f64, timestamp: SystemTime) -> LiftState {
 /// last asked to hold it, and its move slot, which that goal holds. Clones
 /// share it.
 #[derive(Clone)]
-pub struct TestBase {
+pub(crate) struct TestBase {
     reports: Arc<AtomicBool>,
     at_rest: Arc<AtomicBool>,
     held_at: Arc<Mutex<Option<i64>>>,
-    pub slot: MoveSlot,
+    pub(crate) slot: MoveSlot,
 }
 
 impl TestBase {
     /// A base whose sensing reports, standing at rest, its slot free.
-    pub fn resting() -> Self {
+    pub(crate) fn resting() -> Self {
         Self {
             reports: Arc::new(AtomicBool::new(true)),
             at_rest: Arc::new(AtomicBool::new(true)),
@@ -689,17 +589,17 @@ impl TestBase {
 
     /// When a goal of the lift last asked to hold the base, on the runtime
     /// clock (ns).
-    pub fn held_at(&self) -> Option<i64> {
+    pub(crate) fn held_at(&self) -> Option<i64> {
         *self.held_at.lock().expect("no panic while noting")
     }
 
     /// Whether the base's sensing reports.
-    pub fn set_reports(&self, reports: bool) {
+    pub(crate) fn set_reports(&self, reports: bool) {
         self.reports.store(reports, Ordering::SeqCst);
     }
 
     /// Whether the base rests.
-    pub fn set_at_rest(&self, at_rest: bool) {
+    pub(crate) fn set_at_rest(&self, at_rest: bool) {
         self.at_rest.store(at_rest, Ordering::SeqCst);
     }
 }
@@ -727,14 +627,14 @@ impl LiftBase for TestBase {
 }
 
 /// What `seen` saw.
-pub fn seen(seen: &Witnessed) -> Vec<(WitnessedEnd, bool)> {
+pub(crate) fn seen(seen: &Witnessed) -> Vec<(WitnessedEnd, bool)> {
     seen.lock().expect("no panic while noting").clone()
 }
 
 /// Whether `end`, a future that ends a goal by sending on a channel the test
 /// filled, stands at that send with `slot` free: polled once, it waits for
 /// room on the channel, and by then the goal has freed its claim.
-pub async fn frees_before_it_reports(
+pub(crate) async fn frees_before_it_reports(
     end: impl std::future::Future<Output = ()>,
     slot: &MoveSlot,
 ) -> bool {
@@ -749,7 +649,9 @@ pub async fn frees_before_it_reports(
 
 /// Where the shares of a test path report, flagging the goal's cancel on
 /// `cancelled`, and the reports they send.
-pub fn share_reply(cancelled: &Arc<AtomicBool>) -> (ShareReply, mpsc::Receiver<ShareReport>) {
+pub(crate) fn share_reply(
+    cancelled: &Arc<AtomicBool>,
+) -> (ShareReply, mpsc::Receiver<ShareReport>) {
     let (done_tx, done_rx) = mpsc::channel(ARMS);
     let reply = ShareReply {
         done_tx,
@@ -761,7 +663,7 @@ pub fn share_reply(cancelled: &Arc<AtomicBool>) -> (ShareReply, mpsc::Receiver<S
 
 /// The settle of the joint moves of the tests, for `arms`: within 0.01 rad
 /// in a second.
-pub fn test_settle(arms: &ArmOrder) -> Settle<Vec<f64>> {
+pub(crate) fn test_settle(arms: &ArmOrder) -> Settle<Vec<f64>> {
     Settle {
         tolerance: vec![0.01; arms.ids().len() * ARM_DOF],
         timeout: Duration::from_secs(1),
@@ -778,7 +680,7 @@ fn array_of(arms: &ArmOrder, joints: &PerArm<JointVec, ARMS>) -> Vec<f64> {
 /// with no expected start and no contact check, settling under `settle`,
 /// reporting on `reply`, holding `claims`, the claims on its
 /// arms in the order of `arms`.
-pub fn path_goal_through(
+pub(crate) fn path_goal_through(
     arms: &ArmOrder,
     waypoints: &[PerArm<JointVec, ARMS>],
     duration: Duration,
@@ -802,7 +704,7 @@ pub fn path_goal_through(
 
 /// A guard that lets every path and every move of the lift through: the
 /// governor's own tests check them against the robot's body.
-pub struct OpenGuard;
+pub(crate) struct OpenGuard;
 
 impl PathGuard for OpenGuard {
     fn check(
@@ -828,11 +730,11 @@ impl PathGuard for OpenGuard {
 }
 
 /// The words of every failure of [`Refusing`].
-pub const ARMS_WOULD_MEET: &str = "the arms would meet";
+pub(crate) const ARMS_WOULD_MEET: &str = "the arms would meet";
 
 /// A guard that holds every path short, in the words of [`ARMS_WOULD_MEET`],
 /// and every move of the lift short with the arms' grasp links touching.
-pub struct Refusing;
+pub(crate) struct Refusing;
 
 impl PathGuard for Refusing {
     fn check(
@@ -867,7 +769,7 @@ impl PathGuard for Refusing {
 /// The guard the paths of the tests are judged against: where the arms are
 /// held, the grippers open, and the guard disabled; the checkers of the tests
 /// judge the path alone.
-pub fn test_guard(planners: &PerArm<Planner, ARMS>) -> GuardAt {
+pub(crate) fn test_guard(planners: &PerArm<Planner, ARMS>) -> GuardAt {
     GuardAt::disabled(GovState::new(
         PerArm::from_fn(|arm| planners[arm].setpoint()),
         PerArm::new([1.0, 1.0]),
@@ -875,21 +777,21 @@ pub fn test_guard(planners: &PerArm<Planner, ARMS>) -> GuardAt {
 }
 
 /// The stop of a judgment no test raises: the judgment runs to its end.
-pub static NO_STOP: AtomicBool = AtomicBool::new(false);
+pub(crate) static NO_STOP: AtomicBool = AtomicBool::new(false);
 
 /// The paths of a governed step that no arm takes along a joint path: the
 /// governor shapes and holds each of its DOF on its own.
-pub const NO_PATHS: &[PathArms] = &[];
+pub(crate) const NO_PATHS: &[PathArms] = &[];
 
 /// A limb's readiness as the loop shares it, written `readiness`.
-pub fn shared(readiness: Readiness) -> SharedReadiness {
+pub(crate) fn shared(readiness: Readiness) -> SharedReadiness {
     let shared = SharedReadiness::default();
     shared.set(readiness);
     shared
 }
 
 /// The lift's status as the loop shares it, written `reports`.
-pub fn lift_status(reports: bool) -> LiftStatus {
+pub(crate) fn lift_status(reports: bool) -> LiftStatus {
     let status = LiftStatus::default();
     status.set_reports(reports);
     status
@@ -897,4 +799,4 @@ pub fn lift_status(reports: bool) -> LiftStatus {
 
 /// The positions of the mount of an OpenArm's arms, which fixed joints alone
 /// carry: none.
-pub const FIXED_MOUNT: &[f64] = &[];
+pub(crate) const FIXED_MOUNT: &[f64] = &[];

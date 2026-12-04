@@ -89,7 +89,7 @@ mod tests {
     use robot_description::states;
 
     use super::*;
-    use crate::test_support::{V1, V2, driven};
+    use arm_fixtures::{V1, V2, driven};
 
     // A request names each arm and gripper of each OpenArm model by its description's name.
     #[test]
