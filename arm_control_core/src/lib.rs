@@ -14,23 +14,25 @@
 //!   and the channels between the loop and the node.
 //! - [`streams`]: what the streams the loop reads deliver: each arm's measured
 //!   joints, each gripper's measured opening and a leader's command, the
-//!   runtime governor controls, and when a leader last streamed a limb; the
-//!   subscription of a pairing's two slots, the follower of each stream,
-//!   which parses each message, and the receive policy of a paired stream.
+//!   runtime governor controls, when a leader last streamed a limb, and the
+//!   lift's measured state; the subscription of a pairing's two slots, the
+//!   follower of each stream, which parses each message, and the receive
+//!   policy of a paired stream.
 //! - [`upstream`]: what a leader commands an arm with, and which kind a
 //!   backbone follows.
 //! - [`failure`]: why a move is refused or fails, and the kind of the same
 //!   name each generated member takes.
 //! - [`actions`]: the admission of each goal, the parse of its fields and the
-//!   claim of its limbs, the start of each admitted move, and the end of a
-//!   posture goal and of a joint path from the ends of their shares.
+//!   claim of its limbs, a goal of the lift with its hold on the limbs and
+//!   the base, the start of each admitted move, and the end of a posture goal
+//!   and of a joint path from the ends of their shares.
 //! - [`planner`]: each arm's planner, which turns its inputs into a candidate
 //!   setpoint each tick, and the joint paths of both arms.
 //! - [`settle`]: how a move settles, and the contact gap it ends on.
 //! - [`gripper_move`]: the gripper moves the loop runs.
 //! - [`lift`]: the lift that carries the arms on a robot with one: its
 //!   measurements, whether its sensing reports, its goals, the run of each
-//!   goal a node implements, and its sends.
+//!   goal on the base the lift stands on, and its sends.
 //! - [`governor`]: the self-collision governor over both arms and grippers.
 //! - [`path_checks`]: the judgments of joint paths beside the loop.
 //! - [`liveness`]: each follower's delivery watchdog and cadence, and each
@@ -41,8 +43,9 @@
 //! - [`outputs`]: the output port the loop sends through, and the outputs it
 //!   sends on, each by its name, each message stamped and each failed send
 //!   logged once per window.
-//! - [`port`]: the output port over a node's messaging, each slot's publisher
-//!   declared with its generated build, and the shaping of each message.
+//! - [`port`]: the output port over a node's messaging, and the lift's, each
+//!   slot's publisher declared with its generated build, and the shaping of
+//!   each message.
 //! - [`transforms`]: the transforms of the joints the loop measures, as each
 //!   snapshot's message on transforms.
 //!
@@ -70,6 +73,11 @@
 //!   its context.
 //! - [`posture_handlers!`]: the node's handlers of `move_to_ready` and
 //!   `move_to_home`, with the context of each action.
+//! - [`lift_port!`]: the node's port of the lift's sends, a
+//!   [`LiftPort`](port::LiftPort) over its messaging, and its declaration.
+//! - [`lift_listener!`]: the node's listener of the lift's measured state.
+//! - [`lift_move_handler!`]: the node's handler of `move_lift`, with its
+//!   context.
 
 #![forbid(unsafe_code)]
 

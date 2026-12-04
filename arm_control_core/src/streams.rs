@@ -2,16 +2,19 @@
 //! listeners parse them off the wire: each arm's measured joint state and
 //! each gripper's measured state (the joint_link and gripper_link
 //! back-channels), a leader's joint, pose or gripper command (the upstream
-//! pairings' command direction), the runtime governor controls, and when a
-//! leader last streamed a limb. The listen of a stream, which subscribes its
-//! slots and follows it ([`listen_pair`], control_core's
+//! pairings' command direction), the runtime governor controls, when a
+//! leader last streamed a limb, and the lift's measured state on its pairing
+//! slot. The listen of a stream, which subscribes its slots and follows it
+//! ([`listen_pair`], control_core's
 //! [`listen_one`](control_core::receiving::listen_one)), the follower of
 //! each stream, which parses each message and keeps the latest well-formed
-//! one per arm ([`follow_joint_commands`], [`follow_pose_commands`],
-//! [`follow_gripper_commands`], [`follow_joint_states`],
-//! [`follow_gripper_states`], [`follow_governor_controls`]), and its receive
+//! one per arm, or the lift's newest ([`follow_joint_commands`],
+//! [`follow_pose_commands`], [`follow_gripper_commands`],
+//! [`follow_joint_states`], [`follow_gripper_states`],
+//! [`follow_governor_controls`], [`follow_lift_states`]), and its receive
 //! policy are here; a node's listeners, which
-//! [`arm_listeners!`](crate::arm_listeners) declares, hold the subscriptions
+//! [`arm_listeners!`](crate::arm_listeners) and
+//! [`lift_listener!`](crate::lift_listener) declare, hold the subscriptions
 //! and hand each message over field for field.
 
 use std::fmt::{Debug, Display};
@@ -31,6 +34,7 @@ use srs_model::{ARM_DOF, JointVec};
 use tokio::sync::watch;
 use tracing::error;
 
+use crate::lift::LiftState;
 use crate::robot::{ARMS, arm_name};
 use crate::upstream::Upstream;
 
@@ -181,6 +185,25 @@ pub fn parse_joint_state<const N: usize>(
     })
 }
 
+/// Parses one of the lift's joint_states: its one joint's position and
+/// velocity, as [`parse_joint_state`] parses a part's, at its stamp.
+fn parse_lift_state(
+    timestamp: SystemTime,
+    positions: Vec<f64>,
+    velocities: Vec<f64>,
+) -> Result<LiftState, &'static str> {
+    let JointState {
+        positions: [position],
+        velocities: [velocity],
+        timestamp,
+    } = parse_joint_state::<1>(timestamp, positions, velocities)?;
+    Ok(LiftState {
+        position,
+        velocity,
+        timestamp,
+    })
+}
+
 /// Parses one commanded arm setpoint: exactly [`ARM_DOF`] finite
 /// positions. The wire's velocities and efforts are not parsed: the backbone
 /// plans its own velocity shaping over the governed position stream.
@@ -325,6 +348,7 @@ pub const GRIPPER_COMMANDS: &str = "upstream gripper_setpoints";
 pub const JOINT_STATES: &str = "joint_states";
 pub const GRIPPER_STATES: &str = "gripper_states";
 pub const GOVERNOR_CONTROLS: &str = "governor_control";
+pub const LIFT_JOINT_STATES: &str = "lift joint_states";
 
 /// The arms the `left_*` and the `right_*` pairing slots serve, in that order:
 /// the first and the second arm, as the robot's limb names place `left_arm`
@@ -537,6 +561,36 @@ pub async fn follow_governor_controls<E: Display>(
         config.send_replace(controls);
         ControlFlow::Continue(())
     })
+    .await;
+}
+
+/// Follow the lift's measured state on its pairing slot until `cancelled`
+/// resolves or the subscription closes, keeping the newest in `latest`:
+/// `next` receives each message's stamp, positions and velocities. A
+/// measurement it does not parse is dropped, at most one logged per
+/// [`LOG_WINDOW`](control_core::throttle::LOG_WINDOW) ([`DropLog`]).
+pub async fn follow_lift_states<E: Display>(
+    cancelled: impl Future<Output = ()>,
+    next: impl AsyncFnMut() -> Result<Option<(SystemTime, Vec<f64>, Vec<f64>)>, E>,
+    latest: watch::Sender<Option<LiftState>>,
+) {
+    let mut drop_log = DropLog::default();
+    receive(
+        LIFT_JOINT_STATES,
+        cancelled,
+        next,
+        async move |(timestamp, positions, velocities)| {
+            match parse_lift_state(timestamp, positions, velocities) {
+                Ok(state) => {
+                    latest.send_replace(Some(state));
+                }
+                Err(reason) => drop_log.warn(format_args!(
+                    "{LIFT_JOINT_STATES}: dropping a measurement of {reason}"
+                )),
+            }
+            ControlFlow::Continue(())
+        },
+    )
     .await;
 }
 
@@ -842,6 +896,68 @@ macro_rules! arm_listeners {
     };
 }
 
+/// Declares a node's listener of the lift's measured state on its pairing
+/// slot, which holds its subscription until the node stops or the slot
+/// closes.
+///
+/// Input: the generated module of the slot's topic, as the node has `use`d
+/// it:
+///
+/// ```text
+/// arm_control_core::lift_listener! {
+///     joint_states: lift::joint_states,
+/// }
+/// ```
+///
+/// Emits `run_lift_state_listener`, taking `runner: Arc<NodeRunner>` and the
+/// watch the coordination loop reads the lift's measurements on, which
+/// subscribes ([`listen_one`](control_core::receiving::listen_one)), a failed
+/// subscribe logged naming the stream and ending the listener, then follows
+/// the stream until the node stops or the slot closes
+/// ([`follow_lift_states`]), each message handed over field for field.
+///
+/// Needs: in the slot's module, the generated `subscribe`, whose
+/// subscription's `next` gives a message of `timestamp`, `positions` and
+/// `velocities`; the node's dependency `peppygen` under that name, as the
+/// path `::peppygen` names it where the macro expands.
+#[macro_export]
+macro_rules! lift_listener {
+    (joint_states: $slot:ident :: $topic:ident $(,)?) => {
+        /// Receive the lift's measured state on its pairing slot, keeping the
+        /// newest well-formed measurement in `latest`, until the node stops or
+        /// the slot closes; a failed subscribe ends the listener at once.
+        pub async fn run_lift_state_listener(
+            runner: ::std::sync::Arc<::peppygen::NodeRunner>,
+            latest: $crate::__private::tokio::sync::watch::Sender<Option<$crate::lift::LiftState>>,
+        ) {
+            let stopped = runner.cancellation_token().clone();
+            $crate::__private::control_core::receiving::listen_one(
+                $crate::streams::LIFT_JOINT_STATES,
+                $slot::$topic::subscribe(&runner),
+                async move |mut subscription| {
+                    $crate::streams::follow_lift_states(
+                        stopped.cancelled(),
+                        async move || {
+                            subscription.next().await.map(|m| {
+                                m.map(|(_, msg)| {
+                                    (
+                                        msg.timestamp,
+                                        msg.positions.to_vec(),
+                                        msg.velocities.to_vec(),
+                                    )
+                                })
+                            })
+                        },
+                        latest,
+                    )
+                    .await;
+                },
+            )
+            .await;
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,6 +1053,28 @@ mod tests {
         );
         assert_eq!(
             parse_joint_state::<1>(measured_at(), vec![f64::NAN], vec![0.0]),
+            Err("non-finite values")
+        );
+    }
+
+    // A measurement of a finite position and velocity is the lift's state at
+    // its stamp; one of a value that is not finite is dropped.
+    #[test]
+    fn a_finite_measurement_is_the_lifts_state_and_another_is_dropped() {
+        assert_eq!(
+            parse_lift_state(measured_at(), vec![0.2], vec![-0.01]),
+            Ok(LiftState {
+                position: 0.2,
+                velocity: -0.01,
+                timestamp: measured_at(),
+            })
+        );
+        assert_eq!(
+            parse_lift_state(measured_at(), vec![f64::NAN], vec![0.0]),
+            Err("non-finite values")
+        );
+        assert_eq!(
+            parse_lift_state(measured_at(), vec![0.2], vec![f64::INFINITY]),
             Err("non-finite values")
         );
     }

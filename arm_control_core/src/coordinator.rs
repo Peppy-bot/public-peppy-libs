@@ -4820,6 +4820,17 @@ mod tests {
         );
     }
 
+    /// What a goal of the lift that a stop ended before it ran saw: cancelled
+    /// for `reason`, the lift measured at 0.1 m, its slot freed before the end
+    /// was built.
+    fn stopped_at_0_1(reason: &str) -> [(WitnessedEnd, bool); 1] {
+        let end = WitnessedEnd::LiftCancelled {
+            reason: reason.to_string(),
+            final_position: 0.1,
+        };
+        [(end, false)]
+    }
+
     /// A goal of the lift that a stop came before during the seed, after its
     /// admission, ends cancelled for the stop's reason when the seed takes it,
     /// the lift measured where it stands, its slot freed before its end is
@@ -4850,7 +4861,7 @@ mod tests {
                 }
             } => {}
         }
-        assert_eq!(seen(&ends), [(WitnessedEnd::Cancelled, false)]);
+        assert_eq!(seen(&ends), stopped_at_0_1("stopped: the operator asked"));
     }
 
     /// A goal of the lift that a stop came before, after its admission, ends
@@ -4868,7 +4879,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("room for the goal"));
         assert!(slot.stop_unstarted("stopped: the operator asked"));
         assert!(take_lift_goal(&mut lift, 0.1).await.is_none());
-        assert_eq!(seen(&ends), [(WitnessedEnd::Cancelled, false)]);
+        assert_eq!(seen(&ends), stopped_at_0_1("stopped: the operator asked"));
         assert!(!slot.is_claimed());
 
         let (witness, ends) = Witness::of(&slot, None);
@@ -4899,7 +4910,7 @@ mod tests {
             .try_send(lift_goal(0.2, witness, vec![slot.claim().expect("free")]))
             .unwrap_or_else(|_| panic!("room for the goal"));
         assert!(stop_lift(&mut lift, "stopped").await);
-        assert_eq!(seen(&ends), [(WitnessedEnd::Cancelled, false)]);
+        assert_eq!(seen(&ends), stopped_at_0_1("stopped"));
 
         let held = slot.claim().expect("free");
         assert!(stop_lift(&mut lift, "stopped").await, "the slot is marked");

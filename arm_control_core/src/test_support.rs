@@ -8,13 +8,14 @@
 //! tree of one fixed frame and a pose setpoint it places, a placer over a tree
 //! whose frame rises between two times, the limbs of one kind with the queues
 //! of their goals, move slots claimed as at a goal's admission, a goal context
-//! that sees whether its slot is free when each end is built, a goal of the
-//! lift and a measurement of it, the goals of joint paths and where their
-//! shares report, a path guard that lets every path through and one that holds
-//! every path short, the guard the tests judge paths against, the stop of a
-//! judgment that runs to its end, and the paths of a step no joint path moves.
+//! that sees whether its slot is free when each end is built and reads a
+//! cancel its test raises, a goal of the lift, a measurement of it and the
+//! base it stands on, the goals of joint paths and where their shares report,
+//! a path guard that lets every path through and one that holds every path
+//! short, the guard the tests judge paths against, the stop of a judgment that
+//! runs to its end, and the paths of a step no joint path moves.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -33,10 +34,10 @@ use crate::actions::MoveSlots;
 use crate::actions::postures::Limbs;
 use crate::arm_order::ArmOrder;
 use crate::config::{ArmLaunch, ArmParams};
-use crate::failure::{Failure, PathFailure};
+use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::governor::{GovState, GuardAt, NearestPair, PathArms, PathBlocked};
 use crate::gripper_move::MoveGripperContext;
-use crate::lift::{LiftContext, LiftGoal, LiftRequest, LiftState, LiftStatus};
+use crate::lift::{LiftBase, LiftContext, LiftGoal, LiftRequest, LiftState, LiftStatus};
 use crate::liveness::{Readiness, SharedReadiness};
 use crate::planner::{
     Admitted, FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext,
@@ -367,25 +368,53 @@ pub fn claimed(arms: &ArmOrder) -> (MoveSlots, Vec<Admitted>) {
 }
 
 /// The end a goal got, as a [`Witness`] saw it: a failure with the failure
-/// the goal ended with.
+/// the goal ended with, and an end of a goal of the lift with the position
+/// its result gives.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WitnessedEnd {
     Completed,
     Cancelled,
     Failed(PathFailure),
+    /// A goal of the lift completed, the lift measured at `final_position`.
+    LiftCompleted {
+        final_position: f64,
+    },
+    /// A goal of the lift ended cancelled for `reason`, the lift measured at
+    /// `final_position`.
+    LiftCancelled {
+        reason: String,
+        final_position: f64,
+    },
 }
 
 /// Each end a [`Witness`] saw, in order, with whether the goal's slot was
 /// still claimed when the end was built.
 pub type Witnessed = Arc<Mutex<Vec<(WitnessedEnd, bool)>>>;
 
+/// The cancel of a goal's caller, which a test raises at any point of the
+/// goal and the goal's [`Witness`] reads. Clones share it.
+#[derive(Clone, Default)]
+pub struct CallerCancel(Arc<Mutex<Option<String>>>);
+
+impl CallerCancel {
+    /// The caller cancels the goal for `reason`.
+    pub fn raise(&self, reason: &str) {
+        *self.0.lock().expect("no panic while noting") = Some(reason.to_owned());
+    }
+
+    /// The reason of the caller's cancel, `None` before one.
+    fn reason(&self) -> Option<String> {
+        self.0.lock().expect("no panic while noting").clone()
+    }
+}
+
 /// A goal context of an arm move, a gripper move or a lift move that ends
-/// nothing on a wire: it notes each end its goal gets, with whether `slot`, the slot the
-/// goal claimed, was still claimed when the end was built, and reads
-/// `cancel` as its caller's cancel.
+/// nothing on a wire: it notes each end its goal gets, with whether `slot`,
+/// the slot the goal claimed, was still claimed when the end was built, and
+/// reads its caller's cancel on `cancel`.
 pub struct Witness {
     slot: MoveSlot,
-    cancel: Option<String>,
+    cancel: CallerCancel,
     seen: Witnessed,
 }
 
@@ -393,13 +422,22 @@ impl Witness {
     /// The context of a goal that claimed `slot`, its caller's cancel
     /// `cancel`, and what it sees.
     pub fn of(slot: &MoveSlot, cancel: Option<&str>) -> (Self, Witnessed) {
-        let seen = Witnessed::default();
-        let witness = Self {
+        let (caller, seen) = (CallerCancel::default(), Witnessed::default());
+        if let Some(reason) = cancel {
+            caller.raise(reason);
+        }
+        (Self::sharing(slot, &caller, &seen), seen)
+    }
+
+    /// The context of a goal that claimed `slot`, which reads its caller's
+    /// cancel on `cancel` and notes each end it gets on `seen`, both shared
+    /// with the test and with the other goals it hands them to.
+    pub fn sharing(slot: &MoveSlot, cancel: &CallerCancel, seen: &Witnessed) -> Self {
+        Self {
             slot: slot.clone(),
-            cancel: cancel.map(str::to_owned),
+            cancel: cancel.clone(),
             seen: seen.clone(),
-        };
-        (witness, seen)
+        }
     }
 
     /// Note `end`, built now, and end on it.
@@ -414,7 +452,7 @@ impl Witness {
 
 impl MoveArmJointsContext for Witness {
     fn cancel_reason(&self) -> Option<String> {
-        self.cancel.clone()
+        self.cancel.reason()
     }
 
     fn complete(&self, _: JointVec, _: bool, _: f64) -> GoalEnd<'_> {
@@ -432,7 +470,7 @@ impl MoveArmJointsContext for Witness {
 
 impl MoveArmContext for Witness {
     fn cancel_reason(&self) -> Option<String> {
-        self.cancel.clone()
+        self.cancel.reason()
     }
 
     fn complete(&self, _: FinalPose, _: bool, _: f64) -> GoalEnd<'_> {
@@ -450,7 +488,7 @@ impl MoveArmContext for Witness {
 
 impl MoveGripperContext for Witness {
     fn cancel_reason(&self) -> Option<String> {
-        self.cancel.clone()
+        self.cancel.reason()
     }
 
     fn complete(&self, _: bool, _: f64, _: f64) -> GoalEnd<'_> {
@@ -468,15 +506,18 @@ impl MoveGripperContext for Witness {
 
 impl LiftContext for Witness {
     fn cancel_reason(&self) -> Option<String> {
-        self.cancel.clone()
+        self.cancel.reason()
     }
 
-    fn complete(&self, _: f64, _: f64) -> GoalEnd<'_> {
-        self.saw(WitnessedEnd::Completed)
+    fn complete(&self, final_position: f64, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::LiftCompleted { final_position })
     }
 
-    fn complete_cancelled(&self, _: String, _: f64, _: f64) -> GoalEnd<'_> {
-        self.saw(WitnessedEnd::Cancelled)
+    fn complete_cancelled(&self, reason: String, final_position: f64, _: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::LiftCancelled {
+            reason,
+            final_position,
+        })
     }
 
     fn fail(&self, failure: PathFailure) -> GoalEnd<'_> {
@@ -506,6 +547,68 @@ pub fn lift_at(position: f64, timestamp: SystemTime) -> LiftState {
         position,
         velocity: 0.0,
         timestamp,
+    }
+}
+
+/// The base a lift of the tests stands on: whether its motion sensing
+/// reports and whether it rests, which a test sets, when a goal of the lift
+/// last asked to hold it, and its move slot, which that goal holds. Clones
+/// share it.
+#[derive(Clone)]
+pub struct TestBase {
+    reports: Arc<AtomicBool>,
+    at_rest: Arc<AtomicBool>,
+    held_at: Arc<Mutex<Option<i64>>>,
+    pub slot: MoveSlot,
+}
+
+impl TestBase {
+    /// A base whose sensing reports, standing at rest, its slot free.
+    pub fn resting() -> Self {
+        Self {
+            reports: Arc::new(AtomicBool::new(true)),
+            at_rest: Arc::new(AtomicBool::new(true)),
+            held_at: Arc::default(),
+            slot: MoveSlot::default(),
+        }
+    }
+
+    /// When a goal of the lift last asked to hold the base, on the runtime
+    /// clock (ns).
+    pub fn held_at(&self) -> Option<i64> {
+        *self.held_at.lock().expect("no panic while noting")
+    }
+
+    /// Whether the base's sensing reports.
+    pub fn set_reports(&self, reports: bool) {
+        self.reports.store(reports, Ordering::SeqCst);
+    }
+
+    /// Whether the base rests.
+    pub fn set_at_rest(&self, at_rest: bool) {
+        self.at_rest.store(at_rest, Ordering::SeqCst);
+    }
+}
+
+impl LiftBase for TestBase {
+    fn reports(&self) -> bool {
+        self.reports.load(Ordering::SeqCst)
+    }
+
+    fn at_rest(&self) -> bool {
+        self.at_rest.load(Ordering::SeqCst)
+    }
+
+    /// The base's slot held by `holder` at `now_ns`, which the base notes,
+    /// or `precondition_failed` while another holds it.
+    fn hold(&self, now_ns: i64, holder: &'static str) -> Result<SlotRelease, Failure> {
+        *self.held_at.lock().expect("no panic while noting") = Some(now_ns);
+        self.slot.hold(holder).map_err(|busy| {
+            Failure::new(
+                FailureKind::PreconditionFailed,
+                busy.words("a goal runs on the base"),
+            )
+        })
     }
 }
 

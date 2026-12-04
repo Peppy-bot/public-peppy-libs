@@ -2,14 +2,16 @@
 //! generated items it names: the port of arm_port! sends each output of the coordination loop on
 //! its own slot, built by that slot's build, the arms', the grippers' and limb_states' messages
 //! field for field and the governor's readout on its slot, and names each output in the log of
-//! its refused declare; the listeners of arm_listeners! hand the loop each stream of both arms and
-//! the governor controls field for field; the contexts of arm_move_handlers!,
-//! gripper_move_handler!, joint_path_handler! and posture_handlers! end a goal through the
-//! generated context, each field of its result and its failure kind mapped; and their handlers
-//! answer a goal on a limb with no fresh state in their action's failure kinds and hand an
-//! admitted goal on field for field. The macros name the node's crates by the paths `::peppygen`
-//! and `::peppylib`, so this crate stands in for both under those names, its root holding the
-//! items of each, those every such test shares from control_core's test_support.
+//! its refused declare, as the port of lift_port! does the lift's command and lift_states; the
+//! listeners of arm_listeners! and lift_listener! hand the loop each stream of both arms, the
+//! governor controls and the lift's measured state field for field; the contexts of
+//! arm_move_handlers!, gripper_move_handler!, joint_path_handler!, posture_handlers! and
+//! lift_move_handler! end a goal through the generated context, each field of its result and its
+//! failure kind mapped; and their handlers answer a goal on a limb with no fresh state, or on a
+//! lift that does not report, in their action's failure kinds and hand an admitted goal on field
+//! for field. The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so
+//! this crate stands in for both under those names, its root holding the items of each, those
+//! every such test shares from control_core's test_support.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
@@ -24,6 +26,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arm_control_core::actions::lift::LiftAdmission;
 use arm_control_core::actions::path::{JointPathContext as _, PathArmResult};
 use arm_control_core::actions::postures::{ArmPoses, Limbs, PostureContext as _};
 use arm_control_core::actions::{ARM_WORDS, GRIPPER_WORDS, LimbWords, check_limb_free};
@@ -34,7 +37,9 @@ use arm_control_core::failure::{Failure, FailureKind, PathFailure};
 use arm_control_core::gripper_move::{
     EffortCap, GripperGoal, GripperReply, MoveGripperContext as _,
 };
-use arm_control_core::lift::{Lift, NoLift};
+use arm_control_core::lift::{
+    Lift, LiftContext as _, LiftGoal, LiftOutputs as _, LiftRequest, LiftState, NoLift,
+};
 use arm_control_core::liveness::{ArmReadiness, Readiness, SharedReadiness};
 use arm_control_core::outputs::{Output, Publishers, Stamping};
 use arm_control_core::planner::{
@@ -47,13 +52,14 @@ use arm_control_core::streams::{
     ArmState, GovernorConfig, GripperCommand, GripperState, Latest, LeaderActivity,
 };
 use arm_control_core::test_support::{
-    BOTH_HELD, LEFT, RIGHT, V2, arm_params, driven, limbs, measured_at, placer_on_a_moving_mount,
-    plan_config,
+    BOTH_HELD, LEFT, RIGHT, TestBase, V2, arm_params, driven, lift_status, limbs, measured_at,
+    placer_on_a_moving_mount, plan_config, platform_lift,
 };
 use arm_control_core::transforms::JointTransforms;
 use arm_control_core::upstream::Upstream;
 use control_core::geometry::pose_arrays;
 use control_core::loop_time::{Instants, LoopTime};
+use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{RobotTree, measured_by};
@@ -111,6 +117,17 @@ pub enum Message {
         gripper_openings: Vec<f64>,
     },
     Transforms(MovingMessage),
+    LiftSetpoint {
+        timestamp: SystemTime,
+        positions: [f64; 1],
+        velocities: [f64; 1],
+        efforts: Vec<f64>,
+    },
+    LiftStates {
+        timestamp: SystemTime,
+        joint_position: f64,
+        joint_velocity: f64,
+    },
 }
 
 /// A grasp point as each generated item of grasp points holds it.
@@ -166,6 +183,7 @@ pub struct NodeRunner {
     left_gripper_states: Mutex<Vec<left_gripper::gripper_states::Message>>,
     right_gripper_states: Mutex<Vec<right_gripper::gripper_states::Message>>,
     governor_controls: Mutex<Vec<governor_control::Message>>,
+    lift_joint_states: Mutex<Vec<lift::joint_states::Message>>,
     joint_move_goals: Mutex<Vec<move_arm_joints::GoalRequestData>>,
     joint_move_decisions: move_arm_joints::Decisions,
     joint_move_ends: move_arm_joints::Ends,
@@ -184,6 +202,9 @@ pub struct NodeRunner {
     home_goals: Mutex<Vec<move_to_home::GoalRequestData>>,
     home_decisions: move_to_home::Decisions,
     home_ends: move_to_home::Ends,
+    lift_goals: Mutex<Vec<move_lift::GoalRequestData>>,
+    lift_decisions: move_lift::Decisions,
+    lift_ends: move_lift::Ends,
     plan_checks: Mutex<Vec<check_arm_move::RequestData>>,
     plan_check_answers: check_arm_move::Answers,
 }
@@ -391,6 +412,31 @@ subscribed! {
         max_stream_ee_velocity_m_s: f64,
         max_gripper_rate_frac_s: f64,
     }
+}
+
+/// The lift's pairing slot: its command, which names the slot's link id, and its measured
+/// state.
+pub mod lift {
+    emitted!(joint_setpoints (
+        timestamp: std::time::SystemTime,
+        positions: [f64; 1],
+        velocities: [f64; 1],
+        efforts: Vec<f64>
+    ) => LiftSetpoint, pub const LINK_ID: &str = "lift";);
+
+    subscribed!(joint_states: lift_joint_states {
+        timestamp: std::time::SystemTime,
+        positions: [f64; 1],
+        velocities: [f64; 1],
+    });
+}
+
+emitted! {
+    lift_states (
+        timestamp: std::time::SystemTime,
+        joint_position: f64,
+        joint_velocity: f64
+    ) => LiftStates
 }
 
 /// The node's payload of a message of transforms, and the topic of its publisher.
@@ -687,6 +733,15 @@ action!(move_to_home, home_goals, home_decisions, home_ends, {
     grasp_points: Vec<MoveToHomeResultGraspPointsItem>,
 });
 
+action!(move_lift, lift_goals, lift_decisions, lift_ends, {
+    pub struct GoalRequestData {
+        pub joint_position: f64,
+        pub duration_s: f64,
+        pub settle_tolerance_m: f64,
+        pub settle_timeout_s: f64,
+    }
+} result { final_joint_position: f64, action_time: f64 });
+
 /// limb_motion's check_arm_move: its requests' fields, its response and its error reply; it
 /// answers each request the runner queues on `plan_checks`, recording each answer on
 /// `plan_check_answers`, then the node stops.
@@ -798,7 +853,7 @@ mod streams {
     use peppygen::{
         governor_control, leader_left_arm, leader_left_arm_pose, leader_left_gripper,
         leader_right_arm, leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper,
-        right_arm, right_gripper,
+        lift, right_arm, right_gripper,
     };
 
     arm_control_core::arm_listeners! {
@@ -812,12 +867,28 @@ mod streams {
         gripper_states: [left_gripper::gripper_states, right_gripper::gripper_states],
         governor_controls: governor_control,
     }
+
+    arm_control_core::lift_listener! {
+        joint_states: lift::joint_states,
+    }
+}
+
+mod lift_port {
+    use peppygen::{lift, lift_states};
+
+    use crate::port::Peppy;
+
+    arm_control_core::lift_port! {
+        messaging: Peppy,
+        setpoints: lift::joint_setpoints,
+        states: lift_states,
+    }
 }
 
 mod actions {
     use peppygen::{
-        check_arm_move, execute_joint_path, move_arm, move_arm_joints, move_gripper, move_to_home,
-        move_to_ready,
+        check_arm_move, execute_joint_path, move_arm, move_arm_joints, move_gripper, move_lift,
+        move_to_home, move_to_ready,
     };
 
     use crate::Generated;
@@ -844,6 +915,12 @@ mod actions {
         clock: control_core::test_support::shared_runtime_clock,
         move_to_ready: [move_to_ready, MoveToReadyResultGraspPointsItem],
         move_to_home: [move_to_home, MoveToHomeResultGraspPointsItem],
+    }
+
+    arm_control_core::lift_move_handler! {
+        context: Generated,
+        clock: control_core::test_support::runtime_clock,
+        move_lift: move_lift,
     }
 }
 
@@ -1165,14 +1242,77 @@ async fn a_refused_declare_is_logged_under_its_outputs_name() {
     }
 }
 
+// The lift's port sends the lift's command on its pairing slot, its one position and the velocity
+// of the step to it with no efforts, and lift_states the lift's measured position and velocity,
+// each message built by its slot's build under the timestamp the loop gives it.
+#[tokio::test]
+async fn the_lift_port_sends_its_command_and_its_state_on_their_slots_field_for_field() {
+    let runner = NodeRunner::default();
+    let port = lift_port::publishers(&runner)
+        .await
+        .expect("the lift's publishers");
+    let commanded_at = measured_at() + Duration::from_millis(20);
+    port.send_lift_setpoint(commanded_at, 0.25, 0.0125)
+        .await
+        .expect("sent");
+    port.send_lift_states(measured_at(), 0.3125, -0.0625)
+        .await
+        .expect("sent");
+    assert_eq!(
+        runner.first_on(lift::joint_setpoints::TOPIC),
+        Message::LiftSetpoint {
+            timestamp: commanded_at,
+            positions: [0.25],
+            velocities: [0.0125],
+            efforts: Vec::new(),
+        }
+    );
+    assert_eq!(
+        runner.first_on(lift_states::TOPIC),
+        Message::LiftStates {
+            timestamp: measured_at(),
+            joint_position: 0.3125,
+            joint_velocity: -0.0625,
+        }
+    );
+}
+
+// The lift's port declares each publisher under its own output's name: a port whose declare of
+// one publisher the runtime refuses gives no publishers, and logs that one declare under the name
+// of its output, the slot's link id and topic or lift_states.
+#[tokio::test]
+async fn a_refused_declare_of_the_lift_is_logged_under_its_outputs_name() {
+    for (topic, output) in [
+        (lift::joint_setpoints::TOPIC, "lift joint_setpoints"),
+        (lift_states::TOPIC, "lift_states"),
+    ] {
+        let (logged, _capture) = Logged::capture();
+        let runner = NodeRunner {
+            refused: Some(topic),
+            ..Default::default()
+        };
+        assert!(
+            lift_port::publishers(&runner).await.is_err(),
+            "the refused declare of {topic}"
+        );
+        assert_eq!(
+            logged.lines_holding(&format!("declare {output} publisher")),
+            1,
+            "{topic}"
+        );
+    }
+}
+
 // Each listener hands the loop each stream of both arms field for field, the left slot's message
 // to the first arm and the right slot's to the second: a leader's joint commands, its pose
 // commands placed from their frame at their time in the robot frame and its gripper commands,
-// each arm's and each gripper's measured state, and the governor controls. On paused time the
-// clock moves only once every listener waits on its drained slots.
+// each arm's and each gripper's measured state, and the governor controls; and the lift's
+// measured state, a measurement of a value that is not finite dropped and logged. On paused time
+// the clock moves only once every listener waits on its drained slots.
 #[tokio::test(start_paused = true)]
 async fn the_listeners_hand_each_stream_to_the_loop_field_for_field() {
     const SETTLE: Duration = Duration::from_secs(1);
+    let (logged, _capture) = Logged::capture();
     fn latest<T>() -> Latest<T> {
         PerArm::from_fn(|_| watch::channel(None).0)
     }
@@ -1238,10 +1378,23 @@ async fn the_listeners_hand_each_stream_to_the_loop_field_for_field() {
             max_stream_ee_velocity_m_s: 1.5,
             max_gripper_rate_frac_s: 5.0,
         }]),
+        lift_joint_states: Mutex::new(vec![
+            lift::joint_states::Message {
+                timestamp: measured_at() + Duration::from_millis(2),
+                positions: [0.3125],
+                velocities: [-0.0625],
+            },
+            lift::joint_states::Message {
+                timestamp: measured_at() + Duration::from_millis(3),
+                positions: [f64::NAN],
+                velocities: [0.0],
+            },
+        ]),
         ..Default::default()
     });
     let (joint_commands, pose_commands, gripper_commands, joint_states, gripper_states) =
         (latest(), latest(), latest(), latest(), latest());
+    let lift_state = watch::channel(None).0;
     let activity = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
     let (governor, _) = watch::channel(GovernorConfig {
         enabled: true,
@@ -1271,6 +1424,7 @@ async fn the_listeners_hand_each_stream_to_the_loop_field_for_field() {
             streams::run_joint_state_listener(Arc::clone(&runner), joint_states.clone()),
             streams::run_gripper_state_listener(Arc::clone(&runner), gripper_states.clone()),
             streams::run_governor_config_listener(Arc::clone(&runner), governor.clone()),
+            streams::run_lift_state_listener(Arc::clone(&runner), lift_state.clone()),
         )
     };
     assert!(
@@ -1338,6 +1492,18 @@ async fn the_listeners_hand_each_stream_to_the_loop_field_for_field() {
             controls.max_gripper_rate_frac_s,
         ),
         (false, 0.004, 0.03, 1.5, 5.0)
+    );
+    assert_eq!(
+        *lift_state.borrow(),
+        Some(LiftState {
+            position: 0.3125,
+            velocity: -0.0625,
+            timestamp: measured_at() + Duration::from_millis(2),
+        })
+    );
+    assert_eq!(
+        logged.lines_holding("lift joint_states: dropping a measurement of non-finite values"),
+        1
     );
 }
 
@@ -1526,6 +1692,26 @@ async fn each_goal_context_ends_its_goal_through_the_generated_one_field_for_fie
             execute_joint_path::FailureKind::PreconditionFailed,
             "the arm stands off the path's start",
         ),
+    );
+
+    let lift = cancelled!(move_lift);
+    assert_eq!(lift.cancel_reason().as_deref(), Some(CANCEL));
+    lift.complete(0.25, 1.5).await.expect("sent");
+    lift.complete_cancelled(STOPPED.to_owned(), 0.125, 2.5)
+        .await
+        .expect("sent");
+    lift.fail(PathFailure::Unreachable(UNREACHABLE.to_owned()))
+        .await
+        .expect("sent");
+    let result = |final_joint_position, action_time| move_lift::GoalResult {
+        final_joint_position,
+        action_time,
+    };
+    assert_ended(
+        &lift.0.ends,
+        result(0.25, 1.5),
+        result(0.125, 2.5),
+        (move_lift::FailureKind::Unreachable, UNREACHABLE),
     );
 
     let arm_names = || vec!["left_arm".to_owned(), "right_arm".to_owned()];
@@ -2118,4 +2304,118 @@ async fn a_posture_goal_closes_the_grippers_then_moves_each_arm_and_completes_in
             grasp_points: Vec::new(),
         })]
     );
+}
+
+/// The admission of a goal of the platform's lift, which measured itself standing at 0.1 m and
+/// whose sensing the loop judged `lift_reports`, on a base that rests, every limb free.
+fn lift_admission(lift_reports: bool) -> LiftAdmission<TestBase> {
+    LiftAdmission {
+        lift: Arc::new(platform_lift()),
+        measured: watch::channel(Some(LiftState {
+            position: 0.1,
+            velocity: 0.0,
+            timestamp: measured_at(),
+        }))
+        .1,
+        lift_status: lift_status(lift_reports),
+        lift_slot: MoveSlot::default(),
+        arm_slots: PerArm::from_fn(|_| MoveSlot::default()),
+        gripper_slots: PerArm::from_fn(|_| MoveSlot::default()),
+        base: TestBase::resting(),
+    }
+}
+
+/// A move_lift goal to `joint_position`, each other field a value of its own.
+fn lift_goal(joint_position: f64) -> move_lift::GoalRequestData {
+    move_lift::GoalRequestData {
+        joint_position,
+        duration_s: 2.0,
+        settle_tolerance_m: 0.002,
+        settle_timeout_s: 3.0,
+    }
+}
+
+// The lift's handler answers a goal of a target that is not finite, and a goal on a lift whose
+// sensing does not report, in its action's failure kinds.
+#[tokio::test]
+async fn a_goal_of_the_lift_is_refused_in_its_actions_failure_kinds() {
+    let runner = Arc::new(NodeRunner {
+        lift_goals: Mutex::new(vec![lift_goal(f64::NAN), lift_goal(0.25)]),
+        ..Default::default()
+    });
+    let (goals, _loop) = mpsc::channel(1);
+    actions::run_move_lift(Arc::clone(&runner), lift_admission(false), goals)
+        .await
+        .expect("the handler serves its goals");
+    assert_eq!(
+        *runner.lift_decisions.lock().expect("an unpoisoned lock"),
+        [
+            Decided::Refused(
+                move_lift::FailureKind::Rejected,
+                "joint_position must be a finite number of meters, got NaN".to_owned()
+            ),
+            Decided::Refused(
+                move_lift::FailureKind::ResourceUnavailable,
+                "the lift's position sensing is silent: retry once lift_states reports".to_owned()
+            ),
+        ]
+    );
+}
+
+// The lift's handler gives the admission each field of its goal, each a value of its own, at the
+// time the node's clock reads, and hands the admitted goal to the coordination loop: its request
+// field for field, with the holds of both arms, both grippers and the base, the base held at that
+// time, and the claim of the lift's slot.
+#[tokio::test]
+async fn an_admitted_goal_of_the_lift_is_handed_to_the_loop_field_for_field() {
+    const HELD_NS: i64 = 4_000 * NANOS_PER_MILLI;
+    RUNTIME_NS.set(HELD_NS);
+    let runner = Arc::new(NodeRunner {
+        lift_goals: Mutex::new(vec![lift_goal(0.25)]),
+        ..Default::default()
+    });
+    let admission = lift_admission(true);
+    let base = admission.base.clone();
+    let slots: Vec<MoveSlot> = admission
+        .arm_slots
+        .iter()
+        .chain(admission.gripper_slots.iter())
+        .chain([&base.slot, &admission.lift_slot])
+        .cloned()
+        .collect();
+    let (goals, mut handed) = mpsc::channel(1);
+    actions::run_move_lift(Arc::clone(&runner), admission, goals)
+        .await
+        .expect("the handler serves its goals");
+    assert_eq!(
+        *runner.lift_decisions.lock().expect("an unpoisoned lock"),
+        [Decided::Accepted]
+    );
+    let Ok(LiftGoal {
+        request:
+            LiftRequest {
+                target,
+                duration,
+                settle,
+            },
+        claims,
+        ..
+    }) = handed.try_recv()
+    else {
+        panic!("the goal reaches the coordination loop");
+    };
+    assert_eq!(
+        (target, duration, settle),
+        (
+            0.25,
+            secs(2.0),
+            Settle {
+                tolerance: 0.002,
+                timeout: secs(3.0),
+            }
+        )
+    );
+    assert_eq!(base.held_at(), Some(HELD_NS));
+    assert_eq!(claims.len(), slots.len());
+    assert!(slots.iter().all(MoveSlot::is_claimed), "every slot held");
 }

@@ -2,7 +2,9 @@
 //! ([`ArmPort`]): every publisher of the arms' pairing slots and topics, each
 //! message built under the timestamp the loop gives it by its slot's build and
 //! published, or the reason it did not go out. A node declares its port with
-//! [`arm_port!`](crate::arm_port).
+//! [`arm_port!`](crate::arm_port), and on a robot with a lift, the lift's port
+//! of its pairing slot and of lift_states ([`LiftPort`]) with
+//! [`lift_port!`](crate::lift_port).
 //!
 //! Each pairing slot is its own generated module, so two slots carrying the
 //! same schema expose two distinct `build_message` items. Holding each build
@@ -20,6 +22,7 @@ use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
 
+use crate::lift::LiftOutputs;
 use crate::outputs::{LimbStateSnapshot, LimbStatesWire, Output, Outputs};
 use crate::robot::ARMS;
 use crate::streams::GripperState;
@@ -208,6 +211,48 @@ impl<M: Messaging> Outputs for ArmPort<M> {
     async fn send_transforms(&self, message: MovingMessage) -> Result<(), PortError> {
         let build = self.transforms.build();
         self.transforms.send(build(message)).await
+    }
+}
+
+/// The lift's command on its pairing slot: the position of its one joint, the
+/// velocity of the step to it, and the joint's efforts.
+pub type LiftSetpointBuild<M> = fn(SystemTime, [f64; 1], [f64; 1], Vec<f64>) -> Built<M>;
+
+/// One lift_states: the lift's measured position and velocity.
+pub type LiftStatesBuild<M> = fn(SystemTime, f64, f64) -> Built<M>;
+
+/// The publishers the coordination loop sends the lift's command and state
+/// on, declared once at setup.
+pub struct LiftPort<M: Messaging> {
+    /// The lift's command, on its pairing slot.
+    pub setpoints: Outbound<M, LiftSetpointBuild<M>>,
+    /// The lift's measured state, on its contract-backed topic.
+    pub states: Outbound<M, LiftStatesBuild<M>>,
+}
+
+impl<M: Messaging> LiftOutputs for LiftPort<M> {
+    /// Efforts ride empty: the backbone neither commands nor measures them,
+    /// which the contract spells as an empty list.
+    async fn send_lift_setpoint(
+        &self,
+        timestamp: SystemTime,
+        position: f64,
+        velocity: f64,
+    ) -> Result<(), PortError> {
+        let build = self.setpoints.build();
+        self.setpoints
+            .send(build(timestamp, [position], [velocity], Vec::new()))
+            .await
+    }
+
+    async fn send_lift_states(
+        &self,
+        timestamp: SystemTime,
+        position: f64,
+        velocity: f64,
+    ) -> Result<(), PortError> {
+        let build = self.states.build();
+        self.states.send(build(timestamp, position, velocity)).await
     }
 }
 
@@ -403,6 +448,66 @@ macro_rules! arm_port {
                 processor.bound_instance_id(),
             );
             Ok(Publishers::new(port, stamping, tree, measured_by))
+        }
+    };
+}
+
+/// Declares a node's port of the lift's sends: a [`LiftPort`] over the node's
+/// messaging, each publisher declared with its generated `build_message`.
+///
+/// Input: the node's messaging, the generated module of the lift's pairing
+/// slot and of lift_states, as the node has `use`d them:
+///
+/// ```text
+/// arm_control_core::lift_port! {
+///     messaging: Peppy,
+///     setpoints: lift::joint_setpoints,
+///     states: lift_states,
+/// }
+/// ```
+///
+/// Emits `pub type Port = LiftPort<Peppy>;` and `pub async fn
+/// publishers(runner: &NodeRunner) -> peppygen::Result<Port>`, which declares
+/// each publisher on `runner`, its failure logged naming its output
+/// ([`setpoints_output`](crate::lift::setpoints_output) of the slot's link id,
+/// [`STATES_OUTPUT`](crate::lift::STATES_OUTPUT)) and the node's startup
+/// error.
+///
+/// Needs: in the slot's module, the generated `LINK_ID`, `declare_publisher`
+/// and `build_message` of a [`LiftSetpointBuild`]; in lift_states',
+/// `declare_publisher` and `build_message` of a [`LiftStatesBuild`]; the
+/// node's dependency `peppygen` under that name, as the path `::peppygen`
+/// names it where the macro expands.
+#[macro_export]
+macro_rules! lift_port {
+    (
+        messaging: $messaging:ty,
+        setpoints: $slot:ident :: $setpoints:ident,
+        states: $states:ident $(,)?
+    ) => {
+        /// The node's port of the lift's sends.
+        pub type Port = $crate::port::LiftPort<$messaging>;
+
+        /// The lift's publishers of its command and its state, each declared
+        /// on `runner`.
+        pub async fn publishers(runner: &::peppygen::NodeRunner) -> ::peppygen::Result<Port> {
+            use $crate::__private::control_core::port::Outbound;
+            use $crate::port::{LiftPort, LiftSetpointBuild, LiftStatesBuild};
+
+            Ok(LiftPort {
+                setpoints: Outbound::<$messaging, _>::declare(
+                    &$crate::lift::setpoints_output($slot::$setpoints::LINK_ID),
+                    $slot::$setpoints::declare_publisher(runner),
+                    $slot::$setpoints::build_message as LiftSetpointBuild<$messaging>,
+                )
+                .await?,
+                states: Outbound::<$messaging, _>::declare(
+                    $crate::lift::STATES_OUTPUT,
+                    $states::declare_publisher(runner),
+                    $states::build_message as LiftStatesBuild<$messaging>,
+                )
+                .await?,
+            })
         }
     };
 }

@@ -1,12 +1,13 @@
-//! The actions and services a caller reaches the limbs through, as a node's
-//! handlers run them over their generated types. Each move goal is admitted
-//! here (validated, then its limb claimed) and handed to the planner or the
-//! coordinator that runs it; a posture goal also waits for the shares of the
-//! limbs it moves and ends with their one result, and an execute_joint_path
-//! goal for the share of each of its arms ([`collect_ends`]); the stop and the
-//! plan check ask the coordinator and answer what it says. The contact gap
-//! every arm goal names is parsed here, the times and the tolerances every
-//! move goal names by control_core's parses
+//! The actions and services a caller reaches the limbs and the lift through,
+//! as a node's handlers run them over their generated types. Each move goal
+//! is admitted here (validated, then its limb claimed) and handed to the
+//! planner or the coordinator that runs it, a goal of the lift with a hold on
+//! every limb and on the base ([`lift`]); a posture goal also waits for the
+//! shares of the limbs it moves and ends with their one result, and an
+//! execute_joint_path goal for the share of each of its arms
+//! ([`collect_ends`]); the stop and the plan check ask the coordinator and
+//! answer what it says. The contact gap every arm goal names is parsed here,
+//! the times and the tolerances every move goal names by control_core's parses
 //! ([`MoveSeconds`](control_core::move_seconds::MoveSeconds),
 //! [`PositiveFinite::parse_field`]), and each action's own fields in its
 //! module, from the fields a handler gives it, field for field, from its
@@ -14,6 +15,7 @@
 
 pub mod arm;
 pub mod gripper;
+pub mod lift;
 pub mod path;
 pub mod postures;
 

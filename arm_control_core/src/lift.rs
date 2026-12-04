@@ -3,11 +3,11 @@
 //! silence and stands each arm's base on, whether its sensing reports, which
 //! the loop writes each tick and a node's handler admits a goal on
 //! ([`LiftStatus`]), the goals of lift_motion that a node's handler admits
-//! ([`LiftGoal`]), the lift's move slot, the run of each goal, which the node
-//! implements ([`LiftControl`]), and the lift's sends through the output port
-//! the node implements over its publishers ([`LiftOutputs`]), each with the
-//! throttled log of its failures. A node whose robot has no lift passes none,
-//! of the type [`NoLift`] names.
+//! ([`LiftGoal`]), the lift's move slot, the run of each goal ([`LiftControl`],
+//! [`run::LiftRun`]) on the base the lift stands on, which the node gives as
+//! a goal reads it ([`LiftBase`]), and the lift's sends through its output
+//! port ([`LiftOutputs`]), each with the throttled log of its failures. A
+//! node whose robot has no lift passes none, of the type [`NoLift`] names.
 //!
 //! Each tick the loop reads the lift's measurement once, hands the run its
 //! tick ([`LiftTick`]), judges the command the run wants with the guard
@@ -15,6 +15,8 @@
 //! run what went out ([`LiftControl::sent`]). The run asks the loop to judge
 //! a move against the robot's body before the lift moves ([`LiftCheck`]), and
 //! the verdict comes back on a later tick.
+
+pub mod run;
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -242,10 +244,11 @@ impl LiftGoal {
     }
 }
 
-/// Where the loop sends the lift's command and its state: a node implements
-/// it over the publishers of its lift's pairing slot and of lift_states, each
-/// send building its message under `timestamp` and publishing it, or saying
-/// why it did not go out.
+/// Where the loop sends the lift's command and its state: the port over a
+/// node's messaging ([`LiftPort`](crate::port::LiftPort)) holds the
+/// publishers of the lift's pairing slot and of lift_states, each send
+/// building its message under `timestamp` and publishing it, or saying why it
+/// did not go out.
 pub trait LiftOutputs: Send + Sync {
     /// Send the lift's command on its pairing slot: its position, and the
     /// velocity of the step to it.
@@ -334,8 +337,8 @@ pub struct LiftSent {
     pub wanted: f64,
 }
 
-/// The run of the lift's goals, which the node implements: the plan, the
-/// chase and the ends of each goal.
+/// The run of the lift's goals: the plan, the chase and the ends of each
+/// goal ([`run::LiftRun`]).
 pub trait LiftControl: Send + Sync {
     /// This tick's step of the run.
     fn tick(&mut self, tick: LiftTick) -> LiftStep;
@@ -351,6 +354,34 @@ pub trait LiftControl: Send + Sync {
     /// moved replies on the tick's [`LiftControl::sent`].
     fn stop(&mut self, reason: &str) -> bool;
 }
+
+/// The base the lift stands on, as a goal of the lift reads it and holds it:
+/// a node whose robot carries its lift on a base implements it over the
+/// base's state and move slot.
+pub trait LiftBase: Send + Sync + 'static {
+    /// Whether the base's motion sensing reports.
+    fn reports(&self) -> bool;
+
+    /// Whether the newest report of the base's motion reported it standing.
+    fn at_rest(&self) -> bool;
+
+    /// Hold the base standing at `now_ns` on the runtime clock for a goal of
+    /// the lift, by `holder`, the words a goal of the base that the hold
+    /// refuses gives: the release that frees the base, or the refusal,
+    /// `leader_streaming` while a leader streams the base and
+    /// `precondition_failed` while the base moves or another goal holds it.
+    fn hold(&self, now_ns: i64, holder: &'static str) -> Result<SlotRelease, Failure>;
+}
+
+/// The name the lift's command goes out under, in its port's declare and in
+/// the log of its failures: the lift's pairing slot `slot` and the topic.
+pub fn setpoints_output(slot: &str) -> String {
+    format!("{slot} joint_setpoints")
+}
+
+/// The name lift_states goes out under, in its port's declare and in the log
+/// of its failures.
+pub const STATES_OUTPUT: &str = "lift_states";
 
 /// The lift the loop runs beside the arms: its part name, the spacing of the
 /// probes of a move's judgment, its measurements, the goals the node's
@@ -402,8 +433,8 @@ impl<L: LiftOutputs> Lift<L> {
             status,
             control,
             outputs,
-            setpoints: Slot::new(format!("{} joint_setpoints", lift.name)),
-            states: Slot::new("lift_states"),
+            setpoints: Slot::new(setpoints_output(&lift.name)),
+            states: Slot::new(STATES_OUTPUT),
             window: VecDeque::new(),
             commanded: 0.0,
         }
