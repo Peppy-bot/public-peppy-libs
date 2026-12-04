@@ -94,7 +94,8 @@ def request_body(model="claude-opus-5.5", **extra) -> dict:
         "model": model,
         "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": IMAGE}}, {"type": "text", "text": PROMPT}]}],
         "reasoning_effort": "low",
-        "response_format": {"type": "json_schema", "json_schema": {"name": "items", "schema": {"type": "object"}}},
+        # Already in the strict form Anthropic takes: the proxy leaves it as it is.
+        "response_format": {"type": "json_schema", "json_schema": {"name": "items", "strict": True, "schema": {"type": "object", "additionalProperties": False}}},
     }
     body.update(extra)
     return body
@@ -133,6 +134,7 @@ def test_renames_only_the_model_and_sends_the_anthropic_key(proxy, upstream, log
     [line] = log_lines(log_path)
     assert line["model_asked"] == "claude-opus-5.5"
     assert line["model_sent"] == "claude-opus-5-5"
+    assert line["schema_adapted"] is False
     assert line["status"] == 200
     assert line["usage"] == {"prompt_tokens": 11, "completion_tokens": 7}
     assert line["error"] is None
@@ -320,3 +322,111 @@ def test_bad_map_is_refused(tmp_path):
 
 def test_parse_map_keeps_the_default():
     assert cbp.parse_map(["a=b"]) == {"claude-opus-5.5": "claude-opus-5-5", "a": "b"}
+
+
+def step_format(strict=False):
+    """The alignment step's response_format as the node sends it."""
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "step",
+            "strict": strict,
+            "schema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["move", "ready"]}, "dx": {"type": "number"}}, "required": ["action"]},
+        },
+    }
+
+
+def test_adapt_makes_the_step_schema_strict_and_keeps_required():
+    body = request_body(response_format=step_format())
+    assert cbp.adapt_response_format(body) is True
+    spec = body["response_format"]["json_schema"]
+    assert spec["strict"] is True
+    assert spec["schema"] == {
+        "type": "object",
+        "properties": {"action": {"type": "string", "enum": ["move", "ready"]}, "dx": {"type": "number"}},
+        "required": ["action"],
+        "additionalProperties": False,
+    }
+    assert spec["name"] == "step"
+    assert {k: v for k, v in body.items() if k != "response_format"} == {k: v for k, v in request_body().items() if k != "response_format"}
+
+
+def test_adapt_closes_nested_objects_arrays_defs_and_combinators():
+    schema = {
+        "type": "object",
+        "properties": {
+            "items": {"type": "array", "items": {"type": "object", "properties": {"box": {"type": "object", "properties": {"x": {"type": "number"}}}}}},
+            "pair": {"type": "array", "prefixItems": [{"type": "object", "properties": {}}, {"type": "string"}]},
+            "either": {"anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}}, {"type": "null"}]},
+            "one": {"oneOf": [{"type": ["object", "null"], "properties": {"b": {"type": "string"}}}]},
+            "all": {"allOf": [{"properties": {"c": {"type": "string"}}}]},
+            "ref": {"$ref": "#/$defs/point"},
+            "open": {"type": "object", "additionalProperties": True},
+            "map": {"type": "object", "additionalProperties": {"type": "object", "properties": {"v": {"type": "number"}}}},
+        },
+        "$defs": {"point": {"type": "object", "properties": {"x": {"type": "number"}}, "required": ["x"]}},
+        "definitions": {"old": {"type": "object", "properties": {}}},
+        "required": ["items"],
+    }
+    body = {"model": "m", "response_format": {"type": "json_schema", "json_schema": {"name": "n", "schema": schema}}}
+    assert cbp.adapt_response_format(body) is True
+    s = body["response_format"]["json_schema"]["schema"]
+    p = s["properties"]
+    closed = [
+        s,
+        p["items"]["items"],
+        p["items"]["items"]["properties"]["box"],
+        p["pair"]["prefixItems"][0],
+        p["either"]["anyOf"][0],
+        p["one"]["oneOf"][0],
+        p["all"]["allOf"][0],
+        p["map"],
+        p["map"]["additionalProperties"],
+        s["$defs"]["point"],
+        s["definitions"]["old"],
+    ]
+    for node in closed:
+        assert node["additionalProperties"] is False or node is p["map"], node
+    assert p["map"]["additionalProperties"]["additionalProperties"] is False
+    # What a schema sets is kept, and no non-object schema gets the key.
+    assert p["open"]["additionalProperties"] is True
+    for node in (p["items"], p["pair"], p["pair"]["prefixItems"][1], p["either"], p["either"]["anyOf"][1], p["ref"], p["items"]["items"]["properties"]["box"]["properties"]["x"]):
+        assert "additionalProperties" not in node, node
+    # required lists are untouched.
+    assert s["required"] == ["items"]
+    assert s["$defs"]["point"]["required"] == ["x"]
+    assert "required" not in p["items"]["items"]
+
+
+def test_adapt_leaves_an_already_strict_schema_untouched():
+    response_format = step_format(strict=True)
+    response_format["json_schema"]["schema"]["additionalProperties"] = False
+    body = request_body(response_format=response_format)
+    before = json.dumps(body, sort_keys=True)
+    assert cbp.adapt_response_format(body) is False
+    assert json.dumps(body, sort_keys=True) == before
+
+
+@pytest.mark.parametrize("response_format", [None, {"type": "json_object"}, {"type": "text"}, "json", {"type": "json_schema"}])
+def test_adapt_leaves_other_formats_untouched(response_format):
+    body = request_body()
+    if response_format is None:
+        del body["response_format"]
+    else:
+        body["response_format"] = response_format
+    before = json.dumps(body, sort_keys=True)
+    assert cbp.adapt_response_format(body) is False
+    assert json.dumps(body, sort_keys=True) == before
+
+
+def test_proxy_sends_the_adapted_schema_and_logs_it(proxy, upstream, log_path):
+    assert post(proxy, request_body(response_format=step_format()))[0] == 200
+    already = step_format(strict=True)
+    already["json_schema"]["schema"]["additionalProperties"] = False
+    assert post(proxy, request_body(response_format=already))[0] == 200
+    sent = [call["body"] for call in upstream.calls]
+    assert sent[0]["response_format"]["json_schema"]["strict"] is True
+    assert sent[0]["response_format"]["json_schema"]["schema"]["additionalProperties"] is False
+    assert sent[0]["response_format"]["json_schema"]["schema"]["required"] == ["action"]
+    assert sent[1] == request_body(model="claude-opus-5-5", response_format=already)
+    assert [line["schema_adapted"] for line in log_lines(log_path)] == [True, False]

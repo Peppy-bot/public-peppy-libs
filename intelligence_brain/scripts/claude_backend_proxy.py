@@ -4,9 +4,15 @@ route (OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY).
 
 The node asks for a model under its catalog name ("claude-opus-5.5");
 Anthropic's OpenAI-compatible endpoint knows it under its API id
-("claude-opus-5-5"). The proxy renames the model, and only the model, and
-forwards the call with the Anthropic key, so the node never holds that key:
-it holds a proxy token instead.
+("claude-opus-5-5"). The proxy renames the model and forwards the call
+with the Anthropic key, so the node never holds that key: it holds a proxy
+token instead.
+
+The one other change is to a `response_format` of type json_schema, which
+Anthropic's endpoint takes only in strict form (`adapt_response_format`):
+the proxy sets `strict` to true and gives every object schema that does
+not set it `additionalProperties: false`. It changes nothing else: the
+`required` lists stay as they are, so an optional property stays optional.
 
     export CLAUDE_BACKEND_PROXY_TOKEN=...      # the token clients send
     export STUDIO_CHAT_ANTHROPIC_API_KEY=...   # or ANTHROPIC_API_KEY
@@ -23,8 +29,8 @@ upstream that cannot be reached gives 502, one that does not answer in
 time 504. GET /health needs no token and gives {"ok": true, "models": map}.
 
 Each call adds one JSON line to the log: ts, model_asked, model_sent,
-status, latency_s, usage (prompt_tokens, completion_tokens) and a short
-error. Never the key, the token, the images or the prompt.
+schema_adapted, status, latency_s, usage (prompt_tokens, completion_tokens)
+and a short error. Never the key, the token, the images or the prompt.
 """
 
 from __future__ import annotations
@@ -150,7 +156,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         started = time.monotonic()
-        record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "model_asked": None, "model_sent": None, "status": None, "latency_s": None, "usage": None, "error": None}
+        record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "model_asked": None, "model_sent": None, "schema_adapted": False, "status": None, "latency_s": None, "usage": None, "error": None}
         status, body, content_type, close = self._chat(record)
         record["status"] = status
         record["latency_s"] = round(time.monotonic() - started, 3)
@@ -193,6 +199,7 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("stream"):
             return self._refusal(record, 400, "streaming is not supported by this proxy: send stream false", "invalid_request_error", None)
         body["model"] = record["model_sent"] = self.proxy.models[asked]
+        record["schema_adapted"] = adapt_response_format(body)
         try:
             status, content_type, answer = self.proxy.forward(json.dumps(body).encode())
         except TimeoutError:
@@ -223,6 +230,65 @@ class Handler(BaseHTTPRequestHandler):
             message = detail.get("message") if isinstance(detail, dict) else detail
             error = self.proxy.scrub(f"HTTP {status}: {message}")
         return tokens, error
+
+
+# The keys under which a schema holds other schemas: a schema each, a list
+# of schemas, or a map of names to schemas.
+_SUBSCHEMA = ("items", "additionalItems", "contains", "not", "if", "then", "else")
+_SUBSCHEMA_LISTS = ("anyOf", "oneOf", "allOf", "prefixItems", "items")
+_SUBSCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions")
+
+
+def adapt_response_format(body: dict) -> bool:
+    """Make a json_schema `response_format` of `body` strict, in place, as
+    Anthropic's OpenAI-compatible endpoint wants it: `strict` true, and
+    `additionalProperties: false` on each object schema that does not set
+    it. True when anything changed. Any other response_format, and the
+    rest of the schema (its `required` lists among it), stay as they are."""
+    response_format = body.get("response_format")
+    if not isinstance(response_format, dict) or response_format.get("type") != "json_schema":
+        return False
+    spec = response_format.get("json_schema")
+    if not isinstance(spec, dict):
+        return False
+    changed = False
+    if spec.get("strict") is not True:
+        spec["strict"] = True
+        changed = True
+    if isinstance(spec.get("schema"), dict):
+        changed = _close_objects(spec["schema"]) or changed
+    return changed
+
+
+def _is_object_schema(schema: dict) -> bool:
+    kind = schema.get("type")
+    if kind == "object" or (isinstance(kind, list) and "object" in kind):
+        return True
+    return kind is None and "properties" in schema
+
+
+def _close_objects(schema: dict) -> bool:
+    changed = False
+    if _is_object_schema(schema) and "additionalProperties" not in schema:
+        schema["additionalProperties"] = False
+        changed = True
+    for key in _SUBSCHEMA:
+        if isinstance(schema.get(key), dict):
+            changed = _close_objects(schema[key]) or changed
+    for key in _SUBSCHEMA_LISTS:
+        if isinstance(schema.get(key), list):
+            for sub in schema[key]:
+                if isinstance(sub, dict):
+                    changed = _close_objects(sub) or changed
+    for key in _SUBSCHEMA_MAPS:
+        if isinstance(schema.get(key), dict):
+            for sub in schema[key].values():
+                if isinstance(sub, dict):
+                    changed = _close_objects(sub) or changed
+    # A schema for the extra properties of an object is a schema too.
+    if isinstance(schema.get("additionalProperties"), dict):
+        changed = _close_objects(schema["additionalProperties"]) or changed
+    return changed
 
 
 def make_server(port: int, proxy: Proxy) -> ThreadingHTTPServer:
