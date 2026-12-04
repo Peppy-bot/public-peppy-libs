@@ -136,7 +136,7 @@ const COMMANDED_JOINTS_NOTE: &str = "the result comes from the joints commanded 
 /// How a move ended, its failure a [`Failure`] of the moves, or a
 /// [`PathFailure`] for a share of a joint path, which its judgment can fail
 /// with `unreachable`. A posture share reports it to the posture action that
-/// sent it, the failure labelled with the name of its arm.
+/// sent it, the failure labeled with the name of its arm.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome<F = Failure> {
     /// The move ran to its end, and an arm move with a settle settled.
@@ -403,7 +403,7 @@ impl PostureShare {
             .then(|| POSTURE_CANCELLED.to_string())
     }
 
-    /// Report how the share of `limb` ended, its failure labelled with the
+    /// Report how the share of `limb` ended, its failure labeled with the
     /// limb: the name of an arm or of a gripper.
     pub async fn report(self, limb: impl std::fmt::Display, outcome: Outcome) {
         let outcome = match outcome {
@@ -1116,10 +1116,9 @@ impl Planner {
     /// has stopped streaming, so a stopped leader's limb holds here.
     ///
     /// A joint command is chased directly. A pose gets one damped
-    /// resolved-rate step from the *governed* setpoint (measured lags by
-    /// tracking error, and seeding from it would fold that error into every
-    /// step); bounded rather than solved, so an unreachable pose saturates
-    /// into a steady pull the governor can shape.
+    /// resolved-rate step from the *governed* setpoint, which carries none of
+    /// the tracking error the measured state lags by; the step is bounded, so an
+    /// unreachable pose saturates into a steady pull the governor can shape.
     fn follow_target(&mut self, command: &Option<Upstream>) -> JointVec {
         let target = match command {
             None => {
@@ -1592,8 +1591,7 @@ mod tests {
     }
 
     /// A planner with the arm's own limits, seeded inside them: rate_step
-    /// clamps into model limits, so an off-limit seed would make the tests
-    /// measure the seed correction instead of the motion.
+    /// clamps into model limits, so the tests measure the motion alone.
     fn pose_planner() -> Planner {
         planner_holding(LEFT, POSE_TEST_Q)
     }
@@ -1818,7 +1816,7 @@ mod tests {
     }
 
     /// The failure of a follower gone stale fails the move with its kind,
-    /// labelled with the arm, and frees the slot.
+    /// labeled with the arm, and frees the slot.
     #[tokio::test]
     async fn failing_the_active_move_fails_it_and_frees_the_move_slot() {
         let mut planner = test_planner([0.0; ARM_DOF]);
@@ -2668,7 +2666,7 @@ mod tests {
         }
 
         // openarm_v2: the right arm's grasp point of each posture, as
-        // [x, y, z] in metres and [x, y, z, w].
+        // [x, y, z] in meters and [x, y, z, w].
         let right_ready = (
             [0.3996, -0.2830, 0.5662],
             [-0.2328, 0.6283, -0.2398, 0.7025],
@@ -2948,12 +2946,12 @@ mod tests {
 
         let stepped = planner.follow_target(&Some(Upstream::Pose(far)));
         let moved = planner.root_ee_pose(&stepped);
-        let travelled = (moved.translation.vector - start.translation.vector).norm();
+        let traveled = (moved.translation.vector - start.translation.vector).norm();
         let cfg = plan_config();
         let budget = cfg.stream_ee_velocity_m_s * cfg.cycle_period.as_secs_f64();
         assert!(
-            travelled <= budget * 1.01,
-            "one tick travelled {travelled} m against a {budget} m budget"
+            traveled <= budget * 1.01,
+            "one tick traveled {traveled} m against a {budget} m budget"
         );
     }
 
@@ -3004,14 +3002,13 @@ mod tests {
         // holds the arm's move slot, the coordinator's
         // `consume_streams_of_busy_arms` clears the arm's command watch
         // (`send_replace(None)`) every tick, so Follow holds at the move's
-        // endpoint instead of chasing the pre-move streamed target, until a
-        // command that arrives after the clear. This locks the contract Follow
-        // relies on.
+        // endpoint until a command that arrives after the clear. This locks the
+        // contract Follow relies on.
         let (tx, rx) = tokio::sync::watch::channel(None);
         let endpoint = [0.2; ARM_DOF];
         let mut planner = test_planner(endpoint);
 
-        // Streamed before the move: Follow would chase it.
+        // Streamed before the move: Follow chases it.
         tx.send_replace(Some(joint_cmd([0.9; ARM_DOF])));
         assert_eq!(
             planner.follow_target(&rx.borrow()),

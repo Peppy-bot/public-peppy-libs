@@ -651,7 +651,7 @@ mod tests {
 
     // A gripper move that ends as the runtime clock goes back fails its move_gripper goal
     // resource_unavailable, and fails the close of a move_to_home goal with the same failure,
-    // labelled with its gripper; as an outcome the terminal is that failure.
+    // labeled with its gripper; as an outcome the terminal is that failure.
     #[tokio::test]
     async fn a_clock_that_went_back_fails_a_gripper_goal_and_a_close() {
         let (slot, claim) = claimed_move_slot();
@@ -778,7 +778,7 @@ mod tests {
             assert_eq!(
                 motion.travel_end(free(commanded), now),
                 None,
-                "still travelling at {commanded}"
+                "still traveling at {commanded}"
             );
         }
         let landed = start + ms(60);
@@ -1022,12 +1022,12 @@ mod tests {
         let start = Instant::now();
         let reason = "cancelled by its caller";
         let cancelled = Some(GripperTerminal::Cancelled(reason.to_string()));
-        let mut travelling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
+        let mut traveling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
         let ends = |m: &mut GripperMotion, commanded, now| {
             let cancel = Some(reason.to_string());
             gripper_move_terminal(m, commanded, fresh(0.8), Readiness::Fresh, cancel, now)
         };
-        assert_eq!(ends(&mut travelling, free(0.94), start + ms(10)), cancelled);
+        assert_eq!(ends(&mut traveling, free(0.94), start + ms(10)), cancelled);
         let end = Instant::now();
         let mut settling = motion_ending_at(end);
         assert_eq!(
@@ -1042,9 +1042,9 @@ mod tests {
         let fails = |m: &mut GripperMotion, commanded, now| {
             gripper_move_terminal(m, commanded, fresh(0.9), Readiness::Stale, None, now)
         };
-        let mut travelling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
+        let mut traveling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
         assert_eq!(
-            fails(&mut travelling, free(0.94), start + ms(10)),
+            fails(&mut traveling, free(0.94), start + ms(10)),
             Some(GripperTerminal::FollowerStale)
         );
         let end = Instant::now();
@@ -1061,9 +1061,9 @@ mod tests {
         let fails = |m: &mut GripperMotion, commanded, now| {
             gripper_move_terminal(m, commanded, fresh(0.9), Readiness::LiftHeld, None, now)
         };
-        let mut travelling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
+        let mut traveling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
         assert_eq!(
-            fails(&mut travelling, free(0.94), start + ms(10)),
+            fails(&mut traveling, free(0.94), start + ms(10)),
             Some(GripperTerminal::LiftSilent)
         );
         let end = Instant::now();
@@ -1289,12 +1289,12 @@ mod tests {
         tick_close(&mut mv, &mut goals, &move_slot, idle, fresh(1.0), start).await;
         assert!(mv.is_some(), "the close starts");
         cancelled.store(true, Ordering::Release);
-        let travelling = free(0.94);
+        let traveling = free(0.94);
         tick_close(
             &mut mv,
             &mut goals,
             &move_slot,
-            travelling,
+            traveling,
             fresh(1.0),
             start + ms(10),
         )
@@ -1372,13 +1372,13 @@ mod tests {
         queue.try_send(goal).expect("queue the close");
         tick_close(&mut mv, &mut goals, &move_slot, idle, fresh(1.0), start).await;
         assert!(mv.is_some(), "the close starts");
-        let travelling = free(0.94);
+        let traveling = free(0.94);
         let later = start + ms(10);
         service_gripper_move(
             &mut mv,
             &mut goals,
             &move_slot,
-            travelling,
+            traveling,
             fresh(1.0),
             held,
             StepBack::default(),
@@ -1441,13 +1441,13 @@ mod tests {
 
         let idle = CommandedOpening::idle(1.0);
         tick_close(&mut mv, &mut goals, &move_slot, idle, fresh(1.0), start).await;
-        let travelling = free(0.92);
+        let traveling = free(0.92);
         let timed_out = start + CLOSE_TRAVEL_TIMEOUT;
         tick_close(
             &mut mv,
             &mut goals,
             &move_slot,
-            travelling,
+            traveling,
             fresh(0.93),
             timed_out,
         )

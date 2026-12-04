@@ -17,10 +17,10 @@ enactic/openarm_description (Apache-2.0) at OPENARM_COMMIT, expanded by xacro 2.
 its defaults: arm_package openarm, base plate bp000 and head pitch hp30.
 
 The URDF is upstream's expansion with botshare_base.py's changes to the base and the
-changes URDF_HEADER lists, and the licences of botshare's two repositories after that
+changes URDF_HEADER lists, and the licenses of botshare's two repositories after that
 header. The SRDF holds the lift group of botshare's openamrobot.srdf with its states, the
 arm and gripper groups, the end effectors and the states of openarm_v2.srdf, and the
-disabled pairs SRDF_HEADER names, after the notice of Enactic's licence that
+disabled pairs SRDF_HEADER names, after the notice of Enactic's license that
 openarm_v2.srdf carries. self_collision_model's test of the bundled models holds each
 pair the SRDF disables as never touching apart.
 
@@ -566,13 +566,13 @@ def srdf_body(upperbody_srdf: ET.Element, openarm_srdf: ET.Element, pairs: list)
 
 
 def enactic_notice() -> str:
-    """The notice of Enactic's licence that openarm_v2.srdf carries, its first comment, which
+    """The notice of Enactic's license that openarm_v2.srdf carries, its first comment, which
     covers the groups, states and end effectors the SRDF takes from it."""
     text = (MODELS / OPENARM_MODEL / f"{OPENARM_MODEL}.srdf").read_text()
     start = text.index("<!--")
     notice = text[start : text.index("-->", start) + len("-->")]
     if "Apache License" not in notice:
-        sys.exit(f"the first comment of {OPENARM_MODEL}.srdf is no notice of Enactic's licence")
+        sys.exit(f"the first comment of {OPENARM_MODEL}.srdf is no notice of Enactic's license")
     return notice
 
 
@@ -599,16 +599,16 @@ def urdf_diff(expansion: ET.Element, root: ET.Element) -> str:
 
 def model_files(root: ET.Element, upperbody_srdf: ET.Element, openarm_srdf: ET.Element) -> dict[str, str]:
     """The model's URDF of `root` and its SRDF."""
-    upperbody_licence = botshare_base.license_comment("openamr-upperbody-sw", botshare_base.license_of(UPPERBODY))
-    licences = [
-        upperbody_licence,
+    upperbody_license = botshare_base.license_comment("openamr-upperbody-sw", botshare_base.license_of(UPPERBODY))
+    licenses = [
+        upperbody_license,
         botshare_base.license_comment("openamr-platform-sw", botshare_base.license_of(botshare_base.REPOSITORY)),
     ]
     body = srdf_body(upperbody_srdf, openarm_srdf, disabled_pairs(root, openarm_srdf))
     return {
-        f"{MODEL}.urdf": botshare_base.urdf_text(URDF_HEADER, licences, root),
+        f"{MODEL}.urdf": botshare_base.urdf_text(URDF_HEADER, licenses, root),
         f"{MODEL}.srdf": botshare_base.srdf_text(
-            f"{SRDF_HEADER}\n{upperbody_licence}\n{enactic_notice()}", MODEL, body
+            f"{SRDF_HEADER}\n{upperbody_license}\n{enactic_notice()}", MODEL, body
         ),
     }
 

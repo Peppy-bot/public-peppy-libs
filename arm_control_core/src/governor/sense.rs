@@ -3,17 +3,16 @@
 //! before any of them run.
 //!
 //! The model rewrites its finger placement on every query
-//! ([`SelfCollisionModel::set_gripper_openings`]), so a design where
-//! limiters query it directly would make their order load-bearing: whoever
-//! asks last leaves the model configured for whoever asks next, and the
-//! gradient becomes one taken at the wrong finger placement. Sampling once
-//! removes that coupling for everything that decides on the snapshot.
+//! ([`SelfCollisionModel::set_gripper_openings`]). Sampling once, before any
+//! limiter runs, takes every reading at the finger placement of the
+//! configuration it reads, and leaves the order of everything that decides
+//! on the snapshot free.
 //!
 //! The clip stage still probes the model live: the floor scan's whole job is
 //! to check configurations no snapshot can anticipate. That is safe because
 //! [`super::model::ConfiguredModel`] is the only door to the model and every
 //! query through it takes the whole configuration, so a read at a stale
-//! placement is unrepresentable rather than merely avoided.
+//! placement is unrepresentable.
 
 use self_collision_model::CollisionError;
 use tracing::error;
@@ -66,8 +65,8 @@ impl Governor {
             Err(CollisionError::WitnessesCoincide { .. }) => {
                 // A touch, where no direction is defined. There is no gradient to
                 // steer on, but there is still a distance to hold, so report the
-                // reading without one: freezing here would trap the operator in
-                // the contact.
+                // reading without one, and the operator can still move out of the
+                // contact.
                 let pair = self.proximity(prev, mount)?;
                 Some(Sensed {
                     d_prev: pair.distance,
@@ -78,8 +77,7 @@ impl Governor {
             }
             Err(e) => {
                 // NonFinite / NoPairs cannot arise from a finite, governed prev
-                // with pairs configured; treat as a fault and hold rather than
-                // steer on it.
+                // with pairs configured; treat as a fault and hold.
                 error!("collision: distance_gradient: {e}; holding");
                 None
             }

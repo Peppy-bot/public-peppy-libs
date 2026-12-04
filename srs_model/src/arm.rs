@@ -267,7 +267,7 @@ impl Arm {
 
     /// One damped resolved-rate joint step at `q` toward a root-frame task
     /// increment, the base at `base` (the frame [`base_frame_at`](Self::base_frame_at)
-    /// gives at the mount's positions): `dp_in_root` metres of end-effector translation
+    /// gives at the mount's positions): `dp_in_root` meters of end-effector translation
     /// and `dw_in_root` axis-angle radians of rotation, either of which may be zero to
     /// softly hold that component. The caller caps the increments to its speed budgets;
     /// this rotates them into the arm base frame by the rotation of `base`, solves

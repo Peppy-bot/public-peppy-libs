@@ -7,8 +7,7 @@
 //! DOF, so the order they run in cannot change the governed step.
 //!
 //! [`Limits`] also carries which limiter set each DOF's fraction, so the log
-//! line and the operator readout can name the mechanism that is actually
-//! binding instead of reconstructing it from flags threaded across the module.
+//! line and the operator readout name the mechanism that is binding.
 
 use super::super::{GOV_DOF, PathArms, Step};
 
@@ -34,8 +33,8 @@ impl Allowance {
     pub fn new(fractions: [f64; GOV_DOF]) -> Self {
         Self(std::array::from_fn(|i| {
             let f = fractions[i];
-            // A non-finite fraction is a limiter that could not decide; fail
-            // safe to freezing that DOF rather than trusting it.
+            // A non-finite fraction is a limiter that could not decide; it
+            // fails safe, freezing that DOF.
             if f.is_finite() {
                 f.clamp(0.0, 1.0)
             } else {
@@ -56,10 +55,11 @@ impl Allowance {
 
     /// Apply to a step, yielding the governed configuration.
     ///
-    /// The endpoints are exact rather than interpolated: interpolating all the
-    /// way to `target` is not bit-identical to `target` in floating point, and
-    /// both the passthrough paths and the followers require an unrestricted DOF
-    /// to carry the commanded value itself, not a value one ulp away from it.
+    /// The endpoints are exact: a full fraction gives `target` itself and a zero
+    /// one `prev`, since interpolating all the way to `target` is not
+    /// bit-identical to `target` in floating point, and both the passthrough
+    /// paths and the followers require an unrestricted DOF to carry the
+    /// commanded value itself.
     pub(crate) fn apply(&self, step: &Step) -> [f64; GOV_DOF] {
         std::array::from_fn(|i| match self.0[i] {
             f if f >= 1.0 => step.target[i],
@@ -218,7 +218,7 @@ mod tests {
         // Two joint angles, in range, for which `prev + 1.0 * (target - prev)`
         // lands one ulp off `target`. The passthrough paths and the followers
         // require an unrestricted DOF to carry the commanded value itself, so
-        // `apply` returns the endpoint rather than interpolating to it.
+        // `apply` returns the endpoint itself.
         let (prev, target) = (2.1508107542920776, -1.2623442820099424);
         assert!(
             prev + 1.0 * (target - prev) != target,

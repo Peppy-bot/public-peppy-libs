@@ -33,16 +33,16 @@ const _: () = assert!(MONITOR_TRIP_FRACTION > 0.0 && MONITOR_TRIP_FRACTION < 1.0
 /// arm is making the real breach worse. Sampled only while the latch is armed,
 /// so an untripped tick costs one measured query and nothing else.
 ///
-/// Judging in the commanded space (against `Sensed::d_prev`, the held
-/// setpoint's own clearance) rather than against the measured clearance is what
-/// keeps a systematic tracking offset from either waving every closing command
-/// through or deadlocking every escape.
+/// The tripwire judges in the commanded space, against `Sensed::d_prev`, the
+/// held setpoint's own clearance, which keeps a systematic tracking offset out
+/// of the judgment: the offset neither waves every closing command through nor
+/// deadlocks every escape.
 pub(in crate::governor) struct Tripwire {
     /// Clearance at the full candidate.
     pub d_cand: f64,
     /// Per arm, the clearance of that arm moving alone with the other held,
     /// and `None` when the arm does not move or its query failed. A failed
-    /// query reads as "does not open", which holds rather than frees.
+    /// query reads as "does not open", which holds the arm.
     pub d_solo: PerArm<Option<f64>, ARMS>,
 }
 
@@ -134,9 +134,8 @@ impl Limiter for MeasuredTripwire<'_> {
             return Allowance::FULL;
         };
         // Judged against the held setpoint's own clearance, in the same
-        // (commanded) space: comparing across spaces would pass every closing
-        // command under a systematic tracking offset and freeze every escape
-        // under the opposite one.
+        // (commanded) space as the candidates, so a systematic tracking offset
+        // between the measured and commanded arms does not enter the judgment.
         let opens = |d: Option<f64>| d.filter(|d| *d >= self.d_prev);
         if tripwire.d_cand >= self.d_prev {
             return Allowance::FULL;

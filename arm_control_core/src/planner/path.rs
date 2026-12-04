@@ -371,7 +371,7 @@ impl ShareReply {
     }
 }
 
-/// `failure` of the share of the arm `arm` in a path of `arms`: labelled
+/// `failure` of the share of the arm `arm` in a path of `arms`: labeled
 /// with the arm's name on a path of both arms, and as it is on a path of
 /// one, whose goal names that arm.
 fn share_failure(failure: Failure, arm: ArmId, arms: PathArms) -> Failure {
@@ -2197,7 +2197,7 @@ mod tests {
     }
 
     /// A path on an arm that runs another move, or whose follower is stale,
-    /// fails before any arm moves, labelled with that arm on a path of both
+    /// fails before any arm moves, labeled with that arm on a path of both
     /// arms; the move in flight goes on.
     #[tokio::test]
     async fn a_path_on_a_busy_or_stale_arm_fails_before_any_arm_moves() {

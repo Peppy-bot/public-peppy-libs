@@ -61,7 +61,7 @@ impl EeSpeed<'_> {
     ///
     /// A stream's commands are parsed finite, so the setpoint, its Jacobians and
     /// with them the hand speed are finite by construction; if that ever
-    /// stops holding, a basis that cannot be evaluated is not a licence to run
+    /// stops holding, a basis that cannot be evaluated is not a license to run
     /// uncapped, so it freezes the arm like every other fail-safe here.
     fn arm_fraction(&self, hand: &Option<HandBasis>, arm_step: &[f64; ARM_DOF]) -> f64 {
         let Some(hand) = hand else { return 1.0 };

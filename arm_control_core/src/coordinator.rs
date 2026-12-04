@@ -88,9 +88,8 @@ use crate::robot::{ARMS, arm_name, gripper_name};
 use crate::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, LeaderActivity};
 use crate::upstream::{Upstream, UpstreamMode};
 
-/// How long [`seed_all`] waits for an arm's first measured state before warning that
-/// the backbone is still blocked, so a silent arm is visible in the log instead of an
-/// indefinite quiet stall.
+/// How long [`seed_all`] waits for an arm's first measured state between warnings that
+/// the backbone is still blocked, so a silent arm shows in the log while it stalls.
 const SEED_WAIT_WARN_PERIOD: Duration = Duration::from_secs(2);
 
 /// One arm's inbound channels into the coordinator: the leading node's arm
@@ -98,7 +97,7 @@ const SEED_WAIT_WARN_PERIOD: Duration = Duration::from_secs(2);
 /// the measured gripper opening, the accepted-goal queues, and the move slots
 /// (one for arm moves, one for gripper moves).
 ///
-/// The two command streams are held as their `watch::Sender`, not a receiver: the
+/// The two command streams are held as their `watch::Sender`, through which the
 /// coordinator both reads the latest (`borrow`) and clears it (`send_replace`)
 /// while a move runs on that arm, so a setpoint still in flight when the move was
 /// fired cannot re-target the arm (or snap the grippers) when the move ends. The
@@ -275,7 +274,7 @@ pub async fn run(
     } = config;
     let mut stopped = std::pin::pin!(stopped);
 
-    // Hold each arm's real pose, not a neutral zero: wait for the first measured
+    // Hold each arm's real pose: wait for the first measured
     // state from both arms, and from the lift, and seed the held setpoints and
     // the lift's command there before publishing.
     let Ok(mut channels) = seed_all(channels, &mut planners, &mut requests, lift.as_mut()).await
@@ -326,8 +325,8 @@ pub async fn run(
     // What each arm's readiness was on the last tick: an arm that turns
     // held for the lift's silence on this one fails its move and holds.
     let mut last_readiness: PerArm<Readiness, ARMS> = PerArm::from_fn(|_| Readiness::Fresh);
-    // The proximity readout is for human eyes, so publish it at ~20 Hz rather than
-    // the control rate: one extra distance query every `readout_every` ticks.
+    // The proximity readout is for human eyes, so it publishes at ~20 Hz: one
+    // extra distance query every `readout_every` ticks.
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
     let mut tick: u64 = 0;
     let mut pacer =
@@ -1223,10 +1222,10 @@ async fn take_lift_goal(
 
 /// Wipe the streamed command of any arm or gripper a goal holds.
 ///
-/// A setpoint still in flight when the move was fired (the leading node streams
-/// at the control rate, so one is almost always queued) would otherwise survive in
-/// the watch and re-target the arm, or snap the grippers, the moment the move ends
-/// and Follow resumes. Streaming and discrete moves are mutually exclusive per
+/// This drops a setpoint still in flight when the move was fired (the leading node
+/// streams at the control rate, so one is almost always queued), so it cannot
+/// re-target the arm, or snap the grippers, the moment the move ends and Follow
+/// resumes. Streaming and discrete moves are mutually exclusive per
 /// limb, so this never drops a command the operator still wants. A holder that
 /// is no goal of the limb leaves its stream running.
 fn consume_streams_of_busy_arms(channels: &PerArm<ArmChannels, ARMS>) {
@@ -1264,8 +1263,8 @@ fn apply_controls(
 ///
 /// A follower that has stopped delivering cannot be vouched for: its limb
 /// freezes at the held setpoint and its wire goes silent, so the follower holds
-/// its own last setpoint instead of tracking one that keeps advancing on the
-/// operator's stream while the real arm drifts. The first delivery back
+/// its own last setpoint while the operator's stream keeps advancing and the
+/// real arm drifts. The first delivery back
 /// re-anchors the held setpoint on the measured pose here, as the tick
 /// admits the follower and before it serves its requests, so the limb never
 /// steps by the drift it accumulated unseen, and a path that starts on that
@@ -1361,12 +1360,11 @@ fn take_gripper_deliveries(channels: &mut PerArm<ArmChannels, ARMS>) -> PerArm<b
 /// Judge each gripper follower's delivery, the opening analog of
 /// [`admit_arms`] over each gripper's own pairing.
 ///
-/// Gates the upstream relay and a gripper move: a gripper that
-/// has stopped delivering must not have its last aperture republished under a
-/// fresh timestamp, which would show the leading node a live-looking
-/// back-channel, and must not pass for a gripper standing still. The governed
-/// opening still streams down, because a held gripper holds where the operator
-/// put it rather than drifting away unseen the way an uncommanded arm does.
+/// Gates the upstream relay and a gripper move: a gripper that has stopped
+/// delivering goes silent on the leading node's back-channel, and must not pass
+/// for a gripper standing still. The governed opening still streams down,
+/// because a held gripper holds where the operator put it, while an
+/// uncommanded arm drifts away unseen.
 fn admit_grippers(
     liveness: &mut PerArm<Liveness, ARMS>,
     cadence: &mut PerArm<Cadence, ARMS>,
@@ -1651,11 +1649,10 @@ fn limb_state_snapshot(
 
 /// Relay every limb's measured state up its leader pairing slot, so the
 /// leading node sees the same back-channel a follower gives the backbone. A
-/// stale arm's relay goes silent with its setpoint stream:
-/// republishing a frozen measurement under a fresh timestamp would show
-/// the leading node a live-looking limb the backbone has stopped vouching
-/// for. Each watch is read out before its send, so no borrow guard is held
-/// across an await.
+/// stale arm's relay goes silent with its setpoint stream, so the leading node
+/// gets no measurement of a limb the backbone has stopped vouching for. Each
+/// watch is read out before its send, so no borrow guard is held across an
+/// await.
 async fn relay_upstream(
     publishers: &mut Publishers<impl Outputs>,
     channels: &PerArm<ArmChannels, ARMS>,
@@ -1896,13 +1893,12 @@ async fn tick_arm(
     step_back: StepBack,
     now: Instant,
 ) -> planner::Tick {
-    // A stale limb holds exactly where it was last governed. Advancing the
-    // planner would walk the setpoint away from an arm nobody can see, and a
-    // held setpoint needs no hand basis: there is no streamed motion to cap.
-    // A move in that darkness can neither progress nor be verified, so it and
-    // any queued goal fail here with no result, freeing the claim each holds:
-    // a posture share that kept its claim would wedge its posture action for
-    // good.
+    // A stale limb holds exactly where it was last governed: its planner does
+    // not advance while nobody can see the arm, and a held setpoint needs no
+    // hand basis, as there is no streamed motion to cap. A move in that
+    // darkness can neither progress nor be verified, so it and any queued goal
+    // fail here with no result, freeing the claim each holds and ending each
+    // posture share for the posture action that waits on it.
     if admission == Admission::Stale {
         planner.fail_active(stale_failure()).await;
         while let Ok(goal) = channels.goals.try_recv() {
@@ -1915,7 +1911,7 @@ async fn tick_arm(
             on_path: None,
         };
     }
-    // A borrow, not a borrow_and_update: only `admit_arms` marks a
+    // A plain borrow leaves the delivery unseen: only `admit_arms` marks a
     // delivery seen, so a state that arrived after it judged this arm still
     // counts on the next tick.
     let measured = channels
@@ -2894,7 +2890,7 @@ mod tests {
     }
 
     /// A path on an arm whose follower is stale fails before any arm moves,
-    /// labelled with that arm, and frees the arms it claimed; with both arms
+    /// labeled with that arm, and frees the arms it claimed; with both arms
     /// live, its shares hold their arms until it is judged.
     #[tokio::test]
     async fn a_path_on_a_stale_arm_fails_before_any_arm_moves() {
@@ -2919,7 +2915,7 @@ mod tests {
     }
 
     /// A path on arms the loop holds for the lift's silence fails before any
-    /// arm moves, labelled with its first arm, in the lift's words, and frees
+    /// arm moves, labeled with its first arm, in the lift's words, and frees
     /// the arms it claimed.
     #[tokio::test]
     async fn a_path_on_arms_the_lift_holds_fails_before_any_arm_moves() {
@@ -5897,7 +5893,7 @@ mod tests {
     }
 
     /// A goal queued for an arm the lift's silence holds is refused in the
-    /// lift's words, labelled with its arm.
+    /// lift's words, labeled with its arm.
     #[tokio::test(start_paused = true)]
     async fn the_loop_refuses_a_goal_for_an_arm_the_lift_holds() {
         let (done_tx, mut done) = mpsc::channel(1);

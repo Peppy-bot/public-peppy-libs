@@ -115,15 +115,15 @@ def fetch(source: str, files: list[str], dest: Path) -> None:
 
 
 def license_of(repository: str) -> str:
-    """The licence of `repository`, a repository at a commit: its LICENSE file."""
+    """The license of `repository`, a repository at a commit: its LICENSE file."""
     with urlopen(f"{repository}/LICENSE") as response:
         return response.read().decode()
 
 
 def license_comment(name: str, license_text: str) -> str:
-    """`license_text`, the licence of the repository `name`, as an XML comment, each line indented."""
+    """`license_text`, the license of the repository `name`, as an XML comment, each line indented."""
     if "--" in license_text:
-        sys.exit(f"the licence of {name} holds '--', which an XML comment cannot carry")
+        sys.exit(f"the license of {name} holds '--', which an XML comment cannot carry")
     lines = [f"  {line}".rstrip() for line in license_text.strip().splitlines()]
     return f"<!--\n  The licence of {name}, which covers this file:\n\n" + "\n".join(lines) + "\n-->"
 
@@ -258,14 +258,14 @@ def disabled_pairs(root: ET.Element) -> list[tuple[str, str, str]]:
     ]
 
 
-def urdf_text(header: str, licences: list[str], root: ET.Element) -> str:
-    """A model's URDF: `header`, then each of `licences`, then `root`."""
+def urdf_text(header: str, licenses: list[str], root: ET.Element) -> str:
+    """A model's URDF: `header`, then each of `licenses`, then `root`."""
     ET.indent(root, space="  ")
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         + header
         + "\n"
-        + "".join(f"{licence}\n" for licence in licences)
+        + "".join(f"{license}\n" for license in licenses)
         + ET.tostring(root, encoding="unicode")
         + "\n"
     )
@@ -294,9 +294,9 @@ def model_files() -> dict[str, str]:
         depth, scan = sensor_ranges(package)
         root = adapted(expanded(package), depth, scan)
         pairs = disabled_pairs(root)
-        licences = [license_comment("openamr-platform-sw", license_of(REPOSITORY))]
+        licenses = [license_comment("openamr-platform-sw", license_of(REPOSITORY))]
         return {
-            f"{MODEL}.urdf": urdf_text(URDF_HEADER, licences, root),
+            f"{MODEL}.urdf": urdf_text(URDF_HEADER, licenses, root),
             f"{MODEL}.srdf": srdf_text(SRDF_HEADER, MODEL, pair_lines(pairs)),
         }
 
