@@ -1,7 +1,7 @@
 //! The base the unit tests run on, the one botshare_backbone's harness rig runs
 //! (its tests/helpers/parameters.rs): limits with their accelerations apart from
 //! their decelerations, and a rest velocity apart from every limit along x;
-//! and botshare_sim's axes.
+//! and botshare_openarm_sim's axes.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -32,7 +32,7 @@ pub const ANGULAR_ACCELERATION_RAD_S2: f64 = 3.0;
 pub const ANGULAR_DECELERATION_RAD_S2: f64 = 4.0;
 pub const LINEAR_DEADBAND_M_S: f64 = 0.005;
 pub const ANGULAR_DEADBAND_RAD_S: f64 = 0.01;
-/// The rest velocity: botshare_sim's, botshare's measured odometry noise
+/// The rest velocity: botshare_openarm_sim's, botshare's measured odometry noise
 /// floor (trans_stopped_velocity), below the slowest speed the tests drive
 /// at, 0.1 m/s.
 pub const REST_LINEAR_M_S: f64 = 0.02;
@@ -85,7 +85,7 @@ pub fn move_axes(axes: &BaseAxes) -> MoveAxes {
     axes.move_axes(slowest, 1.0 / SMOOTHING_FREQUENCY_HZ)
 }
 
-/// botshare_sim's limits (launchers-hub botshare/fragments/botshare_sim.json5),
+/// botshare_openarm_sim's limits (launchers-hub botshare/fragments/botshare_openarm_sim.json5),
 /// whose floors lie above one step of the deceleration.
 pub const BOTSHARE_SIM_AXES: BaseAxes = BaseAxes {
     linear: AxisSpec {
@@ -104,7 +104,7 @@ pub const BOTSHARE_SIM_AXES: BaseAxes = BaseAxes {
     },
 };
 
-/// botshare_sim's floors: Spin's min_rotational_vel and DriveOnHeading's
+/// botshare_openarm_sim's floors: Spin's min_rotational_vel and DriveOnHeading's
 /// minimum_speed each way.
 pub const BOTSHARE_SIM_SLOWEST: SlowestSpeeds = SlowestSpeeds {
     turn_rate: 0.4,
@@ -113,7 +113,7 @@ pub const BOTSHARE_SIM_SLOWEST: SlowestSpeeds = SlowestSpeeds {
 };
 
 /// [`BOTSHARE_SIM_AXES`] as move_base plans and steers along them, floored as
-/// botshare_sim floors them, under its limiter's rate, which is the rig's.
+/// botshare_openarm_sim floors them, under its limiter's rate, which is the rig's.
 pub fn botshare_sim_move_axes() -> MoveAxes {
     BOTSHARE_SIM_AXES.move_axes(BOTSHARE_SIM_SLOWEST, 1.0 / SMOOTHING_FREQUENCY_HZ)
 }

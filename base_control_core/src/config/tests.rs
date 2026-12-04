@@ -155,7 +155,7 @@ fn the_move_axes_are_floored_at_the_slowest_speeds() {
 // mrad. At a floor of 0.4 rad/s the rig's turn steps 0.02 rad and stops from
 // it in a step at 0.2 rad/s, 0.01 rad, whose sums land the finest a few units
 // in the last place above 0.03 rad: 0.06 rad is taken, and an angle past the
-// slack below it is refused, naming it. At botshare_sim's limits and floors,
+// slack below it is refused, naming it. At botshare_openarm_sim's limits and floors,
 // a finest yaw of 0.0375 rad, the launcher's 0.785 rad and 0.075 rad are
 // taken, and an angle past the slack below 0.075 rad is refused.
 #[test]
@@ -188,17 +188,17 @@ fn a_rotate_to_heading_angle_below_twice_the_finest_yaw_is_refused() {
             .to_string(),
         message("0.03", "0.06", "0.0599999999")
     );
-    let botshare_sim = |angle: f64| {
+    let platform = |angle: f64| {
         BaseParameters::parse(&BaseParams {
             rotate_to_heading_min_angle_rad: angle,
             ..params_with(&BOTSHARE_SIM_AXES, BOTSHARE_SIM_SLOWEST)
         })
         .map(|taken| taken.rotate_to_heading_min_angle_rad)
     };
-    assert_eq!(botshare_sim(0.785).expect("the launcher's"), 0.785);
-    assert_eq!(botshare_sim(0.075).expect("twice the finest yaw"), 0.075);
+    assert_eq!(platform(0.785).expect("the launcher's"), 0.785);
+    assert_eq!(platform(0.075).expect("twice the finest yaw"), 0.075);
     assert_eq!(
-        botshare_sim(0.074_999_999_9)
+        platform(0.074_999_999_9)
             .expect_err("past the slack")
             .to_string(),
         message("0.0375", "0.075", "0.0749999999")

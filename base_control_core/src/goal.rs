@@ -960,7 +960,7 @@ mod tests {
         );
     }
 
-    // At botshare_sim's limits and floors the sums of a step at each floor
+    // At botshare_openarm_sim's limits and floors the sums of a step at each floor
     // and the stop from it land a few units in the last place above 5 mm and
     // 0.0375 rad: the decimals are taken, and a tolerance past the slack below
     // each is refused, naming the decimal.

@@ -157,7 +157,7 @@ fn a_drive_ends_once_its_target_lies_0_or_less_ahead_along_its_way() {
     );
 }
 
-// At botshare_sim's limits and 20 Hz a turn at its 0.4 rad/s floor turns
+// At botshare_openarm_sim's limits and 20 Hz a turn at its 0.4 rad/s floor turns
 // 0.02 rad a step and stops from it in 0.0175 rad, at 0.25 and 0.10 rad/s,
 // and a drive at its 0.1 m/s floor drives 5 mm a step and stops within the
 // step, below the 0.125 m/s step of the deceleration: the finest tolerances,
@@ -248,7 +248,7 @@ fn backs_up_after_passing(
 }
 
 // The drive's aim is the yaw tolerance, at least twice the finest yaw and at
-// most the rotate-to-heading angle: on botshare_sim, whose finest yaw is
+// most the rotate-to-heading angle: on botshare_openarm_sim, whose finest yaw is
 // 0.0375 rad, a yaw tolerance at the finest aims within 0.075 rad, a wider
 // one within itself, and a free heading within the launcher's 0.785 rad.
 #[test]
@@ -1213,7 +1213,7 @@ fn a_base_outside_its_tolerances_moves_again_and_rests_within_them(tc: TestCase)
     assert_settles(&axes, &taken.move_axes, [0.0; 2], run);
 }
 
-// On botshare_sim's floors, above a step of the deceleration, any move comes
+// On botshare_openarm_sim's floors, above a step of the deceleration, any move comes
 // to rest within both tolerances ([`drawn_move`]), on a base that executes
 // what the limiter gives, or one that stands still below 0.01 m/s and 0.05
 // rad/s, the turn at which Isaac Sim's botshare base stands.
