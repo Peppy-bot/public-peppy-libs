@@ -849,7 +849,7 @@ mod tests {
     fn governor_for(model: &str, enabled: bool) -> Governor {
         Governor::build(
             description(model),
-            meshes(model),
+            &meshes(model),
             Settings::parse(
                 D_STOP,
                 D_SAFE,
@@ -1062,7 +1062,7 @@ mod tests {
         let velocity = 0.05;
         let mut g = Governor::build(
             description(V1),
-            meshes(V1),
+            &meshes(V1),
             Settings::parse(
                 D_STOP,
                 D_SAFE,

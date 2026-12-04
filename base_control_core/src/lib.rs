@@ -40,9 +40,9 @@
 //!
 //! - [`base_params!`]: the base's parameters of the node's generated parameters, field for field.
 //! - [`base_port!`]: the node's port of the base's control loop, a
-//!   [`BaseWirePort`](port::BaseWirePort) over its messaging, and its declaration.
-//! - [`base_goal_contexts!`]: the node's goal contexts of drive_base and move_base, each
-//!   generated context behind [`GoalContext`](port::GoalContext) and move_base's behind
+//!   [`BaseWirePort`](port::BaseWirePort) over its messaging, and its declaration, with the
+//!   node's goal contexts of drive_base and move_base, each generated context behind
+//!   [`GoalContext`](port::GoalContext) and move_base's behind
 //!   [`MoveFeedback`](port::MoveFeedback).
 //! - [`base_motion_handlers!`]: the node's handlers of drive_base and move_base, each goal
 //!   admitted ([`goal::admit_drive`], [`goal::admit_move`]) and handed to the control loop

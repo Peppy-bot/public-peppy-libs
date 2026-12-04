@@ -346,6 +346,31 @@ macro_rules! runtime_now_ns {
     };
 }
 
+/// Declares the reading of the clock peppy's runtime binds a node to as a time on the wire, the
+/// time the node stamps its messages with and ages the messages it receives by.
+///
+/// Input: none, as in `control_core::clock_now!();`.
+///
+/// Emits `pub(crate) fn clock_now() -> Result<SystemTime, String>`: the generated crate's
+/// reading of the runtime's clock, read by [`runtime_now`], as a time on the wire
+/// ([`wire_from_ns`]).
+///
+/// Needs: peppygen's `clock::now_ns`, the reading in nanoseconds since the Unix epoch or the
+/// runtime's error; the node's dependency `peppygen` under that name, as the path
+/// `::peppygen` names it where the macro expands.
+#[macro_export]
+macro_rules! clock_now {
+    () => {
+        /// The clock peppy's runtime binds the node to, now as a time on the wire, or why it
+        /// gives no time, as on a simulated domain before its first tick.
+        pub(crate) fn clock_now()
+        -> ::core::result::Result<::std::time::SystemTime, ::std::string::String> {
+            $crate::node_clock::runtime_now(::peppygen::clock::now_ns())
+                .map($crate::node_clock::wire_from_ns)
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -160,7 +160,7 @@ pub struct GovernorConfig {
 /// followers of this backbone always measure velocity, so a message must carry
 /// exactly `N` positions with matching velocities, all finite; the generic
 /// contract's empty-velocities form is refused.
-pub fn parse_joint_state<const N: usize>(
+fn parse_joint_state<const N: usize>(
     timestamp: SystemTime,
     positions: Vec<f64>,
     velocities: Vec<f64>,
@@ -671,7 +671,7 @@ macro_rules! arm_listeners {
         /// listener. The Cartesian mirror of
         /// [`run_joint_command_listener`]; `upstream_mode` spawns exactly one
         /// of the two.
-        pub async fn run_pose_command_listener(
+        pub(crate) async fn run_pose_command_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
             latest: $crate::streams::Latest<$crate::upstream::Upstream>,
@@ -721,7 +721,7 @@ macro_rules! arm_listeners {
         /// subscribe ends the listener. The slot IS the arm (a pairing
         /// delivers only its one peer), so each slot's message goes to the
         /// arm the slot serves.
-        pub async fn run_joint_command_listener(
+        pub(crate) async fn run_joint_command_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             latest: $crate::streams::Latest<$crate::upstream::Upstream>,
             activity: $crate::streams::Activity,
@@ -749,7 +749,7 @@ macro_rules! arm_listeners {
         /// well-formed command per arm, until the node stops or a slot
         /// closes; a failed subscribe ends the listener. The 1-DOF
         /// mirror of [`run_joint_command_listener`].
-        pub async fn run_gripper_command_listener(
+        pub(crate) async fn run_gripper_command_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             latest: $crate::streams::Latest<$crate::streams::GripperCommand>,
             activity: $crate::streams::Activity,
@@ -789,7 +789,7 @@ macro_rules! arm_listeners {
         /// broadcast producer cannot pose as an arm. Non-finite states are
         /// dropped so the coordinator never anchors a trajectory or a
         /// governor query on a bad measurement.
-        pub async fn run_joint_state_listener(
+        pub(crate) async fn run_joint_state_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             latest: $crate::streams::Latest<$crate::streams::ArmState>,
         ) {
@@ -827,7 +827,7 @@ macro_rules! arm_listeners {
         /// failed subscribe ends the listener. The collision model reads finger positions only
         /// from these exclusive command-loop peers, so a stray broadcast
         /// producer cannot spoof the modeled fingers.
-        pub async fn run_gripper_state_listener(
+        pub(crate) async fn run_gripper_state_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             latest: $crate::streams::Latest<$crate::streams::GripperState>,
         ) {
@@ -864,7 +864,7 @@ macro_rules! arm_listeners {
         /// (contracts-hub's openarm/governor_control), so a listener that
         /// subscribes after the producer published reads the controls in
         /// force.
-        pub async fn run_governor_config_listener(
+        pub(crate) async fn run_governor_config_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             config: $crate::__private::tokio::sync::watch::Sender<$crate::streams::GovernorConfig>,
         ) {
@@ -926,7 +926,7 @@ macro_rules! lift_listener {
         /// Receive the lift's measured state on its pairing slot, keeping the
         /// newest well-formed measurement in `latest`, until the node stops or
         /// the slot closes; a failed subscribe ends the listener at once.
-        pub async fn run_lift_state_listener(
+        pub(crate) async fn run_lift_state_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             latest: $crate::__private::tokio::sync::watch::Sender<Option<$crate::lift::LiftState>>,
         ) {

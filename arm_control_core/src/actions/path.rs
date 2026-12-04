@@ -75,7 +75,7 @@ pub struct ExecuteJointPathGoal {
 /// waypoint finite and inside its arm's joint limits, each expected start
 /// empty or a finite position of each joint, each settle tolerance
 /// positive; the duration, and the settle timeout.
-pub fn execute_joint_path_goal(
+fn execute_joint_path_goal(
     d: &PathGoalFields<'_>,
     limits: &JointLimits,
 ) -> std::result::Result<ExecuteJointPathGoal, String> {
@@ -238,7 +238,7 @@ pub struct PathArmResult {
 /// The result of a goal that completes or ends cancelled with `reports`: each
 /// arm's joints in their order with whether its own contact ended the move,
 /// and the time since the path started.
-pub fn path_result(reports: &[ShareReport]) -> (Vec<PathArmResult>, f64) {
+fn path_result(reports: &[ShareReport]) -> (Vec<PathArmResult>, f64) {
     let arms = reports
         .iter()
         .map(|report| PathArmResult {
@@ -257,7 +257,7 @@ pub fn path_result(reports: &[ShareReport]) -> (Vec<PathArmResult>, f64) {
 /// The result of a goal that ends cancelled with `reports`: as
 /// [`path_result`] gives it, and with no arm on contact, as limb_motion has a
 /// cancelled move say.
-pub fn cancelled_path_result(reports: &[ShareReport]) -> (Vec<PathArmResult>, f64) {
+fn cancelled_path_result(reports: &[ShareReport]) -> (Vec<PathArmResult>, f64) {
     let (arms, action_time) = path_result(reports);
     let arms = arms
         .into_iter()
@@ -272,7 +272,7 @@ pub fn cancelled_path_result(reports: &[ShareReport]) -> (Vec<PathArmResult>, f6
 /// The reason a cancelled goal ends with: `reason`, with the note that the
 /// result comes from the joints commanded last when an arm of `reports` had
 /// no fresh measurement ([`cancelled_reason`]).
-pub fn path_cancel_reason(reason: String, reports: &[ShareReport]) -> String {
+fn path_cancel_reason(reason: String, reports: &[ShareReport]) -> String {
     let unmeasured = reports.iter().find(|report| report.measured.is_err());
     match unmeasured {
         Some(report) => cancelled_reason(reason, &report.measured),
@@ -494,7 +494,7 @@ macro_rules! joint_path_handler {
         /// and run each accepted goal on its own task (`run_joint_path_goal`),
         /// so a goal on arms another goal moves is refused while that goal
         /// runs, and goals on different arms run side by side.
-        pub async fn run_execute_joint_path(
+        pub(crate) async fn run_execute_joint_path(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             move_slots: $crate::actions::MoveSlots,
             readiness: $crate::liveness::ArmReadiness,

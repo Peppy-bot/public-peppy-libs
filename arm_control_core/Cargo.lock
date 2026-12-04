@@ -56,7 +56,6 @@ version = "0.1.0"
 dependencies = [
  "robot_description",
  "srs_model",
- "tempfile",
 ]
 
 [[package]]

@@ -5,7 +5,7 @@
 //! binds the node to, the publisher of a topic, the producer of a received
 //! message, a held subscription, the node's stop, the request and the decision
 //! of an action's goal with the goals a handle serves, the cause of a goal's
-//! cancel, how a goal ended, and the constants those tests share. Each test
+//! cancel, and how a goal ended. Each test
 //! names these at its root, where the macros reach them by the paths
 //! `::peppygen` and `::peppylib`, and holds the members of its node and the
 //! payload its publishers carry.
@@ -330,8 +330,3 @@ pub enum Seen<R, K, F = Infallible> {
     Failed(K, String),
     Feedback(F),
 }
-
-pub const NANOS_PER_MILLI: i64 = 1_000_000;
-
-/// The orientation [x, y, z, w] of no turn.
-pub const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];

@@ -500,7 +500,7 @@ pub async fn start_move<P: BasePort>(
 /// Needs: in each action's module, the generated `ActionHandle`, `GoalContext`,
 /// `GoalDecision`, `FailureKind` and `GoalRequestData`; the node's port a [`BasePort`] whose
 /// contexts are the node's wrapper of each generated one
-/// ([`base_goal_contexts!`](crate::base_goal_contexts)); the clock a [`RuntimeClock`]; the
+/// ([`base_port!`](crate::base_port)); the clock a [`RuntimeClock`]; the
 /// node's dependency `peppygen` under that name, as the path `::peppygen` names it where the
 /// macro expands.
 #[macro_export]
@@ -561,7 +561,7 @@ macro_rules! base_motion_handlers {
         $start:ident, |$data:ident| $goal:expr
     ) => {
         $(#[$doc])*
-        pub async fn $run(
+        pub(crate) async fn $run(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             config: ::std::sync::Arc<$crate::config::BaseConfig>,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
@@ -603,7 +603,7 @@ mod tests {
 
     use control_core::robot_tree::MOBILE_ROBOT_FRAME;
     use frame_tree::TransformRecord;
-    use frame_tree::arithmetic::{quaternion_of_yaw, rotate};
+    use frame_tree::arithmetic::{IDENTITY, quaternion_of_yaw, rotate};
     use node_test_support::Logged;
     use tokio::sync::mpsc;
 
@@ -613,8 +613,6 @@ mod tests {
         ROTATE_TO_HEADING_MIN_ANGLE_RAD, SMOOTHING_FREQUENCY_HZ, Unsent, at_one_second, move_axes,
         params, placer, placer_holding, platform_move_axes,
     };
-
-    const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
     fn drive_goal(
         linear_velocity: [f64; 3],

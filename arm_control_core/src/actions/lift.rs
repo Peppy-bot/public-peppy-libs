@@ -30,7 +30,7 @@ use crate::settle::Settle;
 
 /// How far (m) a target may lie outside the lift's limits and run at the
 /// nearer limit: lift_motion's margin, so a measured position sent back runs.
-pub const LIMIT_MARGIN_M: f64 = 0.001;
+const LIMIT_MARGIN_M: f64 = 0.001;
 
 /// The refusal while another goal of lift_motion runs.
 const LIFT_GOAL_BUSY: &str =
@@ -262,7 +262,7 @@ macro_rules! lift_move_handler {
         /// coordination loop on `goals` with the releases of every hold and
         /// claim its admission took. Returns once the action's handle stops or
         /// the coordination loop has ended.
-        pub async fn run_move_lift<B: $crate::lift::LiftBase>(
+        pub(crate) async fn run_move_lift<B: $crate::lift::LiftBase>(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             admission: $crate::actions::lift::LiftAdmission<B>,
             goals: $crate::__private::tokio::sync::mpsc::Sender<$crate::lift::LiftGoal>,

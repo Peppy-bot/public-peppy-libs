@@ -92,7 +92,7 @@ fn rejected(reason: String) -> Failure {
 
 /// The fields `move_arm` and `check_arm_move` share, parsed off the wire:
 /// the arm, the target in its frame at its timestamp, and the duration.
-pub struct ArmMoveFields {
+struct ArmMoveFields {
     arm: ArmId,
     target: Stamped<PoseTarget>,
     duration: Duration,
@@ -100,7 +100,7 @@ pub struct ArmMoveFields {
 
 /// Parse the fields `move_arm` and `check_arm_move` share, or the refusal
 /// both give with `rejected` for a value the backbone does not take.
-pub fn arm_move_fields(
+fn arm_move_fields(
     arm_name: &str,
     target: TargetFields<'_>,
     duration_s: f64,
@@ -121,7 +121,7 @@ pub fn arm_move_fields(
 
 /// The [`ArmMoveRequest`] of `fields`, its target placed in the robot frame
 /// by `placer`, or the failure of the lookup.
-pub fn placed_request(
+fn placed_request(
     placer: &Placer,
     fields: ArmMoveFields,
 ) -> std::result::Result<ArmMoveRequest, Unplaced> {
@@ -160,7 +160,7 @@ pub struct MoveArmGoal {
 /// Parse a `move_arm` goal, every value first, then place its target, or
 /// the refusal: `rejected` for a value the backbone does not take, then the
 /// failure of the lookup.
-pub fn move_arm_goal(
+fn move_arm_goal(
     placer: &Placer,
     d: MoveArmFields<'_>,
 ) -> std::result::Result<MoveArmGoal, TargetFailure> {
@@ -202,7 +202,7 @@ pub struct JointMoveRequest {
     pub contact: ContactGap,
 }
 
-pub fn joint_move_request(
+fn joint_move_request(
     d: &JointMoveFields<'_>,
     limits: &JointLimits,
 ) -> std::result::Result<JointMoveRequest, String> {
@@ -490,7 +490,7 @@ macro_rules! arm_move_handlers {
         /// Expose `move_arm_joints`: validate + claim, then hand the goal to
         /// the arm's planner with its claim. The planner
         /// releases the move slot when the move ends.
-        pub async fn run_move_arm_joints(
+        pub(crate) async fn run_move_arm_joints(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             goal_txs: $crate::planner::GoalSenders<$crate::planner::Goal>,
             move_slots: $crate::actions::MoveSlots,
@@ -545,7 +545,7 @@ macro_rules! arm_move_handlers {
         /// path and runs it governed. The goal carries its target as the
         /// decider placed it, the tree placing a target once, when the
         /// backbone accepts its goal, and its claim.
-        pub async fn run_move_arm(
+        pub(crate) async fn run_move_arm(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
             goal_txs: $crate::planner::GoalSenders<$crate::planner::Goal>,
@@ -611,7 +611,7 @@ macro_rules! arm_move_handlers {
         /// answer is whether a plan exists: the time the move would take, or
         /// the words of the `move_arm` failure. A coordinator that does not
         /// answer gives `attempt_failed`. Serves until `token` cancels.
-        pub async fn run_check_arm_move(
+        pub(crate) async fn run_check_arm_move(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             token: ::peppylib::runtime::CancellationToken,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,

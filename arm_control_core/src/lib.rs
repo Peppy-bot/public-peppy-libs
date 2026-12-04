@@ -30,9 +30,10 @@
 //!   setpoint each tick, and the joint paths of both arms.
 //! - [`settle`]: how a move settles, and the contact gap it ends on.
 //! - [`gripper_move`]: the gripper moves the loop runs.
-//! - [`lift`]: the lift that carries the arms on a robot with one: its
-//!   measurements, whether its sensing reports, its goals, the run of each
-//!   goal on the base the lift stands on, and its sends.
+//! - [`lift`]: the lift that carries the arms on a robot with one: the lift
+//!   of the robot's model a backbone runs, its measurements, whether its
+//!   sensing reports, its goals, the run of each goal on the base the lift
+//!   stands on, and its sends.
 //! - [`governor`]: the self-collision governor over both arms and grippers.
 //! - [`path_checks`]: the judgments of joint paths beside the loop.
 //! - [`liveness`]: each follower's delivery watchdog and cadence, and each
@@ -88,26 +89,26 @@ extern crate self as peppygen;
 #[cfg(test)]
 extern crate self as peppylib;
 #[cfg(test)]
-use node_macros_tests::{Error, NodeRunner, Payload, Result, TopicPublisher, runtime};
+use node_macros_tests::{Error, NodeRunner, Parameters, Payload, Result, TopicPublisher, runtime};
 
 pub mod actions;
-pub mod arm_order;
+mod arm_order;
 pub mod bringup;
 pub mod config;
 pub mod coordinator;
 pub mod failure;
-pub mod governor;
+mod governor;
 pub mod gripper_move;
 pub mod lift;
 pub mod liveness;
 #[cfg(test)]
 mod node_macros_tests;
 pub mod outputs;
-pub mod path_checks;
+mod path_checks;
 pub mod planner;
 pub mod port;
 pub mod robot;
-pub mod settle;
+mod settle;
 pub mod streams;
 #[cfg(test)]
 mod test_support;
@@ -120,7 +121,6 @@ pub mod upstream;
 #[doc(hidden)]
 pub mod __private {
     pub use control_core;
-    pub use robot_description;
     pub use srs_model;
     pub use tokio;
 }

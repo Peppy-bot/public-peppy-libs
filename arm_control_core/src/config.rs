@@ -87,57 +87,61 @@ pub struct ArmParams {
     pub lookup_timeout_s: f64,
 }
 
-/// The arms' parameters ([`ArmParams`]) of a node's generated parameters,
-/// field for field.
+/// Declares the arms' parameters ([`ArmParams`]) of a node's generated
+/// parameters, field for field.
 ///
-/// Input: an expression of the node's generated `Parameters`, or of a
-/// reference to them, as in `arm_control_core::arm_params!(params)`.
+/// Input: none, as in `arm_control_core::arm_params!();`.
 ///
-/// Gives: an [`ArmParams`], each field the parameter of the same name, and
-/// each per-joint cap the array of its seven parameters in joint order,
+/// Emits `pub(crate) fn arm_params(params: &peppygen::Parameters) ->
+/// ArmParams`: each field the parameter of the same name, and each per-joint
+/// cap the array of its seven parameters in joint order,
 /// `max_joint_velocity_rad_s_1` to `max_joint_velocity_rad_s_7` and
 /// `max_joint_acceleration_rad_s2_1` to `max_joint_acceleration_rad_s2_7`.
 ///
-/// Needs: in `Parameters`, a field of each of those names, of the type of the
-/// field it fills.
+/// Needs: in peppygen's `Parameters`, a field of each of those names, of the
+/// type of the field it fills; the node's dependency `peppygen` under that
+/// name, as the path `::peppygen` names it where the macro expands.
 #[macro_export]
 macro_rules! arm_params {
-    ($params:expr) => {{
-        let params = &$params;
-        $crate::config::ArmParams {
-            control_rate_hz: params.control_rate_hz,
-            follower_state_rate_hz: params.follower_state_rate_hz,
-            max_joint_velocity_rad_s: [
-                params.max_joint_velocity_rad_s_1,
-                params.max_joint_velocity_rad_s_2,
-                params.max_joint_velocity_rad_s_3,
-                params.max_joint_velocity_rad_s_4,
-                params.max_joint_velocity_rad_s_5,
-                params.max_joint_velocity_rad_s_6,
-                params.max_joint_velocity_rad_s_7,
-            ],
-            max_joint_acceleration_rad_s2: [
-                params.max_joint_acceleration_rad_s2_1,
-                params.max_joint_acceleration_rad_s2_2,
-                params.max_joint_acceleration_rad_s2_3,
-                params.max_joint_acceleration_rad_s2_4,
-                params.max_joint_acceleration_rad_s2_5,
-                params.max_joint_acceleration_rad_s2_6,
-                params.max_joint_acceleration_rad_s2_7,
-            ],
-            max_stream_ee_velocity_m_s: params.max_stream_ee_velocity_m_s,
-            start_tolerance_rad: params.start_tolerance_rad,
-            stop_answer_timeout_s: params.stop_answer_timeout_s,
-            velocity_filter_cutoff_hz: params.velocity_filter_cutoff_hz,
-            upstream_mode: params.upstream_mode.clone(),
-            d_stop_m: params.d_stop_m,
-            d_safe_m: params.d_safe_m,
-            max_gripper_rate_frac_s: params.max_gripper_rate_frac_s,
-            collision_governor_enabled: params.collision_governor_enabled,
-            cache_window_s: params.cache_window_s,
-            lookup_timeout_s: params.lookup_timeout_s,
+    () => {
+        /// `params`, the node's generated parameters, as arm_control_core
+        /// parses them: the per-joint caps of each kind in joint order.
+        pub(crate) fn arm_params(params: &::peppygen::Parameters) -> $crate::config::ArmParams {
+            $crate::config::ArmParams {
+                control_rate_hz: params.control_rate_hz,
+                follower_state_rate_hz: params.follower_state_rate_hz,
+                max_joint_velocity_rad_s: [
+                    params.max_joint_velocity_rad_s_1,
+                    params.max_joint_velocity_rad_s_2,
+                    params.max_joint_velocity_rad_s_3,
+                    params.max_joint_velocity_rad_s_4,
+                    params.max_joint_velocity_rad_s_5,
+                    params.max_joint_velocity_rad_s_6,
+                    params.max_joint_velocity_rad_s_7,
+                ],
+                max_joint_acceleration_rad_s2: [
+                    params.max_joint_acceleration_rad_s2_1,
+                    params.max_joint_acceleration_rad_s2_2,
+                    params.max_joint_acceleration_rad_s2_3,
+                    params.max_joint_acceleration_rad_s2_4,
+                    params.max_joint_acceleration_rad_s2_5,
+                    params.max_joint_acceleration_rad_s2_6,
+                    params.max_joint_acceleration_rad_s2_7,
+                ],
+                max_stream_ee_velocity_m_s: params.max_stream_ee_velocity_m_s,
+                start_tolerance_rad: params.start_tolerance_rad,
+                stop_answer_timeout_s: params.stop_answer_timeout_s,
+                velocity_filter_cutoff_hz: params.velocity_filter_cutoff_hz,
+                upstream_mode: params.upstream_mode.clone(),
+                d_stop_m: params.d_stop_m,
+                d_safe_m: params.d_safe_m,
+                max_gripper_rate_frac_s: params.max_gripper_rate_frac_s,
+                collision_governor_enabled: params.collision_governor_enabled,
+                cache_window_s: params.cache_window_s,
+                lookup_timeout_s: params.lookup_timeout_s,
+            }
         }
-    }};
+    };
 }
 
 /// The arms' parameters, parsed.
@@ -305,115 +309,5 @@ mod tests {
             let text = refusal(&spoiled);
             assert!(text.contains(named), "{named}: {text}");
         }
-    }
-
-    /// A stand-in of a node's generated parameters: the fields arm_params!
-    /// reads.
-    struct Parameters {
-        control_rate_hz: u32,
-        follower_state_rate_hz: u32,
-        max_joint_velocity_rad_s_1: f64,
-        max_joint_velocity_rad_s_2: f64,
-        max_joint_velocity_rad_s_3: f64,
-        max_joint_velocity_rad_s_4: f64,
-        max_joint_velocity_rad_s_5: f64,
-        max_joint_velocity_rad_s_6: f64,
-        max_joint_velocity_rad_s_7: f64,
-        max_joint_acceleration_rad_s2_1: f64,
-        max_joint_acceleration_rad_s2_2: f64,
-        max_joint_acceleration_rad_s2_3: f64,
-        max_joint_acceleration_rad_s2_4: f64,
-        max_joint_acceleration_rad_s2_5: f64,
-        max_joint_acceleration_rad_s2_6: f64,
-        max_joint_acceleration_rad_s2_7: f64,
-        max_stream_ee_velocity_m_s: f64,
-        start_tolerance_rad: f64,
-        stop_answer_timeout_s: f64,
-        velocity_filter_cutoff_hz: f64,
-        upstream_mode: String,
-        d_stop_m: f64,
-        d_safe_m: f64,
-        max_gripper_rate_frac_s: f64,
-        collision_governor_enabled: bool,
-        cache_window_s: f64,
-        lookup_timeout_s: f64,
-    }
-
-    // Each parameter, of a value no other parameter of its type holds, lands
-    // in the field of its name, and each joint's caps in its place in joint
-    // order.
-    #[test]
-    fn each_generated_parameter_lands_in_the_field_of_its_name() {
-        let given = Parameters {
-            control_rate_hz: 1,
-            follower_state_rate_hz: 2,
-            max_joint_velocity_rad_s_1: 3.0,
-            max_joint_velocity_rad_s_2: 4.0,
-            max_joint_velocity_rad_s_3: 5.0,
-            max_joint_velocity_rad_s_4: 6.0,
-            max_joint_velocity_rad_s_5: 7.0,
-            max_joint_velocity_rad_s_6: 8.0,
-            max_joint_velocity_rad_s_7: 9.0,
-            max_joint_acceleration_rad_s2_1: 10.0,
-            max_joint_acceleration_rad_s2_2: 11.0,
-            max_joint_acceleration_rad_s2_3: 12.0,
-            max_joint_acceleration_rad_s2_4: 13.0,
-            max_joint_acceleration_rad_s2_5: 14.0,
-            max_joint_acceleration_rad_s2_6: 15.0,
-            max_joint_acceleration_rad_s2_7: 16.0,
-            max_stream_ee_velocity_m_s: 17.0,
-            start_tolerance_rad: 18.0,
-            stop_answer_timeout_s: 19.0,
-            velocity_filter_cutoff_hz: 20.0,
-            upstream_mode: "pose".to_string(),
-            d_stop_m: 21.0,
-            d_safe_m: 22.0,
-            max_gripper_rate_frac_s: 23.0,
-            collision_governor_enabled: true,
-            cache_window_s: 24.0,
-            lookup_timeout_s: 25.0,
-        };
-        let ArmParams {
-            control_rate_hz,
-            follower_state_rate_hz,
-            max_joint_velocity_rad_s,
-            max_joint_acceleration_rad_s2,
-            max_stream_ee_velocity_m_s,
-            start_tolerance_rad,
-            stop_answer_timeout_s,
-            velocity_filter_cutoff_hz,
-            upstream_mode,
-            d_stop_m,
-            d_safe_m,
-            max_gripper_rate_frac_s,
-            collision_governor_enabled,
-            cache_window_s,
-            lookup_timeout_s,
-        } = crate::arm_params!(given);
-        assert_eq!([control_rate_hz, follower_state_rate_hz], [1, 2]);
-        assert_eq!(
-            max_joint_velocity_rad_s,
-            [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
-        );
-        assert_eq!(
-            max_joint_acceleration_rad_s2,
-            [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
-        );
-        assert_eq!(
-            [
-                max_stream_ee_velocity_m_s,
-                start_tolerance_rad,
-                stop_answer_timeout_s,
-                velocity_filter_cutoff_hz,
-                d_stop_m,
-                d_safe_m,
-                max_gripper_rate_frac_s,
-                cache_window_s,
-                lookup_timeout_s,
-            ],
-            [17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0]
-        );
-        assert_eq!(upstream_mode, "pose");
-        assert!(collision_governor_enabled);
     }
 }

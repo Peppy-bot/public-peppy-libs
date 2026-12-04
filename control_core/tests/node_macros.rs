@@ -5,18 +5,17 @@
 //! node's observer before the tree takes it, the payload of a message of transforms carries
 //! each record field for field and goes out on a publisher through the node's messaging, the
 //! node's clock is the wall clock or reads the ticks of its simulated domain until their end
-//! ends the node, the runtime's clock reads the runtime's reading, and the bringup gate opens
-//! once the robot's initializer reports the robot ready. The macros name the node's crates by
-//! the paths `::peppygen` and `::peppylib`, so this crate stands in for both under those names,
-//! its root holding the items of each, those every such test shares from node_test_support. It
-//! needs nothing of this crate's test code, so it builds against the crate as a user does.
+//! ends the node, the runtime's clock reads the runtime's reading in nanoseconds and as a time
+//! on the wire, and the bringup gate opens once the robot's initializer reports the robot
+//! ready. The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so this
+//! crate stands in for both under those names, its root holding the items of each, those every
+//! such test shares from node_test_support. It needs nothing of this crate's test code, so it
+//! builds against the crate as a user does.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
 
-pub use node_test_support::generated::{
-    Error, IDENTITY, Processor, ProducerRef, Result, Subscription,
-};
+pub use node_test_support::generated::{Error, Processor, ProducerRef, Result, Subscription};
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -29,6 +28,7 @@ use control_core::node_clock::{NodeClock, clock_closed};
 use control_core::port::Messaging;
 use control_core::robot_tree::RobotTree;
 use control_core::sync::wait_for;
+use frame_tree::arithmetic::IDENTITY;
 use frame_tree::{FrameName, LookupTime, MovingMessage, Stamp, TransformRecord};
 use node_test_support::generated::{Record, take_queued};
 use node_test_support::within;
@@ -272,6 +272,10 @@ mod runtime_clock {
     control_core::runtime_now_ns!();
 }
 
+mod wire_clock {
+    control_core::clock_now!();
+}
+
 mod startup {
     control_core::bringup_gate!();
 }
@@ -512,6 +516,21 @@ fn the_runtime_clock_reads_the_runtimes_reading_or_says_why_it_gives_none() {
     );
     RUNTIME_READING.set(Some(1_500));
     assert_eq!(runtime_clock::now_ns(), Ok(1_500));
+}
+
+// The runtime's clock as a time on the wire reads the runtime's reading, and says why it gives
+// none before its first tick.
+#[test]
+fn the_runtime_clock_on_the_wire_reads_the_runtimes_reading_or_says_why_it_gives_none() {
+    assert_eq!(
+        wire_clock::clock_now(),
+        Err("clock not ready: no tick yet".to_owned())
+    );
+    RUNTIME_READING.set(Some(1_500));
+    assert_eq!(
+        wire_clock::clock_now(),
+        Ok(UNIX_EPOCH + Duration::from_nanos(1_500))
+    );
 }
 
 // The gate asks robot_init's bound producer, initializer, whether the robot is ready, each ask

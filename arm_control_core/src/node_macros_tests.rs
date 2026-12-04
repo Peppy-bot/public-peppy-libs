@@ -1,5 +1,6 @@
 //! The macros a node expands over its generated crate, each expanded against stand-ins of the
-//! generated items it names: the port of arm_port! sends each output of the coordination loop on
+//! generated items it names: the function of arm_params! gives each generated parameter in the
+//! field of its name; the port of arm_port! sends each output of the coordination loop on
 //! its own slot, built by that slot's build, the arms', the grippers' and limb_states' messages
 //! field for field and the governor's readout on its slot, and names each output in the log of
 //! its refused declare, as the port of lift_port! does the lift's command and lift_states; the
@@ -12,13 +13,12 @@
 //! for field. The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so
 //! in the unit tests' build the crate root stands in for both under those names and holds the
 //! items the macros name, from this module, which takes the stand-ins every such test shares
-//! from node_test_support. It builds the crate's own types (TestBase, ArmParams, PlanConfig,
-//! Limbs, LiftStatus), so it shares the unit tests' build.
+//! from node_test_support. It takes this crate's test code (test_support's TestBase, arm_params,
+//! plan_config, limbs, lift_status and placer_on_a_moving_mount), so it is a unit test.
 
 pub use node_test_support::generated::{
     BOUND_CORE_NODE, BOUND_INSTANCE_ID, CancelCause, CancellationToken, Decisions, Error,
-    GoalDecision, GoalRequest, IDENTITY, NANOS_PER_MILLI, QueuedGoals, Record, Result, Seen,
-    Subscription,
+    GoalDecision, GoalRequest, QueuedGoals, Record, Result, Seen, Subscription,
 };
 
 use std::fmt;
@@ -32,9 +32,12 @@ use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{RobotTree, measured_by};
+use frame_tree::arithmetic::IDENTITY;
 use frame_tree::{FrameName, LookupTime, MovingMessage};
 use node_test_support::generated::take_queued;
-use node_test_support::{Logged, RUNTIME_NS, SharedRuntimeClock, ns, runtime_clock, within};
+use node_test_support::{
+    Logged, NANOS_PER_MILLI, RUNTIME_NS, SharedRuntimeClock, ns, runtime_clock, within,
+};
 use robot_description::PerArm;
 use srs_model::nalgebra::Isometry3;
 use srs_model::{ARM_DOF, JointVec};
@@ -730,8 +733,43 @@ pub mod runtime {
     pub use super::CancellationToken;
 }
 
+/// A node's generated parameters: the fields arm_params! reads.
+pub struct Parameters {
+    pub control_rate_hz: u32,
+    pub follower_state_rate_hz: u32,
+    pub max_joint_velocity_rad_s_1: f64,
+    pub max_joint_velocity_rad_s_2: f64,
+    pub max_joint_velocity_rad_s_3: f64,
+    pub max_joint_velocity_rad_s_4: f64,
+    pub max_joint_velocity_rad_s_5: f64,
+    pub max_joint_velocity_rad_s_6: f64,
+    pub max_joint_velocity_rad_s_7: f64,
+    pub max_joint_acceleration_rad_s2_1: f64,
+    pub max_joint_acceleration_rad_s2_2: f64,
+    pub max_joint_acceleration_rad_s2_3: f64,
+    pub max_joint_acceleration_rad_s2_4: f64,
+    pub max_joint_acceleration_rad_s2_5: f64,
+    pub max_joint_acceleration_rad_s2_6: f64,
+    pub max_joint_acceleration_rad_s2_7: f64,
+    pub max_stream_ee_velocity_m_s: f64,
+    pub start_tolerance_rad: f64,
+    pub stop_answer_timeout_s: f64,
+    pub velocity_filter_cutoff_hz: f64,
+    pub upstream_mode: String,
+    pub d_stop_m: f64,
+    pub d_safe_m: f64,
+    pub max_gripper_rate_frac_s: f64,
+    pub collision_governor_enabled: bool,
+    pub cache_window_s: f64,
+    pub lookup_timeout_s: f64,
+}
+
 /// The node's wrapper of a generated goal context.
 pub struct Generated<C>(pub C);
+
+mod config {
+    crate::arm_params!();
+}
 
 mod port {
     use super::{
@@ -883,6 +921,84 @@ const STOPPED: &str = "the robot stop ended the move";
 
 /// The words of a plan that reaches no target.
 const UNREACHABLE: &str = "no plan reaches the target";
+
+// Each parameter, of a value no other parameter of its type holds, lands
+// in the field of its name, and each joint's caps in its place in joint
+// order.
+#[test]
+fn each_generated_parameter_lands_in_the_field_of_its_name() {
+    let given = Parameters {
+        control_rate_hz: 1,
+        follower_state_rate_hz: 2,
+        max_joint_velocity_rad_s_1: 3.0,
+        max_joint_velocity_rad_s_2: 4.0,
+        max_joint_velocity_rad_s_3: 5.0,
+        max_joint_velocity_rad_s_4: 6.0,
+        max_joint_velocity_rad_s_5: 7.0,
+        max_joint_velocity_rad_s_6: 8.0,
+        max_joint_velocity_rad_s_7: 9.0,
+        max_joint_acceleration_rad_s2_1: 10.0,
+        max_joint_acceleration_rad_s2_2: 11.0,
+        max_joint_acceleration_rad_s2_3: 12.0,
+        max_joint_acceleration_rad_s2_4: 13.0,
+        max_joint_acceleration_rad_s2_5: 14.0,
+        max_joint_acceleration_rad_s2_6: 15.0,
+        max_joint_acceleration_rad_s2_7: 16.0,
+        max_stream_ee_velocity_m_s: 17.0,
+        start_tolerance_rad: 18.0,
+        stop_answer_timeout_s: 19.0,
+        velocity_filter_cutoff_hz: 20.0,
+        upstream_mode: "pose".to_string(),
+        d_stop_m: 21.0,
+        d_safe_m: 22.0,
+        max_gripper_rate_frac_s: 23.0,
+        collision_governor_enabled: true,
+        cache_window_s: 24.0,
+        lookup_timeout_s: 25.0,
+    };
+    let ArmParams {
+        control_rate_hz,
+        follower_state_rate_hz,
+        max_joint_velocity_rad_s,
+        max_joint_acceleration_rad_s2,
+        max_stream_ee_velocity_m_s,
+        start_tolerance_rad,
+        stop_answer_timeout_s,
+        velocity_filter_cutoff_hz,
+        upstream_mode,
+        d_stop_m,
+        d_safe_m,
+        max_gripper_rate_frac_s,
+        collision_governor_enabled,
+        cache_window_s,
+        lookup_timeout_s,
+    } = config::arm_params(&given);
+    assert_eq!([control_rate_hz, follower_state_rate_hz], [1, 2]);
+    assert_eq!(
+        max_joint_velocity_rad_s,
+        [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    );
+    assert_eq!(
+        max_joint_acceleration_rad_s2,
+        [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
+    );
+    assert_eq!(
+        [
+            max_stream_ee_velocity_m_s,
+            start_tolerance_rad,
+            stop_answer_timeout_s,
+            velocity_filter_cutoff_hz,
+            d_stop_m,
+            d_safe_m,
+            max_gripper_rate_frac_s,
+            cache_window_s,
+            lookup_timeout_s,
+        ],
+        [17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0]
+    );
+    assert_eq!(upstream_mode, "pose");
+    assert!(collision_governor_enabled);
+}
 
 fn secs(seconds: f64) -> Duration {
     Duration::from_secs_f64(seconds)
