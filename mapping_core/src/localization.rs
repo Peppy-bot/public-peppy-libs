@@ -85,6 +85,14 @@
 //! also goes on from a mapping's estimate on the graph the mapping built. The base is
 //! localized at a scan while the standard deviations of its match lie within the matching
 //! limits.
+//!
+//! A scan's standard deviations are those of its match against the map's own scans within
+//! the loop search's distance, unpenalized and refined, taken about the pose karto gives it
+//! ([`Mapper::covariance_against_map`]). slam_toolbox publishes the covariance of karto's
+//! sequential match against the running buffer, which after a start holds the map's scan
+//! nearest the start alone (lib/karto_sdk/src/Mapper.cpp:2820-2829): a scan taken where
+//! the base sees what that scan did not matches it weakly, and that covariance grows past
+//! the limits while the pose karto gives stays right.
 
 use crate::geometry::{Pose2, normalize_angle};
 use crate::localized_scan::{Laser, LocalizedScan, ScanError, corrected_at};
@@ -382,7 +390,7 @@ impl Localization {
                 let Some(processed) = self.mapper.process(localized, true)? else {
                     return Ok(None);
                 };
-                Ok(Some(self.answer(scan, processed)))
+                Ok(Some(self.answer(scan, processed)?))
             }
         }
     }
@@ -425,29 +433,31 @@ impl Localization {
             pose,
         );
         let processed = self.mapper.process_against_nodes_near_by(placed)?;
-        let localized = self.answer(scan, processed);
+        let localized = self.answer(scan, processed)?;
         self.reprocessing = self.map_from_odometry;
         self.placement = Placement::Carried;
         Ok(localized)
     }
 
-    /// The pose of a processed scan, its deviations and whether they lie within the
-    /// limits; the transform from the odometry frame to the map moves to the scan.
-    fn answer(&mut self, scan: &PlacedScan, processed: Processed) -> MapPose {
-        let pose = self
+    /// The pose of a processed scan, its deviations against the map's own scans
+    /// ([`Mapper::covariance_against_map`]) and whether they lie within the limits; the
+    /// transform from the odometry frame to the map moves to the scan.
+    fn answer(&mut self, scan: &PlacedScan, processed: Processed) -> Result<MapPose, MatcherError> {
+        let placed = self
             .mapper
             .scans()
             .get(&processed.id)
-            .map(LocalizedScan::corrected_pose)
+            .cloned()
             .expect("the mapper holds the scan it processed");
+        let pose = placed.corrected_pose();
         self.map_from_odometry = compose(pose, inverse(scan.odometry));
-        let deviations = Deviations::of_covariance(&processed.covariance);
-        MapPose {
+        let deviations = Deviations::of_covariance(&self.mapper.covariance_against_map(&placed)?);
+        Ok(MapPose {
             stamp_ns: scan.stamp_ns,
             pose: in_half_open_turn(pose).into(),
             deviations,
             localized: deviations.within(&self.parameters.matching_limits),
-        }
+        })
     }
 }
 
