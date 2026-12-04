@@ -9,8 +9,8 @@ use hegel::generators as gs;
 
 use crate::config::{AxisSpec, BaseAxes, BaseParameters, BaseParams, SlowestSpeeds};
 use crate::test_rig::{
-    AXES, BOTSHARE_SIM_AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, MIN_TURN_RATE_RAD_S,
-    ROTATE_TO_HEADING_MIN_ANGLE_RAD, botshare_sim_move_axes, move_axes, params, params_with,
+    AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, MIN_TURN_RATE_RAD_S, PLATFORM_AXES,
+    ROTATE_TO_HEADING_MIN_ANGLE_RAD, move_axes, params, params_with, platform_move_axes,
 };
 
 /// The profiles of the rig's axes, floored at the rig's slowest speeds.
@@ -97,7 +97,7 @@ fn a_floor_is_the_slowest_speed_above_the_deadband_within_the_ways_speed() {
     assert_eq!(leg_floor(0.1, 0.0, 0.0), 0.0);
     let slow_back = AxisSpec {
         min_velocity: -0.05,
-        ..BOTSHARE_SIM_AXES.linear
+        ..PLATFORM_AXES.linear
     }
     .profile(0.1, 0.1);
     assert_eq!(
@@ -111,7 +111,7 @@ fn a_floor_is_the_slowest_speed_above_the_deadband_within_the_ways_speed() {
 // 0.3 rad/s at 0.15 rad/s, 0.0075 rad; from 0.15 rad/s it stops in the step.
 #[test]
 fn a_stopping_distance_is_the_limiters_steps_to_rest() {
-    let angular = botshare_sim_move_axes().angular;
+    let angular = platform_move_axes().angular;
     let close = |speed: f64, distance: f64| {
         let stopping = angular.stopping_distance(speed, DT);
         assert!((stopping - distance).abs() < 1e-15, "{speed}: {stopping}");
@@ -177,7 +177,7 @@ fn the_finest_tolerances_are_a_step_at_the_floor_and_the_stop_from_it() {
             assert_eq!(shown_finest(finest), decimal, "{finest}");
         }
     };
-    taken(botshare_sim_move_axes().finest, 0.005, 0.0375);
+    taken(platform_move_axes().finest, 0.005, 0.0375);
     taken(move_axes(&AXES).finest, 0.001, 0.0015);
 }
 
@@ -253,7 +253,7 @@ fn backs_up_after_passing(
 // one within itself, and a free heading within the launcher's 0.785 rad.
 #[test]
 fn the_drives_aim_is_the_yaw_tolerance_at_least_twice_the_finest_yaw() {
-    let axes = botshare_sim_move_axes();
+    let axes = platform_move_axes();
     assert_eq!(shown_finest(axes.least_aim()), 0.075);
     let aim = |yaw_tolerance: f64| axes.aim(yaw_tolerance, ROTATE_TO_HEADING_MIN_ANGLE_RAD);
     assert_eq!(aim(axes.finest.yaw), axes.least_aim());
@@ -1219,13 +1219,13 @@ fn a_base_outside_its_tolerances_moves_again_and_rests_within_them(tc: TestCase)
 // rad/s, the turn at which Isaac Sim's botshare base stands.
 #[hegel::test]
 fn a_move_on_floors_above_a_step_of_the_deceleration_rests_within_its_tolerances(tc: TestCase) {
-    let axes = botshare_sim_move_axes();
+    let axes = platform_move_axes();
     let run = drawn_move(&tc, &axes);
     let stuck_below = match tc.draw(gs::booleans()) {
         true => [0.01, 0.05],
         false => [0.0; 2],
     };
-    assert_settles(&BOTSHARE_SIM_AXES, &axes, stuck_below, run);
+    assert_settles(&PLATFORM_AXES, &axes, stuck_below, run);
 }
 
 // A leg comes past its end by at most the finest tolerance of its axis

@@ -610,8 +610,8 @@ mod tests {
     use crate::config::{BaseParameters, SlowestSpeeds};
     use crate::test_rig::{
         AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, Named,
-        ROTATE_TO_HEADING_MIN_ANGLE_RAD, SMOOTHING_FREQUENCY_HZ, Unsent, at_one_second,
-        botshare_sim_move_axes, move_axes, params, placer, placer_holding,
+        ROTATE_TO_HEADING_MIN_ANGLE_RAD, SMOOTHING_FREQUENCY_HZ, Unsent, at_one_second, move_axes,
+        params, placer, placer_holding, platform_move_axes,
     };
 
     const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -964,8 +964,8 @@ mod tests {
     // 0.0375 rad: the decimals are taken, and a tolerance past the slack below
     // each is refused, naming the decimal.
     #[test]
-    fn a_move_at_botshare_sims_limits_takes_its_finest_decimals() {
-        let axes = botshare_sim_move_axes();
+    fn a_move_at_the_platforms_limits_takes_its_finest_decimals() {
+        let axes = platform_move_axes();
         assert!(move_within(&axes, 0.005, 0.0375).is_ok());
         assert_eq!(
             move_within(&axes, 0.004_999_999_99, 0.0375).unwrap_err(),

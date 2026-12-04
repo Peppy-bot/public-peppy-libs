@@ -86,7 +86,7 @@ pub fn move_axes(axes: &BaseAxes) -> MoveAxes {
 
 /// botshare_openarm_sim's limits (launchers-hub botshare/fragments/botshare_openarm_sim.json5),
 /// whose floors lie above one step of the deceleration.
-pub const BOTSHARE_SIM_AXES: BaseAxes = BaseAxes {
+pub const PLATFORM_AXES: BaseAxes = BaseAxes {
     linear: AxisSpec {
         min_velocity: -0.2,
         max_velocity: 0.2,
@@ -105,16 +105,16 @@ pub const BOTSHARE_SIM_AXES: BaseAxes = BaseAxes {
 
 /// botshare_openarm_sim's floors: Spin's min_rotational_vel and DriveOnHeading's
 /// minimum_speed each way.
-pub const BOTSHARE_SIM_SLOWEST: SlowestSpeeds = SlowestSpeeds {
+pub const PLATFORM_SLOWEST: SlowestSpeeds = SlowestSpeeds {
     turn_rate: 0.4,
     forward: 0.1,
     backward: 0.1,
 };
 
-/// [`BOTSHARE_SIM_AXES`] as move_base plans and steers along them, floored as
+/// [`PLATFORM_AXES`] as move_base plans and steers along them, floored as
 /// botshare_openarm_sim floors them, under its limiter's rate, which is the rig's.
-pub fn botshare_sim_move_axes() -> MoveAxes {
-    BOTSHARE_SIM_AXES.move_axes(BOTSHARE_SIM_SLOWEST, 1.0 / SMOOTHING_FREQUENCY_HZ)
+pub fn platform_move_axes() -> MoveAxes {
+    PLATFORM_AXES.move_axes(PLATFORM_SLOWEST, 1.0 / SMOOTHING_FREQUENCY_HZ)
 }
 
 /// The rig's parameters with the limits of `axes` and the floors `slowest`.
