@@ -5,7 +5,7 @@
 //! joints both arms stand at in the path tests, and the time the tests measure
 //! the arms at.
 
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, RobotDescription, TWO_ARM_LIMBS};
@@ -63,22 +63,17 @@ pub fn driven(model: &str) -> &'static Driven<ARM_DOF, ARMS> {
     &DRIVEN[place_of(model)]
 }
 
-/// The collision meshes of `model`, one of [`V1`], [`V2`] and [`PLATFORM`],
-/// written once per test binary into a directory of their own: the directory.
-pub fn meshes(model: &str) -> &'static str {
-    static DIRS: [OnceLock<tempfile::TempDir>; 3] = [const { OnceLock::new() }; 3];
-    DIRS[place_of(model)]
-        .get_or_init(|| {
-            let dir = tempfile::tempdir().expect("a scratch dir for the meshes");
-            driven(model)
-                .model()
-                .write_meshes_to(dir.path())
-                .unwrap_or_else(|error| panic!("{model}'s meshes written: {error}"));
-            dir
-        })
-        .path()
+/// The directory of the collision meshes of `model`, one of [`V1`], [`V2`]
+/// and [`PLATFORM`], its meshes folder
+/// ([`robot_description::Model::meshes_folder`]).
+pub fn meshes(model: &str) -> String {
+    driven(model)
+        .model()
+        .meshes_folder()
+        .unwrap_or_else(|error| panic!("{model}'s meshes written: {error}"))
         .to_str()
-        .expect("a UTF-8 path")
+        .expect("the temporary directory is UTF-8")
+        .to_owned()
 }
 
 /// The lift of [`PLATFORM`].

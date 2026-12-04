@@ -5131,7 +5131,7 @@ mod tests {
     fn the_parts_flag_goes_false_once_an_arm_stays_stale_past_its_span() {
         let mut governor = Governor::build(
             description(PLATFORM),
-            meshes(PLATFORM),
+            &meshes(PLATFORM),
             arm_launch().governor,
         )
         .expect("the platform's governor");

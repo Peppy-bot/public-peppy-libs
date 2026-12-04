@@ -205,7 +205,7 @@ macro_rules! base_listeners {
     ) => {
         /// Receive the wheels' measured angles until the node cancels, the subscription
         /// closes or the control loop has ended; a failed subscribe, logged, ends it at once.
-        pub async fn run_wheel_listener(
+        pub(crate) async fn run_wheel_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             events: $crate::control::EventSender<$port>,
         ) {
@@ -236,7 +236,7 @@ macro_rules! base_listeners {
         /// Receive the leader's setpoints until the node cancels, the subscription closes or
         /// the control loop has ended, each stamped with its arrival on the node's clock, then
         /// placed in the robot frame by `placer`; a failed subscribe, logged, ends it at once.
-        pub async fn run_setpoint_listener(
+        pub(crate) async fn run_setpoint_listener(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
             events: $crate::control::EventSender<$port>,

@@ -307,7 +307,7 @@ async fn run_shares<G>(
 /// - move each arm to its `posture` over `duration`. A stop that came since the
 ///   admission of the goal, the time of the close included, marked the arms'
 ///   move slots, and each planner ends its share cancelled when it takes it.
-pub async fn run_posture(
+async fn run_posture(
     action: &str,
     ctx: &impl PostureContext,
     arms: &Limbs<Goal>,
@@ -420,7 +420,7 @@ fn arm_poses(answer: GraspAnswer, checked_at: SystemTime, action: &str) -> ArmPo
 /// ([`arm_poses`]), checked at the time on `clock`, the node's clock, its
 /// answer comes; a node clock that has not ticked then gives no time, and
 /// the goal fails with `attempt_failed`.
-pub async fn measured_arm_poses(
+async fn measured_arm_poses(
     requests: &mpsc::Sender<CoordinatorRequest>,
     action: &str,
     clock: RuntimeClock,
@@ -578,7 +578,7 @@ macro_rules! posture_handlers {
             "sends them no command. One goal at a time; a goal arriving mid-move waits unread ",
             "until this one ends, then claims the freed limbs."
         )]
-        pub async fn $run(
+        pub(crate) async fn $run(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             arms: $crate::actions::postures::Limbs<$crate::planner::Goal>,
             posture: $crate::robot::Posture,

@@ -164,6 +164,8 @@
 //!   of that clock's ticks.
 //! - [`runtime_now_ns!`]: the node's reading of the clock peppy's runtime binds
 //!   it to, a [`RuntimeClock`](node_clock::RuntimeClock).
+//! - [`clock_now!`]: the node's reading of that clock as a time on the wire,
+//!   the time it stamps its messages with.
 //! - [`bringup_gate!`]: the node's wait until the robot's initializer reports
 //!   the robot ready.
 //!

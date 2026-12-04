@@ -311,7 +311,8 @@ where
 }
 
 /// Declares a node's port of the base's control loop: a [`BaseWirePort`] over the node's
-/// messaging, each topic's publisher declared with its generated `build_message`.
+/// messaging, each topic's publisher declared with its generated `build_message`, and the goal
+/// contexts of base_motion's drive_base and move_base the port ends goals through.
 ///
 /// Input: the node's messaging, its wrapper of a generated goal context, and the generated
 /// module of each action and topic the node has `use`d, with its payload of a message of
@@ -330,20 +331,30 @@ where
 /// }
 /// ```
 ///
-/// Emits `pub type Port`, the port whose goal contexts are `Generated<drive_base::GoalContext>`
-/// and `Generated<move_base::GoalContext>`, and `pub async fn publishers(runner: &NodeRunner,
-/// tree: Arc<RobotTree>, transforms: <Peppy as Messaging>::Publisher) ->
-/// peppygen::Result<Publishers<Port>>`: the base's control loop's topics, each publisher declared
-/// on `runner` but `transforms`, the node's one publisher of transforms, each message of the
-/// base's transforms taken into `tree` as this instance publishes it: its core node and its
-/// instance id. A publisher that is not declared is logged naming its output
-/// ([`Output::name`](crate::control::Output::name)) and is the node's startup error.
+/// Emits `pub(crate) type Port`, the port whose goal contexts are
+/// `Generated<drive_base::GoalContext>` and `Generated<move_base::GoalContext>`, and
+/// `pub(crate) async fn publishers(runner: &NodeRunner, tree: Arc<RobotTree>, transforms: <Peppy
+/// as Messaging>::Publisher) -> peppygen::Result<Publishers<Port>>`: the base's control loop's
+/// topics, each publisher declared on `runner` but `transforms`, the node's one publisher of
+/// transforms, each message of the base's transforms taken into `tree` as this instance
+/// publishes it: its core node and its instance id. A publisher that is not declared is logged
+/// naming its output ([`Output::name`](crate::control::Output::name)) and is the node's startup
+/// error.
+///
+/// Emits [`GoalContext`] for `Generated<drive_base::GoalContext>` and
+/// `Generated<move_base::GoalContext>`, through which the control loop reads each accepted
+/// goal's cancel and ends it, its final pose given as the action's item; and [`MoveFeedback`]
+/// for `Generated<move_base::GoalContext>`. An end or a feedback that does not reach the goal's
+/// caller gives its error in words. The two generated contexts carry distinct types with an
+/// identical surface, and each gets the same [`GoalContext`].
 ///
 /// Needs: in each topic's module, the generated `declare_publisher` and `build_message`; in
 /// `base_states` and `drive_states`, `MessagePose` and `MessageTwist`, and in `drive_states`,
-/// `MessageLinearLimits` and `MessageAngularLimits`; in each action's module, `GoalContext`; the
-/// node's dependency `peppygen` under that name, as the path `::peppygen` names it where the
-/// macro expands.
+/// `MessageLinearLimits` and `MessageAngularLimits`; in each action's module, the generated
+/// `GoalContext` and `FailureKind`, and the item of its result's final pose,
+/// `DriveBaseResultFinalPose` in `drive_base`'s and `MoveBaseResultFinalPose` in `move_base`'s;
+/// the node's wrapper a tuple struct of the context; the node's dependency `peppygen` under that
+/// name, as the path `::peppygen` names it where the macro expands.
 ///
 /// [`Publishers`]: crate::control::Publishers
 #[macro_export]
@@ -360,7 +371,7 @@ macro_rules! base_port {
     ) => {
         /// The node's port of the base's control loop: the publishers of the topics the control
         /// loop publishes on.
-        pub type Port = $crate::port::BaseWirePort<
+        pub(crate) type Port = $crate::port::BaseWirePort<
             $messaging,
             $context<$drive::GoalContext>,
             $context<$move::GoalContext>,
@@ -370,7 +381,7 @@ macro_rules! base_port {
         /// `transforms`, the node's one publisher of transforms; each message of the base's
         /// transforms taken into `tree` as this instance publishes it: its core node and its
         /// instance id.
-        pub async fn publishers(
+        pub(crate) async fn publishers(
             runner: &::peppygen::NodeRunner,
             tree: ::std::sync::Arc<$crate::__private::control_core::robot_tree::RobotTree>,
             transforms: <$messaging as $crate::__private::control_core::port::Messaging>::Publisher,
@@ -432,6 +443,23 @@ macro_rules! base_port {
             );
             Ok($crate::control::Publishers::new(port, tree, measured_by))
         }
+
+        $crate::base_port!(@context $context, $drive, DriveBaseResultFinalPose);
+        $crate::base_port!(@context $context, $move, MoveBaseResultFinalPose);
+
+        impl $crate::port::MoveFeedback for $context<$move::GoalContext> {
+            async fn publish_feedback(
+                &self,
+                distance_remaining_m: f64,
+                angle_remaining_rad: f64,
+            ) -> ::core::result::Result<(), String> {
+                $crate::__private::control_core::serving::error_in_words(
+                    self.0
+                        .publish_feedback(distance_remaining_m, angle_remaining_rad),
+                )
+                .await
+            }
+        }
     };
     // The message `$topic`'s generated build makes of a base state: `$state`'s fields, then
     // `$more`, the fields that follow them on the topic.
@@ -454,56 +482,8 @@ macro_rules! base_port {
             $($more),*
         )
     };
-}
-
-/// Declares a node's goal contexts of base_motion's drive_base and move_base: each generated
-/// context behind [`GoalContext`], and move_base's behind [`MoveFeedback`].
-///
-/// Input: the node's wrapper of a generated goal context, and the generated module of each
-/// action, as the node has `use`d them:
-///
-/// ```text
-/// base_control_core::base_goal_contexts! {
-///     context: Generated,
-///     drive_base: drive_base,
-///     move_base: move_base,
-/// }
-/// ```
-///
-/// Emits [`GoalContext`] for `Generated<drive_base::GoalContext>` and
-/// `Generated<move_base::GoalContext>`, through which the control loop reads each accepted
-/// goal's cancel and ends it, its final pose given as the action's item; and [`MoveFeedback`]
-/// for `Generated<move_base::GoalContext>`. An end or a feedback that does not reach the goal's
-/// caller gives its error in words. The two generated contexts carry distinct types with an
-/// identical surface, and each gets the same [`GoalContext`].
-///
-/// Needs: in each action's module, the generated `GoalContext` and `FailureKind`, and the item of
-/// its result's final pose, `DriveBaseResultFinalPose` in `drive_base`'s and
-/// `MoveBaseResultFinalPose` in `move_base`'s; the node's wrapper a tuple struct of the context.
-#[macro_export]
-macro_rules! base_goal_contexts {
-    (
-        context: $context:ident,
-        drive_base: $drive:ident,
-        move_base: $move:ident $(,)?
-    ) => {
-        $crate::base_goal_contexts!(@context $context, $drive, DriveBaseResultFinalPose);
-        $crate::base_goal_contexts!(@context $context, $move, MoveBaseResultFinalPose);
-
-        impl $crate::port::MoveFeedback for $context<$move::GoalContext> {
-            async fn publish_feedback(
-                &self,
-                distance_remaining_m: f64,
-                angle_remaining_rad: f64,
-            ) -> ::core::result::Result<(), String> {
-                $crate::__private::control_core::serving::error_in_words(
-                    self.0
-                        .publish_feedback(distance_remaining_m, angle_remaining_rad),
-                )
-                .await
-            }
-        }
-    };
+    // The goal context of `$action`, the node's wrapper `$context` of its generated one, its
+    // final pose the action's item `$final_pose`.
     (@context $context:ident, $action:ident, $final_pose:ident) => {
         impl $crate::port::GoalContext for $context<$action::GoalContext> {
             fn cancel_reason(&self) -> Option<String> {

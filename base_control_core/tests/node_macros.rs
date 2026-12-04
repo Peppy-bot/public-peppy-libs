@@ -1,11 +1,12 @@
 //! The macros a node expands over its generated crate, each expanded against stand-ins of the
-//! generated items it names: the port of base_port! sends each message of the base's control
-//! loop on its own topic, field for field, the contexts of base_goal_contexts! end a goal and
-//! give its feedback through the generated context, its final pose and its failure kind mapped,
-//! the handlers of base_motion_handlers! answer a refused goal in its action's failure kinds,
-//! and the listeners of base_listeners! hand the control loop each wheel measurement and each
-//! leader setpoint field for field and end with their streams; and the port names each topic in
-//! the log of its refused declare. The macros name the node's crates by the paths `::peppygen`
+//! generated items it names: the function of base_params! gives each generated parameter in the
+//! field of its name; the port of base_port! sends each message of the base's control
+//! loop on its own topic, field for field, and its contexts end a goal and give its feedback
+//! through the generated context, its final pose and its failure kind mapped, the handlers of
+//! base_motion_handlers! answer a refused goal in its action's failure kinds, and the listeners
+//! of base_listeners! hand the control loop each wheel measurement and each leader setpoint
+//! field for field and end with their streams; and the port names each topic in the log of its
+//! refused declare. The macros name the node's crates by the paths `::peppygen`
 //! and `::peppylib`, so this crate stands in for both under those names, its root holding the
 //! items of each, those every such test shares from node_test_support. It needs nothing of this
 //! crate's test code, so it builds against the crate as a user does.
@@ -14,8 +15,8 @@ extern crate self as peppygen;
 extern crate self as peppylib;
 
 pub use node_test_support::generated::{
-    CancelCause, Decisions, Error, GoalDecision, GoalRequest, IDENTITY, NANOS_PER_MILLI,
-    ProducerRef, QueuedGoals, Record, Result, Seen, Subscription,
+    CancelCause, Decisions, Error, GoalDecision, GoalRequest, ProducerRef, QueuedGoals, Record,
+    Result, Seen, Subscription,
 };
 
 use std::f64::consts::FRAC_PI_2;
@@ -35,10 +36,11 @@ use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::robot_tree::{
     MOBILE_ROBOT_FRAME, ODOMETRY_FRAME, Placer, RobotTree, mobile_robot_frame,
 };
-use frame_tree::arithmetic::quaternion_of_yaw;
+use frame_tree::arithmetic::{IDENTITY, quaternion_of_yaw};
 use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
 use node_test_support::{
-    Logged, RUNTIME_NS, SharedRuntimeClock, runtime_clock, shared_runtime_clock, within,
+    Logged, NANOS_PER_MILLI, RUNTIME_NS, SharedRuntimeClock, runtime_clock, shared_runtime_clock,
+    within,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -440,8 +442,46 @@ action!(
     }
 );
 
+/// A node's generated parameters: the fields base_params! reads.
+pub struct Parameters {
+    pub linear_limits: LinearLimits,
+    pub angular_limits: AngularLimits,
+    pub smoothing_frequency_hz: f64,
+    pub velocity_rolling_window_size: u32,
+    pub rotate_to_heading_min_angle_rad: f64,
+    pub min_turn_rate_rad_s: f64,
+    pub min_forward_speed_m_s: f64,
+    pub min_backward_speed_m_s: f64,
+    pub stop_answer_timeout_s: f64,
+    pub cache_window_s: f64,
+    pub lookup_timeout_s: f64,
+}
+
+/// The generated parameters' linear_limits.
+pub struct LinearLimits {
+    pub min_velocity: f64,
+    pub max_velocity: f64,
+    pub max_acceleration: f64,
+    pub max_deceleration: f64,
+    pub deadband: f64,
+    pub rest_velocity: f64,
+}
+
+/// The generated parameters' angular_limits.
+pub struct AngularLimits {
+    pub min_rate: f64,
+    pub max_rate: f64,
+    pub max_acceleration: f64,
+    pub max_deceleration: f64,
+    pub deadband: f64,
+}
+
 /// The node's wrapper of a generated goal context.
 pub struct Generated<C>(pub C);
+
+mod config {
+    base_control_core::base_params!();
+}
 
 mod port {
     use peppygen::{base_states, drive_base, drive_states, joint_setpoints, move_base};
@@ -459,12 +499,6 @@ mod port {
         base_states: base_states,
         drive_states: drive_states,
         transforms: transforms::payload,
-    }
-
-    base_control_core::base_goal_contexts! {
-        context: Generated,
-        drive_base: drive_base,
-        move_base: move_base,
     }
 }
 
@@ -560,6 +594,88 @@ fn peer(instance_id: &str) -> PeerInfo {
             ..ProducerRef::default()
         },
     }
+}
+
+// Each parameter, of a value no other parameter of its type holds, lands in
+// the field of its name: linear_limits' in `linear` with its rest_velocity
+// apart, and angular_limits' in `angular`, min_rate and max_rate its range.
+#[test]
+fn each_generated_parameter_lands_in_the_field_of_its_name() {
+    let given = Parameters {
+        linear_limits: LinearLimits {
+            min_velocity: 1.0,
+            max_velocity: 2.0,
+            max_acceleration: 3.0,
+            max_deceleration: 4.0,
+            deadband: 5.0,
+            rest_velocity: 6.0,
+        },
+        angular_limits: AngularLimits {
+            min_rate: 7.0,
+            max_rate: 8.0,
+            max_acceleration: 9.0,
+            max_deceleration: 10.0,
+            deadband: 11.0,
+        },
+        smoothing_frequency_hz: 12.0,
+        velocity_rolling_window_size: 13,
+        rotate_to_heading_min_angle_rad: 14.0,
+        min_turn_rate_rad_s: 15.0,
+        min_forward_speed_m_s: 16.0,
+        min_backward_speed_m_s: 17.0,
+        stop_answer_timeout_s: 18.0,
+        cache_window_s: 19.0,
+        lookup_timeout_s: 20.0,
+    };
+    let BaseParams {
+        linear,
+        rest_velocity,
+        angular,
+        smoothing_frequency_hz,
+        velocity_rolling_window_size,
+        rotate_to_heading_min_angle_rad,
+        min_turn_rate_rad_s,
+        min_forward_speed_m_s,
+        min_backward_speed_m_s,
+        stop_answer_timeout_s,
+        cache_window_s,
+        lookup_timeout_s,
+    } = config::base_params(&given);
+    assert_eq!(
+        linear,
+        AxisSpec {
+            min_velocity: 1.0,
+            max_velocity: 2.0,
+            max_acceleration: 3.0,
+            max_deceleration: 4.0,
+            deadband: 5.0,
+        }
+    );
+    assert_eq!(
+        angular,
+        AxisSpec {
+            min_velocity: 7.0,
+            max_velocity: 8.0,
+            max_acceleration: 9.0,
+            max_deceleration: 10.0,
+            deadband: 11.0,
+        }
+    );
+    assert_eq!(velocity_rolling_window_size, 13);
+    assert_eq!(
+        [
+            rest_velocity,
+            smoothing_frequency_hz,
+            rotate_to_heading_min_angle_rad,
+            min_turn_rate_rad_s,
+            min_forward_speed_m_s,
+            min_backward_speed_m_s,
+            stop_answer_timeout_s,
+            cache_window_s,
+            lookup_timeout_s,
+        ],
+        [6.0, 12.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0]
+    );
 }
 
 // The port sends each message of the base's control loop on its own topic, field for field: the

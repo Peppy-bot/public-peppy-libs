@@ -9,4 +9,3 @@ description = "The bundled arm robots as the tests of arm_control_core and of th
 [dependencies]
 robot_description = { path = "../robot_description", features = ["meshes"] }
 srs_model = { path = "../srs_model" }
-tempfile = "3"

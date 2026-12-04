@@ -278,7 +278,7 @@ impl<M: Messaging> LiftOutputs for LiftPort<M> {
 /// }
 /// ```
 ///
-/// Emits `pub type Port = ArmPort<Peppy>;` and `pub async fn publishers(runner:
+/// Emits `pub(crate) type Port = ArmPort<Peppy>;` and `pub(crate) async fn publishers(runner:
 /// &NodeRunner, stamping: Stamping, tree: Arc<RobotTree>, transforms:
 /// <Peppy as Messaging>::Publisher) -> peppygen::Result<Publishers<Port>>`,
 /// which declares each slot's publisher on `runner`, its failure logged naming
@@ -324,14 +324,14 @@ macro_rules! arm_port {
         transforms: $($payload:ident)::+ $(,)?
     ) => {
         /// The node's port of the coordination loop.
-        pub type Port = $crate::port::ArmPort<$messaging>;
+        pub(crate) type Port = $crate::port::ArmPort<$messaging>;
 
         /// The coordination loop's outputs, each publisher declared on
         /// `runner` but `transforms`, the node's one publisher of transforms;
         /// each message stamped and worked out as the arms' bringup gives in
         /// `stamping`, the transforms of each snapshot taken into `tree` as
         /// this instance publishes them: its core node and its instance id.
-        pub async fn publishers(
+        pub(crate) async fn publishers(
             runner: &::peppygen::NodeRunner,
             stamping: $crate::outputs::Stamping,
             tree: ::std::sync::Arc<$crate::__private::control_core::robot_tree::RobotTree>,
@@ -466,7 +466,7 @@ macro_rules! arm_port {
 /// }
 /// ```
 ///
-/// Emits `pub type Port = LiftPort<Peppy>;` and `pub async fn
+/// Emits `pub(crate) type Port = LiftPort<Peppy>;` and `pub async fn
 /// publishers(runner: &NodeRunner) -> peppygen::Result<Port>`, which declares
 /// each publisher on `runner`, its failure logged naming its output
 /// ([`setpoints_output`](crate::lift::setpoints_output) of the slot's link id,
@@ -486,11 +486,13 @@ macro_rules! lift_port {
         states: $states:ident $(,)?
     ) => {
         /// The node's port of the lift's sends.
-        pub type Port = $crate::port::LiftPort<$messaging>;
+        pub(crate) type Port = $crate::port::LiftPort<$messaging>;
 
         /// The lift's publishers of its command and its state, each declared
         /// on `runner`.
-        pub async fn publishers(runner: &::peppygen::NodeRunner) -> ::peppygen::Result<Port> {
+        pub(crate) async fn publishers(
+            runner: &::peppygen::NodeRunner,
+        ) -> ::peppygen::Result<Port> {
             use $crate::__private::control_core::port::Outbound;
             use $crate::port::{LiftPort, LiftSetpointBuild, LiftStatesBuild};
 

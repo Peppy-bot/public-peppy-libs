@@ -1,13 +1,15 @@
 //! The lift that carries the arms, as the coordination loop runs it beside
-//! them ([`Lift`]): its measurements, which the loop keeps over lift_state's
-//! silence and stands each arm's base on, whether its sensing reports, which
-//! the loop writes each tick and a node's handler admits a goal on
-//! ([`LiftStatus`]), the goals of lift_motion that a node's handler admits
-//! ([`LiftGoal`]), the lift's move slot, the run of each goal ([`LiftControl`],
-//! [`run::LiftRun`]) on the base the lift stands on, which the node gives as
-//! a goal reads it ([`LiftBase`]), and the lift's sends through its output
-//! port ([`LiftOutputs`]), each with the throttled log of its failures. A
-//! node whose robot has no lift passes none, of the type [`NoLift`] names.
+//! them ([`Lift`]): the lift of the robot's model a backbone runs on its
+//! lift's pairing slot ([`LiftModel`]), its measurements, which the loop
+//! keeps over lift_state's silence and stands each arm's base on, whether its
+//! sensing reports, which the loop writes each tick and a node's handler
+//! admits a goal on ([`LiftStatus`]), the goals of lift_motion that a node's
+//! handler admits ([`LiftGoal`]), the lift's move slot, the run of each goal
+//! ([`LiftControl`], [`run::LiftRun`]) on the base the lift stands on, which
+//! the node gives as a goal reads it ([`LiftBase`]), and the lift's sends
+//! through its output port ([`LiftOutputs`]), each with the throttled log of
+//! its failures. A node whose robot has no lift passes none, of the type
+//! [`NoLift`] names.
 //!
 //! Each tick the loop reads the lift's measurement once, hands the run its
 //! tick ([`LiftTick`]), judges the command the run wants with the guard
@@ -80,6 +82,63 @@ pub fn lift_silent_gripper_failure() -> Failure {
         FailureKind::AttemptFailed,
         format!("{LIFT_FELL_SILENT}: the gripper holds its last setpoint"),
     )
+}
+
+/// Why a backbone does not run the lift of a robot's model.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum LiftModelError {
+    #[error(
+        "the robot's lift is the group {group} of its SRDF, and this backbone runs its lift on \
+         the pairing slot {slot}: name the group {slot}"
+    )]
+    OtherName { group: String, slot: &'static str },
+
+    #[error(
+        "the lift names fewer than two states, and this backbone takes no step of its own: give \
+         its group two named states in the SRDF"
+    )]
+    FewerThanTwoStates,
+}
+
+/// The robot's lift as a backbone runs it on its lift's pairing slot: its
+/// group named by the slot's link id, with two named states or more, the
+/// least spacing between adjacent ones its step.
+#[derive(Debug)]
+pub struct LiftModel {
+    lift: Arc<robot_description::Lift>,
+    step_length: f64,
+}
+
+impl LiftModel {
+    /// The lift `lift` of the robot's model, run on the pairing slot whose
+    /// link id is `slot`, or why a backbone does not run it.
+    pub fn of(lift: robot_description::Lift, slot: &'static str) -> Result<Self, LiftModelError> {
+        if lift.name != slot {
+            return Err(LiftModelError::OtherName {
+                group: lift.name,
+                slot,
+            });
+        }
+        let step_length = lift
+            .step_length()
+            .ok_or(LiftModelError::FewerThanTwoStates)?;
+        Ok(Self {
+            lift: Arc::new(lift),
+            step_length,
+        })
+    }
+
+    /// The lift, as the robot's model gives it, which the admission of its
+    /// goals shares.
+    pub fn lift(&self) -> &Arc<robot_description::Lift> {
+        &self.lift
+    }
+
+    /// The length of the lift's step (m), above 0: the least spacing between
+    /// adjacent named states.
+    pub fn step_length(&self) -> f64 {
+        self.step_length
+    }
 }
 
 /// The time a measurement counts at on the runtime clock (ns): the earlier
@@ -602,5 +661,79 @@ impl<L: LiftOutputs> Lift<L> {
     pub(crate) fn setpoint_unstamped(&mut self, why: &str) {
         self.setpoints
             .log_unsent(Err(PortError::Build(why.to_string())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arm_fixtures::PLATFORM;
+    use robot_description::RobotDescription;
+
+    /// The link id of the platform's lift slot, the name its SRDF gives the
+    /// lift's group.
+    const SLOT: &str = "lift";
+
+    /// The lift of the platform's model, its SRDF edited by `srdf`.
+    fn lift_of(srdf: impl FnOnce(&str) -> String) -> robot_description::Lift {
+        let model = robot_description::model(PLATFORM).expect("the bundled platform");
+        RobotDescription::parse(model.urdf(), &srdf(model.srdf()))
+            .expect("the edited description parses")
+            .lift()
+            .expect("the edited lift is a lift")
+            .expect("the platform has a lift")
+    }
+
+    /// `srdf` with each `from` replaced by `to`, which it holds at least once.
+    fn replaced(srdf: &str, from: &str, to: &str) -> String {
+        assert!(srdf.contains(from), "the SRDF holds {from:?}");
+        srdf.replace(from, to)
+    }
+
+    // The platform's lift runs, its step the spacing of its three named
+    // states, 0.175 m.
+    #[test]
+    fn the_platforms_lift_runs_with_the_spacing_of_its_states_as_its_step() {
+        let lift = LiftModel::of(lift_of(str::to_owned), SLOT).expect("the platform's lift");
+        assert_eq!(lift.lift().name, SLOT);
+        assert!((lift.step_length() - 0.175).abs() < 1e-12, "{lift:?}");
+    }
+
+    // A lift group named other than the lift's pairing slot is refused,
+    // naming both.
+    #[test]
+    fn a_lift_group_of_another_name_is_refused_naming_both() {
+        let lift = lift_of(|srdf| {
+            let srdf = replaced(srdf, r#"group name="lift""#, r#"group name="column""#);
+            replaced(&srdf, r#"group="lift""#, r#"group="column""#)
+        });
+        let refused = LiftModel::of(lift, SLOT).expect_err("a lift named column");
+        assert_eq!(
+            refused.to_string(),
+            "the robot's lift is the group column of its SRDF, and this backbone runs its lift \
+             on the pairing slot lift: name the group lift"
+        );
+    }
+
+    /// `srdf` without its group state `name` of the lift.
+    fn without_state(srdf: &str, name: &str) -> String {
+        let opening = format!(r#"<group_state name="{name}" group="lift">"#);
+        let start = srdf.find(&opening).expect("the SRDF names the state");
+        let closing = "</group_state>";
+        let end = start + srdf[start..].find(closing).expect("the state closes") + closing.len();
+        format!("{}{}", &srdf[..start], &srdf[end..])
+    }
+
+    // A lift of fewer than two named states is refused: a backbone takes no
+    // step of its own.
+    #[test]
+    fn a_lift_of_fewer_than_two_named_states_is_refused() {
+        let lift = lift_of(|srdf| without_state(&without_state(srdf, "L1175"), "L1350"));
+        assert_eq!(lift.named_states.as_slice().len(), 1, "{lift:?}");
+        assert_eq!(
+            LiftModel::of(lift, SLOT).expect_err("a lift of one state"),
+            LiftModelError::FewerThanTwoStates
+        );
     }
 }

@@ -83,6 +83,10 @@ pub async fn within<T>(what: impl Display, answer: impl Future<Output = T>) -> T
         .unwrap_or_else(|_| panic!("the rig waited {ANSWER_BUDGET:?} for {what}"))
 }
 
+/// The nanoseconds of a millisecond, the unit the tests write the rig's
+/// times in.
+pub const NANOS_PER_MILLI: i64 = 1_000_000;
+
 /// A wire time as nanoseconds of the rig's clock.
 ///
 /// # Panics

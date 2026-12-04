@@ -44,7 +44,7 @@ pub struct GripperGoalRequest {
     pub settle_timeout: Duration,
 }
 
-pub fn gripper_goal_request(
+fn gripper_goal_request(
     d: &GripperGoalFields<'_>,
 ) -> std::result::Result<GripperGoalRequest, String> {
     let arm = gripper_in("gripper_name", d.gripper_name)?;
@@ -188,7 +188,7 @@ macro_rules! gripper_move_handler {
         /// Expose `move_gripper`: validate + claim, then hand the goal to the
         /// coordinator with its claim. The coordinator releases
         /// the move slot when the move ends.
-        pub async fn run_move_gripper(
+        pub(crate) async fn run_move_gripper(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             goal_txs: $crate::planner::GoalSenders<$crate::gripper_move::GripperGoal>,
             move_slots: $crate::actions::MoveSlots,
