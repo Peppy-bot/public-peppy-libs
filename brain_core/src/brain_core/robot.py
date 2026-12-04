@@ -1,8 +1,9 @@
 """The only part of the brain that talks to the backbone and to the motion
 planner. One call per limb_motion move, each returning how the move ended,
 and the goals in flight remembered so a stop can cancel them whatever
-backend asked for them. `check_arm_move` asks whether a move has a plan and
-moves nothing, so a stop has nothing of it to cancel.
+backend asked for them. A stop also cancels each goal sent before it once
+that goal's acceptance reaches the brain. `check_arm_move` asks whether a
+move has a plan and moves nothing, so a stop has nothing of it to cancel.
 
 The motion planner is optional: `has_planner` says whether the brain
 consumes it and the launcher bound its slot. Without it the brain moves by
@@ -332,6 +333,8 @@ class Robot:
         self._planner = planner
         self._result_timeout_s = result_timeout_s
         self._live: set = set()
+        # How many stops have begun; `_run` compares it across a goal's send.
+        self._stops = 0
 
     @property
     def has_planner(self) -> bool:
@@ -637,12 +640,15 @@ class Robot:
 
     @property
     def moves_in_flight(self) -> int:
-        """How many goals the backbone has accepted and not yet ended."""
+        """How many goals whose acceptance has reached the brain have not
+        yet ended."""
         return len(self._live)
 
     async def stop(self) -> None:
-        """Cancels every move in flight. The waiting calls return with the
-        cancelled outcome once the backbone has brought the limb to rest."""
+        """Cancels every move in flight, and each goal sent before the stop
+        once its acceptance reaches the brain. The waiting calls return with
+        the cancelled outcome once the backbone has brought the limb to rest."""
+        self._stops += 1
         for handle in list(self._live):
             await _cancel(handle)
 
@@ -680,9 +686,11 @@ class Robot:
 
     async def _run(self, module, request) -> tuple[Moved, object]:
         """Fires one goal of `module` at the bound producer, keeps its
-        handle while it runs, and reads how it ended: the end, and the
-        result's data of a completed or a cancelled move, none otherwise."""
+        handle while it runs, cancels it at once when a stop began while it
+        was sent, and reads how it ended: the end, and the result's data of
+        a completed or a cancelled move, none otherwise."""
         name = module.TARGET_ACTION_NAME
+        stops_before = self._stops
         try:
             handle = await module.ActionHandle.fire_goal(
                 self._node_runner, module.bound_producer(self._node_runner), request, GOAL_TIMEOUT_S
@@ -694,6 +702,8 @@ class Robot:
             return Moved(MoveEnd.REFUSED, refusal.message, refusal.kind.value), None
         self._live.add(handle)
         try:
+            if self._stops != stops_before:
+                await _cancel(handle)
             result = await handle.get_result(self._result_timeout_s)
         except Exception as error:
             await _cancel(handle)
