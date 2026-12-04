@@ -1,61 +1,83 @@
 //! The macros a robot node expands over its generated crate, each expanded against stand-ins
 //! of the generated items it names: the followers of a link of transforms take a message of
-//! each of its topics into the robot's tree under the publisher that sent it, and the payload
-//! of a message of transforms carries each record field for field and goes out on a publisher
-//! through the node's messaging. The macros name the node's crates by the paths `::peppygen`
-//! and `::peppylib`, so this crate stands in for both under those names, its root holding the
-//! items of each.
+//! each of its topics into the robot's tree under the publisher that sent it, the payload of a
+//! message of transforms carries each record field for field and goes out on a publisher
+//! through the node's messaging, the node's clock is the wall clock or reads the ticks of its
+//! simulated domain until their end ends the node, the runtime's clock reads the runtime's
+//! reading, and the bringup gate opens once the robot's initializer reports the robot ready.
+//! The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so this crate
+//! stands in for both under those names, its root holding the items of each, those every such
+//! test shares from this crate's test_support.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
 
+pub use control_core::test_support::generated::{CancellationToken, Error, IDENTITY, Result};
+
+use std::cell::Cell;
 use std::collections::VecDeque;
-use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use control_core::node_clock::NodeClock;
+use control_core::asking::READY_ASK_TIMEOUT;
+use control_core::fault::Fault;
+use control_core::node_clock::{NodeClock, clock_closed};
 use control_core::port::Messaging;
 use control_core::robot_tree::RobotTree;
 use frame_tree::{FrameName, LookupTime, MovingMessage, Stamp, TransformRecord};
 
-/// The generated crate's error. No stand-in fails.
-#[derive(Debug)]
-pub enum Error {}
-
-impl fmt::Display for Error {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {}
-    }
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-/// The producer of a received message.
+/// The producer of a received message, or of a service the node asks.
+#[derive(Default)]
 pub struct ProducerRef {
     pub core_node: String,
     pub instance_id: String,
 }
 
-/// The cancel of a node that runs until its test ends.
-#[derive(Clone)]
-pub struct CancellationToken;
+/// The instance the runtime bound the node to, with the clock it binds the node to.
+#[derive(Default)]
+pub struct Processor {
+    clock: ClockBinding,
+}
 
-impl CancellationToken {
-    pub async fn cancelled(&self) {
-        std::future::pending().await
+impl Processor {
+    pub fn clock(&self) -> &ClockBinding {
+        &self.clock
+    }
+}
+
+/// The clock the runtime binds a node to: the wall clock, or the clock of the simulated domain
+/// it names.
+#[derive(Default)]
+pub struct ClockBinding(Option<String>);
+
+impl ClockBinding {
+    pub fn domain(&self) -> Option<&str> {
+        self.0.as_deref()
     }
 }
 
 /// A node whose link of transforms carries the messages of `moving` on transforms and those of
-/// `fixed` on static_transforms, each once, to its one subscription.
+/// `fixed` on static_transforms, each once, to its one subscription; whose subscription to its
+/// clock gives the times of `ticks`, then its end; and whose robot_init, bound to the producer
+/// `robot_init`, answers each ask of is_ready, recorded in `asked`, with the next answer of
+/// `readiness`, and not ready once they run out.
+#[derive(Default)]
 pub struct NodeRunner {
     moving: Mutex<Vec<(ProducerRef, other_transforms::transforms::Message)>>,
     fixed: Mutex<Vec<(ProducerRef, other_transforms::static_transforms::Message)>>,
+    processor: Processor,
+    ticks: Mutex<VecDeque<u64>>,
+    robot_init: ProducerRef,
+    readiness: Mutex<VecDeque<bool>>,
+    asked: Mutex<Vec<(String, Duration)>>,
     stopped: CancellationToken,
 }
 
 impl NodeRunner {
+    pub fn processor(&self) -> &Processor {
+        &self.processor
+    }
+
     pub fn cancellation_token(&self) -> &CancellationToken {
         &self.stopped
     }
@@ -113,6 +135,100 @@ pub mod other_transforms {
 
         pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<Message>> {
             Ok(Subscription::of(&runner.fixed))
+        }
+    }
+}
+
+/// How a subscription holds the messages its caller has not read yet.
+pub mod messaging {
+    pub enum TopicBuffer {
+        KeepLatest,
+    }
+}
+
+thread_local! {
+    /// The runtime's reading of its clock in ns, none before its first tick, which each test
+    /// sets on its own thread.
+    static RUNTIME_READING: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// The node's clock: the subscription to the ticks of its domain, and the runtime's reading.
+pub mod clock {
+    use std::collections::VecDeque;
+
+    use crate::messaging::TopicBuffer;
+    use crate::{NodeRunner, Result};
+
+    /// One tick of a simulated domain's clock.
+    pub struct ClockTick(u64);
+
+    impl ClockTick {
+        pub fn time(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// A held subscription to the clock: its ticks, in order, then its end.
+    pub struct ClockSubscription(VecDeque<u64>);
+
+    impl ClockSubscription {
+        pub async fn on_next_tick(&mut self) -> Result<Option<ClockTick>> {
+            Ok(self.0.pop_front().map(ClockTick))
+        }
+    }
+
+    /// The subscription to the ticks of the node's clock, which it takes.
+    pub async fn subscribe(runner: &NodeRunner, _buffer: TopicBuffer) -> Result<ClockSubscription> {
+        let ticks = std::mem::take(&mut *runner.ticks.lock().expect("an unpoisoned lock"));
+        Ok(ClockSubscription(ticks))
+    }
+
+    /// The runtime's reading of its clock, or why it gives none before its first tick.
+    pub fn now_ns() -> std::result::Result<u64, &'static str> {
+        crate::RUNTIME_READING.get().ok_or("no tick yet")
+    }
+}
+
+/// The node's generated module of the services it asks.
+pub mod consumed_services {
+    pub mod robot_init {
+        pub mod is_ready {
+            use std::time::Duration;
+
+            use crate::{NodeRunner, ProducerRef, Result};
+
+            pub struct ResponseData {
+                pub ready: bool,
+            }
+
+            pub struct Response {
+                pub data: ResponseData,
+            }
+
+            pub fn bound_producer(runner: &NodeRunner) -> &ProducerRef {
+                &runner.robot_init
+            }
+
+            pub async fn poll(
+                runner: &NodeRunner,
+                target: &ProducerRef,
+                timeout: Duration,
+            ) -> Result<Response> {
+                runner
+                    .asked
+                    .lock()
+                    .expect("an unpoisoned lock")
+                    .push((target.instance_id.clone(), timeout));
+                let ready = runner
+                    .readiness
+                    .lock()
+                    .expect("an unpoisoned lock")
+                    .pop_front()
+                    .unwrap_or(false);
+                Ok(Response {
+                    data: ResponseData { ready },
+                })
+            }
         }
     }
 }
@@ -175,10 +291,22 @@ mod transforms_topic {
     control_core::transforms_payload!(transforms);
 }
 
-const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+mod bound_clock {
+    control_core::node_clock!("no wait of a lookup ends");
+}
+
+mod runtime_clock {
+    control_core::runtime_now_ns!();
+}
+
+mod startup {
+    control_core::bringup_gate!();
+}
+
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
-/// The longest a test waits on the runtime's paused clock for the followers to take what the
-/// link carries. The runtime moves the paused clock only once every task waits.
+/// The longest a test waits on the runtime's paused clock for what the node's tasks do: the
+/// followers' take of what the link carries, the end of the clock's ticks, and the gate. The
+/// runtime moves the paused clock only once every task waits.
 const WAIT: Duration = Duration::from_secs(5);
 
 fn time(seconds: u64) -> SystemTime {
@@ -228,7 +356,7 @@ async fn the_followers_take_both_topics_of_the_link_into_the_tree() {
                 transforms: vec![item("arm", "camera", [0.0, 0.0, 1.0])],
             },
         )]),
-        stopped: CancellationToken,
+        ..NodeRunner::default()
     });
 
     follow::follow_tree(&runner, Arc::clone(&tree))
@@ -277,4 +405,94 @@ async fn a_message_of_transforms_goes_out_field_for_field() {
             start_timestamp: time(1),
         }]
     );
+}
+
+// A node bound to no simulated domain reads the wall clock.
+#[tokio::test]
+async fn a_node_bound_to_no_simulated_domain_reads_the_wall_clock() {
+    let runner = Arc::new(NodeRunner::default());
+
+    let clock = bound_clock::node_clock(&runner, Fault::default())
+        .await
+        .expect("the wall clock");
+
+    assert!(clock.ticks().is_none(), "the wall clock has no ticks");
+}
+
+// A node bound to the simulated domain world reads the ticks of world's clock, 5 ns then 9 ns,
+// and their end raises the fault for what of the node waits on the clock and stops the node.
+#[tokio::test(start_paused = true)]
+async fn the_simulation_clock_reads_its_domains_ticks_and_their_end_ends_the_node() {
+    let runner = Arc::new(NodeRunner {
+        processor: Processor {
+            clock: ClockBinding(Some("world".to_owned())),
+        },
+        ticks: Mutex::new(VecDeque::from([5, 9])),
+        ..NodeRunner::default()
+    });
+    let fault = Fault::default();
+
+    let clock = bound_clock::node_clock(&runner, fault.clone())
+        .await
+        .expect("the subscription to world's clock");
+
+    tokio::time::timeout(WAIT, runner.cancellation_token().cancelled())
+        .await
+        .expect("the end of the ticks stops the node");
+    assert_eq!(clock.now_ns(), 9);
+    let closed = Fault::default();
+    clock_closed(&closed, "no wait of a lookup ends", || ());
+    assert_eq!(
+        fault.take().map(|reason| reason.to_string()),
+        closed.take().map(|reason| reason.to_string())
+    );
+}
+
+// The runtime's clock reads the runtime's reading, and says why it gives none before its first
+// tick.
+#[test]
+fn the_runtime_clock_reads_the_runtimes_reading_or_says_why_it_gives_none() {
+    assert_eq!(
+        runtime_clock::now_ns(),
+        Err("clock not ready: no tick yet".to_owned())
+    );
+    RUNTIME_READING.set(Some(1_500));
+    assert_eq!(runtime_clock::now_ns(), Ok(1_500));
+}
+
+// The gate asks robot_init's bound producer, initializer, whether the robot is ready, each ask
+// within READY_ASK_TIMEOUT, and opens at its second answer, ready.
+#[tokio::test(start_paused = true)]
+async fn the_gate_opens_once_the_robots_initializer_reports_the_robot_ready() {
+    let runner = Arc::new(NodeRunner {
+        robot_init: producer("initializer"),
+        readiness: Mutex::new(VecDeque::from([false, true])),
+        ..NodeRunner::default()
+    });
+
+    let ready = tokio::time::timeout(WAIT, startup::wait_until_ready(&runner))
+        .await
+        .expect("the gate opens within the wait");
+
+    assert!(ready);
+    assert_eq!(
+        *runner.asked.lock().expect("an unpoisoned lock"),
+        [
+            ("initializer".to_owned(), READY_ASK_TIMEOUT),
+            ("initializer".to_owned(), READY_ASK_TIMEOUT)
+        ]
+    );
+}
+
+// A node that stops before the robot is ready ends the wait with the gate shut.
+#[tokio::test(start_paused = true)]
+async fn the_gate_stays_shut_for_a_node_that_stops_first() {
+    let runner = Arc::new(NodeRunner::default());
+    runner.cancellation_token().cancel();
+
+    let ready = tokio::time::timeout(WAIT, startup::wait_until_ready(&runner))
+        .await
+        .expect("the stop ends the wait");
+
+    assert!(!ready);
 }

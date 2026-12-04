@@ -1,7 +1,8 @@
 //! The loop that asks another node until it answers, for a node that starts serving
 //! only once it has the answer, and the pause after a failed ask; the wait until another
-//! node answers that it is ready; and the ask of a loop of the node's own, which answers
-//! each request it takes on a channel, within a timeout.
+//! node answers that it is ready, and a node's bringup gate on it
+//! ([`bringup_gate!`](crate::bringup_gate!)); and the ask of a loop of the node's own,
+//! which answers each request it takes on a channel, within a timeout.
 
 use std::fmt::Display;
 use std::future::Future;
@@ -19,6 +20,9 @@ const RETRY: Duration = Duration::from_secs(1);
 /// Pause after a failed ask or a not-ready answer before the wait until another node
 /// is ready asks again, so a node that is not ready is asked twice a second.
 const READY_RETRY: Duration = Duration::from_millis(500);
+
+/// How long each ask of a node's bringup gate waits for the robot's initializer to answer.
+pub const READY_ASK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Asks `ask` until it answers, and gives the answer, or `None` once `cancelled`
 /// resolves. A cancel ends the loop at once, while it asks or waits. The first failure
@@ -78,6 +82,53 @@ pub async fn ask_until_ready<E: Display>(
     ask_pausing(question, cancelled, READY_RETRY, ask_ready, |ready| *ready)
         .await
         .is_some()
+}
+
+/// Declares a node's bringup gate: the wait until the robot's initializer, the producer the
+/// launcher binds to the node's robot_init link, reports the robot ready.
+///
+/// Input: none, as in `control_core::bringup_gate!();`.
+///
+/// Emits `pub(crate) async fn wait_until_ready(runner: &Arc<NodeRunner>) -> bool`, which
+/// asks robot_init's is_ready of its bound producer by [`ask_until_ready`], each ask waiting
+/// at most [`READY_ASK_TIMEOUT`] for the answer, and logs at info level once the robot is
+/// ready: true once it is, false once the node stops first.
+///
+/// Needs: the generated module `consumed_services::robot_init::is_ready`, with its `poll`
+/// and its `bound_producer`, whose response's data carries `ready`; peppygen's `NodeRunner`,
+/// whose `cancellation_token()` stops the node; the node's dependency `peppygen` under that
+/// name, as the path `::peppygen` names it where the macro expands.
+#[macro_export]
+macro_rules! bringup_gate {
+    () => {
+        /// Waits until the robot's initializer, bound on robot_init, reports the robot ready:
+        /// true once it does, false once the node stops first.
+        pub(crate) async fn wait_until_ready(
+            runner: &::std::sync::Arc<::peppygen::NodeRunner>,
+        ) -> bool {
+            use ::peppygen::consumed_services::robot_init::is_ready;
+
+            let asker = ::std::sync::Arc::clone(runner);
+            let ready = $crate::asking::ask_until_ready(
+                "robot_init is_ready",
+                runner.cancellation_token().cancelled(),
+                async move || {
+                    is_ready::poll(
+                        &asker,
+                        is_ready::bound_producer(&asker),
+                        $crate::asking::READY_ASK_TIMEOUT,
+                    )
+                    .await
+                    .map(|response| response.data.ready)
+                },
+            )
+            .await;
+            if ready {
+                $crate::__private::tracing::info!("robot_initializer reported ready");
+            }
+            ready
+        }
+    };
 }
 
 /// Hands `request` to the loop that `requests` feeds, the loop `name` names, and gives the answer

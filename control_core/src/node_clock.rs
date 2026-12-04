@@ -1,6 +1,7 @@
 //! The clock a node reads: the wall clock, or the simulation clock of the domain the
 //! node is bound to. It gives the time now and a wait until a deadline on it, each in
-//! nanoseconds since the Unix epoch.
+//! nanoseconds since the Unix epoch, and the time now in the signed nanoseconds a node
+//! compares times in ([`NodeClock::now_signed_ns`]).
 //!
 //! A simulation clock reads the ticks of its domain, which the node receives and passes
 //! in: [`NodeClock::simulation`] gives the clock and the [`TickFeed`] that sets it, and
@@ -10,6 +11,10 @@
 //! compares times in, as a time on the wire, and [`ns_from_wire`] a time on the wire as
 //! those nanoseconds. [`RuntimeClock`] is the clock peppy's runtime binds a node to, as a
 //! library takes it from the node, and [`runtime_now`] reads the runtime's reading into it.
+//! [`clock_closed`] ends a node whose simulation clock's ticks ended.
+//!
+//! A node expands [`node_clock!`](crate::node_clock!) for the clock the launcher binds it to,
+//! and [`runtime_now_ns!`](crate::runtime_now_ns!) for its [`RuntimeClock`].
 
 use std::fmt::Display;
 use std::sync::Arc;
@@ -19,6 +24,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use frame_tree::Stamp;
 use tokio::sync::watch;
 use tracing::warn;
+
+use crate::fault::Fault;
 
 /// A node's clock: the wall clock or a simulation clock. Clones read one clock.
 #[derive(Clone, Debug)]
@@ -91,6 +98,12 @@ impl NodeClock {
             Source::Wall => wall_now_ns(),
             Source::Simulation { ticks, .. } => *ticks.borrow(),
         }
+    }
+
+    /// Now on this clock, in the signed nanoseconds since the Unix epoch a node compares
+    /// times in, saturating at `i64::MAX`.
+    pub fn now_signed_ns(&self) -> i64 {
+        i64::try_from(self.now_ns()).unwrap_or(i64::MAX)
     }
 
     /// Resolves once this clock reads `deadline_ns` or later, at once for a deadline it
@@ -238,6 +251,101 @@ pub async fn follow_ticks<E: Display>(
     closed();
 }
 
+/// The end of a node's simulation clock's ticks, the reason the node ends for it: `waiting`
+/// names what of the node waits on the clock.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the simulation clock of the node closed: {waiting} past its last tick, so the node exits \
+     for its restart policy to subscribe again"
+)]
+struct ClockClosed {
+    waiting: &'static str,
+}
+
+/// Ends a node whose simulation clock's ticks ended: raises `fault`, its reason naming
+/// `waiting`, what of the node waits on the clock, and calls `stop`, which stops the node.
+pub fn clock_closed(fault: &Fault, waiting: &'static str, stop: impl FnOnce()) {
+    fault.raise(ClockClosed { waiting }, stop);
+}
+
+/// Declares the clock a node reads, the one the launcher binds it to.
+///
+/// Input: what of the node waits on the clock, the clause of the reason the node ends for
+/// at the end of its simulation clock's ticks, as in
+/// `control_core::node_clock!("no wait of a lookup ends");`.
+///
+/// Emits `pub(crate) async fn node_clock(runner: &Arc<NodeRunner>, fault: Fault) ->
+/// peppygen::Result<NodeClock>`: the wall clock for a node bound to no simulated domain;
+/// else a [`NodeClock::simulation`] that [`follow_ticks`] feeds, on a task of its own, the
+/// ticks of the node's subscription to its domain's clock, which keeps the newest. The end
+/// of the ticks ends the node by [`clock_closed`] with the clause. A subscription that
+/// fails is the node's startup error.
+///
+/// Needs: peppygen's `NodeRunner`, whose `processor().clock().domain()` names the node's
+/// simulated domain and whose `cancellation_token()` stops the node, and its `Result`;
+/// peppylib's `clock::subscribe` and `messaging::TopicBuffer`; the node's dependencies
+/// `peppygen` and `peppylib` under those names, as the paths `::peppygen` and `::peppylib`
+/// name them where the macro expands.
+#[macro_export]
+macro_rules! node_clock {
+    ($waiting:literal) => {
+        #[doc = concat!(
+            "The clock the launcher binds the node to. The end of a simulation clock's ticks \
+             raises `fault` and stops the node: ",
+            $waiting,
+            " past its last tick."
+        )]
+        pub(crate) async fn node_clock(
+            runner: &::std::sync::Arc<::peppygen::NodeRunner>,
+            fault: $crate::fault::Fault,
+        ) -> ::peppygen::Result<$crate::node_clock::NodeClock> {
+            if runner.processor().clock().domain().is_none() {
+                return Ok($crate::node_clock::NodeClock::wall());
+            }
+            let mut subscription = ::peppylib::clock::subscribe(
+                runner,
+                ::peppylib::messaging::TopicBuffer::KeepLatest,
+            )
+            .await?;
+            let (clock, feed) = $crate::node_clock::NodeClock::simulation();
+            let stopping = runner.cancellation_token().clone();
+            $crate::__private::tokio::spawn($crate::node_clock::follow_ticks(
+                async move || {
+                    subscription
+                        .on_next_tick()
+                        .await
+                        .map(|tick| tick.map(|tick| tick.time()))
+                },
+                feed,
+                move || $crate::node_clock::clock_closed(&fault, $waiting, || stopping.cancel()),
+            ));
+            Ok(clock)
+        }
+    };
+}
+
+/// Declares the reading of the clock peppy's runtime binds a node to, the node's
+/// [`RuntimeClock`].
+///
+/// Input: none, as in `control_core::runtime_now_ns!();`.
+///
+/// Emits `pub(crate) fn now_ns() -> Result<i64, String>`: the generated crate's reading of
+/// the runtime's clock, read by [`runtime_now`].
+///
+/// Needs: peppygen's `clock::now_ns`, the reading in nanoseconds since the Unix epoch or the
+/// runtime's error; the node's dependency `peppygen` under that name, as the path
+/// `::peppygen` names it where the macro expands.
+#[macro_export]
+macro_rules! runtime_now_ns {
+    () => {
+        /// The clock peppy's runtime binds the node to, now in nanoseconds, or why it gives
+        /// no time, as on a simulated domain before its first tick.
+        pub(crate) fn now_ns() -> ::core::result::Result<i64, ::std::string::String> {
+            $crate::node_clock::runtime_now(::peppygen::clock::now_ns())
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +399,15 @@ mod tests {
         feed.tick(45);
         assert_eq!(clock.now_ns(), 45);
         assert_eq!(clock.clone().now_ns(), 45, "a clone reads the same clock");
+    }
+
+    #[test]
+    fn the_signed_reading_is_the_clocks_nanoseconds_saturating_past_the_last_signed_one() {
+        let (clock, feed) = NodeClock::simulation();
+        feed.tick(5_000);
+        assert_eq!(clock.now_signed_ns(), 5_000);
+        feed.tick(i64::MAX.unsigned_abs() + 1);
+        assert_eq!(clock.now_signed_ns(), i64::MAX);
     }
 
     #[test]
@@ -369,6 +486,21 @@ mod tests {
         assert!(now >= before && now > 0);
         clock.until(now).await;
         assert!(clock.ticks().is_none());
+    }
+
+    #[test]
+    fn a_closed_clock_raises_the_fault_naming_what_waits_on_it_and_stops_the_node() {
+        let fault = Fault::default();
+        let stopped = Cell::new(false);
+        clock_closed(&fault, "no wait of a lookup ends", || stopped.set(true));
+        assert!(stopped.get());
+        assert_eq!(
+            fault.take().map(|reason| reason.to_string()).as_deref(),
+            Some(
+                "the simulation clock of the node closed: no wait of a lookup ends past its last \
+                 tick, so the node exits for its restart policy to subscribe again"
+            )
+        );
     }
 
     #[tokio::test]

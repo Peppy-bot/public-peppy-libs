@@ -14,7 +14,8 @@
 //! names, and the messaging a node's port sends through with its outbound
 //! slots, for robot nodes and the kinematics crates that plan their moves; and
 //! the glue a robot node expands over its generated crate: its messaging, its
-//! followers of a link of transforms and the payload of its transforms.
+//! followers of a link of transforms, the payload of its transforms, its clock,
+//! its reading of the runtime's clock and its bringup gate.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, on the host's time or a
 //!   node's clock, with overrun accounting.
@@ -40,8 +41,9 @@
 //!   of it.
 //! - [`node_clock`]: the clock a node reads, the wall clock or a simulation
 //!   clock fed the ticks the node receives, the time now, a wait until a
-//!   deadline on it, whether it went back between two looks, and a time of it
-//!   on the wire and back.
+//!   deadline on it, whether it went back between two looks, a time of it
+//!   on the wire and back, and the end of a node whose simulation clock's
+//!   ticks ended ([`clock_closed`](node_clock::clock_closed)).
 //! - [`robot_tree`]: a robot's tree of frames as a node holds it, its followers
 //!   that fill it from the messages of transforms, a node as a publisher of it
 //!   ([`measured_by`](robot_tree::measured_by)), the lookups in it that wait
@@ -99,8 +101,10 @@
 //!   error of a goal's end in words.
 //! - [`asking`]: the loop that asks another node until it answers, with the
 //!   pause after a failed ask, the wait until another node is ready
-//!   ([`ask_until_ready`](asking::ask_until_ready)), and the ask of a loop of the
-//!   node's own within a timeout ([`ask_loop`](asking::ask_loop)).
+//!   ([`ask_until_ready`](asking::ask_until_ready)), the timeout of each ask of a
+//!   node's bringup gate ([`READY_ASK_TIMEOUT`](asking::READY_ASK_TIMEOUT)), and
+//!   the ask of a loop of the node's own within a timeout
+//!   ([`ask_loop`](asking::ask_loop)).
 //! - [`fault`]: the fault that ends a node after its setup has returned, the
 //!   error the node exits with for it, and the task whose panic raises it.
 //! - [`supervision`]: the tasks a node runs for its whole life as one set,
@@ -152,6 +156,13 @@
 //!   its [`RobotTree`](robot_tree::RobotTree).
 //! - [`transforms_payload!`]: the payload of a message of transforms as the
 //!   node's emitted transforms topic carries it.
+//! - [`node_clock!`]: the clock the launcher binds the node to, the wall clock
+//!   or the simulation clock of its domain, and the end of the node at the end
+//!   of that clock's ticks.
+//! - [`runtime_now_ns!`]: the node's reading of the clock peppy's runtime binds
+//!   it to, a [`RuntimeClock`](node_clock::RuntimeClock).
+//! - [`bringup_gate!`]: the node's wait until the robot's initializer reports
+//!   the robot ready.
 //!
 //! Each fallible operation names its own failure, so a signature says exactly
 //! what can go wrong with it.
@@ -203,4 +214,5 @@ pub mod twist;
 pub mod __private {
     pub use frame_tree;
     pub use tokio;
+    pub use tracing;
 }
