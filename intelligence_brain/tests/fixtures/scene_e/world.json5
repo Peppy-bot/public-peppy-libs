@@ -1,0 +1,19 @@
+// Scene E: the layout of held-out episode U_STACK-s569312318 (accepted layout
+// attempt 0), in which the existing Peppy brain backend completed a grab and a
+// place in the Studio Chat baseline of 2026-12-04 (the red block onto the tuna
+// can; the judge passed it). Its place aims at the target's centre, and here
+// the arm that grabs the block reaches above the can. The backend's place found
+// no plan above the plate centres of scenes A and D.
+{
+  simulation_schema: "world/v1",
+  manifest: { name: "intelligence_fixture_e", revision: 1 },
+  catalogue: "CATALOGUE",
+  scene: { asset: "scene/default" },
+  robots: { alpha: { join: { option: "openarm_sim" }, stand: { object: "table", landmark: "top", side: "-x", raise_m: 0.47 } } },
+  objects: {
+    table: { asset: "object/polyhaven_wooden_table_02", pose: { position: [1.5, 0, 0], yaw: 0 }, physics: "static" },
+    tuna_can: { asset: "object/ycb_tuna_fish_can", pose: { position: [1.2084, -0.0324, 0.802], yaw: -2.6179 }, physics: "dynamic" },
+    cube: { asset: "object/cube", pose: { position: [1.25, 0.1472, 0.827], yaw: -0.6409 }, physics: "dynamic", mass: 0.05 },
+    mug: { asset: "object/ycb_mug", pose: { position: [1.191, -0.1876, 0.802], yaw: -2.3206 }, physics: "dynamic", mass: 0.118 },
+  },
+}

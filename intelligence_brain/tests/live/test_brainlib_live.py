@@ -396,13 +396,18 @@ def skip_if_rate_limited(text: str, where: str) -> None:
         pytest.skip(f"the brain backend's model provider is rate limited ({where}): external quota")
 
 
-async def _peppy_brain_pick_place(tmp_path, truth: dict[str, np.ndarray]) -> None:
-    """Apple onto the plate through the existing Peppy brain backend behind the
-    policy interface; its claimed outcome must agree with the ground truth."""
-    cell = """\
+def _apple_on_plate(truth: dict[str, np.ndarray], after: dict[str, np.ndarray]) -> bool:
+    return xy_distance(after["apple"], after["plate"]) < PLATE_RADIUS_M and after["apple"][2] > truth["apple"][2] + 0.003
+
+
+async def _peppy_brain_pick_place(tmp_path, truth: dict[str, np.ndarray], item: str = "red apple", target: str = "plate", placed=_apple_on_plate) -> None:
+    """`item` onto `target` through the existing Peppy brain backend behind the
+    policy interface; its claimed outcome must agree with the ground truth
+    (`placed(truth, after)`), and it must succeed."""
+    cell = f"""\
 import json
-r = policies.run("peppy_brain.pick_place", item="red apple", target="plate")
-print("RESULT " + json.dumps({"policy": r.policy, "outcome": r.outcome, "evidence": r.evidence, "details": r.details}, default=str))
+r = policies.run("peppy_brain.pick_place", item={item!r}, target={target!r})
+print("RESULT " + json.dumps({{"policy": r.policy, "outcome": r.outcome, "evidence": r.evidence, "details": r.details}}, default=str))
 """
     run = scripted_run(tmp_path, [cell])
     await run.run()
@@ -410,11 +415,11 @@ print("RESULT " + json.dumps({"policy": r.policy, "outcome": r.outcome, "evidenc
     assert end["ok"], end.get("error")
     measured = printed_result(end)
     after = await ground_truth()
-    on_plate = xy_distance(after["apple"], after["plate"]) < PLATE_RADIUS_M and after["apple"][2] > truth["apple"][2] + 0.003
-    print(f"outcome {measured['outcome']}: {measured['evidence']}; ground truth on the plate: {on_plate}")
+    on_target = placed(truth, after)
+    print(f"outcome {measured['outcome']}: {measured['evidence']}; ground truth on the {target}: {on_target}")
     print(f"details: {json.dumps(measured['details'], default=str)[:1500]}")
     skip_if_rate_limited(json.dumps(measured, default=str), "peppy_brain.pick_place")
-    assert (measured["outcome"] == "success") == on_plate, "the policy's outcome disagrees with the ground truth"
+    assert (measured["outcome"] == "success") == on_target, "the policy's outcome disagrees with the ground truth"
     assert measured["outcome"] == "success"
 
 
@@ -431,6 +436,19 @@ async def test_peppy_brain_pick_place_policy_in_reach(tmp_path) -> None:
     """Scene D: the apple and a plate whose centre the arm that grabs the apple
     reaches, so the backend can do the whole task with one arm."""
     await _peppy_brain_pick_place(tmp_path, await fresh_scene("d"))
+
+
+def _cube_on_tuna_can(truth: dict[str, np.ndarray], after: dict[str, np.ndarray]) -> bool:
+    """The cube rests on the can: its centre within 3.5 cm of the can's axis and
+    raised by at least 2 cm (the can is about 3.3 cm tall)."""
+    return xy_distance(after["cube"], after["tuna_can"]) < 0.035 and after["cube"][2] > truth["cube"][2] + 0.02
+
+
+async def test_peppy_brain_pick_place_policy_stack(tmp_path) -> None:
+    """Scene E, the layout of held-out episode U_STACK-s569312318, in which the
+    backend completed a grab and a place in the Studio Chat baseline: the red
+    block onto the tuna can."""
+    await _peppy_brain_pick_place(tmp_path, await fresh_scene("e"), item="red block", target="tuna can", placed=_cube_on_tuna_can)
 
 
 # --- Stop -------------------------------------------------------------------------------------
