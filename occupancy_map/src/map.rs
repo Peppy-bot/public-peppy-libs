@@ -57,6 +57,25 @@ impl Bounds {
             max: [center[0] + half_side_m, center[1] + half_side_m, z_band[1]],
         }
     }
+
+    /// The window `self` rolled toward a robot at `center`, as Nav2's rolling costmap moves
+    /// its origin (Nav2 1.5.2, nav2_costmap_2d costmap_2d.cpp:353-361): along the frame's x
+    /// and y axes by the whole voxels of `voxel_m` in the distance from the window's center to
+    /// `center`, counted toward zero, so its center stays within a voxel of `center` along
+    /// each axis. It keeps its size and its heights, and a move of less than a voxel leaves
+    /// it as it stands, so a map that rolls over it copies nothing.
+    pub fn rolled_toward(&self, center: [f64; 2], voxel_m: PositiveFinite) -> Self {
+        let voxel_m = voxel_m.get();
+        let shift = |axis: usize| {
+            let held = (self.min[axis] + self.max[axis]) / 2.0;
+            ((center[axis] - held) / voxel_m).trunc() * voxel_m
+        };
+        let [dx, dy] = [shift(0), shift(1)];
+        Self {
+            min: [self.min[0] + dx, self.min[1] + dy, self.min[2]],
+            max: [self.max[0] + dx, self.max[1] + dy, self.max[2]],
+        }
+    }
 }
 
 /// Why a map cannot be built.
@@ -763,6 +782,25 @@ mod tests {
                 max: [1.5, -1.5, 2.0],
             }
         );
+    }
+
+    // The window rolls toward a robot by the whole voxels between its center and the robot,
+    // counted toward zero, keeping its size and its heights: a move of less than a voxel
+    // along an axis leaves it there.
+    #[test]
+    fn the_window_rolls_toward_the_robot_by_whole_voxels() {
+        let voxel = PositiveFinite::parse(0.25).expect("positive");
+        let window = Bounds::square_around([0.0, 0.0], 1.0, [0.25, 2.0]);
+        assert_eq!(window.rolled_toward([0.2, -0.2], voxel), window);
+        let rolled = window.rolled_toward([0.6, -0.9], voxel);
+        assert_eq!(
+            rolled,
+            Bounds {
+                min: [-0.5, -1.75, 0.25],
+                max: [1.5, 0.25, 2.0],
+            }
+        );
+        assert_eq!(rolled.rolled_toward([0.7, -0.9], voxel), rolled);
     }
 
     fn map() -> VoxelMap {

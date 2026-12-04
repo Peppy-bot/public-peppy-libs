@@ -1,8 +1,7 @@
 //! The macros a robot node expands over its generated crate, each expanded against stand-ins
 //! of the generated items it names: the followers of a link of transforms take a message of
 //! each of its topics into the robot's tree under the publisher that sent it, each follower
-//! ending once its topic gives no message more, and hand each message of transforms to the
-//! node's observer before the tree takes it, the payload of a message of transforms carries
+//! ending once its topic gives no message more, the payload of a message of transforms carries
 //! each record field for field and goes out on a publisher through the node's messaging, the
 //! node's clock is the wall clock or reads the ticks of its simulated domain until their end
 //! ends the node, the runtime's clock reads the runtime's reading in nanoseconds and as a time
@@ -27,10 +26,9 @@ use control_core::fault::Fault;
 use control_core::node_clock::{NodeClock, clock_closed};
 use control_core::port::Messaging;
 use control_core::robot_tree::RobotTree;
-use control_core::sync::wait_for;
 use frame_tree::arithmetic::IDENTITY;
 use frame_tree::{FrameName, LookupTime, MovingMessage, Stamp, TransformRecord};
-use node_test_support::generated::{Record, take_queued};
+use node_test_support::generated::take_queued;
 use node_test_support::within;
 use tokio::sync::watch;
 
@@ -252,12 +250,6 @@ mod follow {
     control_core::follow_tree!(other_transforms);
 }
 
-mod observed_follow {
-    use peppygen::other_transforms;
-
-    control_core::follow_tree!(other_transforms, observe_moving);
-}
-
 mod transforms_topic {
     use peppygen::transforms;
 
@@ -359,76 +351,6 @@ async fn the_followers_take_both_topics_of_the_link_into_the_tree() {
         runner.members.followed.closed(),
     )
     .await;
-}
-
-/// Whether `tree` places the arm in the base link at `at`, looking once.
-fn places_the_arm(tree: &RobotTree, at: SystemTime) -> bool {
-    let at = Stamp::from_time(at).expect("a time after the epoch");
-    let (base_link, arm) = (frame("base_link"), frame("arm"));
-    wait_for(tree.lookup_within(&base_link, &arm, LookupTime::At(at), Duration::ZERO)).is_ok()
-}
-
-// The node's observer sees each message of transforms field for field as the tree takes it, and
-// before the tree takes it: the arm 1 m along the base link's x at 20 s, then 2 m along it at
-// 21 s, each seen before the tree places the arm at that message's time, and the arm placed at
-// 21 s once the followers take both. The observer looks the tree up from the follower's task,
-// which blocks in place on a runtime of several threads.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_observer_sees_each_message_of_transforms_before_the_tree_takes_it() {
-    let (clock, ticks) = NodeClock::simulation();
-    ticks.tick(22 * NANOS_PER_SECOND);
-    let tree = Arc::new(RobotTree::new(Duration::from_secs(10), clock).expect("a window above 0"));
-    let arm_at = |seconds: u64, x: f64| other_transforms::transforms::Message {
-        timestamp: time(seconds),
-        transforms: vec![item("base_link", "arm", [x, 0.0, 0.0])],
-        start_timestamp: time(1),
-    };
-    let runner = Arc::new(NodeRunner::with_members(Members {
-        moving: Mutex::new(vec![
-            (producer("backbone"), arm_at(20, 1.0)),
-            (producer("backbone"), arm_at(21, 2.0)),
-        ]),
-        ..Members::default()
-    }));
-    let observed = Record::<(MovingMessage, bool)>::default();
-    let seen = Arc::clone(&observed);
-    let looked_up = Arc::clone(&tree);
-
-    observed_follow::follow_tree(&runner, Arc::clone(&tree), move |message| {
-        let placed = places_the_arm(&looked_up, message.timestamp);
-        seen.lock()
-            .expect("an unpoisoned lock")
-            .push((message.clone(), placed));
-    })
-    .await
-    .expect("both subscriptions");
-
-    let arm = within(
-        "the followers' take of both messages",
-        tree.lookup_within(
-            &frame("base_link"),
-            &frame("arm"),
-            LookupTime::At(Stamp::from_nanos(21 * NANOS_PER_SECOND)),
-            WAIT,
-        ),
-    )
-    .await
-    .expect("the arm in the base link at 21 s");
-    assert_eq!(arm.placement.position(), [2.0, 0.0, 0.0]);
-    let taken = |seconds: u64, x: f64| MovingMessage {
-        timestamp: time(seconds),
-        transforms: vec![TransformRecord::new(
-            "base_link",
-            "arm",
-            [x, 0.0, 0.0],
-            IDENTITY,
-        )],
-        start_timestamp: time(1),
-    };
-    assert_eq!(
-        *observed.lock().expect("an unpoisoned lock"),
-        [(taken(20, 1.0), false), (taken(21, 2.0), false)]
-    );
 }
 
 // A message of transforms goes out through the node's messaging as the topic's message, each

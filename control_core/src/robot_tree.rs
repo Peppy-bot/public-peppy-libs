@@ -11,7 +11,9 @@
 //! [`FailureName`] and a kind of a placement, every one of which [`PlaceKind::ALL`] lists, by
 //! [`PlaceKind::of_member`]; the [`Placer`] of a node's commands in its robot frame or
 //! another; and the two frames base_state names on transforms, [`ODOMETRY_FRAME`] and
-//! [`MOBILE_ROBOT_FRAME`]. A node expands its followers of a link of transforms with
+//! [`MOBILE_ROBOT_FRAME`], with the place of the one in the other
+//! ([`RobotTree::robot_in_odom`]) and the starts of the odometry the tree holds
+//! ([`RobotTree::odometry_starts`]). A node expands its followers of a link of transforms with
 //! [`follow_tree!`](crate::follow_tree), and the payload of a message of transforms as its
 //! emitted transforms topic carries it with [`transforms_payload!`](crate::transforms_payload).
 //!
@@ -26,7 +28,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use frame_tree::{
     Found, FrameName, FrameTree, LookupError, LookupTime, MessageError, MovingMessage, Publisher,
@@ -35,7 +37,7 @@ use frame_tree::{
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::geometry::{GeometryError, Placed, Stamped, Twist};
+use crate::geometry::{GeometryError, Placed, Point, Pose, Stamped, Twist};
 use crate::latched_log::LatchedLog;
 use crate::node_clock::{BackSteps, NodeClock};
 use crate::receiving;
@@ -267,6 +269,9 @@ pub struct RobotTree {
     /// Changes at each message the tree does not refuse whole, so a lookup that waits looks
     /// again.
     taken: watch::Sender<()>,
+    /// The start of the odometry the tree holds, noted at each message of transforms
+    /// ([`RobotTree::odometry_starts`]).
+    odometry_starts: watch::Sender<Option<SystemTime>>,
     clock: NodeClock,
 }
 
@@ -328,20 +333,40 @@ impl RobotTree {
                 back_steps: clock.back_steps(),
             }),
             taken: watch::Sender::new(()),
+            odometry_starts: watch::Sender::new(None),
             clock,
         })
     }
 
     /// Takes a message of `transforms` from `publisher`. A message the tree does not refuse
-    /// whole wakes the lookups that wait.
+    /// whole wakes the lookups that wait, and the start of the odometry the tree then holds is
+    /// noted ([`RobotTree::odometry_starts`]).
     pub fn take_moving(
         &self,
         publisher: &Publisher,
         message: &MovingMessage,
     ) -> Result<(), Refused> {
-        let taken = self.on_the_clock(|tree| tree.take_moving(publisher, message));
+        let (taken, odometry_start) = self.on_the_clock(|tree| {
+            let taken = tree.take_moving(publisher, message);
+            let odometry_start = tree.start_of(&odometry_frame(), &mobile_robot_frame());
+            (taken, odometry_start)
+        });
         self.wake_unless_refused_whole(&taken);
+        if let Some(start) = odometry_start {
+            self.odometry_starts
+                .send_if_modified(|held| held.replace(start) != Some(start));
+        }
         Refused::of(taken)
+    }
+
+    /// The starts of the odometry the tree holds, as base_state gave them: the start of the
+    /// moving transform of [`MOBILE_ROBOT_FRAME`] in [`ODOMETRY_FRAME`] that the tree reads once
+    /// it has taken or refused each message of transforms ([`FrameTree::start_of`]), none
+    /// before the first. A new value means the odometry started over, as the transforms
+    /// contract's "Starting over" says. A message after which the tree reads none of it, as
+    /// while two publishers hold it, notes nothing.
+    pub fn odometry_starts(&self) -> watch::Receiver<Option<SystemTime>> {
+        self.odometry_starts.subscribe()
     }
 
     /// Takes a message of `static_transforms` from `publisher`, as its whole static set.
@@ -494,6 +519,25 @@ impl RobotTree {
             root,
             stamped.value().placed_by(&found.placement)?,
         ))
+    }
+
+    /// Where the robot frame of a mobile base, [`MOBILE_ROBOT_FRAME`], stands in
+    /// [`ODOMETRY_FRAME`] at `time`, where base_state's odometry places it, with the time of its
+    /// place, waiting within `timeout` as [`RobotTree::lookup_within`] waits; or the failure of
+    /// the lookup, or the refusal of a place no contract takes ([`PlaceError`]).
+    pub async fn robot_in_odom(
+        &self,
+        time: LookupTime,
+        timeout: Duration,
+    ) -> Result<PlacedValue<Pose>, PlaceError> {
+        let found = self
+            .lookup_within(&odometry_frame(), &mobile_robot_frame(), time, timeout)
+            .await?;
+        let position = Point::parse(found.placement.position())?;
+        Ok(PlacedValue {
+            value: Pose::new(position, found.placement.orientation()),
+            time: found.time,
+        })
     }
 
     /// Runs `act` on the tree once the tree looked at the node's clock: a clock that went
@@ -679,9 +723,7 @@ async fn follow<M, E: Display>(
 ///
 /// Input: the node's generated module of the link, as in
 /// `use peppygen::consumed_topics::other_transforms;` then
-/// `control_core::follow_tree!(other_transforms);`; and for a node that observes
-/// each message of transforms, `observe_moving` after it, as in
-/// `control_core::follow_tree!(transforms, observe_moving);`.
+/// `control_core::follow_tree!(other_transforms);`.
 ///
 /// Emits `pub(crate) async fn follow_tree(runner: &Arc<NodeRunner>, tree:
 /// Arc<RobotTree>) -> peppygen::Result<()>`, which subscribes to both topics of
@@ -689,10 +731,7 @@ async fn follow<M, E: Display>(
 /// node stops or the topic's subscription gives no message more (its `next`
 /// gives `None`), by [`follow_moving`] and [`follow_static`], under the
 /// publisher that sent it: its producer's core node and instance id. A
-/// subscription that fails is the node's startup error. With `observe_moving`,
-/// the function takes a third argument, `observe_moving: impl
-/// FnMut(&MovingMessage) + Send + 'static`, which sees each message of
-/// transforms before the tree takes it.
+/// subscription that fails is the node's startup error.
 ///
 /// Needs: in the link's module, the generated topics `transforms` and
 /// `static_transforms`, each with its `subscribe` and its `Message`, whose
@@ -702,32 +741,16 @@ async fn follow<M, E: Display>(
 #[macro_export]
 macro_rules! follow_tree {
     ($link:ident) => {
-        $crate::follow_tree!(@followers $link);
-    };
-    ($link:ident, observe_moving) => {
-        $crate::follow_tree!(@followers $link, observe_moving);
-    };
-    (@followers $link:ident $(, $observe_moving:ident)?) => {
         #[doc = concat!(
             "Subscribes to both topics of the ",
             stringify!($link),
             " link, then takes each message into `tree` on a task of its own until the node \
              stops or the topic's subscription gives no message more. A subscription that \
-             fails is the node's startup error.",
-            $(
-                " `",
-                stringify!($observe_moving),
-                "` sees each message of transforms before the tree takes it.",
-            )?
+             fails is the node's startup error."
         )]
         pub(crate) async fn follow_tree(
             runner: &::std::sync::Arc<::peppygen::NodeRunner>,
             tree: ::std::sync::Arc<$crate::robot_tree::RobotTree>,
-            $(
-                mut $observe_moving: impl FnMut(&$crate::__private::frame_tree::MovingMessage)
-                    + Send
-                    + 'static,
-            )?
         ) -> ::peppygen::Result<()> {
             use $crate::__private::frame_tree::{
                 MovingMessage, Publisher, StaticMessage, TransformRecord,
@@ -766,11 +789,11 @@ macro_rules! follow_tree {
                 async move { moving_stopped.cancelled().await },
                 async move || {
                     let received = moving.next().await?;
-                    Ok::<_, ::peppygen::Error>(received.map(|(producer, message)| {
-                        let message = moving_message(message);
-                        $($observe_moving(&message);)?
-                        (publisher_of(producer), message)
-                    }))
+                    Ok::<_, ::peppygen::Error>(
+                        received.map(|(producer, message)| {
+                            (publisher_of(producer), moving_message(message))
+                        }),
+                    )
                 },
             ));
             $crate::__private::tokio::spawn($crate::robot_tree::follow_static(
@@ -852,6 +875,7 @@ mod tests {
 
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use frame_tree::arithmetic::IDENTITY;
     use frame_tree::{TransformErrorReason, TransformRecord};
 
     use crate::geometry::{Point, Pose, Twist};
@@ -880,8 +904,6 @@ mod tests {
             instance_id: "init_inst".into(),
         }
     }
-
-    const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
     fn frame(name: &str) -> FrameName {
         FrameName::parse(name).expect("a frame name")
@@ -1594,6 +1616,59 @@ mod tests {
             .expect("taken");
         assert!(woken.has_changed().expect("the tree holds the sender"));
         assert_eq!(position(ended(waiting).await), [1.0, 0.0, 1.0]);
+    }
+
+    /// base_footprint `x` m along odom's x, measured at `seconds`, its odometry started at
+    /// `start_s`.
+    fn base_at(seconds: u64, x: f64, start_s: u64) -> MovingMessage {
+        MovingMessage {
+            timestamp: time(seconds),
+            transforms: vec![TransformRecord::new(
+                ODOMETRY_FRAME,
+                MOBILE_ROBOT_FRAME,
+                [x, 0.0, 0.0],
+                IDENTITY,
+            )],
+            start_timestamp: time(start_s),
+        }
+    }
+
+    // The robot frame of a mobile base stands in odom where the odometry places it at the time
+    // asked, with that time. The tree notes the start of the odometry at the first message of
+    // odom to base_footprint and at each new start, and at no other message: a repeated start,
+    // another transform, a message the tree refuses whole, or one of another publisher with an
+    // older start, which the tree holds beside the first publisher's.
+    #[tokio::test(start_paused = true)]
+    async fn the_robot_frame_stands_in_odom_where_the_odometry_places_it_since_its_start() {
+        let (tree, _ticks) = tree_at(21);
+        let mut starts = tree.odometry_starts();
+        for (seconds, x) in [(20, 1.0), (21, 3.0)] {
+            tree.take_moving(&backbone(), &base_at(seconds, x, 1))
+                .expect("taken");
+        }
+        assert_eq!(*starts.borrow_and_update(), Some(time(1)));
+        let placed = tree
+            .robot_in_odom(LookupTime::At(stamp(20)), Duration::ZERO)
+            .await
+            .expect("the robot frame in odom at 20 s");
+        assert_eq!(placed.value.position().position(), [1.0, 0.0, 0.0]);
+        assert_eq!(placed.time, Some(stamp(20)));
+        tree.take_moving(&backbone(), &base_at(21, 3.0, 1))
+            .expect("taken");
+        tree.take_moving(&backbone(), &arm_at(21, 1.0))
+            .expect("taken");
+        let mut twice = base_at(21, 1.0, 3);
+        twice.transforms.push(twice.transforms[0].clone());
+        assert!(tree.take_moving(&backbone(), &twice).is_err());
+        assert!(!starts.has_changed().expect("the tree holds the sender"));
+        tree.take_moving(&backbone(), &base_at(22, 0.0, 2))
+            .expect("taken");
+        assert_eq!(*starts.borrow_and_update(), Some(time(2)));
+        tree.take_moving(&initializer(), &base_at(21, 0.0, 1))
+            .expect("taken");
+        tree.take_moving(&backbone(), &base_at(23, 0.0, 2))
+            .expect("taken");
+        assert!(!starts.has_changed().expect("the tree holds the sender"));
     }
 
     #[tokio::test(start_paused = true)]
