@@ -14,9 +14,8 @@
 
 use control_core::footprint::{Footprint, FootprintError};
 use control_core::odometry::{WheelGeometry, WheelGeometryError};
+use control_core::robot_tree::MOBILE_ROBOT_FRAME;
 use robot_description::{Model, NoDifferentialBase, NoOutline, RobotDescription};
-
-use crate::transforms::ROBOT_FRAME;
 
 /// What a model's description gives the base.
 #[derive(Debug)]
@@ -82,7 +81,7 @@ impl BaseModel {
     pub fn parse(description: RobotDescription) -> Result<BaseModel, BaseError> {
         let base = description.differential_base()?;
         let root = description.root_link();
-        if root != ROBOT_FRAME {
+        if root != MOBILE_ROBOT_FRAME {
             return Err(BaseError::RobotFrame {
                 root: root.to_owned(),
             });

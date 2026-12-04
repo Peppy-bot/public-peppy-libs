@@ -27,12 +27,13 @@ use base_control_core::failure::{Failure, FailureKind as BaseFailureKind};
 use base_control_core::goal::{DriveGoal, GoalTarget, GoalVelocity, MoveGoal};
 use base_control_core::port::{FinalPose, GoalContext as _, MoveFeedback as _};
 use base_control_core::status::BaseStatus;
-use base_control_core::transforms::{ODOMETRY_FRAME, ROBOT_FRAME, robot_frame};
 use control_core::drive_link::FollowState;
 use control_core::footprint::PartsWithinFootprint;
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{NodeClock, wire_from_ns};
-use control_core::robot_tree::{Placer, RobotTree};
+use control_core::robot_tree::{
+    MOBILE_ROBOT_FRAME, ODOMETRY_FRAME, Placer, RobotTree, mobile_robot_frame,
+};
 use control_core::test_support::{
     Logged, RUNTIME_NS, SharedRuntimeClock, runtime_clock, shared_runtime_clock, within,
 };
@@ -547,7 +548,7 @@ fn placer_holding(transforms: Vec<TransformRecord>) -> Placer {
     };
     tree.take_static(&initializer, &StaticMessage { transforms })
         .expect("the static transforms");
-    Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO)
+    Placer::new(Arc::new(tree), mobile_robot_frame(), Duration::ZERO)
 }
 
 /// The peer `instance_id`.
@@ -639,7 +640,7 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
     );
     assert_eq!(
         (state.frame.as_str(), state.child_frame.as_str()),
-        (ODOMETRY_FRAME, ROBOT_FRAME)
+        (ODOMETRY_FRAME, MOBILE_ROBOT_FRAME)
     );
     assert_eq!(state.pose.orientation, IDENTITY);
     let [forward, sideways, up] = state.twist.linear_velocity;
@@ -854,7 +855,7 @@ async fn a_refused_goal_is_answered_in_its_actions_failure_kind() {
     let config = Arc::new(config());
     let placer = Arc::new(placer_holding(vec![TransformRecord::new(
         ODOMETRY_FRAME,
-        ROBOT_FRAME,
+        MOBILE_ROBOT_FRAME,
         [0.0; 3],
         IDENTITY,
     )]));
@@ -1004,9 +1005,9 @@ async fn an_admitted_goal_reaches_the_control_loop_field_for_field() {
     let config = Arc::new(config());
     let (status, _clock) = reporting_status(&config).await;
     let placer = Arc::new(placer_holding(vec![
-        TransformRecord::new(ODOMETRY_FRAME, ROBOT_FRAME, [0.0; 3], IDENTITY),
+        TransformRecord::new(ODOMETRY_FRAME, MOBILE_ROBOT_FRAME, [0.0; 3], IDENTITY),
         TransformRecord::new(
-            ROBOT_FRAME,
+            MOBILE_ROBOT_FRAME,
             "turned",
             [0.2, 0.0, 0.0],
             quaternion_of_yaw(FRAC_PI_2),
@@ -1175,7 +1176,7 @@ async fn the_listeners_hand_each_message_to_the_control_loop_field_for_field() {
             },
         ));
     let placer = Arc::new(placer_holding(vec![TransformRecord::new(
-        ROBOT_FRAME,
+        MOBILE_ROBOT_FRAME,
         "turned",
         [0.0; 3],
         quaternion_of_yaw(FRAC_PI_2),

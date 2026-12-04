@@ -9,14 +9,13 @@ use std::time::{Duration, SystemTime};
 use control_core::node_clock::NodeClock;
 use control_core::odometry::WheelSetpoint;
 use control_core::port::PortError;
-use control_core::robot_tree::{Placer, RobotTree};
+use control_core::robot_tree::{Placer, RobotTree, mobile_robot_frame};
 use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
 
 use crate::config::{AxisSpec, BaseAxes, BaseParams, SlowestSpeeds};
 use crate::failure::Failure;
 use crate::move_control::MoveAxes;
 use crate::port::{BasePort, BaseState, DriveState, FinalPose, GoalContext, MoveFeedback};
-use crate::transforms::robot_frame;
 
 /// The words of a goal of another part that holds the base.
 pub const HOLDER: &str = "a goal of another part holds the base: wait for it to end";
@@ -165,7 +164,7 @@ pub fn placer_holding(transforms: Vec<TransformRecord>) -> Placer {
     };
     tree.take_static(&initializer, &StaticMessage { transforms })
         .expect("the static transforms");
-    Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO)
+    Placer::new(Arc::new(tree), mobile_robot_frame(), Duration::ZERO)
 }
 
 /// The node's clock at 1 s.

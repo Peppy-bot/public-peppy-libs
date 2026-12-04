@@ -9,8 +9,9 @@
 //! tree cannot place, in a node's own failure kinds ([`TargetFailure`]), each generated member
 //! given the kind of the same name through its own parse, a kind of the node's by its
 //! [`FailureName`] and a kind of a placement, every one of which [`PlaceKind::ALL`] lists, by
-//! [`PlaceKind::of_member`]; and the [`Placer`] of a node's commands in its robot frame or
-//! another. A node expands its followers of a link of transforms with
+//! [`PlaceKind::of_member`]; the [`Placer`] of a node's commands in its robot frame or
+//! another; and the two frames base_state names on transforms, [`ODOMETRY_FRAME`] and
+//! [`MOBILE_ROBOT_FRAME`]. A node expands its followers of a link of transforms with
 //! [`follow_tree!`](crate::follow_tree), and the payload of a message of transforms as its
 //! emitted transforms topic carries it with [`transforms_payload!`](crate::transforms_payload).
 //!
@@ -39,6 +40,28 @@ use crate::latched_log::LatchedLog;
 use crate::node_clock::{BackSteps, NodeClock};
 use crate::receiving;
 use crate::sync::{lock_ignoring_poison, wait_for};
+
+/// base_state's odometry frame, odom on transforms: the robot frame where the base stood when its
+/// odometry started, fixed to the floor from then on.
+pub const ODOMETRY_FRAME: &str = "odom";
+
+/// base_state's robot frame, base_footprint on transforms: the root link of the URDF of a robot
+/// with a mobile base, which base_state places in odom.
+pub const MOBILE_ROBOT_FRAME: &str = "base_footprint";
+
+/// room_map's frame of the loaded map, map on transforms: fixed to the floor of the room, which
+/// room_map places odom in.
+pub const MAP_FRAME: &str = "map";
+
+/// [`ODOMETRY_FRAME`] as the robot's tree names it.
+pub fn odometry_frame() -> FrameName {
+    FrameName::parse(ODOMETRY_FRAME).expect("odom is a frame name")
+}
+
+/// [`MOBILE_ROBOT_FRAME`] as the robot's tree names it.
+pub fn mobile_robot_frame() -> FrameName {
+    FrameName::parse(MOBILE_ROBOT_FRAME).expect("base_footprint is a frame name")
+}
 
 /// A value placed in a target frame, and the time of that frame's place it is in: none for a
 /// value that holds at every time, as a lookup through static transforms alone places it.
@@ -656,7 +679,9 @@ async fn follow<M, E: Display>(
 ///
 /// Input: the node's generated module of the link, as in
 /// `use peppygen::consumed_topics::other_transforms;` then
-/// `control_core::follow_tree!(other_transforms);`.
+/// `control_core::follow_tree!(other_transforms);`; and for a node that observes
+/// each message of transforms, `observe_moving` after it, as in
+/// `control_core::follow_tree!(transforms, observe_moving);`.
 ///
 /// Emits `pub(crate) async fn follow_tree(runner: &Arc<NodeRunner>, tree:
 /// Arc<RobotTree>) -> peppygen::Result<()>`, which subscribes to both topics of
@@ -664,7 +689,10 @@ async fn follow<M, E: Display>(
 /// node stops or the topic's subscription gives no message more (its `next`
 /// gives `None`), by [`follow_moving`] and [`follow_static`], under the
 /// publisher that sent it: its producer's core node and instance id. A
-/// subscription that fails is the node's startup error.
+/// subscription that fails is the node's startup error. With `observe_moving`,
+/// the function takes a third argument, `observe_moving: impl
+/// FnMut(&MovingMessage) + Send + 'static`, which sees each message of
+/// transforms before the tree takes it.
 ///
 /// Needs: in the link's module, the generated topics `transforms` and
 /// `static_transforms`, each with its `subscribe` and its `Message`, whose
@@ -674,16 +702,32 @@ async fn follow<M, E: Display>(
 #[macro_export]
 macro_rules! follow_tree {
     ($link:ident) => {
+        $crate::follow_tree!(@followers $link);
+    };
+    ($link:ident, observe_moving) => {
+        $crate::follow_tree!(@followers $link, observe_moving);
+    };
+    (@followers $link:ident $(, $observe_moving:ident)?) => {
         #[doc = concat!(
             "Subscribes to both topics of the ",
             stringify!($link),
             " link, then takes each message into `tree` on a task of its own until the node \
              stops or the topic's subscription gives no message more. A subscription that \
-             fails is the node's startup error."
+             fails is the node's startup error.",
+            $(
+                " `",
+                stringify!($observe_moving),
+                "` sees each message of transforms before the tree takes it.",
+            )?
         )]
         pub(crate) async fn follow_tree(
             runner: &::std::sync::Arc<::peppygen::NodeRunner>,
             tree: ::std::sync::Arc<$crate::robot_tree::RobotTree>,
+            $(
+                mut $observe_moving: impl FnMut(&$crate::__private::frame_tree::MovingMessage)
+                    + Send
+                    + 'static,
+            )?
         ) -> ::peppygen::Result<()> {
             use $crate::__private::frame_tree::{
                 MovingMessage, Publisher, StaticMessage, TransformRecord,
@@ -722,11 +766,11 @@ macro_rules! follow_tree {
                 async move { moving_stopped.cancelled().await },
                 async move || {
                     let received = moving.next().await?;
-                    Ok::<_, ::peppygen::Error>(
-                        received.map(|(producer, message)| {
-                            (publisher_of(producer), moving_message(message))
-                        }),
-                    )
+                    Ok::<_, ::peppygen::Error>(received.map(|(producer, message)| {
+                        let message = moving_message(message);
+                        $($observe_moving(&message);)?
+                        (publisher_of(producer), message)
+                    }))
                 },
             ));
             $crate::__private::tokio::spawn($crate::robot_tree::follow_static(

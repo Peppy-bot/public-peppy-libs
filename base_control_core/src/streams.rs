@@ -278,13 +278,13 @@ mod tests {
     use std::future::pending;
     use std::time::{Duration, UNIX_EPOCH};
 
+    use control_core::robot_tree::MOBILE_ROBOT_FRAME;
     use control_core::test_support::{Logged, unticked};
     use frame_tree::TransformRecord;
     use frame_tree::arithmetic::quaternion_of_yaw;
     use tokio::sync::mpsc;
 
     use crate::test_rig::{Unsent, at_one_second, placer, placer_holding};
-    use crate::transforms::ROBOT_FRAME;
 
     /// A subscription that gives each of `messages` in order, then closes; a read past the
     /// first `reads` fails the test at once.
@@ -365,7 +365,7 @@ mod tests {
     async fn a_setpoint_is_placed_in_the_robot_frame_and_one_drive_link_counts_as_none_is_dropped()
     {
         let placer = placer_holding(vec![TransformRecord::new(
-            ROBOT_FRAME,
+            MOBILE_ROBOT_FRAME,
             "turned",
             [0.2, 0.0, 0.3],
             quaternion_of_yaw(FRAC_PI_2),
