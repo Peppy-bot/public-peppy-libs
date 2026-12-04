@@ -103,7 +103,7 @@ mod tests {
     use super::super::super::{GOV_DOF, Step, split};
     use super::*;
     use crate::robot::arm_name;
-    use crate::test_support::{LEFT, RIGHT};
+    use arm_fixtures::{LEFT, RIGHT};
 
     const DT: f64 = 0.01;
 

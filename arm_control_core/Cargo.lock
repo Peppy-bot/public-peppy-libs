@@ -36,9 +36,11 @@ dependencies = [
 name = "arm_control_core"
 version = "0.1.0"
 dependencies = [
+ "arm_fixtures",
  "control_core",
  "frame_tree",
  "hegeltest",
+ "node_test_support",
  "robot_description",
  "self_collision_model",
  "srs_model",
@@ -46,6 +48,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "arm_fixtures"
+version = "0.1.0"
+dependencies = [
+ "robot_description",
+ "srs_model",
+ "tempfile",
 ]
 
 [[package]]
@@ -166,7 +177,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -469,6 +479,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "node_test_support"
+version = "0.1.0"
+dependencies = [
+ "control_core",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

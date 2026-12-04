@@ -81,6 +81,15 @@
 
 #![forbid(unsafe_code)]
 
+// The node's crates the macros name by the paths `::peppygen` and `::peppylib`, which the crate
+// root stands in for in the unit tests' build with the items of `node_macros_tests`.
+#[cfg(test)]
+extern crate self as peppygen;
+#[cfg(test)]
+extern crate self as peppylib;
+#[cfg(test)]
+use node_macros_tests::{Error, NodeRunner, Payload, Result, TopicPublisher, runtime};
+
 pub mod actions;
 pub mod arm_order;
 pub mod bringup;
@@ -91,6 +100,8 @@ pub mod governor;
 pub mod gripper_move;
 pub mod lift;
 pub mod liveness;
+#[cfg(test)]
+mod node_macros_tests;
 pub mod outputs;
 pub mod path_checks;
 pub mod planner;
@@ -98,8 +109,8 @@ pub mod port;
 pub mod robot;
 pub mod settle;
 pub mod streams;
-#[cfg(any(test, feature = "testing"))]
-pub mod test_support;
+#[cfg(test)]
+mod test_support;
 pub mod transforms;
 pub mod types;
 pub mod upstream;

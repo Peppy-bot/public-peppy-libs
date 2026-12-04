@@ -1,12 +1,11 @@
-//! What the tests of this crate and of the crates and nodes on it share, behind
-//! the `testing` feature for theirs: how long a node's test rig waits in real
-//! time for what the node answers, the wait within it, a wire time as
-//! nanoseconds of the rig's clock, the text logged while a test runs
-//! ([`Logged`]), a runtime clock a test sets ([`runtime_clock`]), one every
-//! thread of a test reads ([`shared_runtime_clock`]) and one before its first
-//! tick ([`unticked`]); the stand-ins of a node's generated crate that the
-//! tests of the macros a node expands share ([`generated`]); and what this
-//! crate's loop tests share.
+//! What the tests of control_core, of the crates on it and of the robot nodes
+//! share: how long a node's test rig waits in real time for what the node
+//! answers, the wait within it, a wire time as nanoseconds of the rig's clock,
+//! the text logged while a test runs ([`Logged`]), a runtime clock a test sets
+//! ([`runtime_clock`]), one every thread of a test reads
+//! ([`shared_runtime_clock`]) and one before its first tick ([`unticked`]);
+//! and the stand-ins of a node's generated crate that the tests of the macros
+//! a node expands share ([`generated`]).
 
 use std::cell::Cell;
 use std::fmt::Display;
@@ -15,12 +14,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use crate::node_clock::ns_from_wire;
-use crate::sync::lock_ignoring_poison;
+use control_core::node_clock::ns_from_wire;
+use control_core::sync::lock_ignoring_poison;
 
 pub mod generated;
-#[cfg(test)]
-pub(crate) mod loops;
 
 thread_local! {
     /// The runtime clock of a test (ns), which each test sets on its own thread.
@@ -28,7 +25,7 @@ thread_local! {
 }
 
 /// The runtime clock of a test ([`RUNTIME_NS`]), a
-/// [`RuntimeClock`](crate::node_clock::RuntimeClock).
+/// [`RuntimeClock`](control_core::node_clock::RuntimeClock).
 pub fn runtime_clock() -> Result<i64, String> {
     Ok(RUNTIME_NS.get())
 }
@@ -61,7 +58,7 @@ impl SharedRuntimeClock {
 
 /// The runtime clock every thread of a test reads, at the reading the test
 /// that holds it took it at ([`SharedRuntimeClock`]), a
-/// [`RuntimeClock`](crate::node_clock::RuntimeClock).
+/// [`RuntimeClock`](control_core::node_clock::RuntimeClock).
 pub fn shared_runtime_clock() -> Result<i64, String> {
     Ok(SHARED_RUNTIME_NS.load(Ordering::Relaxed))
 }
@@ -141,7 +138,7 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use super::*;
-    use crate::node_clock::wire_from_ns;
+    use control_core::node_clock::wire_from_ns;
 
     /// The granularity of tokio's timer, which rounds each deadline up to it: an answer this
     /// far inside the budget is due on an earlier tick of the timer than the budget's end.

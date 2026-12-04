@@ -313,7 +313,8 @@ mod tests {
 
     use std::time::{Duration, SystemTime};
 
-    use crate::test_support::{TestBase, lift_status, platform_lift};
+    use crate::test_support::{TestBase, lift_status};
+    use arm_fixtures::platform_lift;
 
     /// The time the tests read on the runtime clock (ns).
     const NOW_NS: i64 = 2_000_000_000;

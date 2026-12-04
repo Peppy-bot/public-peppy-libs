@@ -8,12 +8,13 @@
 //! reading, and the bringup gate opens once the robot's initializer reports the robot ready.
 //! The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so this crate
 //! stands in for both under those names, its root holding the items of each, those every such
-//! test shares from this crate's test_support.
+//! test shares from node_test_support. It needs nothing of this crate's test code, so it builds
+//! against the crate as a user does.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
 
-pub use control_core::test_support::generated::{
+pub use node_test_support::generated::{
     Error, IDENTITY, Processor, ProducerRef, Result, Subscription,
 };
 
@@ -28,9 +29,9 @@ use control_core::node_clock::{NodeClock, clock_closed};
 use control_core::port::Messaging;
 use control_core::robot_tree::RobotTree;
 use control_core::sync::wait_for;
-use control_core::test_support::generated::{Record, take_queued};
-use control_core::test_support::within;
 use frame_tree::{FrameName, LookupTime, MovingMessage, Stamp, TransformRecord};
+use node_test_support::generated::{Record, take_queued};
+use node_test_support::within;
 
 /// The members of a node whose link of transforms carries the messages of `moving` on
 /// transforms and those of `fixed` on static_transforms, each once, to its one subscription;
@@ -47,7 +48,7 @@ pub struct Members {
     asked: Mutex<Vec<(String, Duration)>>,
 }
 
-pub type NodeRunner = control_core::test_support::generated::NodeRunner<Members, Payload>;
+pub type NodeRunner = node_test_support::generated::NodeRunner<Members, Payload>;
 
 /// The item of transforms each generated topic of transforms holds.
 #[derive(Debug, PartialEq)]
@@ -216,7 +217,7 @@ pub struct Payload {
     start_timestamp: SystemTime,
 }
 
-pub type TopicPublisher = control_core::test_support::generated::TopicPublisher<Payload>;
+pub type TopicPublisher = node_test_support::generated::TopicPublisher<Payload>;
 
 control_core::messaging!(pub Peppy);
 

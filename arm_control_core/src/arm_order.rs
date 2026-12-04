@@ -78,7 +78,7 @@ impl ArmOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LEFT, RIGHT};
+    use arm_fixtures::{LEFT, RIGHT};
 
     /// Where the tests hold the arms, and where an array takes them.
     const HELD: PerArm<JointVec, ARMS> = PerArm::new([

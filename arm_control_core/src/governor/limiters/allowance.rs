@@ -151,7 +151,7 @@ mod tests {
     use super::*;
     use crate::governor::gripper_dof;
     use crate::robot::DUAL_DOF;
-    use crate::test_support::LEFT;
+    use arm_fixtures::LEFT;
 
     const A: &str = "a";
     const B: &str = "b";

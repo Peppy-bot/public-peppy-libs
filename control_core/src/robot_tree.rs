@@ -857,7 +857,7 @@ mod tests {
     use crate::geometry::{Point, Pose, Twist};
 
     use crate::node_clock::TickFeed;
-    use crate::test_support::Logged;
+    use node_test_support::Logged;
 
     const WINDOW: Duration = Duration::from_secs(10);
     const WAIT: Duration = Duration::from_secs(5);

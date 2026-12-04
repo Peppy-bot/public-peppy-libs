@@ -402,7 +402,8 @@ mod tests {
 
     use std::path::Path;
 
-    use crate::test_support::{V1, V2, arm_launch, bundled_arm, driven};
+    use crate::test_support::arm_launch;
+    use arm_fixtures::{V1, V2, bundled_arm, driven};
 
     // Each OpenArm brings up both arms on their fixed bases, with the
     // meshes its URDF names on disk until the bringup drops.

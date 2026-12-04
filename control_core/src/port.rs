@@ -199,7 +199,7 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::sync::lock_ignoring_poison;
-    use crate::test_support::Logged;
+    use node_test_support::Logged;
 
     fn build_failure() -> Result<(), PortError> {
         Err(PortError::Build("a field is missing".to_string()))

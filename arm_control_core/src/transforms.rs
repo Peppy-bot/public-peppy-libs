@@ -122,9 +122,7 @@ mod tests {
 
     use super::*;
     use crate::robot::arm_name;
-    use crate::test_support::{
-        PLATFORM, V1, V2, bundled_arm, description, fixed_base, platform_lift,
-    };
+    use arm_fixtures::{PLATFORM, V1, V2, bundled_arm, description, fixed_base, platform_lift};
 
     /// When the transforms of the tests start: a time of its own, apart from
     /// [`MEASURED`].

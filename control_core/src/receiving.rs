@@ -114,8 +114,8 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use crate::test_support::Logged;
-    use crate::test_support::loops::{Listened, cancel, cancellation};
+    use crate::test_loops::{Listened, cancel, cancellation};
+    use node_test_support::Logged;
 
     /// A subscription's receives, played in order. A receive past the end of
     /// the script fails the test.

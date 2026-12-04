@@ -10,13 +10,12 @@
 //! failure kind mapped; and their handlers answer a goal on a limb with no fresh state, or on a
 //! lift that does not report, in their action's failure kinds and hand an admitted goal on field
 //! for field. The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so
-//! this crate stands in for both under those names, its root holding the items of each, those
-//! every such test shares from control_core's test_support.
+//! in the unit tests' build the crate root stands in for both under those names and holds the
+//! items the macros name, from this module, which takes the stand-ins every such test shares
+//! from node_test_support. It builds the crate's own types (TestBase, ArmParams, PlanConfig,
+//! Limbs, LiftStatus), so it shares the unit tests' build.
 
-extern crate self as peppygen;
-extern crate self as peppylib;
-
-pub use control_core::test_support::generated::{
+pub use node_test_support::generated::{
     BOUND_CORE_NODE, BOUND_INSTANCE_ID, CancelCause, CancellationToken, Decisions, Error,
     GoalDecision, GoalRequest, IDENTITY, NANOS_PER_MILLI, QueuedGoals, Record, Result, Seen,
     Subscription,
@@ -26,52 +25,49 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arm_control_core::actions::lift::LiftAdmission;
-use arm_control_core::actions::path::{JointPathContext as _, PathArmResult};
-use arm_control_core::actions::postures::{ArmPoses, Limbs, PostureContext as _};
-use arm_control_core::actions::{ARM_WORDS, GRIPPER_WORDS, LimbWords, check_limb_free};
-use arm_control_core::bringup::{Bringup, bringup};
-use arm_control_core::config::{ArmLaunch, ArmParams};
-use arm_control_core::coordinator::{self, CoordinatorRequest};
-use arm_control_core::failure::{Failure, FailureKind, PathFailure};
-use arm_control_core::gripper_move::{
-    EffortCap, GripperGoal, GripperReply, MoveGripperContext as _,
-};
-use arm_control_core::lift::{
-    Lift, LiftContext as _, LiftGoal, LiftOutputs as _, LiftRequest, LiftState, NoLift,
-};
-use arm_control_core::liveness::{ArmReadiness, Readiness, SharedReadiness};
-use arm_control_core::outputs::{Output, Publishers, Stamping};
-use arm_control_core::planner::{
-    Admitted, FinalPose, Goal, JointReply, MoveArmContext as _, MoveArmJointsContext as _, Outcome,
-    PathGoal, PlanCheck, Unmeasured,
-};
-use arm_control_core::robot::{ARMS, JointLimits, arm_name, gripper_name};
-use arm_control_core::settle::{ContactGap, PoseTolerance, Settle};
-use arm_control_core::streams::{
-    ArmState, GovernorConfig, GripperCommand, GripperState, Latest, LeaderActivity,
-};
-use arm_control_core::test_support::{
-    BOTH_HELD, LEFT, RIGHT, TestBase, V2, arm_params, driven, lift_status, limbs, measured_at,
-    placer_on_a_moving_mount, plan_config, platform_lift,
-};
-use arm_control_core::transforms::JointTransforms;
-use arm_control_core::upstream::Upstream;
+use arm_fixtures::{BOTH_HELD, LEFT, RIGHT, V2, driven, measured_at, platform_lift};
 use control_core::geometry::pose_arrays;
 use control_core::loop_time::{Instants, LoopTime};
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{RobotTree, measured_by};
-use control_core::test_support::generated::take_queued;
-use control_core::test_support::{
-    Logged, RUNTIME_NS, SharedRuntimeClock, ns, runtime_clock, within,
-};
 use frame_tree::{FrameName, LookupTime, MovingMessage};
+use node_test_support::generated::take_queued;
+use node_test_support::{Logged, RUNTIME_NS, SharedRuntimeClock, ns, runtime_clock, within};
 use robot_description::PerArm;
 use srs_model::nalgebra::Isometry3;
 use srs_model::{ARM_DOF, JointVec};
 use tokio::sync::{mpsc, watch};
+
+use crate::actions::lift::LiftAdmission;
+use crate::actions::path::{JointPathContext as _, PathArmResult};
+use crate::actions::postures::{ArmPoses, Limbs, PostureContext as _};
+use crate::actions::{ARM_WORDS, GRIPPER_WORDS, LimbWords, check_limb_free};
+use crate::bringup::{Bringup, bringup};
+use crate::config::{ArmLaunch, ArmParams};
+use crate::coordinator::{self, CoordinatorRequest};
+use crate::failure::{Failure, FailureKind, PathFailure};
+use crate::gripper_move::{EffortCap, GripperGoal, GripperReply, MoveGripperContext as _};
+use crate::lift::{
+    Lift, LiftContext as _, LiftGoal, LiftOutputs as _, LiftRequest, LiftState, NoLift,
+};
+use crate::liveness::{ArmReadiness, Readiness, SharedReadiness};
+use crate::outputs::{Output, Publishers, Stamping};
+use crate::planner::{
+    Admitted, FinalPose, Goal, JointReply, MoveArmContext as _, MoveArmJointsContext as _, Outcome,
+    PathGoal, PlanCheck, Unmeasured,
+};
+use crate::robot::{ARMS, JointLimits, arm_name, gripper_name};
+use crate::settle::{ContactGap, PoseTolerance, Settle};
+use crate::streams::{
+    ArmState, GovernorConfig, GripperCommand, GripperState, Latest, LeaderActivity,
+};
+use crate::test_support::{
+    TestBase, arm_params, lift_status, limbs, placer_on_a_moving_mount, plan_config,
+};
+use crate::transforms::JointTransforms;
+use crate::upstream::Upstream;
 
 /// A message as its topic's build builds it, field for field.
 #[derive(Debug, PartialEq)]
@@ -145,7 +141,7 @@ pub struct Payload {
     message: Message,
 }
 
-pub type TopicPublisher = control_core::test_support::generated::TopicPublisher<Payload>;
+pub type TopicPublisher = node_test_support::generated::TopicPublisher<Payload>;
 
 /// The members of a node whose subscriptions carry the messages queued on them, each once, and
 /// whose actions and service decide the goals and the requests queued on them, once each, each
@@ -189,7 +185,7 @@ pub struct Members {
     plan_check_answers: check_arm_move::Answers,
 }
 
-pub type NodeRunner = control_core::test_support::generated::NodeRunner<Members, Payload>;
+pub type NodeRunner = node_test_support::generated::NodeRunner<Members, Payload>;
 
 /// The first message published on `topic` through `runner`, taken, which `topic`'s own build
 /// built.
@@ -209,7 +205,7 @@ fn first_on(runner: &NodeRunner, topic: &str) -> Message {
 macro_rules! emitted {
     ($topic:ident ($($field:ident: $type:ty),*) => $variant:ident $(, $item:item)*) => {
         pub mod $topic {
-            use crate::{Message, NodeRunner, Payload, Result, TopicPublisher};
+            use crate::node_macros_tests::{Message, NodeRunner, Payload, Result, TopicPublisher};
 
             pub const TOPIC: &str = module_path!();
 
@@ -236,7 +232,7 @@ macro_rules! emitted {
 macro_rules! subscribed {
     ($topic:ident: $queued:ident { $($field:ident: $type:ty),* $(,)? }) => {
         pub mod $topic {
-            use crate::{NodeRunner, Result, Subscription};
+            use crate::node_macros_tests::{NodeRunner, Result, Subscription};
 
             pub struct Message {
                 $(pub $field: $type),*
@@ -341,7 +337,7 @@ emitted! {
         gripper_names: Vec<String>,
         gripper_openings: Vec<f64>
     ) => LimbStates,
-    pub use crate::GraspPoint as MessageGraspPointsItem;
+    pub use crate::node_macros_tests::GraspPoint as MessageGraspPointsItem;
 }
 
 subscribed! {
@@ -381,7 +377,7 @@ emitted! {
 
 /// The node's payload of a message of transforms, and the topic of its publisher.
 pub mod transforms {
-    use crate::{Message, Payload, Result};
+    use crate::node_macros_tests::{Message, Payload, Result};
 
     pub const TOPIC: &str = module_path!();
 
@@ -442,7 +438,7 @@ macro_rules! action {
         pub mod $action {
             use std::sync::Arc;
 
-            use crate::{CancelCause, NodeRunner, QueuedGoals, Record, Result, Seen};
+            use crate::node_macros_tests::{CancelCause, NodeRunner, QueuedGoals, Record, Result, Seen};
 
             $($item)*
 
@@ -457,9 +453,9 @@ macro_rules! action {
             /// How each goal of the action ended.
             pub type Ends = Record<Seen<GoalResult, FailureKind>>;
 
-            pub type GoalRequest = crate::GoalRequest<GoalRequestData>;
+            pub type GoalRequest = crate::node_macros_tests::GoalRequest<GoalRequestData>;
 
-            pub type GoalDecision = crate::GoalDecision<FailureKind>;
+            pub type GoalDecision = crate::node_macros_tests::GoalDecision<FailureKind>;
 
             #[derive(Default)]
             pub struct GoalContext {
@@ -475,12 +471,6 @@ macro_rules! action {
 
                 pub fn cancel_cause(&self) -> Option<CancelCause> {
                     self.cancel.clone().map(CancelCause)
-                }
-
-                pub async fn cancel_signal(&self) {
-                    if self.cancel.is_none() {
-                        std::future::pending::<()>().await;
-                    }
                 }
 
                 pub async fn complete(&self, $($field: $type),*) -> Result<()> {
@@ -612,7 +602,7 @@ action!(move_to_ready, ready_goals, ready_decisions, ready_ends, {
         pub duration_s: f64,
     }
 
-    pub use crate::GraspPoint as MoveToReadyResultGraspPointsItem;
+    pub use crate::node_macros_tests::GraspPoint as MoveToReadyResultGraspPointsItem;
 } result {
     frame: String,
     timestamp: std::time::SystemTime,
@@ -625,7 +615,7 @@ action!(move_to_home, home_goals, home_decisions, home_ends, {
         pub duration_s: f64,
     }
 
-    pub use crate::GraspPoint as MoveToHomeResultGraspPointsItem;
+    pub use crate::node_macros_tests::GraspPoint as MoveToHomeResultGraspPointsItem;
 } result {
     frame: String,
     timestamp: std::time::SystemTime,
@@ -642,11 +632,27 @@ action!(move_lift, lift_goals, lift_decisions, lift_ends, {
     }
 } result { final_joint_position: f64, action_time: f64 });
 
+/// The cancel signal of each goal context of the `$action`s, whose handlers await their caller's
+/// cancel: it resolves once the caller has cancelled the goal, and never before.
+macro_rules! awaits_cancel {
+    ($($action:ident),*) => {
+        $(impl $action::GoalContext {
+            pub async fn cancel_signal(&self) {
+                if self.cancel.is_none() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        })*
+    };
+}
+
+awaits_cancel!(execute_joint_path, move_to_ready, move_to_home);
+
 /// limb_motion's check_arm_move: its requests' fields, its response and its error reply; it
 /// answers each request the runner queues on `plan_checks`, recording each answer on
 /// `plan_check_answers`, then the node stops.
 pub mod check_arm_move {
-    use crate::{NodeRunner, Record, Result, take_queued};
+    use crate::node_macros_tests::{NodeRunner, Record, Result, take_queued};
 
     failure_kinds!();
 
@@ -721,14 +727,14 @@ pub mod check_arm_move {
 }
 
 pub mod runtime {
-    pub use crate::CancellationToken;
+    pub use super::CancellationToken;
 }
 
 /// The node's wrapper of a generated goal context.
 pub struct Generated<C>(pub C);
 
 mod port {
-    use peppygen::{
+    use super::{
         collision_status, leader_left_arm, leader_left_arm_pose, leader_left_gripper,
         leader_right_arm, leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper,
         limb_states, right_arm, right_gripper, transforms,
@@ -736,7 +742,7 @@ mod port {
 
     control_core::messaging!(pub Peppy);
 
-    arm_control_core::arm_port! {
+    crate::arm_port! {
         messaging: Peppy,
         arm_setpoints: [left_arm::joint_setpoints, right_arm::joint_setpoints],
         gripper_setpoints: [left_gripper::gripper_setpoints, right_gripper::gripper_setpoints],
@@ -750,13 +756,13 @@ mod port {
 }
 
 mod streams {
-    use peppygen::{
+    use super::{
         governor_control, leader_left_arm, leader_left_arm_pose, leader_left_gripper,
         leader_right_arm, leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper,
         lift, right_arm, right_gripper,
     };
 
-    arm_control_core::arm_listeners! {
+    crate::arm_listeners! {
         joint_commands: [leader_left_arm::joint_setpoints, leader_right_arm::joint_setpoints],
         pose_commands: [leader_left_arm_pose::pose_setpoints, leader_right_arm_pose::pose_setpoints],
         gripper_commands: [
@@ -768,17 +774,17 @@ mod streams {
         governor_controls: governor_control,
     }
 
-    arm_control_core::lift_listener! {
+    crate::lift_listener! {
         joint_states: lift::joint_states,
     }
 }
 
 mod lift_port {
-    use peppygen::{lift, lift_states};
+    use super::{lift, lift_states};
 
-    use crate::port::Peppy;
+    use super::port::Peppy;
 
-    arm_control_core::lift_port! {
+    crate::lift_port! {
         messaging: Peppy,
         setpoints: lift::joint_setpoints,
         states: lift_states,
@@ -786,40 +792,40 @@ mod lift_port {
 }
 
 mod actions {
-    use peppygen::{
+    use super::{
         check_arm_move, execute_joint_path, move_arm, move_arm_joints, move_gripper, move_lift,
         move_to_home, move_to_ready,
     };
 
-    use crate::Generated;
+    use super::Generated;
 
-    arm_control_core::arm_move_handlers! {
+    crate::arm_move_handlers! {
         context: Generated,
         move_arm_joints: move_arm_joints,
         move_arm: move_arm,
         check_arm_move: check_arm_move,
     }
 
-    arm_control_core::gripper_move_handler! {
+    crate::gripper_move_handler! {
         context: Generated,
         move_gripper: move_gripper,
     }
 
-    arm_control_core::joint_path_handler! {
+    crate::joint_path_handler! {
         context: Generated,
         execute_joint_path: execute_joint_path,
     }
 
-    arm_control_core::posture_handlers! {
+    crate::posture_handlers! {
         context: Generated,
-        clock: control_core::test_support::shared_runtime_clock,
+        clock: node_test_support::shared_runtime_clock,
         move_to_ready: [move_to_ready, MoveToReadyResultGraspPointsItem],
         move_to_home: [move_to_home, MoveToHomeResultGraspPointsItem],
     }
 
-    arm_control_core::lift_move_handler! {
+    crate::lift_move_handler! {
         context: Generated,
-        clock: control_core::test_support::runtime_clock,
+        clock: node_test_support::runtime_clock,
         move_lift: move_lift,
     }
 }

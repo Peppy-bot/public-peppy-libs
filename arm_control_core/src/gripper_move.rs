@@ -640,7 +640,7 @@ pub async fn end_gripper_move(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::LEFT;
+    use arm_fixtures::LEFT;
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

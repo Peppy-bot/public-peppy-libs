@@ -1207,14 +1207,14 @@ pub fn commit_both(planners: &mut PerArm<Planner, ARMS>, governed: &PerArm<Joint
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LEFT, RIGHT};
+    use arm_fixtures::{BOTH_HELD, LEFT, RIGHT};
 
     use std::sync::atomic::AtomicBool;
 
     use crate::planner::Goal;
     use crate::planner::Tick;
     use crate::test_support::{
-        ARMS_WOULD_MEET, BOTH_HELD, NO_STOP, OpenGuard, Refusing, claimed, claimed_move_slot,
+        ARMS_WOULD_MEET, NO_STOP, OpenGuard, Refusing, claimed, claimed_move_slot,
         distance_to_segment, measured_at_setpoints, path_goal_through, plan_config,
         planner_holding, share_reply, standing_at, test_guard, test_settle,
     };

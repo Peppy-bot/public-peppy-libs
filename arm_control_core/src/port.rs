@@ -522,7 +522,7 @@ mod tests {
     use frame_tree::TransformRecord;
     use srs_model::nalgebra::{Translation3, UnitQuaternion};
 
-    use crate::test_support::{LEFT, RIGHT};
+    use arm_fixtures::{LEFT, RIGHT};
 
     /// A message as its slot's build builds it, field for field.
     #[derive(Debug, PartialEq)]

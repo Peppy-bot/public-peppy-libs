@@ -234,7 +234,7 @@ impl NodeTime {
 mod tests {
     use super::*;
 
-    use crate::test_support::{RUNTIME_NS, runtime_clock, unticked};
+    use node_test_support::{RUNTIME_NS, runtime_clock, unticked};
 
     /// How far the runtime clock of [`stepping_clock`] moves on at each read.
     const CLOCK_STEP: Duration = Duration::from_millis(1);

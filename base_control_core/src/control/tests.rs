@@ -9,7 +9,7 @@ use control_core::odometry::WheelSetpoint;
 use control_core::port::PortError;
 use control_core::stream_window::SILENT_AFTER_NS;
 use control_core::sync::lock_ignoring_poison;
-use control_core::test_support::{RUNTIME_NS, runtime_clock};
+use node_test_support::{RUNTIME_NS, runtime_clock};
 
 use crate::config::BaseParameters;
 use crate::test_rig::{AXES, HOLDER, NoGoal, params};

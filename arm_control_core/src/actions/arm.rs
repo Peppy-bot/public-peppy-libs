@@ -669,7 +669,8 @@ mod tests {
     use srs_model::TARGET_SLACK;
 
     use crate::robot::arm_name;
-    use crate::test_support::{LEFT, RIGHT, V2, postures};
+    use crate::robot::postures_of;
+    use arm_fixtures::{LEFT, RIGHT, V2, driven};
 
     use hegel::TestCase;
     use hegel::generators as gs;
@@ -705,11 +706,12 @@ mod tests {
     #[test]
     fn a_joint_target_a_hair_outside_its_limits_is_taken_at_the_limit_and_one_farther_out_refused()
     {
-        let limits = PerArm::from_fn(|arm| crate::test_support::bundled_arm(V2, arm).limits());
+        let limits = PerArm::from_fn(|arm| arm_fixtures::bundled_arm(V2, arm).limits());
         let elbow = limits[LEFT][3];
         let mut goal = JointMoveFields {
             arm_name: arm_name(LEFT),
-            joint_positions: postures(V2, states::HOME)[LEFT],
+            joint_positions: postures_of(driven(V2), states::HOME).expect("each arm's posture")
+                [LEFT],
             duration_s: 1.0,
             settle_tolerances_rad: [0.01; ARM_DOF],
             settle_timeout_s: 1.0,
@@ -849,7 +851,7 @@ mod tests {
     }
 
     fn limits() -> JointLimits {
-        PerArm::from_fn(|arm| crate::test_support::bundled_arm(V2, arm).limits())
+        PerArm::from_fn(|arm| arm_fixtures::bundled_arm(V2, arm).limits())
     }
 
     fn joint_move(arm_name: &str, joint_positions: JointVec) -> JointMoveFields<'_> {

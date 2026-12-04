@@ -15,6 +15,6 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]
-control_core = { path = "../control_core", features = ["testing"] }
 hegeltest = { version = "0.51", features = ["static-engine"] }
+node_test_support = { path = "../node_test_support" }
 tokio = { version = "1", features = ["rt", "test-util"] }

@@ -247,7 +247,8 @@ mod tests {
     use crate::liveness::Readiness;
     use crate::robot::gripper_name;
     use crate::streams::LeaderActivity;
-    use crate::test_support::{LEFT, RIGHT, Witness, shared};
+    use crate::test_support::{Witness, shared};
+    use arm_fixtures::{LEFT, RIGHT};
 
     /// The refusal of an admission that refuses.
     fn refusal<T, E>(admitted: std::result::Result<T, E>) -> E {

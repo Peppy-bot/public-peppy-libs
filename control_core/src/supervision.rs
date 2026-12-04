@@ -52,7 +52,7 @@ mod tests {
 
     use tokio::sync::oneshot;
 
-    use crate::test_support::Logged;
+    use node_test_support::Logged;
 
     #[tokio::test]
     async fn the_first_task_to_end_stops_the_node_and_shuts_the_others_down() {

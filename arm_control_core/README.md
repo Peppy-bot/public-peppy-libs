@@ -60,7 +60,8 @@ measured joints (`Planner::root_ee_pose_on`).
 | `streams.rs` | what the loop's streams deliver: `JointState` of a part of any joint count (`ArmState` an arm's), `GripperState`, `GripperCommand`, `GovernorConfig`, `LeaderActivity`, when a leader last streamed a limb, and the lift's measured state; the parse of each message, a pose setpoint placed by the robot's tree, and `follow_pair`, the receive policy of a paired stream | the node's listeners hand each message over field for field at the boundary |
 | `outputs.rs` | `Outputs`, the output port the loop sends through, `Publishers`, every output with its throttled failure log (control_core's `Slot`), its stamp on the runtime clock and the take of each snapshot's transforms into the robot's tree, and `LimbStateSnapshot` | the node implements the port over its publishers; one stamp and one failure log for every backbone |
 | `transforms.rs` | `JointTransforms`, the message on transforms of every arm and finger joint at a snapshot's measurement | the joints the loop measures are the library's |
-| `test_support.rs` | the fixtures the tests of this crate and of a node on it share, behind the `testing` feature for a node's | one set of bundled arms, planners and guards for every suite |
+| `test_support.rs` | the fixtures the unit tests of this crate share beside `arm_fixtures`' robots: the planners, guards, goal contexts and goals of the tests | one set of planners and guards for every suite of the crate |
+| `node_macros_tests.rs` | the tests of the macros a node expands, each against stand-ins of the generated items it names, the crate root standing in for the node's `peppygen` and `peppylib` in the unit tests' build | it builds the crate's own types (`TestBase`, `ArmParams`, `PlanConfig`, `Limbs`, `LiftStatus`), so it shares the unit tests' build |
 
 ## Testing
 

@@ -1554,10 +1554,13 @@ mod tests {
     use srs_model::nalgebra::{UnitQuaternion, Vector3};
 
     use crate::robot::ARMS;
+    use crate::robot::postures_of;
     use crate::test_support::{
-        LEFT, PLATFORM, POSE_TEST_Q, RIGHT, V1, V2, Witness, Witnessed, WitnessedEnd, bundled_arm,
-        claimed_move_slot, fixed_base, frees_before_it_reports, plan_config, planner_holding,
-        postures, seen, standing_at,
+        Witness, Witnessed, WitnessedEnd, claimed_move_slot, frees_before_it_reports, plan_config,
+        planner_holding, seen, standing_at,
+    };
+    use arm_fixtures::{
+        LEFT, PLATFORM, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, driven, fixed_base,
     };
 
     /// The slack the stream test reads its arrival against.
@@ -2640,8 +2643,8 @@ mod tests {
         let horizontal = |pose: &Isometry3<f64>| pose.translation.x.hypot(pose.translation.y);
         for model_id in [V1, V2] {
             let (ready, home) = (
-                postures(model_id, states::READY),
-                postures(model_id, states::HOME),
+                postures_of(driven(model_id), states::READY).expect("each arm's posture"),
+                postures_of(driven(model_id), states::HOME).expect("each arm's posture"),
             );
             for arm in PerArm::<(), ARMS>::ids() {
                 let model = bundled_arm(model_id, arm);
@@ -2687,7 +2690,10 @@ mod tests {
             let off_rad = pose.rotation.angle_to(&expected.rotation);
             off_m < 1e-3 && off_rad < 5e-3
         };
-        let (ready, home) = (postures(V2, states::READY), postures(V2, states::HOME));
+        let (ready, home) = (
+            postures_of(driven(V2), states::READY).expect("each arm's posture"),
+            postures_of(driven(V2), states::HOME).expect("each arm's posture"),
+        );
         for arm in PerArm::<(), ARMS>::ids() {
             let (ready_grasp, home_grasp) = if arm == RIGHT {
                 (right_ready, right_home)
@@ -3055,7 +3061,7 @@ mod tests {
     // has a plan once the goal leaves it out, ending at the turn the hand starts with.
     #[test]
     fn a_position_alone_keeps_the_turn_the_hand_starts_with() {
-        let held = postures(V2, states::READY)[RIGHT];
+        let held = postures_of(driven(V2), states::READY).expect("each arm's posture")[RIGHT];
         let mut planner = launcher_planner(RIGHT, held);
         let start = planner.root_ee_pose(&held);
         let target = Isometry3::from_parts(
@@ -3079,7 +3085,7 @@ mod tests {
     // A 1 cm lift takes under a second at the launcher's limits.
     #[test]
     fn a_one_centimeter_line_takes_under_a_second() {
-        let held = postures(V2, states::READY)[RIGHT];
+        let held = postures_of(driven(V2), states::READY).expect("each arm's posture")[RIGHT];
         let mut planner = launcher_planner(RIGHT, held);
         let mut lift = planner.root_ee_pose(&held);
         lift.translation.vector.z += 0.01;
@@ -3094,7 +3100,7 @@ mod tests {
     // before it: it takes the time of the states it keeps.
     #[test]
     fn a_line_rests_at_no_near_repeat_of_its_walk() {
-        let held = postures(V2, states::READY)[RIGHT];
+        let held = postures_of(driven(V2), states::READY).expect("each arm's posture")[RIGHT];
         let planner = launcher_planner(RIGHT, held);
         let moved = |by: f64| {
             let mut q = held;
@@ -3235,7 +3241,7 @@ mod tests {
             limits: model.limits(),
             ..plan_config()
         };
-        let start_q = postures(V2, states::READY)[arm];
+        let start_q = postures_of(driven(V2), states::READY).expect("each arm's posture")[arm];
         let mut planner = Planner::new(arm, model, &base, cfg);
         planner.commit(start_q);
         let start = planner.root_ee_pose(&start_q);
@@ -3343,7 +3349,7 @@ mod tests {
     #[test]
     fn a_line_through_the_straight_arm_steps_within_the_velocity_limits() {
         let arm = RIGHT;
-        let ready = postures(V2, states::READY)[arm];
+        let ready = postures_of(driven(V2), states::READY).expect("each arm's posture")[arm];
         let mut planner = launcher_planner(arm, ready);
         let mut straight = ready;
         straight[ELBOW] = planner.cfg.limits[ELBOW].lo;
@@ -3500,7 +3506,8 @@ mod tests {
     /// them, is the one at that lift's position.
     #[test]
     fn a_planner_stands_on_the_frame_of_the_tick() {
-        let home = postures(PLATFORM, robot_description::states::HOME);
+        let home = postures_of(driven(PLATFORM), robot_description::states::HOME)
+            .expect("each arm's posture");
         let model = bundled_arm(PLATFORM, LEFT);
         let lowest = model
             .base_frame_at(&[0.0])

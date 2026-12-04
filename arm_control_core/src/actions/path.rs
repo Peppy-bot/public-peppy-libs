@@ -566,7 +566,8 @@ mod tests {
     use super::*;
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::liveness::Readiness;
-    use crate::test_support::{LEFT, RIGHT, shared};
+    use crate::test_support::shared;
+    use arm_fixtures::{LEFT, RIGHT};
     use control_core::loop_time::Instants;
     use control_core::move_slot::MoveSlot;
 
@@ -578,7 +579,8 @@ mod tests {
 
     use crate::robot::{ARMS, arm_in};
     use crate::streams::LeaderActivity;
-    use crate::test_support::{V1, Witness, WitnessedEnd, bundled_arm, seen, standing_at};
+    use crate::test_support::{Witness, WitnessedEnd, seen, standing_at};
+    use arm_fixtures::{V1, bundled_arm};
     use robot_description::PerArm;
 
     /// Both arms' joints, the left arm's `left` in every joint and the right

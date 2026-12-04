@@ -602,9 +602,9 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, PI};
 
     use control_core::robot_tree::MOBILE_ROBOT_FRAME;
-    use control_core::test_support::Logged;
     use frame_tree::TransformRecord;
     use frame_tree::arithmetic::{quaternion_of_yaw, rotate};
+    use node_test_support::Logged;
     use tokio::sync::mpsc;
 
     use crate::config::{BaseParameters, SlowestSpeeds};

@@ -440,7 +440,7 @@ fn held_arm(separating: PerArm<bool, ARMS>) -> Option<ArmId> {
 mod tests {
     use super::*;
     use crate::test_support::NO_PATHS;
-    use crate::test_support::{LEFT, RIGHT};
+    use arm_fixtures::{LEFT, RIGHT};
 
     /// The separating hold's choice of arm, pinned as a table without any
     /// geometry.
