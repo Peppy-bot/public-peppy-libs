@@ -590,6 +590,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_precise_gate_passes_a_turn_of_the_travel_heading_and_a_drive_of_the_travel_distance() {
+        let mut gate = ScanGate::new(&MappingParameters {
+            check_min_dist_and_heading_precisely: true,
+            ..parameters()
+        });
+        let at = |x: f64, yaw: f64| Pose2::new(x, 0.0, yaw);
+        assert!(gate.passes(0, at(0.0, 0.0)));
+        assert!(!gate.passes(1_000_000_000, at(0.0, 0.0)), "the second scan");
+        assert!(!gate.passes(2_000_000_000, at(0.0, 0.0)), "the third scan");
+        assert!(!gate.passes(3_000_000_000, at(0.0, 0.0)), "the fourth scan");
+        assert!(gate.passes(4_000_000_000, at(0.0, 0.5)), "a turn in place");
+        assert!(
+            !gate.passes(5_000_000_000, at(0.0, 0.99)),
+            "too small a turn"
+        );
+        // 0.47 m is past the imprecise gate's 0.8 of the squared distance.
+        assert!(
+            !gate.passes(6_000_000_000, at(0.47, 0.5)),
+            "too short a drive"
+        );
+        assert!(gate.passes(7_000_000_000, at(0.5, 0.5)));
+    }
+
+    #[test]
     fn tf2_gives_the_heading_back_in_minus_pi_to_pi() {
         assert!((tf2_yaw(0.3) - 0.3).abs() < 1e-15);
         assert!((tf2_yaw(2.0 * std::f64::consts::PI + 0.3) - 0.3).abs() < 1e-14);
