@@ -305,10 +305,24 @@ impl Reference {
     }
 }
 
+/// What a comparison asks of our mean against the reference's.
+#[derive(Clone, Copy, Debug)]
+enum Holds {
+    /// Our mean lies at most twice the reference's standard error above its mean.
+    NoWorse,
+    /// Our mean lies at most twice the reference's standard error below its mean.
+    NoSmaller,
+}
+
 /// The comparison of one statistic over the seeds: each seed's value here and in
-/// `reference`, and whether our mean lies at most twice the reference's standard error
-/// above its mean.
-fn compare(reference: Reference, name: &str, statistic: &str, rows: &[(i64, f64, f64)]) -> bool {
+/// `reference`, and whether our mean holds against the reference's as `holds` asks.
+fn compare(
+    reference: Reference,
+    name: &str,
+    statistic: &str,
+    rows: &[(i64, f64, f64)],
+    holds: Holds,
+) -> bool {
     let ours: Vec<f64> = rows.iter().map(|&(_, ours, _)| ours).collect();
     let theirs: Vec<f64> = rows.iter().map(|&(.., theirs)| theirs).collect();
     let mean_of = |values: &[f64]| metrics::mean(values).expect("ten seeds");
@@ -337,12 +351,18 @@ fn compare(reference: Reference, name: &str, statistic: &str, rows: &[(i64, f64,
          {their_error:.3} | {:+.3} |",
         our_mean - their_mean
     );
-    let bound = their_mean + 2.0 * their_error;
+    let (bound, side) = match holds {
+        Holds::NoWorse => (their_mean + 2.0 * their_error, "above"),
+        Holds::NoSmaller => (their_mean - 2.0 * their_error, "below"),
+    };
     println!(
         "our mean {our_mean:.4} against {reference}'s bound {bound:.4}, its mean and twice \
-         its standard error\n"
+         its standard error {side}\n"
     );
-    our_mean <= bound
+    match holds {
+        Holds::NoWorse => our_mean <= bound,
+        Holds::NoSmaller => our_mean >= bound,
+    }
 }
 
 /// Fails the test naming each comparison of `held` that does not hold.
@@ -396,7 +416,13 @@ fn mapping_is_no_worse_than_slam_toolboxs() {
         held.push((
             scenario.name.clone(),
             statistic,
-            compare(Reference::SlamToolbox, &scenario.name, statistic, &rows),
+            compare(
+                Reference::SlamToolbox,
+                &scenario.name,
+                statistic,
+                &rows,
+                Holds::NoWorse,
+            ),
         ));
     }
     assert_all_hold(&held, "maps");
@@ -599,7 +625,12 @@ fn truths_of(scans: &[PreparedScan], motion: PlanarMotion) -> Vec<PlanarPose> {
 }
 
 // Through the splice, the drive's localization is scan matching alone: `Localization` holds
-// no search to start.
+// no search to start. Its position error after the splice is no worse than slam_toolbox's,
+// and its deviation no smaller: a scan's deviations are those of its match against the map
+// about the pose karto gives it (src/mapper.rs `covariance_against_map`), where
+// slam_toolbox publishes the covariance of karto's sequential match, so they count how far
+// the map places the scan from that pose once the base stands where no odometry followed
+// it.
 #[test]
 #[ignore = "reads the local datasets: run.sh --datasets runs it"]
 fn after_the_splice_localization_keeps_its_estimate_as_slam_toolboxs_does() {
@@ -683,14 +714,28 @@ fn after_the_splice_localization_keeps_its_estimate_as_slam_toolboxs_does() {
             errors.push((seed, ours_after.0, theirs_after.0));
             deviations.push((seed, ours_after.1, theirs_after.1));
         }
-        for (statistic, rows) in [
-            ("mean position error after the splice (m)", &errors),
-            ("mean position deviation after the splice (m)", &deviations),
+        for (statistic, rows, holds) in [
+            (
+                "mean position error after the splice (m)",
+                &errors,
+                Holds::NoWorse,
+            ),
+            (
+                "mean position deviation after the splice (m)",
+                &deviations,
+                Holds::NoSmaller,
+            ),
         ] {
             held.push((
                 scenario.name.clone(),
                 statistic,
-                compare(Reference::SlamToolbox, &scenario.name, statistic, rows),
+                compare(
+                    Reference::SlamToolbox,
+                    &scenario.name,
+                    statistic,
+                    rows,
+                    holds,
+                ),
             ));
         }
     }
@@ -764,7 +809,13 @@ fn localization_is_no_worse_than_slam_toolboxs() {
         held.push((
             scenario.name.clone(),
             statistic,
-            compare(Reference::SlamToolbox, &scenario.name, statistic, &rows),
+            compare(
+                Reference::SlamToolbox,
+                &scenario.name,
+                statistic,
+                &rows,
+                Holds::NoWorse,
+            ),
         ));
     }
     assert_all_hold(&held, "localizes");
@@ -1094,7 +1145,7 @@ fn from_each_start_the_search_converges_as_amcl_does() {
             held.push((
                 name.clone(),
                 statistic,
-                compare(Reference::Amcl, name, statistic, rows),
+                compare(Reference::Amcl, name, statistic, rows, Holds::NoWorse),
             ));
         }
     }

@@ -2,7 +2,7 @@
 //! of points about it, from a Hegel test case; rooms, drives around them with drifting
 //! odometry, from a test case or a fixed [`Stream`]; and the scans a laser reads in them.
 
-use camera_core::laser_scan::{LaserScan, NO_RETURN_MARK_M, Sweep};
+use camera_core::laser_scan::{LaserScan, NO_RETURN_MARK_M, Sweep, UNMEASURED_MARK_M};
 use chain_kinematics::Draws;
 use control_core::planar_pose::PlanarPose;
 use hegel::TestCase;
@@ -239,12 +239,22 @@ impl Room {
     /// The scan of a laser all around a base at `pose`, along the bearings that karto
     /// reads it at.
     pub fn scan(&self, pose: PlanarPose) -> LaserScan {
+        self.scan_blocked_ahead(pose, 0.0)
+    }
+
+    /// [`Room::scan`] with each ray within `half_angle_rad` of ahead unmeasured, as a base's
+    /// own body blocks a lidar mounted behind it.
+    pub fn scan_blocked_ahead(&self, pose: PlanarPose, half_angle_rad: f64) -> LaserScan {
         let increment = (std::f64::consts::TAU / SCAN_BEAMS as f64) as f32;
         let angle_min = -std::f32::consts::PI;
         let ranges: Vec<f32> = (0..SCAN_BEAMS)
             .map(|beam| {
                 let bearing = f64::from(angle_min) + beam as f64 * f64::from(increment);
-                self.range([pose.x(), pose.y()], pose.yaw() + bearing)
+                if bearing.abs() < half_angle_rad {
+                    UNMEASURED_MARK_M
+                } else {
+                    self.range([pose.x(), pose.y()], pose.yaw() + bearing)
+                }
             })
             .collect();
         LaserScan::parse(

@@ -71,13 +71,24 @@ pub fn map_of(
     odometry: &[PlanarPose],
     parameters: MappingParameters,
 ) -> Mapping {
+    map_of_scans(drive, odometry, |truth| room.scan(truth), parameters)
+}
+
+/// The map of a drive whose scan at each pose of `drive` is `scan_at` that pose, the base at
+/// `odometry` by odometry.
+pub fn map_of_scans(
+    drive: &[PlanarPose],
+    odometry: &[PlanarPose],
+    scan_at: impl Fn(PlanarPose) -> LaserScan,
+    parameters: MappingParameters,
+) -> Mapping {
     let mut mapping = Mapping::start(parameters).expect("valid parameters");
     for (index, (truth, odometry)) in drive.iter().zip(odometry).enumerate() {
         mapping
             .add(&placed(
                 index as i64 * SCAN_PERIOD_NS,
                 *odometry,
-                &room.scan(*truth),
+                &scan_at(*truth),
             ))
             .expect("a scan");
     }
@@ -91,7 +102,12 @@ pub fn room_map_of(
     odometry: &[PlanarPose],
     parameters: MappingParameters,
 ) -> RoomMap {
-    map_of(room, drive, odometry, parameters)
+    finished(map_of(room, drive, odometry, parameters))
+}
+
+/// `mapping` finished, with [`localization_parameters`].
+pub fn finished(mapping: Mapping) -> RoomMap {
+    mapping
         .finish(MAPPING_START_UNIX_NS, localization_parameters())
         .expect("valid parameters")
         .expect("the drive maps the room")

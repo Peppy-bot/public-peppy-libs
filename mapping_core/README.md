@@ -47,7 +47,14 @@ or messaging dependencies; the library takes 2-D scans and names no sensor.
   from an initial pose; or from a mapping's estimate when `Mapping::finish` ends mapping.
 - A `MapPose` carries the standard deviations of its match, the square roots of the larger
   eigenvalue of the match's 2 x 2 position covariance and of its yaw variance, and the base
-  is localized while they lie within the localization's matching limits.
+  is localized while they lie within the localization's matching limits. A localization's
+  match is the scan's, at the pose karto gives it, against the map's own scans within the
+  loop search's distance, unpenalized and refined, and its covariance is taken about that
+  pose: the outer product of the best position's offset from it added to the position block,
+  and the square of the best heading's offset to the yaw variance. slam_toolbox publishes
+  the covariance of karto's sequential match against the running buffer, which after a start
+  holds the map's scan nearest the start alone (lib/karto_sdk/src/Mapper.cpp:2820-2829), so
+  a scan that sees what that scan did not matches it weakly while its pose stays right.
 - `GlobalLocalization` finds the base's pose in a map from no known pose, as Nav2 1.5.2's
   AMCL localizes globally once `reinitialize_global_localization` starts it:
   `max_particles` particles spread over the free cells of the map's grid, weighed by AMCL's
