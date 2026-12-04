@@ -266,7 +266,7 @@ const TURN_END_RAD: f64 = 1e-6;
 
 /// How far below the finest a value lies, as a share of the finest, and is
 /// still taken: past the rounding of the sums that give the finest, which
-/// lands botshare_sim's 5 mm at 0.005000000000000001.
+/// lands botshare_openarm_sim's 5 mm at 0.005000000000000001.
 const FINEST_SLACK: f64 = 1e-9;
 /// The significant digits a refusal shows the finest with.
 const SHOWN_DIGITS: i32 = 9;
