@@ -12,7 +12,9 @@
 extern crate self as peppygen;
 extern crate self as peppylib;
 
-pub use control_core::test_support::generated::{CancellationToken, Error, IDENTITY, Result};
+pub use control_core::test_support::generated::{
+    Error, IDENTITY, Processor, ProducerRef, Result, Subscription,
+};
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -24,78 +26,25 @@ use control_core::fault::Fault;
 use control_core::node_clock::{NodeClock, clock_closed};
 use control_core::port::Messaging;
 use control_core::robot_tree::RobotTree;
+use control_core::test_support::generated::take_queued;
 use frame_tree::{FrameName, LookupTime, MovingMessage, Stamp, TransformRecord};
 
-/// The producer of a received message, or of a service the node asks.
+/// The members of a node whose link of transforms carries the messages of `moving` on
+/// transforms and those of `fixed` on static_transforms, each once, to its one subscription;
+/// whose subscription to its clock gives the times of `ticks`, then its end; and whose
+/// robot_init, bound to the producer `robot_init`, answers each ask of is_ready, recorded in
+/// `asked`, with the next answer of `readiness`, and not ready once they run out.
 #[derive(Default)]
-pub struct ProducerRef {
-    pub core_node: String,
-    pub instance_id: String,
-}
-
-/// The instance the runtime bound the node to, with the clock it binds the node to.
-#[derive(Default)]
-pub struct Processor {
-    clock: ClockBinding,
-}
-
-impl Processor {
-    pub fn clock(&self) -> &ClockBinding {
-        &self.clock
-    }
-}
-
-/// The clock the runtime binds a node to: the wall clock, or the clock of the simulated domain
-/// it names.
-#[derive(Default)]
-pub struct ClockBinding(Option<String>);
-
-impl ClockBinding {
-    pub fn domain(&self) -> Option<&str> {
-        self.0.as_deref()
-    }
-}
-
-/// A node whose link of transforms carries the messages of `moving` on transforms and those of
-/// `fixed` on static_transforms, each once, to its one subscription; whose subscription to its
-/// clock gives the times of `ticks`, then its end; and whose robot_init, bound to the producer
-/// `robot_init`, answers each ask of is_ready, recorded in `asked`, with the next answer of
-/// `readiness`, and not ready once they run out.
-#[derive(Default)]
-pub struct NodeRunner {
+pub struct Members {
     moving: Mutex<Vec<(ProducerRef, other_transforms::transforms::Message)>>,
     fixed: Mutex<Vec<(ProducerRef, other_transforms::static_transforms::Message)>>,
-    processor: Processor,
     ticks: Mutex<VecDeque<u64>>,
     robot_init: ProducerRef,
     readiness: Mutex<VecDeque<bool>>,
     asked: Mutex<Vec<(String, Duration)>>,
-    stopped: CancellationToken,
 }
 
-impl NodeRunner {
-    pub fn processor(&self) -> &Processor {
-        &self.processor
-    }
-
-    pub fn cancellation_token(&self) -> &CancellationToken {
-        &self.stopped
-    }
-}
-
-/// A held subscription: the messages its topic carries, in order, then its end.
-pub struct Subscription<M>(VecDeque<(ProducerRef, M)>);
-
-impl<M> Subscription<M> {
-    /// The subscription to the messages `carried`, which it takes.
-    fn of(carried: &Mutex<Vec<(ProducerRef, M)>>) -> Self {
-        Self(std::mem::take(&mut *carried.lock().expect("an unpoisoned lock")).into())
-    }
-
-    pub async fn next(&mut self) -> Result<Option<(ProducerRef, M)>> {
-        Ok(self.0.pop_front())
-    }
-}
+pub type NodeRunner = control_core::test_support::generated::NodeRunner<Members, Payload>;
 
 /// The item of transforms each generated topic of transforms holds.
 #[derive(Debug, PartialEq)]
@@ -112,7 +61,7 @@ pub mod other_transforms {
         use std::time::SystemTime;
 
         pub use crate::TransformsItem as MessageTransformsItem;
-        use crate::{NodeRunner, Result, Subscription};
+        use crate::{NodeRunner, ProducerRef, Result, Subscription};
 
         pub struct Message {
             pub timestamp: SystemTime,
@@ -120,21 +69,21 @@ pub mod other_transforms {
             pub start_timestamp: SystemTime,
         }
 
-        pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<Message>> {
-            Ok(Subscription::of(&runner.moving))
+        pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<ProducerRef, Message>> {
+            Ok(Subscription::of(&runner.members.moving))
         }
     }
 
     pub mod static_transforms {
         pub use crate::TransformsItem as MessageTransformsItem;
-        use crate::{NodeRunner, Result, Subscription};
+        use crate::{NodeRunner, ProducerRef, Result, Subscription};
 
         pub struct Message {
             pub transforms: Vec<MessageTransformsItem>,
         }
 
-        pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<Message>> {
-            Ok(Subscription::of(&runner.fixed))
+        pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<ProducerRef, Message>> {
+            Ok(Subscription::of(&runner.members.fixed))
         }
     }
 }
@@ -157,7 +106,7 @@ pub mod clock {
     use std::collections::VecDeque;
 
     use crate::messaging::TopicBuffer;
-    use crate::{NodeRunner, Result};
+    use crate::{NodeRunner, Result, take_queued};
 
     /// One tick of a simulated domain's clock.
     pub struct ClockTick(u64);
@@ -179,8 +128,7 @@ pub mod clock {
 
     /// The subscription to the ticks of the node's clock, which it takes.
     pub async fn subscribe(runner: &NodeRunner, _buffer: TopicBuffer) -> Result<ClockSubscription> {
-        let ticks = std::mem::take(&mut *runner.ticks.lock().expect("an unpoisoned lock"));
-        Ok(ClockSubscription(ticks))
+        Ok(ClockSubscription(take_queued(&runner.members.ticks)))
     }
 
     /// The runtime's reading of its clock, or why it gives none before its first tick.
@@ -206,7 +154,7 @@ pub mod consumed_services {
             }
 
             pub fn bound_producer(runner: &NodeRunner) -> &ProducerRef {
-                &runner.robot_init
+                &runner.members.robot_init
             }
 
             pub async fn poll(
@@ -215,11 +163,13 @@ pub mod consumed_services {
                 timeout: Duration,
             ) -> Result<Response> {
                 runner
+                    .members
                     .asked
                     .lock()
                     .expect("an unpoisoned lock")
                     .push((target.instance_id.clone(), timeout));
                 let ready = runner
+                    .members
                     .readiness
                     .lock()
                     .expect("an unpoisoned lock")
@@ -239,6 +189,8 @@ pub mod transforms {
 
     pub use crate::TransformsItem as MessageTransformsItem;
     use crate::{Payload, Result};
+
+    pub const TOPIC: &str = module_path!();
 
     pub fn build_message(
         timestamp: SystemTime,
@@ -261,21 +213,7 @@ pub struct Payload {
     start_timestamp: SystemTime,
 }
 
-/// A publisher that records each payload it publishes.
-#[derive(Default)]
-pub struct TopicPublisher {
-    published: Mutex<Vec<Payload>>,
-}
-
-impl TopicPublisher {
-    pub async fn publish(&self, payload: Payload) -> Result<()> {
-        self.published
-            .lock()
-            .expect("an unpoisoned lock")
-            .push(payload);
-        Ok(())
-    }
-}
+pub type TopicPublisher = control_core::test_support::generated::TopicPublisher<Payload>;
 
 control_core::messaging!(pub Peppy);
 
@@ -341,7 +279,7 @@ async fn the_followers_take_both_topics_of_the_link_into_the_tree() {
     let (clock, ticks) = NodeClock::simulation();
     ticks.tick(21 * NANOS_PER_SECOND);
     let tree = Arc::new(RobotTree::new(Duration::from_secs(10), clock).expect("a window above 0"));
-    let runner = Arc::new(NodeRunner {
+    let runner = Arc::new(NodeRunner::with_members(Members {
         moving: Mutex::new(vec![(
             producer("backbone"),
             other_transforms::transforms::Message {
@@ -356,8 +294,8 @@ async fn the_followers_take_both_topics_of_the_link_into_the_tree() {
                 transforms: vec![item("arm", "camera", [0.0, 0.0, 1.0])],
             },
         )]),
-        ..NodeRunner::default()
-    });
+        ..Members::default()
+    }));
 
     follow::follow_tree(&runner, Arc::clone(&tree))
         .await
@@ -382,7 +320,8 @@ async fn the_followers_take_both_topics_of_the_link_into_the_tree() {
 // record's fields in the item's fields of the same name.
 #[tokio::test]
 async fn a_message_of_transforms_goes_out_field_for_field() {
-    let publisher = TopicPublisher::default();
+    let runner = NodeRunner::default();
+    let publisher = runner.publisher(transforms::TOPIC);
     let message = MovingMessage {
         timestamp: time(20),
         transforms: vec![TransformRecord::new(
@@ -398,12 +337,15 @@ async fn a_message_of_transforms_goes_out_field_for_field() {
 
     assert!(sent.is_ok(), "{sent:?}");
     assert_eq!(
-        *publisher.published.lock().expect("an unpoisoned lock"),
-        [Payload {
-            timestamp: time(20),
-            transforms: vec![item("base_link", "arm", [1.0, 2.0, 3.0])],
-            start_timestamp: time(1),
-        }]
+        *runner.published.lock().expect("an unpoisoned lock"),
+        [(
+            transforms::TOPIC,
+            Payload {
+                timestamp: time(20),
+                transforms: vec![item("base_link", "arm", [1.0, 2.0, 3.0])],
+                start_timestamp: time(1),
+            }
+        )]
     );
 }
 
@@ -424,10 +366,11 @@ async fn a_node_bound_to_no_simulated_domain_reads_the_wall_clock() {
 #[tokio::test(start_paused = true)]
 async fn the_simulation_clock_reads_its_domains_ticks_and_their_end_ends_the_node() {
     let runner = Arc::new(NodeRunner {
-        processor: Processor {
-            clock: ClockBinding(Some("world".to_owned())),
+        processor: Processor::bound_to_domain("world"),
+        members: Members {
+            ticks: Mutex::new(VecDeque::from([5, 9])),
+            ..Members::default()
         },
-        ticks: Mutex::new(VecDeque::from([5, 9])),
         ..NodeRunner::default()
     });
     let fault = Fault::default();
@@ -464,11 +407,11 @@ fn the_runtime_clock_reads_the_runtimes_reading_or_says_why_it_gives_none() {
 // within READY_ASK_TIMEOUT, and opens at its second answer, ready.
 #[tokio::test(start_paused = true)]
 async fn the_gate_opens_once_the_robots_initializer_reports_the_robot_ready() {
-    let runner = Arc::new(NodeRunner {
+    let runner = Arc::new(NodeRunner::with_members(Members {
         robot_init: producer("initializer"),
         readiness: Mutex::new(VecDeque::from([false, true])),
-        ..NodeRunner::default()
-    });
+        ..Members::default()
+    }));
 
     let ready = tokio::time::timeout(WAIT, startup::wait_until_ready(&runner))
         .await
@@ -476,7 +419,7 @@ async fn the_gate_opens_once_the_robots_initializer_reports_the_robot_ready() {
 
     assert!(ready);
     assert_eq!(
-        *runner.asked.lock().expect("an unpoisoned lock"),
+        *runner.members.asked.lock().expect("an unpoisoned lock"),
         [
             ("initializer".to_owned(), READY_ASK_TIMEOUT),
             ("initializer".to_owned(), READY_ASK_TIMEOUT)

@@ -13,10 +13,10 @@ extern crate self as peppygen;
 extern crate self as peppylib;
 
 pub use control_core::test_support::generated::{
-    CancelCause, CancellationToken, Decided, Error, IDENTITY, NANOS_PER_MILLI, Processor, Result,
+    CancelCause, Decisions, Error, GoalDecision, GoalRequest, IDENTITY, NANOS_PER_MILLI,
+    ProducerRef, QueuedGoals, Record, Result, Seen, Subscription,
 };
 
-use std::collections::VecDeque;
 use std::f64::consts::FRAC_PI_2;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -108,54 +108,17 @@ pub enum Payload {
     Transforms(MovingMessage),
 }
 
-/// What the node's publishers published, in order.
-type Published = Arc<Mutex<Vec<Payload>>>;
-
-/// A publisher that records each payload it publishes.
-pub struct TopicPublisher(Published);
-
-impl TopicPublisher {
-    pub async fn publish(&self, payload: Payload) -> Result<()> {
-        self.0.lock().expect("an unpoisoned lock").push(payload);
-        Ok(())
-    }
-}
+pub type TopicPublisher = control_core::test_support::generated::TopicPublisher<Payload>;
 
 /// The peer that sent a message.
 pub struct PeerInfo {
-    pub producer: Producer,
+    pub producer: ProducerRef,
 }
 
-/// A peer's instance.
-pub struct Producer {
-    pub instance_id: String,
-}
-
-/// A held subscription: the messages its topic carries, in order, then its end.
-pub struct Subscription<M>(VecDeque<(PeerInfo, M)>);
-
-impl<M> Subscription<M> {
-    /// The subscription to the messages `carried`, which it takes.
-    fn of(carried: &Mutex<Vec<(PeerInfo, M)>>) -> Self {
-        Self(std::mem::take(&mut *carried.lock().expect("an unpoisoned lock")).into())
-    }
-
-    pub async fn next(&mut self) -> Result<Option<(PeerInfo, M)>> {
-        Ok(self.0.pop_front())
-    }
-}
-
-/// The decisions of an action's handler, in order.
-pub type Decisions<K> = Arc<Mutex<Vec<Decided<K>>>>;
-
-/// A node whose publishers record what they publish, which refuses the declare of the publisher
-/// of `refused`, whose streams carry the messages queued on them, each once, and whose actions
-/// decide the goals queued on them, once each.
+/// The members of a node whose streams carry the messages queued on them, each once, and whose
+/// actions decide the goals queued on them, once each.
 #[derive(Default)]
-pub struct NodeRunner {
-    published: Published,
-    refused: Option<&'static str>,
-    stopped: CancellationToken,
+pub struct Members {
     wheels: Mutex<Vec<(PeerInfo, joint_states::Message)>>,
     setpoints: Mutex<Vec<(PeerInfo, drive_setpoints::Message)>>,
     drive_goals: Mutex<Vec<drive_base::GoalRequestData>>,
@@ -164,28 +127,7 @@ pub struct NodeRunner {
     move_decisions: Decisions<move_base::FailureKind>,
 }
 
-impl NodeRunner {
-    pub fn processor(&self) -> Processor {
-        Processor
-    }
-
-    pub fn cancellation_token(&self) -> &CancellationToken {
-        &self.stopped
-    }
-
-    /// The publisher of a topic.
-    fn publisher(&self) -> TopicPublisher {
-        TopicPublisher(Arc::clone(&self.published))
-    }
-
-    /// The publisher of `topic` as its declare gives it: the runtime refuses `refused`.
-    fn declared(&self, topic: &'static str) -> Result<TopicPublisher> {
-        if self.refused == Some(topic) {
-            return Err(Error::Refused(topic.to_owned()));
-        }
-        Ok(self.publisher())
-    }
-}
+pub type NodeRunner = control_core::test_support::generated::NodeRunner<Members, Payload>;
 
 /// A topic the base publishes on, its message built from its fields.
 macro_rules! emitted_topic {
@@ -263,9 +205,11 @@ emitted_topic!(drive_states (
     follow_state,
 ));
 
-/// The node's payload of a message of transforms.
+/// The node's payload of a message of transforms, and the topic of its publisher.
 pub mod transforms {
     use crate::{Payload, Result};
+
+    pub const TOPIC: &str = module_path!();
 
     pub fn payload(message: frame_tree::MovingMessage) -> Result<Payload> {
         Ok(Payload::Transforms(message))
@@ -274,7 +218,7 @@ pub mod transforms {
 
 /// The wheels' joint_states on the `base` pair.
 pub mod joint_states {
-    use crate::{NodeRunner, Result, Subscription};
+    use crate::{NodeRunner, PeerInfo, Result, Subscription};
 
     pub struct Message {
         pub timestamp: std::time::SystemTime,
@@ -283,14 +227,14 @@ pub mod joint_states {
         pub efforts: Vec<f64>,
     }
 
-    pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<Message>> {
-        Ok(Subscription::of(&runner.wheels))
+    pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<PeerInfo, Message>> {
+        Ok(Subscription::of(&runner.members.wheels))
     }
 }
 
 /// The leader's drive_setpoints on the `leader_base` pair.
 pub mod drive_setpoints {
-    use crate::{NodeRunner, Result, Subscription};
+    use crate::{NodeRunner, PeerInfo, Result, Subscription};
 
     pub struct Message {
         pub frame: Option<String>,
@@ -299,30 +243,21 @@ pub mod drive_setpoints {
         pub angular_velocity: [f64; 3],
     }
 
-    pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<Message>> {
-        Ok(Subscription::of(&runner.setpoints))
+    pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<PeerInfo, Message>> {
+        Ok(Subscription::of(&runner.members.setpoints))
     }
 }
 
-/// How a goal of an action ended through its generated context, and each feedback it got.
-#[derive(Debug, PartialEq)]
-pub enum Seen<Pose, Kind> {
-    Completed(Pose, f64),
-    Cancelled(String, Pose, f64),
-    Failed(Kind, String),
-    Feedback(f64, f64),
-}
-
-/// An action of base_motion: the item of its result's final pose, its failure kinds, its goals'
-/// requests (`$data`), which the runner queues on `$queued` and whose decisions go to
-/// `$decided`, and the context of an accepted goal, which records how the goal ends.
+/// An action of base_motion: the item of its result's final pose, its result and its feedback,
+/// its failure kinds, its goals' requests (`$data`), which the runner queues on `$queued` and
+/// whose decisions go to `$decided`, and the context of an accepted goal, which records how the
+/// goal ends.
 macro_rules! action {
     ($action:ident, $final_pose:ident, $queued:ident, $decided:ident, { $($data:item)* }) => {
         pub mod $action {
-            use std::sync::{Arc, Mutex};
             use std::time::SystemTime;
 
-            use crate::{CancelCause, Decided, Decisions, NodeRunner, Result, Seen};
+            use crate::{CancelCause, NodeRunner, QueuedGoals, Record, Result, Seen};
 
             #[derive(Clone, Debug, PartialEq)]
             pub struct $final_pose {
@@ -357,27 +292,26 @@ macro_rules! action {
 
             $($data)*
 
-            pub struct GoalRequest {
-                pub data: GoalRequestData,
+            pub type GoalRequest = crate::GoalRequest<GoalRequestData>;
+
+            pub type GoalDecision = crate::GoalDecision<FailureKind>;
+
+            /// The result a goal ends with, field for field.
+            #[derive(Debug, PartialEq)]
+            pub struct GoalResult {
+                pub final_pose: $final_pose,
+                pub action_time: f64,
             }
 
-            pub enum GoalDecision {
-                Accept,
-                Refuse(FailureKind, String),
-            }
-
-            impl GoalDecision {
-                pub fn accept() -> Self {
-                    Self::Accept
-                }
-
-                pub fn refuse(kind: FailureKind, message: impl Into<String>) -> Self {
-                    Self::Refuse(kind, message.into())
-                }
+            /// A feedback of a goal, field for field.
+            #[derive(Debug, PartialEq)]
+            pub struct GoalFeedback {
+                pub distance_remaining_m: f64,
+                pub angle_remaining_rad: f64,
             }
 
             /// What a goal of the action saw.
-            pub type Ends = Arc<Mutex<Vec<Seen<$final_pose, FailureKind>>>>;
+            pub type Ends = Record<Seen<GoalResult, FailureKind, GoalFeedback>>;
 
             /// The context of an accepted goal: its caller's cancel, and where it records how
             /// it ends.
@@ -387,7 +321,7 @@ macro_rules! action {
             }
 
             impl GoalContext {
-                fn saw(&self, end: Seen<$final_pose, FailureKind>) -> Result<()> {
+                fn saw(&self, end: Seen<GoalResult, FailureKind, GoalFeedback>) -> Result<()> {
                     self.ends.lock().expect("an unpoisoned lock").push(end);
                     Ok(())
                 }
@@ -397,7 +331,7 @@ macro_rules! action {
                 }
 
                 pub async fn complete(&self, final_pose: $final_pose, action_time: f64) -> Result<()> {
-                    self.saw(Seen::Completed(final_pose, action_time))
+                    self.saw(Seen::Completed(GoalResult { final_pose, action_time }))
                 }
 
                 pub async fn complete_cancelled(
@@ -406,7 +340,7 @@ macro_rules! action {
                     final_pose: $final_pose,
                     action_time: f64,
                 ) -> Result<()> {
-                    self.saw(Seen::Cancelled(reason.into(), final_pose, action_time))
+                    self.saw(Seen::Cancelled(reason.into(), GoalResult { final_pose, action_time }))
                 }
 
                 pub async fn fail(&self, kind: FailureKind, message: impl Into<String>) -> Result<()> {
@@ -418,24 +352,22 @@ macro_rules! action {
                     distance_remaining_m: f64,
                     angle_remaining_rad: f64,
                 ) -> Result<()> {
-                    self.saw(Seen::Feedback(distance_remaining_m, angle_remaining_rad))
+                    self.saw(Seen::Feedback(GoalFeedback {
+                        distance_remaining_m,
+                        angle_remaining_rad,
+                    }))
                 }
             }
 
-            /// The action, exposed: the goals the runner queued, each decided once, and where
-            /// the decisions go.
-            pub struct ActionHandle {
-                requests: std::vec::IntoIter<GoalRequestData>,
-                decisions: Decisions<FailureKind>,
-            }
+            /// The action, exposed: the goals the runner queued, each decided once.
+            pub struct ActionHandle(QueuedGoals<GoalRequestData, FailureKind>);
 
             impl ActionHandle {
                 pub async fn expose(runner: &NodeRunner) -> Result<Self> {
-                    let queued = std::mem::take(&mut *runner.$queued.lock().expect("an unpoisoned lock"));
-                    Ok(Self {
-                        requests: queued.into_iter(),
-                        decisions: Arc::clone(&runner.$decided),
-                    })
+                    Ok(Self(QueuedGoals::new(
+                        &runner.members.$queued,
+                        &runner.members.$decided,
+                    )))
                 }
 
                 /// The context of the next goal the decider accepts, deciding each queued goal
@@ -447,21 +379,11 @@ macro_rules! action {
                 where
                     F: Fn(&GoalRequest) -> Result<GoalDecision>,
                 {
-                    for data in self.requests.by_ref() {
-                        let decided = match decider(&GoalRequest { data })? {
-                            GoalDecision::Accept => Decided::Accepted,
-                            GoalDecision::Refuse(kind, message) => Decided::Refused(kind, message),
-                        };
-                        let accepted = decided == Decided::Accepted;
-                        self.decisions.lock().expect("an unpoisoned lock").push(decided);
-                        if accepted {
-                            return Ok(Some(GoalContext {
-                                cancel: None,
-                                ends: Ends::default(),
-                            }));
-                        }
-                    }
-                    Ok(None)
+                    let accepted = self.0.decide_next(decider)?;
+                    Ok(accepted.then(|| GoalContext {
+                        cancel: None,
+                        ends: Ends::default(),
+                    }))
                 }
             }
         }
@@ -631,8 +553,9 @@ fn placer_holding(transforms: Vec<TransformRecord>) -> Placer {
 /// The peer `instance_id`.
 fn peer(instance_id: &str) -> PeerInfo {
     PeerInfo {
-        producer: Producer {
+        producer: ProducerRef {
             instance_id: instance_id.to_owned(),
+            ..ProducerRef::default()
         },
     }
 }
@@ -653,7 +576,7 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
     let tree = Arc::new(
         RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0"),
     );
-    let publishers = port::publishers(&runner, tree, runner.publisher())
+    let publishers = port::publishers(&runner, tree, runner.publisher(transforms::TOPIC))
         .await
         .expect("the port's publishers");
     let config = Arc::new(config());
@@ -688,9 +611,8 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
     control_loop.await.expect("the control loop ends");
 
     let published = runner.published.lock().expect("an unpoisoned lock");
-    let hold = published
-        .iter()
-        .find(|payload| matches!(payload, Payload::WheelSetpoint { .. }));
+    let payloads = || published.iter().map(|(_, payload)| payload);
+    let hold = payloads().find(|payload| matches!(payload, Payload::WheelSetpoint { .. }));
     assert_eq!(
         hold,
         Some(&Payload::WheelSetpoint {
@@ -700,8 +622,7 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
             efforts: Vec::new(),
         })
     );
-    let state = published
-        .iter()
+    let state = payloads()
         .rev()
         .find_map(|payload| match payload {
             Payload::BaseState(state) => Some(state),
@@ -727,8 +648,7 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
     assert_eq!(state.twist.angular_velocity, [0.0; 3]);
     assert_eq!(state.mode, "moving");
     assert!(state.parts_within_footprint);
-    let (drive_state, linear, angular, follow_state) = published
-        .iter()
+    let (drive_state, linear, angular, follow_state) = payloads()
         .rev()
         .find_map(|payload| match payload {
             Payload::DriveState(state, linear, angular, follow_state) => {
@@ -762,11 +682,7 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
         }
     );
     assert_eq!(follow_state, FollowState::Following.as_str());
-    assert!(
-        published
-            .iter()
-            .any(|payload| matches!(payload, Payload::Transforms(_)))
-    );
+    assert!(payloads().any(|payload| matches!(payload, Payload::Transforms(_))));
 }
 
 // The port declares each topic's publisher under its own output's name: a port whose declare of
@@ -787,7 +703,8 @@ async fn a_refused_declare_is_logged_under_its_outputs_name() {
         };
         let tree =
             RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0");
-        let declared = port::publishers(&runner, Arc::new(tree), runner.publisher()).await;
+        let declared =
+            port::publishers(&runner, Arc::new(tree), runner.publisher(transforms::TOPIC)).await;
         assert!(declared.is_err(), "the refused declare of {topic}");
         assert_eq!(
             logged.lines_holding(&format!("declare {} publisher", output.name())),
@@ -846,23 +763,29 @@ async fn a_goal_context_ends_its_goal_through_the_generated_one_field_for_field(
         orientation,
         ..
     } = final_pose();
-    let drive_pose = drive_base::DriveBaseResultFinalPose {
-        frame: ODOMETRY_FRAME.to_owned(),
-        timestamp,
-        position,
-        orientation,
+    let drive_result = |action_time| drive_base::GoalResult {
+        final_pose: drive_base::DriveBaseResultFinalPose {
+            frame: ODOMETRY_FRAME.to_owned(),
+            timestamp,
+            position,
+            orientation,
+        },
+        action_time,
     };
-    let move_pose = move_base::MoveBaseResultFinalPose {
-        frame: ODOMETRY_FRAME.to_owned(),
-        timestamp,
-        position,
-        orientation,
+    let move_result = |action_time| move_base::GoalResult {
+        final_pose: move_base::MoveBaseResultFinalPose {
+            frame: ODOMETRY_FRAME.to_owned(),
+            timestamp,
+            position,
+            orientation,
+        },
+        action_time,
     };
     assert_eq!(
         *drive.0.ends.lock().expect("an unpoisoned lock"),
         [
-            Seen::Completed(drive_pose.clone(), 1.5),
-            Seen::Cancelled("stopped".to_owned(), drive_pose, 2.5),
+            Seen::Completed(drive_result(1.5)),
+            Seen::Cancelled("stopped".to_owned(), drive_result(2.5)),
             Seen::Failed(
                 drive_base::FailureKind::LeaderStreaming,
                 "a leader drives the base".to_owned()
@@ -872,8 +795,11 @@ async fn a_goal_context_ends_its_goal_through_the_generated_one_field_for_field(
     assert_eq!(
         *moving.0.ends.lock().expect("an unpoisoned lock"),
         [
-            Seen::Completed(move_pose, 1.5),
-            Seen::Feedback(0.75, 0.25),
+            Seen::Completed(move_result(1.5)),
+            Seen::Feedback(move_base::GoalFeedback {
+                distance_remaining_m: 0.75,
+                angle_remaining_rad: 0.25,
+            }),
             Seen::Failed(
                 move_base::FailureKind::LeaderStreaming,
                 "a leader drives the base".to_owned()
@@ -914,11 +840,13 @@ async fn a_refused_goal_is_answered_in_its_actions_failure_kind() {
         settle_timeout_s: 2.0,
     };
     runner
+        .members
         .drive_goals
         .lock()
         .expect("an unpoisoned lock")
         .push(drive.clone());
     runner
+        .members
         .move_goals
         .lock()
         .expect("an unpoisoned lock")
@@ -976,8 +904,12 @@ async fn a_refused_goal_is_answered_in_its_actions_failure_kind() {
     .for_member(drive_base::FailureKind::parse);
     assert_eq!(kind, drive_base::FailureKind::Rejected);
     assert_eq!(
-        *runner.drive_decisions.lock().expect("an unpoisoned lock"),
-        [Decided::Refused(kind, message)]
+        *runner
+            .members
+            .drive_decisions
+            .lock()
+            .expect("an unpoisoned lock"),
+        [GoalDecision::Refuse(kind, message)]
     );
     let move_goal = MoveGoal {
         target: GoalTarget {
@@ -1004,8 +936,12 @@ async fn a_refused_goal_is_answered_in_its_actions_failure_kind() {
     .for_member(move_base::FailureKind::parse);
     assert_eq!(kind, move_base::FailureKind::ResourceUnavailable);
     assert_eq!(
-        *runner.move_decisions.lock().expect("an unpoisoned lock"),
-        [Decided::Refused(kind, message)]
+        *runner
+            .members
+            .move_decisions
+            .lock()
+            .expect("an unpoisoned lock"),
+        [GoalDecision::Refuse(kind, message)]
     );
 }
 
@@ -1019,7 +955,7 @@ async fn reporting_status(config: &Arc<BaseConfig>) -> (BaseStatus, SharedRuntim
     let tree = Arc::new(
         RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window above 0"),
     );
-    let publishers = port::publishers(&runner, tree, runner.publisher())
+    let publishers = port::publishers(&runner, tree, runner.publisher(transforms::TOPIC))
         .await
         .expect("the port's publishers");
     let status = BaseStatus::default();
@@ -1101,11 +1037,13 @@ async fn an_admitted_goal_reaches_the_control_loop_field_for_field() {
     };
     let runner = Arc::new(NodeRunner::default());
     runner
+        .members
         .drive_goals
         .lock()
         .expect("an unpoisoned lock")
         .push(drive.clone());
     runner
+        .members
         .move_goals
         .lock()
         .expect("an unpoisoned lock")
@@ -1208,24 +1146,34 @@ async fn the_listeners_hand_each_message_to_the_control_loop_field_for_field() {
     RUNTIME_NS.set(ARRIVAL_NS);
     let runner = Arc::new(NodeRunner::default());
     let measured_at = UNIX_EPOCH + Duration::from_secs(4);
-    runner.wheels.lock().expect("an unpoisoned lock").push((
-        peer("wheels"),
-        joint_states::Message {
-            timestamp: measured_at,
-            positions: [0.25, -0.5],
-            velocities: Vec::new(),
-            efforts: Vec::new(),
-        },
-    ));
-    runner.setpoints.lock().expect("an unpoisoned lock").push((
-        peer("leader"),
-        drive_setpoints::Message {
-            frame: Some("turned".to_owned()),
-            timestamp: Some(measured_at),
-            linear_velocity: [0.0, -0.2, 0.0],
-            angular_velocity: [0.0, 0.0, 0.4],
-        },
-    ));
+    runner
+        .members
+        .wheels
+        .lock()
+        .expect("an unpoisoned lock")
+        .push((
+            peer("wheels"),
+            joint_states::Message {
+                timestamp: measured_at,
+                positions: [0.25, -0.5],
+                velocities: Vec::new(),
+                efforts: Vec::new(),
+            },
+        ));
+    runner
+        .members
+        .setpoints
+        .lock()
+        .expect("an unpoisoned lock")
+        .push((
+            peer("leader"),
+            drive_setpoints::Message {
+                frame: Some("turned".to_owned()),
+                timestamp: Some(measured_at),
+                linear_velocity: [0.0, -0.2, 0.0],
+                angular_velocity: [0.0, 0.0, 0.4],
+            },
+        ));
     let placer = Arc::new(placer_holding(vec![TransformRecord::new(
         ROBOT_FRAME,
         "turned",

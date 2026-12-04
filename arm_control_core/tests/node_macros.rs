@@ -17,11 +17,11 @@ extern crate self as peppygen;
 extern crate self as peppylib;
 
 pub use control_core::test_support::generated::{
-    BOUND_CORE_NODE, BOUND_INSTANCE_ID, CancelCause, CancellationToken, Decided, Error, IDENTITY,
-    NANOS_PER_MILLI, Processor, Result,
+    BOUND_CORE_NODE, BOUND_INSTANCE_ID, CancelCause, CancellationToken, Decisions, Error,
+    GoalDecision, GoalRequest, IDENTITY, NANOS_PER_MILLI, QueuedGoals, Record, Result, Seen,
+    Subscription,
 };
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -63,6 +63,7 @@ use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{RobotTree, measured_by};
+use control_core::test_support::generated::take_queued;
 use control_core::test_support::{
     Logged, RUNTIME_NS, SharedRuntimeClock, ns, runtime_clock, within,
 };
@@ -144,34 +145,13 @@ pub struct Payload {
     message: Message,
 }
 
-/// What a member records, in order, shared with the runner.
-type Record<T> = Arc<Mutex<Vec<T>>>;
+pub type TopicPublisher = control_core::test_support::generated::TopicPublisher<Payload>;
 
-/// A publisher of one topic, which records each payload it publishes under its topic.
-pub struct TopicPublisher {
-    topic: &'static str,
-    published: Record<(&'static str, Payload)>,
-}
-
-impl TopicPublisher {
-    pub async fn publish(&self, payload: Payload) -> Result<()> {
-        self.published
-            .lock()
-            .expect("an unpoisoned lock")
-            .push((self.topic, payload));
-        Ok(())
-    }
-}
-
-/// A node whose publishers record what they publish, which refuses the declare of the publisher
-/// of `refused`, whose subscriptions carry the messages queued on them, each once, and whose
-/// actions and service decide the goals and the requests queued on them, once each, each
+/// The members of a node whose subscriptions carry the messages queued on them, each once, and
+/// whose actions and service decide the goals and the requests queued on them, once each, each
 /// recording how it decided and how each goal it accepted ended.
 #[derive(Default)]
-pub struct NodeRunner {
-    published: Record<(&'static str, Payload)>,
-    refused: Option<&'static str>,
-    stopped: CancellationToken,
+pub struct Members {
     left_joint_commands: Mutex<Vec<leader_left_arm::joint_setpoints::Message>>,
     right_joint_commands: Mutex<Vec<leader_right_arm::joint_setpoints::Message>>,
     left_pose_commands: Mutex<Vec<leader_left_arm_pose::pose_setpoints::Message>>,
@@ -185,84 +165,43 @@ pub struct NodeRunner {
     governor_controls: Mutex<Vec<governor_control::Message>>,
     lift_joint_states: Mutex<Vec<lift::joint_states::Message>>,
     joint_move_goals: Mutex<Vec<move_arm_joints::GoalRequestData>>,
-    joint_move_decisions: move_arm_joints::Decisions,
+    joint_move_decisions: Decisions<move_arm_joints::FailureKind>,
     joint_move_ends: move_arm_joints::Ends,
     arm_move_goals: Mutex<Vec<move_arm::GoalRequestData>>,
-    arm_move_decisions: move_arm::Decisions,
+    arm_move_decisions: Decisions<move_arm::FailureKind>,
     arm_move_ends: move_arm::Ends,
     gripper_move_goals: Mutex<Vec<move_gripper::GoalRequestData>>,
-    gripper_move_decisions: move_gripper::Decisions,
+    gripper_move_decisions: Decisions<move_gripper::FailureKind>,
     gripper_move_ends: move_gripper::Ends,
     path_goals: Mutex<Vec<execute_joint_path::GoalRequestData>>,
-    path_decisions: execute_joint_path::Decisions,
+    path_decisions: Decisions<execute_joint_path::FailureKind>,
     path_ends: execute_joint_path::Ends,
     ready_goals: Mutex<Vec<move_to_ready::GoalRequestData>>,
-    ready_decisions: move_to_ready::Decisions,
+    ready_decisions: Decisions<move_to_ready::FailureKind>,
     ready_ends: move_to_ready::Ends,
     home_goals: Mutex<Vec<move_to_home::GoalRequestData>>,
-    home_decisions: move_to_home::Decisions,
+    home_decisions: Decisions<move_to_home::FailureKind>,
     home_ends: move_to_home::Ends,
     lift_goals: Mutex<Vec<move_lift::GoalRequestData>>,
-    lift_decisions: move_lift::Decisions,
+    lift_decisions: Decisions<move_lift::FailureKind>,
     lift_ends: move_lift::Ends,
     plan_checks: Mutex<Vec<check_arm_move::RequestData>>,
     plan_check_answers: check_arm_move::Answers,
 }
 
-impl NodeRunner {
-    pub fn processor(&self) -> Processor {
-        Processor
-    }
+pub type NodeRunner = control_core::test_support::generated::NodeRunner<Members, Payload>;
 
-    pub fn cancellation_token(&self) -> &CancellationToken {
-        &self.stopped
-    }
-
-    /// The publisher of `topic`.
-    fn publisher(&self, topic: &'static str) -> TopicPublisher {
-        TopicPublisher {
-            topic,
-            published: Arc::clone(&self.published),
-        }
-    }
-
-    /// The publisher of `topic` as its declare gives it: the runtime refuses `refused`.
-    fn declared(&self, topic: &'static str) -> Result<TopicPublisher> {
-        if self.refused == Some(topic) {
-            return Err(Error::Refused(topic.to_owned()));
-        }
-        Ok(self.publisher(topic))
-    }
-
-    /// The first message published on `topic`, taken, which `topic`'s own build built.
-    fn first_on(&self, topic: &str) -> Message {
-        let mut published = self.published.lock().expect("an unpoisoned lock");
-        let at = published
-            .iter()
-            .position(|(on, _)| *on == topic)
-            .unwrap_or_else(|| panic!("a message on {topic}"));
-        let (_, Payload { built_by, message }) = published.remove(at);
-        assert_eq!(built_by, topic, "the build of the slot it goes out on");
-        message
-    }
-}
-
-/// A held subscription: the messages queued on its topic, in order, then no more, as a slot
-/// whose peer stopped sending.
-pub struct Subscription<M>(VecDeque<M>);
-
-impl<M> Subscription<M> {
-    /// The subscription to the messages `carried`, which it takes.
-    fn of(carried: &Mutex<Vec<M>>) -> Self {
-        Self(std::mem::take(&mut *carried.lock().expect("an unpoisoned lock")).into())
-    }
-
-    pub async fn next(&mut self) -> Result<Option<((), M)>> {
-        match self.0.pop_front() {
-            Some(message) => Ok(Some(((), message))),
-            None => std::future::pending().await,
-        }
-    }
+/// The first message published on `topic` through `runner`, taken, which `topic`'s own build
+/// built.
+fn first_on(runner: &NodeRunner, topic: &str) -> Message {
+    let mut published = runner.published.lock().expect("an unpoisoned lock");
+    let at = published
+        .iter()
+        .position(|(on, _)| *on == topic)
+        .unwrap_or_else(|| panic!("a message on {topic}"));
+    let (_, Payload { built_by, message }) = published.remove(at);
+    assert_eq!(built_by, topic, "the build of the slot it goes out on");
+    message
 }
 
 /// A topic the node publishes on: its build of a message of `$field`s, the `$variant` of
@@ -292,7 +231,8 @@ macro_rules! emitted {
 }
 
 /// A topic the node subscribes to: the fields of its message, and its subscription to the
-/// messages the runner queues on `$queued`.
+/// messages the runner queues on `$queued`, held open after them, as a slot whose peer stopped
+/// sending.
 macro_rules! subscribed {
     ($topic:ident: $queued:ident { $($field:ident: $type:ty),* $(,)? }) => {
         pub mod $topic {
@@ -302,8 +242,8 @@ macro_rules! subscribed {
                 $(pub $field: $type),*
             }
 
-            pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<Message>> {
-                Ok(Subscription::of(&runner.$queued))
+            pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<(), Message>> {
+                Ok(Subscription::held_open(&runner.members.$queued))
             }
         }
     };
@@ -453,15 +393,6 @@ pub mod transforms {
     }
 }
 
-/// How a goal ended through its generated context: completed or cancelled with its result, or
-/// failed with a failure kind of its action and a message.
-#[derive(Debug, PartialEq)]
-pub enum Seen<R, K> {
-    Completed(R),
-    Cancelled(String, R),
-    Failed(K, String),
-}
-
 /// The failure kinds of a member the tests answer in, each by the name peppy or its contract
 /// gives it.
 macro_rules! failure_kinds {
@@ -511,7 +442,7 @@ macro_rules! action {
         pub mod $action {
             use std::sync::Arc;
 
-            use crate::{CancelCause, Decided, NodeRunner, Record, Result, Seen};
+            use crate::{CancelCause, NodeRunner, QueuedGoals, Record, Result, Seen};
 
             $($item)*
 
@@ -526,27 +457,9 @@ macro_rules! action {
             /// How each goal of the action ended.
             pub type Ends = Record<Seen<GoalResult, FailureKind>>;
 
-            /// How the handle decided each goal.
-            pub type Decisions = Record<Decided<FailureKind>>;
+            pub type GoalRequest = crate::GoalRequest<GoalRequestData>;
 
-            pub struct GoalRequest {
-                pub data: GoalRequestData,
-            }
-
-            pub enum GoalDecision {
-                Accept,
-                Refuse(FailureKind, String),
-            }
-
-            impl GoalDecision {
-                pub fn accept() -> Self {
-                    Self::Accept
-                }
-
-                pub fn refuse(kind: FailureKind, message: impl Into<String>) -> Self {
-                    Self::Refuse(kind, message.into())
-                }
-            }
+            pub type GoalDecision = crate::GoalDecision<FailureKind>;
 
             #[derive(Default)]
             pub struct GoalContext {
@@ -588,18 +501,15 @@ macro_rules! action {
             }
 
             pub struct ActionHandle {
-                requests: std::vec::IntoIter<GoalRequestData>,
-                decisions: Decisions,
+                goals: QueuedGoals<GoalRequestData, FailureKind>,
                 ends: Ends,
             }
 
             impl ActionHandle {
                 pub async fn expose(runner: &NodeRunner) -> Result<Self> {
-                    let queued = std::mem::take(&mut *runner.$queued.lock().expect("an unpoisoned lock"));
                     Ok(Self {
-                        requests: queued.into_iter(),
-                        decisions: Arc::clone(&runner.$decided),
-                        ends: Arc::clone(&runner.$ended),
+                        goals: QueuedGoals::new(&runner.members.$queued, &runner.members.$decided),
+                        ends: Arc::clone(&runner.members.$ended),
                     })
                 }
 
@@ -612,21 +522,11 @@ macro_rules! action {
                 where
                     F: Fn(&GoalRequest) -> Result<GoalDecision>,
                 {
-                    for data in self.requests.by_ref() {
-                        let decided = match decider(&GoalRequest { data })? {
-                            GoalDecision::Accept => Decided::Accepted,
-                            GoalDecision::Refuse(kind, message) => Decided::Refused(kind, message),
-                        };
-                        let accepted = decided == Decided::Accepted;
-                        self.decisions.lock().expect("an unpoisoned lock").push(decided);
-                        if accepted {
-                            return Ok(Some(GoalContext {
-                                cancel: None,
-                                ends: Arc::clone(&self.ends),
-                            }));
-                        }
-                    }
-                    Ok(None)
+                    let accepted = self.goals.decide_next(decider)?;
+                    Ok(accepted.then(|| GoalContext {
+                        cancel: None,
+                        ends: Arc::clone(&self.ends),
+                    }))
                 }
             }
         }
@@ -746,7 +646,7 @@ action!(move_lift, lift_goals, lift_decisions, lift_ends, {
 /// answers each request the runner queues on `plan_checks`, recording each answer on
 /// `plan_check_answers`, then the node stops.
 pub mod check_arm_move {
-    use crate::{NodeRunner, Record, Result};
+    use crate::{NodeRunner, Record, Result, take_queued};
 
     failure_kinds!();
 
@@ -806,10 +706,10 @@ pub mod check_arm_move {
     where
         F: Fn(Request) -> std::result::Result<Response, Failure>,
     {
-        let queued = std::mem::take(&mut *runner.plan_checks.lock().expect("an unpoisoned lock"));
-        for data in queued {
+        for data in take_queued(&runner.members.plan_checks) {
             let answer = handler(Request { data });
             runner
+                .members
                 .plan_check_answers
                 .lock()
                 .expect("an unpoisoned lock")
@@ -1097,7 +997,7 @@ async fn the_port_sends_each_output_of_the_loop_on_its_slot_field_for_field() {
         grasp_points,
         gripper_names,
         gripper_openings,
-    } = runner.first_on(limb_states::TOPIC)
+    } = first_on(&runner, limb_states::TOPIC)
     else {
         panic!("limb_states");
     };
@@ -1121,11 +1021,11 @@ async fn the_port_sends_each_output_of_the_loop_on_its_slot_field_for_field() {
             velocities: velocities.to_vec(),
             efforts: Vec::new(),
         };
-        assert_eq!(runner.first_on(setpoints), joints([0.0; ARM_DOF]));
-        assert_eq!(runner.first_on(states), joints(VELOCITIES[arm]));
+        assert_eq!(first_on(&runner, setpoints), joints([0.0; ARM_DOF]));
+        assert_eq!(first_on(&runner, states), joints(VELOCITIES[arm]));
         let grasp = &grasp_points[arm.place()];
         assert_eq!(
-            runner.first_on(poses),
+            first_on(&runner, poses),
             Message::Pose {
                 frame: robot_frame.to_owned(),
                 timestamp: measured_at(),
@@ -1134,7 +1034,7 @@ async fn the_port_sends_each_output_of_the_loop_on_its_slot_field_for_field() {
             }
         );
         assert_eq!(
-            runner.first_on(gripper_setpoints),
+            first_on(&runner, gripper_setpoints),
             Message::Opening {
                 timestamp: wire_from_ns(now_ns + period_ns),
                 opening: TARGETS[arm.place()],
@@ -1147,7 +1047,7 @@ async fn the_port_sends_each_output_of_the_loop_on_its_slot_field_for_field() {
             max_effort,
         } = GRIPPERS[arm];
         assert_eq!(
-            runner.first_on(gripper_states),
+            first_on(&runner, gripper_states),
             Message::Aperture {
                 timestamp: now,
                 opening: fraction,
@@ -1163,7 +1063,7 @@ async fn the_port_sends_each_output_of_the_loop_on_its_slot_field_for_field() {
         link_b,
         throttled,
         stopped,
-    } = runner.first_on(collision_status::TOPIC)
+    } = first_on(&runner, collision_status::TOPIC)
     else {
         panic!("collision_status");
     };
@@ -1172,7 +1072,7 @@ async fn the_port_sends_each_output_of_the_loop_on_its_slot_field_for_field() {
         distance > 0.0 && !link_a.is_empty() && !link_b.is_empty(),
         "{distance} m between {link_a:?} and {link_b:?}"
     );
-    let Message::Transforms(moved) = runner.first_on(transforms::TOPIC) else {
+    let Message::Transforms(moved) = first_on(&runner, transforms::TOPIC) else {
         panic!("transforms");
     };
     assert_eq!(moved.timestamp, measured_at());
@@ -1259,7 +1159,7 @@ async fn the_lift_port_sends_its_command_and_its_state_on_their_slots_field_for_
         .await
         .expect("sent");
     assert_eq!(
-        runner.first_on(lift::joint_setpoints::TOPIC),
+        first_on(&runner, lift::joint_setpoints::TOPIC),
         Message::LiftSetpoint {
             timestamp: commanded_at,
             positions: [0.25],
@@ -1268,7 +1168,7 @@ async fn the_lift_port_sends_its_command_and_its_state_on_their_slots_field_for_
         }
     );
     assert_eq!(
-        runner.first_on(lift_states::TOPIC),
+        first_on(&runner, lift_states::TOPIC),
         Message::LiftStates {
             timestamp: measured_at(),
             joint_position: 0.3125,
@@ -1322,7 +1222,7 @@ async fn the_listeners_hand_each_stream_to_the_loop_field_for_field() {
     ] = GRIPPERS
         .map(|_, state| (state.fraction, state.effort, state.max_effort))
         .into_array();
-    let runner = Arc::new(NodeRunner {
+    let runner = Arc::new(NodeRunner::with_members(Members {
         left_joint_commands: Mutex::new(vec![leader_left_arm::joint_setpoints::Message {
             positions: BOTH_HELD[LEFT].to_vec(),
         }]),
@@ -1390,8 +1290,8 @@ async fn the_listeners_hand_each_stream_to_the_loop_field_for_field() {
                 velocities: [0.0],
             },
         ]),
-        ..Default::default()
-    });
+        ..Members::default()
+    }));
     let (joint_commands, pose_commands, gripper_commands, joint_states, gripper_states) =
         (latest(), latest(), latest(), latest(), latest());
     let lift_state = watch::channel(None).0;
@@ -1999,14 +1899,14 @@ fn stale_refusal<K>(words: &LimbWords, parse: impl FnOnce(&str) -> Option<K>) ->
 /// Assert that `decisions` records one goal, refused in the kind that `parse` parses, as a limb
 /// whose follower delivers no fresh state is refused in `words`.
 fn assert_refused_stale<K: fmt::Debug + PartialEq>(
-    decisions: &Record<Decided<K>>,
+    decisions: &Decisions<K>,
     words: &LimbWords,
     parse: impl FnOnce(&str) -> Option<K>,
 ) {
     let (kind, message) = stale_refusal(words, parse);
     assert_eq!(
         *decisions.lock().expect("an unpoisoned lock"),
-        [Decided::Refused(kind, message)]
+        [GoalDecision::Refuse(kind, message)]
     );
 }
 
@@ -2016,7 +1916,7 @@ fn assert_refused_stale<K: fmt::Debug + PartialEq>(
 // of a target waits on the runtime as the generated decider's does, on a multi-thread runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_goal_on_a_limb_with_no_fresh_state_is_refused_in_its_actions_failure_kinds() {
-    let runner = Arc::new(NodeRunner {
+    let runner = Arc::new(NodeRunner::with_members(Members {
         joint_move_goals: Mutex::new(vec![joint_goal()]),
         arm_move_goals: Mutex::new(vec![arm_goal()]),
         plan_checks: Mutex::new(vec![plan_check()]),
@@ -2024,8 +1924,8 @@ async fn a_goal_on_a_limb_with_no_fresh_state_is_refused_in_its_actions_failure_
         path_goals: Mutex::new(vec![path_goal()]),
         ready_goals: Mutex::new(vec![move_to_ready::GoalRequestData { duration_s: 2.5 }]),
         home_goals: Mutex::new(vec![move_to_home::GoalRequestData { duration_s: 2.5 }]),
-        ..Default::default()
-    });
+        ..Members::default()
+    }));
     let (rig, _handed) = Rig::new(Readiness::Stale);
     rig.serve_joint_moves(&runner).await;
     rig.serve_arm_moves(&runner).await;
@@ -2035,38 +1935,39 @@ async fn a_goal_on_a_limb_with_no_fresh_state_is_refused_in_its_actions_failure_
     rig.serve_postures(&runner).await;
 
     assert_refused_stale(
-        &runner.joint_move_decisions,
+        &runner.members.joint_move_decisions,
         &ARM_WORDS,
         move_arm_joints::FailureKind::parse,
     );
     assert_refused_stale(
-        &runner.arm_move_decisions,
+        &runner.members.arm_move_decisions,
         &ARM_WORDS,
         move_arm::FailureKind::parse,
     );
     assert_refused_stale(
-        &runner.gripper_move_decisions,
+        &runner.members.gripper_move_decisions,
         &GRIPPER_WORDS,
         move_gripper::FailureKind::parse,
     );
     assert_refused_stale(
-        &runner.path_decisions,
+        &runner.members.path_decisions,
         &ARM_WORDS,
         execute_joint_path::FailureKind::parse,
     );
     assert_refused_stale(
-        &runner.ready_decisions,
+        &runner.members.ready_decisions,
         &ARM_WORDS,
         move_to_ready::FailureKind::parse,
     );
     assert_refused_stale(
-        &runner.home_decisions,
+        &runner.members.home_decisions,
         &ARM_WORDS,
         move_to_home::FailureKind::parse,
     );
     let (kind, message) = stale_refusal(&ARM_WORDS, check_arm_move::FailureKind::parse);
     assert_eq!(
         *runner
+            .members
             .plan_check_answers
             .lock()
             .expect("an unpoisoned lock"),
@@ -2082,14 +1983,14 @@ async fn a_goal_on_a_limb_with_no_fresh_state_is_refused_in_its_actions_failure_
 // generated decider's does, on a multi-thread runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admitted_goal_is_handed_on_field_for_field() {
-    let runner = Arc::new(NodeRunner {
+    let runner = Arc::new(NodeRunner::with_members(Members {
         joint_move_goals: Mutex::new(vec![joint_goal()]),
         arm_move_goals: Mutex::new(vec![arm_goal()]),
         gripper_move_goals: Mutex::new(vec![gripper_goal()]),
         path_goals: Mutex::new(vec![path_goal()]),
         plan_checks: Mutex::new(vec![plan_check(), plan_check()]),
-        ..Default::default()
-    });
+        ..Members::default()
+    }));
     let (rig, mut handed) = Rig::new(Readiness::Fresh);
 
     rig.serve_joint_moves(&runner).await;
@@ -2232,6 +2133,7 @@ async fn an_admitted_goal_is_handed_on_field_for_field() {
     }
     assert_eq!(
         *runner
+            .members
             .plan_check_answers
             .lock()
             .expect("an unpoisoned lock"),
@@ -2255,10 +2157,10 @@ async fn an_admitted_goal_is_handed_on_field_for_field() {
 async fn a_posture_goal_closes_the_grippers_then_moves_each_arm_and_completes_in_the_robot_frame() {
     const CHECKED_NS: i64 = 3_000 * NANOS_PER_MILLI;
     let _clock = SharedRuntimeClock::hold(CHECKED_NS);
-    let runner = Arc::new(NodeRunner {
+    let runner = Arc::new(NodeRunner::with_members(Members {
         home_goals: Mutex::new(vec![move_to_home::GoalRequestData { duration_s: 2.5 }]),
-        ..Default::default()
-    });
+        ..Members::default()
+    }));
     let (rig, mut handed) = Rig::new(Readiness::Fresh);
     let coordinator = async {
         for arm in [LEFT, RIGHT] {
@@ -2296,7 +2198,7 @@ async fn a_posture_goal_closes_the_grippers_then_moves_each_arm_and_completes_in
     })
     .await;
     assert_eq!(
-        *runner.home_ends.lock().expect("an unpoisoned lock"),
+        *runner.members.home_ends.lock().expect("an unpoisoned lock"),
         [Seen::Completed(move_to_home::GoalResult {
             frame: ROBOT_FRAME.to_owned(),
             timestamp: wire_from_ns(CHECKED_NS),
@@ -2339,22 +2241,26 @@ fn lift_goal(joint_position: f64) -> move_lift::GoalRequestData {
 // sensing does not report, in its action's failure kinds.
 #[tokio::test]
 async fn a_goal_of_the_lift_is_refused_in_its_actions_failure_kinds() {
-    let runner = Arc::new(NodeRunner {
+    let runner = Arc::new(NodeRunner::with_members(Members {
         lift_goals: Mutex::new(vec![lift_goal(f64::NAN), lift_goal(0.25)]),
-        ..Default::default()
-    });
+        ..Members::default()
+    }));
     let (goals, _loop) = mpsc::channel(1);
     actions::run_move_lift(Arc::clone(&runner), lift_admission(false), goals)
         .await
         .expect("the handler serves its goals");
     assert_eq!(
-        *runner.lift_decisions.lock().expect("an unpoisoned lock"),
+        *runner
+            .members
+            .lift_decisions
+            .lock()
+            .expect("an unpoisoned lock"),
         [
-            Decided::Refused(
+            GoalDecision::Refuse(
                 move_lift::FailureKind::Rejected,
                 "joint_position must be a finite number of meters, got NaN".to_owned()
             ),
-            Decided::Refused(
+            GoalDecision::Refuse(
                 move_lift::FailureKind::ResourceUnavailable,
                 "the lift's position sensing is silent: retry once lift_states reports".to_owned()
             ),
@@ -2370,10 +2276,10 @@ async fn a_goal_of_the_lift_is_refused_in_its_actions_failure_kinds() {
 async fn an_admitted_goal_of_the_lift_is_handed_to_the_loop_field_for_field() {
     const HELD_NS: i64 = 4_000 * NANOS_PER_MILLI;
     RUNTIME_NS.set(HELD_NS);
-    let runner = Arc::new(NodeRunner {
+    let runner = Arc::new(NodeRunner::with_members(Members {
         lift_goals: Mutex::new(vec![lift_goal(0.25)]),
-        ..Default::default()
-    });
+        ..Members::default()
+    }));
     let admission = lift_admission(true);
     let base = admission.base.clone();
     let slots: Vec<MoveSlot> = admission
@@ -2388,8 +2294,12 @@ async fn an_admitted_goal_of_the_lift_is_handed_to_the_loop_field_for_field() {
         .await
         .expect("the handler serves its goals");
     assert_eq!(
-        *runner.lift_decisions.lock().expect("an unpoisoned lock"),
-        [Decided::Accepted]
+        *runner
+            .members
+            .lift_decisions
+            .lock()
+            .expect("an unpoisoned lock"),
+        [GoalDecision::Accept]
     );
     let Ok(LiftGoal {
         request:
