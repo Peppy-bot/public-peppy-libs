@@ -147,6 +147,11 @@ impl RobotDescription {
     }
 }
 
+/// A two-arm robot's arms and their grippers, in place order, each by the name its
+/// description's group gives it: the left arm and its gripper, then the right.
+pub const TWO_ARM_LIMBS: [(&str, &str); 2] =
+    [("left_arm", "left_gripper"), ("right_arm", "right_gripper")];
+
 /// The arms a node is compiled for: `K` arms of `N` joints each, in place order, each with
 /// a gripper, and the bodies the node runs them on. Each arm and each gripper goes by the
 /// name the node's pairing slots carry for it, the name its description's group gives it.
@@ -494,10 +499,6 @@ mod tests {
         }
     }
 
-    /// The OpenArm's arms and grippers, as a node of them names them.
-    const OPENARM_LIMBS: [(&str, &str); 2] =
-        [("left_arm", "left_gripper"), ("right_arm", "right_gripper")];
-
     // A bundled model stands on its body: botshare's platform on a lift on its differential
     // base, the OpenArms and the SO-101 on a fixed body, and the botshare base, a
     // differential base with no lift, on no body a node runs.
@@ -592,9 +593,9 @@ mod tests {
     // platform's body refuses the OpenArm; a node that runs both bodies runs the three.
     #[test]
     fn a_node_refuses_a_model_of_its_arms_on_another_body() {
-        let on_a_table = NodeArms::<7, 2>::new(OPENARM_LIMBS, &[Body::Fixed]);
-        let on_the_platform = NodeArms::<7, 2>::new(OPENARM_LIMBS, &[Body::LiftOnDifferentialBase]);
-        let on_either = NodeArms::<7, 2>::new(OPENARM_LIMBS, &Body::ALL);
+        let on_a_table = NodeArms::<7, 2>::new(TWO_ARM_LIMBS, &[Body::Fixed]);
+        let on_the_platform = NodeArms::<7, 2>::new(TWO_ARM_LIMBS, &[Body::LiftOnDifferentialBase]);
+        let on_either = NodeArms::<7, 2>::new(TWO_ARM_LIMBS, &Body::ALL);
         assert_eq!(
             on_a_table
                 .model("botshare_openarm_v2")

@@ -803,39 +803,12 @@ mod tests {
     use crate::robot::postures_of;
     use crate::test_support::{FIXED_MOUNT, NO_PATHS, NO_STOP, standing_at};
     use arm_fixtures::{
-        LEFT, PLATFORM, RIGHT, V1, V2, bundled_arm, description, driven, fixed_base, platform_lift,
+        LEFT, PLATFORM, RIGHT, V1, V2, bundled_arm, description, driven, fixed_base, meshes,
+        platform_lift,
     };
     use control_core::chase::{chase_step, rate_limited};
     use control_core::path_timing::RoundedPath;
     use robot_description::states;
-
-    /// Materialize a model's bundled collision meshes so the file-based collision
-    /// builder can fit hulls; the description itself is the same model's.
-    /// Written once per model into a unique tempdir held for the test process:
-    /// `cargo test` runs these in parallel, and each mesh stays whole while any
-    /// test's `build()` reads it; the unique path keeps concurrent test processes
-    /// on the same host apart.
-    fn fixture_meshes_dir(model: &str) -> std::path::PathBuf {
-        static V1_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        static V2_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        static PLATFORM_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        let cell = match model {
-            V1 => &V1_DIR,
-            V2 => &V2_DIR,
-            PLATFORM => &PLATFORM_DIR,
-            other => panic!("no meshes dir for {other}"),
-        };
-        cell.get_or_init(|| {
-            let dir = tempfile::tempdir().expect("create scratch dir for collision meshes");
-            robot_description::model(model)
-                .expect("a bundled model")
-                .write_meshes_to(dir.path())
-                .expect("materialize collision meshes");
-            dir
-        })
-        .path()
-        .to_path_buf()
-    }
 
     const D_STOP: f64 = 0.005;
     const D_SAFE: f64 = 0.02;
@@ -874,10 +847,9 @@ mod tests {
     }
 
     fn governor_for(model: &str, enabled: bool) -> Governor {
-        let meshes_dir = fixture_meshes_dir(model);
         Governor::build(
             description(model),
-            meshes_dir.to_str().expect("meshes dir path is valid UTF-8"),
+            meshes(model),
             Settings::parse(
                 D_STOP,
                 D_SAFE,
@@ -1088,10 +1060,9 @@ mod tests {
         // `DofSpeed` clamps to the bound, so the scan keeps its resolution
         // precondition without the node going down over an upstream bug.
         let velocity = 0.05;
-        let meshes_dir = fixture_meshes_dir(V1);
         let mut g = Governor::build(
             description(V1),
-            meshes_dir.to_str().expect("meshes dir path is valid UTF-8"),
+            meshes(V1),
             Settings::parse(
                 D_STOP,
                 D_SAFE,

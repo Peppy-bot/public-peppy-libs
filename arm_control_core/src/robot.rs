@@ -1,11 +1,11 @@
 //! The robot a backbone on this crate is built for: [`ARMS`] arms of [`ARM_DOF`] joints,
 //! each with a gripper, named as the pairing slots the backbone serves them on
-//! ([`LIMB_NAMES`]). A node declares the bodies it runs them on, as robot_description's
-//! `NodeArms` of these names, and a model's description drives it only when its arms are
-//! these on one of those bodies.
+//! (robot_description's [`TWO_ARM_LIMBS`]). A node declares the bodies it runs them on,
+//! as robot_description's `NodeArms` of these names, and a model's description drives it
+//! only when its arms are these on one of those bodies.
 
 use control_core::requested_arms::{place_of_arm, place_of_gripper};
-use robot_description::{ArmId, Driven, PerArm, UndrivenModel};
+use robot_description::{ArmId, Driven, PerArm, TWO_ARM_LIMBS, UndrivenModel};
 use srs_model::{ARM_DOF, JointVec, Limit};
 
 /// The arms a backbone on this crate drives.
@@ -20,29 +20,24 @@ pub type Posture = PerArm<JointVec, ARMS>;
 /// Every arm's joints, in place order.
 pub const DUAL_DOF: usize = ARMS * ARM_DOF;
 
-/// The backbone's arms, in place order, each by the link ids of the pairing slots it
-/// serves the arm and its gripper on: the names the wire carries.
-pub const LIMB_NAMES: [(&str, &str); ARMS] =
-    [("left_arm", "left_gripper"), ("right_arm", "right_gripper")];
-
 /// The name of `arm`.
 pub fn arm_name(arm: ArmId) -> &'static str {
-    LIMB_NAMES[arm.place()].0
+    TWO_ARM_LIMBS[arm.place()].0
 }
 
 /// The name of `arm`'s gripper.
 pub fn gripper_name(arm: ArmId) -> &'static str {
-    LIMB_NAMES[arm.place()].1
+    TWO_ARM_LIMBS[arm.place()].1
 }
 
 /// The names of the arms, in place order.
 pub fn arm_names() -> [&'static str; ARMS] {
-    LIMB_NAMES.map(|(arm, _)| arm)
+    TWO_ARM_LIMBS.map(|(arm, _)| arm)
 }
 
 /// The names of the grippers, in place order.
 pub fn gripper_names() -> [&'static str; ARMS] {
-    LIMB_NAMES.map(|(_, gripper)| gripper)
+    TWO_ARM_LIMBS.map(|(_, gripper)| gripper)
 }
 
 /// The arm a request's `field` names by `name`, or the refusal that names the
