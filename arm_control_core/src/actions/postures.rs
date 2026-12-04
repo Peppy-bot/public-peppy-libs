@@ -659,13 +659,16 @@ mod tests {
     use super::*;
     use srs_model::JointVec;
 
+    use control_core::move_slot::MoveSlot;
     use robot_description::states;
     use srs_model::nalgebra::{Isometry3, Vector3};
 
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::robot::gripper_name;
-    use crate::test_support::{LEFT, RIGHT, V2, limbs, postures, shared};
+    use crate::test_support::{
+        LEFT, RIGHT, V2, Witness, WitnessedEnd, limbs, postures, seen, shared,
+    };
 
     /// The followers of both arms, each delivering fresh state.
     fn fresh_arms() -> ArmReadiness {
@@ -856,59 +859,10 @@ mod tests {
     // The run of an admitted goal. The test plays the coordinator and the
     // planners: it takes each share off its queue and reports how it ends.
 
-    /// A posture goal that its caller does not cancel.
-    struct Uncancelled;
-
-    /// The end of a goal whose end the test does not read.
-    fn unread_end<'a>() -> GoalEnd<'a> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    impl PostureContext for Uncancelled {
-        fn cancel_signal(&self) -> impl Future<Output = ()> {
-            std::future::pending()
-        }
-
-        fn cancel_reason(&self) -> Option<String> {
-            None
-        }
-
-        fn complete(&self, _: String, _: ArmPoses) -> GoalEnd<'_> {
-            unread_end()
-        }
-
-        fn complete_cancelled(&self, _: String, _: String, _: ArmPoses) -> GoalEnd<'_> {
-            unread_end()
-        }
-
-        fn fail(&self, _: Failure) -> GoalEnd<'_> {
-            unread_end()
-        }
-    }
-
-    /// A posture goal that its caller cancelled.
-    struct CancelledByCaller;
-
-    impl PostureContext for CancelledByCaller {
-        fn cancel_signal(&self) -> impl Future<Output = ()> {
-            std::future::ready(())
-        }
-
-        fn cancel_reason(&self) -> Option<String> {
-            Some(CALLER.to_string())
-        }
-
-        fn complete(&self, _: String, _: ArmPoses) -> GoalEnd<'_> {
-            unread_end()
-        }
-
-        fn complete_cancelled(&self, _: String, _: String, _: ArmPoses) -> GoalEnd<'_> {
-            unread_end()
-        }
-
-        fn fail(&self, _: Failure) -> GoalEnd<'_> {
-            unread_end()
-        }
+    /// The context of a posture goal whose caller sends `cancel`, and that
+    /// claimed no slot of its own: the goal's limbs hold the claims.
+    fn context(cancel: Option<&str>) -> Witness {
+        Witness::of(&MoveSlot::default(), cancel).0
     }
 
     /// The share of the gripper close that `queue` holds, and the arm it
@@ -965,14 +919,8 @@ mod tests {
         let (grippers, mut gripper_queues) = limbs();
         let claims = admitted(&arms, Some(&grippers));
         let home = postures(V2, states::HOME);
-        let run = run_posture(
-            "move_to_home",
-            &Uncancelled,
-            &arms,
-            claims,
-            &home,
-            Duration::ZERO,
-        );
+        let ctx = context(None);
+        let run = run_posture("move_to_home", &ctx, &arms, claims, &home, Duration::ZERO);
         let robot = async {
             let (arm, left_close) = next_close(&mut gripper_queues[LEFT]).await;
             assert_eq!(arm, LEFT);
@@ -998,14 +946,8 @@ mod tests {
         let (arms, mut arm_queues) = limbs();
         let claims = admitted(&arms, None);
         let ready = postures(V2, states::READY);
-        let run = run_posture(
-            "move_to_ready",
-            &Uncancelled,
-            &arms,
-            claims,
-            &ready,
-            Duration::ZERO,
-        );
+        let ctx = context(None);
+        let run = run_posture("move_to_ready", &ctx, &arms, claims, &ready, Duration::ZERO);
         let robot = async {
             for arm in PerArm::<(), ARMS>::ids() {
                 let (target, share) = next_arm_move(&mut arm_queues[arm]).await;
@@ -1051,7 +993,7 @@ mod tests {
             }
         };
         assert_eq!(
-            end_of_a_close_that_ends(&Uncancelled, outcome_of).await,
+            end_of_a_close_that_ends(&context(None), outcome_of).await,
             PostureEnd::Failed(stale.clone().labelled("right_gripper"))
         );
     }
@@ -1062,7 +1004,7 @@ mod tests {
     async fn a_stop_during_the_close_cancels_the_goal_before_the_arms_move() {
         let stopped = |_| Outcome::Cancelled("stopped: operator".to_string());
         assert_eq!(
-            end_of_a_close_that_ends(&Uncancelled, stopped).await,
+            end_of_a_close_that_ends(&context(None), stopped).await,
             PostureEnd::Cancelled("stopped: operator".to_string())
         );
     }
@@ -1076,7 +1018,7 @@ mod tests {
             Outcome::Cancelled("its posture goal was cancelled".to_string()),
         ] {
             assert_eq!(
-                end_of_a_close_that_ends(&CancelledByCaller, |_| outcome.clone()).await,
+                end_of_a_close_that_ends(&context(Some(CALLER)), |_| outcome.clone()).await,
                 PostureEnd::Cancelled(CALLER.to_string())
             );
         }
@@ -1089,14 +1031,8 @@ mod tests {
         let (grippers, mut gripper_queues) = limbs();
         let claims = admitted(&arms, Some(&grippers));
         let home = postures(V2, states::HOME);
-        let run = run_posture(
-            "move_to_home",
-            &CancelledByCaller,
-            &arms,
-            claims,
-            &home,
-            Duration::ZERO,
-        );
+        let ctx = context(Some(CALLER));
+        let run = run_posture("move_to_home", &ctx, &arms, claims, &home, Duration::ZERO);
         let robot = async {
             for expected in PerArm::<(), ARMS>::ids() {
                 let (arm, share) = next_close(&mut gripper_queues[expected]).await;
@@ -1124,7 +1060,7 @@ mod tests {
         let home = postures(V2, states::HOME);
         let end = run_posture(
             "move_to_home",
-            &Uncancelled,
+            &context(None),
             &arms,
             claims,
             &home,
@@ -1404,49 +1340,6 @@ mod tests {
         assert_eq!(claims.duration(), Duration::from_millis(2500));
     }
 
-    /// A posture goal its caller does not cancel, which records each end it
-    /// is asked for, in words.
-    struct Recording {
-        ended: Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    impl Recording {
-        fn note(&self, end: String) -> GoalEnd<'_> {
-            self.ended.lock().expect("no panic while noting").push(end);
-            unread_end()
-        }
-    }
-
-    impl PostureContext for Recording {
-        fn cancel_signal(&self) -> impl Future<Output = ()> {
-            std::future::pending()
-        }
-
-        fn cancel_reason(&self) -> Option<String> {
-            None
-        }
-
-        fn complete(&self, frame: String, poses: ArmPoses) -> GoalEnd<'_> {
-            self.note(format!("completed in {frame}: {:?}", poses.arm_names))
-        }
-
-        fn complete_cancelled(
-            &self,
-            reason: String,
-            frame: String,
-            poses: ArmPoses,
-        ) -> GoalEnd<'_> {
-            self.note(format!(
-                "cancelled for {reason} in {frame}: {:?}",
-                poses.arm_names
-            ))
-        }
-
-        fn fail(&self, failure: Failure) -> GoalEnd<'_> {
-            self.note(format!("failed: {failure:?}"))
-        }
-    }
-
     /// The node's clock at 30 s.
     fn clock_at_30_s() -> std::result::Result<i64, String> {
         Ok(30_000_000_000)
@@ -1464,16 +1357,27 @@ mod tests {
         let Outcome::Cancelled(reason) = &stopped else {
             panic!("a stopped share ends cancelled");
         };
+        let arm_names = || vec!["left_arm".to_string(), "right_arm".to_string()];
         let cases = [
             (
                 Outcome::Complete,
-                "completed in base_link: [\"left_arm\", \"right_arm\"]".to_string(),
+                WitnessedEnd::PostureCompleted {
+                    frame: "base_link".to_string(),
+                    arm_names: arm_names(),
+                },
             ),
             (
                 stopped.clone(),
-                format!("cancelled for {reason} in base_link: [\"left_arm\", \"right_arm\"]"),
+                WitnessedEnd::PostureCancelled {
+                    reason: reason.clone(),
+                    frame: "base_link".to_string(),
+                    arm_names: arm_names(),
+                },
             ),
-            (Outcome::Failed(unsettled), format!("failed: {labeled:?}")),
+            (
+                Outcome::Failed(unsettled),
+                WitnessedEnd::Failed(labeled.into()),
+            ),
         ];
         for (outcome, end) in cases {
             let (arms, mut arm_queues) = limbs();
@@ -1485,10 +1389,7 @@ mod tests {
                     let _ = reply.send(both_measured(10, 11).expect("both arms measured"));
                 }
             });
-            let ended = Arc::default();
-            let ctx = Recording {
-                ended: Arc::clone(&ended),
-            };
+            let (ctx, ended) = Witness::of(&MoveSlot::default(), None);
             let run = run_posture_goal(
                 "move_to_ready",
                 ctx,
@@ -1508,7 +1409,7 @@ mod tests {
             tokio::join!(run, robot);
             drop(requests);
             coordinator.await.expect("the coordinator answers");
-            assert_eq!(*ended.lock().expect("no panic while noting"), [end]);
+            assert_eq!(seen(&ended), [(end, false)]);
         }
     }
 }

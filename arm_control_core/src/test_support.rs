@@ -7,14 +7,16 @@
 //! planner holds it, how far a point stands from a segment, a placer over a
 //! tree of one fixed frame and a pose setpoint it places, a placer over a tree
 //! whose frame rises between two times, the limbs of one kind with the queues
-//! of their goals, move slots claimed as at a goal's admission, a goal context
-//! that sees whether its slot is free when each end is built and reads a
-//! cancel its test raises, a goal of the lift, a measurement of it and the
-//! base it stands on, the goals of joint paths and where their shares report,
-//! a path guard that lets every path through and one that holds every path
-//! short, the guard the tests judge paths against, the stop of a judgment that
-//! runs to its end, and the paths of a step no joint path moves.
+//! of their goals, move slots claimed as at a goal's admission, the one goal
+//! context of every goal, which sees whether its slot is free when each end is
+//! built and reads and waits for a cancel its test raises, a goal of the lift,
+//! a measurement of it and the base it stands on, the goals of joint paths and
+//! where their shares report, a path guard that lets every path through and
+//! one that holds every path short, the guard the tests judge paths against,
+//! the stop of a judgment that runs to its end, and the paths of a step no
+//! joint path moves.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
@@ -28,10 +30,11 @@ use control_core::robot_tree::{Placer, RobotTree};
 use frame_tree::{FrameName, MovingMessage, Publisher, StaticMessage, TransformRecord};
 use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, BaseFrame, JointVec, Limit};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::actions::MoveSlots;
-use crate::actions::postures::Limbs;
+use crate::actions::path::{JointPathContext, PathArmResult};
+use crate::actions::postures::{ArmPoses, Limbs, PostureContext};
 use crate::arm_order::ArmOrder;
 use crate::config::{ArmLaunch, ArmParams};
 use crate::failure::{Failure, FailureKind, PathFailure};
@@ -368,13 +371,39 @@ pub fn claimed(arms: &ArmOrder) -> (MoveSlots, Vec<Admitted>) {
 }
 
 /// The end a goal got, as a [`Witness`] saw it: a failure with the failure
-/// the goal ended with, and an end of a goal of the lift with the position
-/// its result gives.
+/// the goal ended with, and an end of a goal of the postures, of a joint path
+/// or of the lift with what its result gives.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WitnessedEnd {
     Completed,
     Cancelled,
     Failed(PathFailure),
+    /// A goal of the postures completed in `frame`, with the grasp poses of
+    /// the arms `arm_names` names.
+    PostureCompleted {
+        frame: String,
+        arm_names: Vec<String>,
+    },
+    /// A goal of the postures ended cancelled for `reason` in `frame`, with
+    /// the grasp poses of the arms `arm_names` names.
+    PostureCancelled {
+        reason: String,
+        frame: String,
+        arm_names: Vec<String>,
+    },
+    /// A joint path completed with the result of each arm `arm_names` names,
+    /// `action_time_s` after the path started.
+    PathCompleted {
+        arm_names: Vec<String>,
+        action_time_s: f64,
+    },
+    /// A joint path ended cancelled for `reason` with the result of each arm
+    /// `arm_names` names, `action_time_s` after the path started.
+    PathCancelled {
+        reason: String,
+        arm_names: Vec<String>,
+        action_time_s: f64,
+    },
     /// A goal of the lift completed, the lift measured at `final_position`.
     LiftCompleted {
         final_position: f64,
@@ -392,26 +421,43 @@ pub enum WitnessedEnd {
 pub type Witnessed = Arc<Mutex<Vec<(WitnessedEnd, bool)>>>;
 
 /// The cancel of a goal's caller, which a test raises at any point of the
-/// goal and the goal's [`Witness`] reads. Clones share it.
-#[derive(Clone, Default)]
-pub struct CallerCancel(Arc<Mutex<Option<String>>>);
+/// goal and the goal's [`Witness`] reads and waits for. Clones share it.
+#[derive(Clone)]
+pub struct CallerCancel(Arc<watch::Sender<Option<String>>>);
+
+impl Default for CallerCancel {
+    /// A cancel the caller has not raised.
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(None)))
+    }
+}
 
 impl CallerCancel {
     /// The caller cancels the goal for `reason`.
     pub fn raise(&self, reason: &str) {
-        *self.0.lock().expect("no panic while noting") = Some(reason.to_owned());
+        self.0.send_replace(Some(reason.to_owned()));
     }
 
     /// The reason of the caller's cancel, `None` before one.
     fn reason(&self) -> Option<String> {
-        self.0.lock().expect("no panic while noting").clone()
+        self.0.borrow().clone()
+    }
+
+    /// Resolves once the caller cancels the goal.
+    async fn raised(&self) {
+        let mut cancel = self.0.subscribe();
+        cancel
+            .wait_for(Option::is_some)
+            .await
+            .expect("the cancel outlives each wait for it");
     }
 }
 
-/// A goal context of an arm move, a gripper move or a lift move that ends
-/// nothing on a wire: it notes each end its goal gets, with whether `slot`,
-/// the slot the goal claimed, was still claimed when the end was built, and
-/// reads its caller's cancel on `cancel`.
+/// A goal context of an arm move, a gripper move, a goal of the postures, a
+/// joint path or a lift move that ends nothing on a wire: it notes each end
+/// its goal gets, with whether `slot`, the slot the goal claimed, was still
+/// claimed when the end was built, and reads and waits for its caller's
+/// cancel on `cancel`.
 pub struct Witness {
     slot: MoveSlot,
     cancel: CallerCancel,
@@ -517,6 +563,74 @@ impl LiftContext for Witness {
         self.saw(WitnessedEnd::LiftCancelled {
             reason,
             final_position,
+        })
+    }
+
+    fn fail(&self, failure: PathFailure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed(failure))
+    }
+}
+
+impl PostureContext for Witness {
+    fn cancel_signal(&self) -> impl Future<Output = ()> {
+        self.cancel.raised()
+    }
+
+    fn cancel_reason(&self) -> Option<String> {
+        self.cancel.reason()
+    }
+
+    fn complete(&self, frame: String, poses: ArmPoses) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::PostureCompleted {
+            frame,
+            arm_names: poses.arm_names,
+        })
+    }
+
+    fn complete_cancelled(&self, reason: String, frame: String, poses: ArmPoses) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::PostureCancelled {
+            reason,
+            frame,
+            arm_names: poses.arm_names,
+        })
+    }
+
+    fn fail(&self, failure: Failure) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::Failed(failure.into()))
+    }
+}
+
+/// The names of the arms of a joint path's results, in their order.
+fn path_arm_names(arms: Vec<PathArmResult>) -> Vec<String> {
+    arms.into_iter().map(|arm| arm.arm_name).collect()
+}
+
+impl JointPathContext for Witness {
+    fn cancel_signal(&self) -> impl Future<Output = ()> + Send + '_ {
+        self.cancel.raised()
+    }
+
+    fn cancel_reason(&self) -> Option<String> {
+        self.cancel.reason()
+    }
+
+    fn complete(&self, arms: Vec<PathArmResult>, action_time_s: f64) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::PathCompleted {
+            arm_names: path_arm_names(arms),
+            action_time_s,
+        })
+    }
+
+    fn complete_cancelled(
+        &self,
+        reason: String,
+        arms: Vec<PathArmResult>,
+        action_time_s: f64,
+    ) -> GoalEnd<'_> {
+        self.saw(WitnessedEnd::PathCancelled {
+            reason,
+            arm_names: path_arm_names(arms),
+            action_time_s,
         })
     }
 

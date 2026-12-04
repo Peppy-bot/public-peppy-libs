@@ -578,7 +578,7 @@ mod tests {
 
     use crate::robot::{ARMS, arm_in};
     use crate::streams::LeaderActivity;
-    use crate::test_support::{V1, bundled_arm, standing_at};
+    use crate::test_support::{V1, Witness, WitnessedEnd, bundled_arm, seen, standing_at};
     use robot_description::PerArm;
 
     /// Both arms' joints, the left arm's `left` in every joint and the right
@@ -1018,55 +1018,6 @@ mod tests {
         }
     }
 
-    /// A goal's context that records each end it is asked for, in words.
-    struct Recording {
-        ended: Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    impl Recording {
-        fn note(&self, end: String) -> GoalEnd<'_> {
-            self.ended.lock().expect("no panic while noting").push(end);
-            Box::pin(std::future::ready(Ok(())))
-        }
-    }
-
-    fn arm_names(arms: &[PathArmResult]) -> Vec<&str> {
-        arms.iter().map(|arm| arm.arm_name.as_str()).collect()
-    }
-
-    impl JointPathContext for Recording {
-        fn cancel_signal(&self) -> impl Future<Output = ()> + Send + '_ {
-            std::future::pending()
-        }
-
-        fn cancel_reason(&self) -> Option<String> {
-            None
-        }
-
-        fn complete(&self, arms: Vec<PathArmResult>, action_time_s: f64) -> GoalEnd<'_> {
-            self.note(format!(
-                "completed {:?} in {action_time_s} s",
-                arm_names(&arms)
-            ))
-        }
-
-        fn complete_cancelled(
-            &self,
-            reason: String,
-            arms: Vec<PathArmResult>,
-            action_time_s: f64,
-        ) -> GoalEnd<'_> {
-            self.note(format!(
-                "cancelled for {reason}: {:?} in {action_time_s} s",
-                arm_names(&arms)
-            ))
-        }
-
-        fn fail(&self, failure: PathFailure) -> GoalEnd<'_> {
-            self.note(format!("failed: {failure:?}"))
-        }
-    }
-
     /// A coordinator that answers the start of the path with `started` and
     /// then has the shares report as `reports` gives.
     async fn coordinate(
@@ -1120,7 +1071,10 @@ mod tests {
             (
                 Ok(()),
                 vec![report(LEFT, Outcome::Complete, left, true)],
-                "completed [\"left_arm\"] in 1.5 s".to_string(),
+                WitnessedEnd::PathCompleted {
+                    arm_names: vec!["left_arm".to_string()],
+                    action_time_s: 1.5,
+                },
             ),
             (
                 Ok(()),
@@ -1130,12 +1084,16 @@ mod tests {
                     left,
                     true,
                 )],
-                format!("cancelled for {stopped}: [\"left_arm\"] in 1.5 s"),
+                WitnessedEnd::PathCancelled {
+                    reason: stopped.clone(),
+                    arm_names: vec!["left_arm".to_string()],
+                    action_time_s: 1.5,
+                },
             ),
             (
                 Err(refusal.clone()),
                 Vec::new(),
-                format!("failed: {:?}", PathFailure::from(refusal)),
+                WitnessedEnd::Failed(PathFailure::from(refusal)),
             ),
         ];
         for (started, reports, end) in cases {
@@ -1149,13 +1107,10 @@ mod tests {
             );
             let (requests, asked) = mpsc::channel(1);
             let coordinator = tokio::spawn(coordinate(asked, started, reports));
-            let ended = Arc::default();
-            let ctx = Recording {
-                ended: Arc::clone(&ended),
-            };
+            let (ctx, ended) = Witness::of(&MoveSlot::default(), None);
             run_joint_path_goal(&requests, admitted, ctx).await;
             coordinator.await.expect("the coordinator answers");
-            assert_eq!(*ended.lock().expect("no panic while noting"), [end]);
+            assert_eq!(seen(&ended), [(end, false)]);
         }
     }
 }
