@@ -69,6 +69,9 @@ A start from a publisher that differs from the one the tree holds of a child fra
 that publisher drops every stamp of the child frame held from that publisher before the
 new stamp goes in, so no lookup interpolates across a start. Two starts are compared for
 equality alone, and the first message from a publisher has no start to compare.
+`start_of` gives the start of the moving transform of a child frame in a parent that the
+tree reads, none while it reads no sample of it or two publishers hold it: a consumer
+that holds what it saw in odom reads there when base_state's odometry last started over.
 
 ## The rules of tf2 it follows
 
@@ -120,7 +123,8 @@ at tf2's time, within 1e-9 m and 1e-9 rad of tf2's transform.
   look each other up. Where a lookup meets a broken transform and another failure, it
   names the one the walks meet first, the source walk's before the target walk's.
 - **A transform starts over.** tf2 has no counterpart: a new start of a child frame's
-  transform from a publisher drops that publisher's stamps of the child frame.
+  transform from a publisher drops that publisher's stamps of the child frame, and
+  `start_of` gives the start the tree reads.
 - **An unknown frame's error names every frame the tree holds**, sorted, so it says what
   to look up. tf2's says the frame does not exist (`src/buffer_core.cpp:148-153`).
 - **A stamp sent again replaces the held one.** tf2 keeps both samples of one stamp

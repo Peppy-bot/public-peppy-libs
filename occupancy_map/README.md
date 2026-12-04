@@ -14,7 +14,10 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
   both bounds hold keeping what it held. `Bounds::square_around` gives the square a map
   rolling with a robot holds about it, of a fixed half side and height band, as Nav2's
   rolling costmap keeps its size and moves its origin (Nav2 1.5.2, nav2_costmap_2d
-  layered_costmap.cpp:144-148). `Scan::readings` gives each point of a scan in
+  layered_costmap.cpp:144-148), and `Bounds::rolled_toward` rolls that square toward the
+  robot by whole voxels, as Nav2's `updateOrigin` moves the origin by whole cells
+  (costmap_2d.cpp:353-361): its center stays within a voxel of the robot, and a move of less
+  than a voxel leaves it, and the map, as they stand. `Scan::readings` gives each point of a scan in
   the map's frame as the map inserts it (`Reading`), and `insert_clearing` inserts a scan
   with more points that clear and mark nothing.
 - `RobotCutout` is the robot's body to cut out: its chains placed and the body around

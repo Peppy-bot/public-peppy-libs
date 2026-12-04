@@ -928,14 +928,16 @@ mod tests {
         assert!(field_with_obstacles(&empty).is_none());
     }
 
-    /// Half a revolution about z and a shift of whole voxels of `gantry_world`: it carries
-    /// each voxel center onto a voxel center, and its turn holds no rounding.
+    /// A quarter revolution about z and a shift of whole voxels of `gantry_world`: it carries
+    /// each voxel center onto a voxel center but for its turn's rounding, and its turn is not
+    /// its own inverse, so a gradient turned back by the turn itself points elsewhere.
     fn turned_and_shifted() -> Isometry3<f64> {
         Isometry3::from_parts(
             nalgebra::Translation3::new(0.1, -0.2, 0.0),
-            nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
-                0.0, 0.0, 0.0, 1.0,
-            )),
+            nalgebra::UnitQuaternion::from_axis_angle(
+                &nalgebra::Vector3::z_axis(),
+                std::f64::consts::FRAC_PI_2,
+            ),
         )
     }
 

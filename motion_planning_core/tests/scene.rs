@@ -12,6 +12,7 @@ mod common;
 mod openarm_v2;
 
 use control_core::geometry::{Pose, pose_arrays};
+use frame_tree::arithmetic::IDENTITY;
 use motion_planning_core::{
     AttachRequest, OCCUPANCY_MAP, ObjectFields, ObjectRequest, PlanningScene, RobotLinks,
     SceneError, ShapeFields, pose_from_parts,
@@ -27,7 +28,6 @@ const CLEARANCE_M: f64 = 0.04;
 /// The difference allowed between two poses composed of the same transforms in another
 /// order: their rounding.
 const POSE_TOLERANCE: f64 = 1e-12;
-const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// Two hands, each the grasp link of its arm, with two fingers each, on a torso.
 fn robot() -> RobotLinks {
