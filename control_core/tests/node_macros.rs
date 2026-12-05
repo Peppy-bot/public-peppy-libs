@@ -242,7 +242,7 @@ pub struct Payload {
 
 pub type TopicPublisher = node_test_support::generated::TopicPublisher<Payload>;
 
-control_core::messaging!(pub Peppy);
+control_core::messaging!(Peppy);
 
 mod follow {
     use peppygen::other_transforms;

@@ -17,7 +17,7 @@
 //!
 //! An execute_joint_path goal moves the arms it names along one path through
 //! both arms' joints, each arm's planner following its arm's share of it
-//! ([`path`]): the one mode an arm's planner shares with the other arm's.
+//! (`path`): the one mode an arm's planner shares with the other arm's.
 //!
 //! A move_arm_joints or move_arm goal reaches the planner with its context,
 //! which a node implements over the goal's generated one
@@ -642,7 +642,7 @@ enum Origin {
 pub struct Tick {
     pub candidate: JointVec,
     /// Whether the candidate is a step of a hold: the command on its way to
-    /// where its arm stands at rest ([`Planner::hold_where_it_stands`]). The
+    /// where its arm stands at rest (`Planner::hold_where_it_stands`). The
     /// arm is asked for no velocity with such a step.
     pub holds: bool,
     pub streamed_hand: Option<HandBasis>,
@@ -761,7 +761,7 @@ impl Planner {
     /// Adopt the governed setpoint the coordinator actually published, so the next
     /// tick chases from there (not from the ungoverned candidate). A share of
     /// a path plays the path's clock on by the share of its proposed step the
-    /// governor allowed ([`Planner::commit_paced`]).
+    /// governor allowed (`Planner::commit_paced`).
     pub fn commit(&mut self, governed: JointVec) {
         let pace = self.pace_of(&governed);
         let contact = path::PathContact::of_one(self.stands_on_path_contact());
@@ -902,7 +902,7 @@ impl Planner {
     }
 
     /// Produce this tick's candidate setpoint: admit the pending goals under
-    /// the step back `step_back` names ([`Planner::admit`]), then step the
+    /// the step back `step_back` names (`Planner::admit`), then step the
     /// active mode ([`Planner::step`]).
     pub async fn tick(
         &mut self,
@@ -1027,7 +1027,7 @@ impl Planner {
 
     /// Fail the active move with `failure`, as [`Planner::fail_active`] does,
     /// and leave the arm where it stands at `stood`, the joints it measures
-    /// ([`Planner::hold_where_it_stands`]), whether a move was in flight or
+    /// (`Planner::hold_where_it_stands`), whether a move was in flight or
     /// a leader commanded it: for an arm the loop holds where it stands.
     pub async fn hold_failing(&mut self, failure: Failure, stood: JointVec) {
         self.fail_active(failure).await;
@@ -1049,7 +1049,7 @@ impl Planner {
     /// for a reason that names the stop, and as a clock that went back ends
     /// it, failed: reporting `measured`, the joints measured when it ends. The
     /// arm holds where it stands, as after a cancel
-    /// ([`Planner::hold_where_it_stands`]); the command of an arm with no fresh
+    /// (`Planner::hold_where_it_stands`); the command of an arm with no fresh
     /// measurement, and of a share whose path had not started to play, stays
     /// where it was last governed. The move slot releases with the mode,
     /// before the end is built. Whether a move was in flight.

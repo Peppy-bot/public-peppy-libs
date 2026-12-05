@@ -12,8 +12,8 @@
 //! [`NoLift`] names.
 //!
 //! Each tick the loop reads the lift's measurement once, hands the run its
-//! tick ([`LiftTick`]), judges the command the run wants with the guard
-//! ([`crate::governor::Governor::guard_lift_step`]), sends it, and tells the
+//! tick ([`LiftTick`]), judges the command the run wants with the
+//! self-collision governor's guard of a lift step, sends it, and tells the
 //! run what went out ([`LiftControl::sent`]). The run asks the loop to judge
 //! a move against the robot's body before the lift moves ([`LiftCheck`]), and
 //! the verdict comes back on a later tick.
@@ -206,7 +206,7 @@ impl Kept {
 /// Whether the lift's position sensing reports, as the goal handlers read
 /// it: the coordination loop writes it each tick from the reading the tick
 /// acts on, which judges lift_state's silence by the time the newest
-/// measurement kept counts at ([`Lift::reporting`]). It does not report
+/// measurement kept counts at (`Lift::reporting`). It does not report
 /// before the loop's first tick, and while the runtime clock gives no time.
 /// Clones share it.
 #[derive(Clone, Debug, Default)]

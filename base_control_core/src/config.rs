@@ -5,7 +5,7 @@
 //! turn, linear_limits and angular_limits as describe_base answers them and
 //! base_state's limiter holds every velocity to, the axes as move_base plans
 //! and steers along them, each way floored at the node's slowest turn rate
-//! and drive speeds ([`MoveAxes`]), the rest velocity, and the odometry's
+//! and drive speeds (`MoveAxes`), the rest velocity, and the odometry's
 //! window; and, once the robot's initializer names the robot's model, the
 //! model's base ([`BaseModel`]) with them ([`BaseConfig`]): the wheel
 //! geometry and the odometry it starts from, the rest bounds the geometry
@@ -89,10 +89,10 @@ pub enum ConfigError {
     #[error("parameter smoothing_frequency_hz")]
     Smoothing(#[source] LimiterError),
     /// The overshoot bound of a turn at its floor, `overshoot` as a refusal
-    /// shows it ([`shown_finest`]), past Nav2's default goal yaw tolerance
-    /// ([`NAV2_GOAL_YAW_TOLERANCE_RAD`]), and `largest`, the fastest floor
-    /// whose bound lies within it ([`AxisProfile::fastest_floor_within`]), as
-    /// a refusal shows it ([`shown_largest`]): a min_turn_rate_rad_s of at
+    /// shows it (`shown_finest`), past Nav2's default goal yaw tolerance
+    /// (`NAV2_GOAL_YAW_TOLERANCE_RAD`), and `largest`, the fastest floor
+    /// whose bound lies within it (`AxisProfile::fastest_floor_within`), as
+    /// a refusal shows it (`shown_largest`): a min_turn_rate_rad_s of at
     /// most that, above the deadband, is taken. Each other way it names to
     /// shorten the bound, a step at the floor and the limiter's stop from it,
     /// shortens it under its condition.
@@ -102,7 +102,7 @@ pub enum ConfigError {
     )]
     TurnOvershootPastNav2GoalYaw { overshoot: f64, largest: f64 },
     /// `finest` and `least`, twice it, as a refusal shows them
-    /// ([`shown_finest`], [`MoveAxes::least_aim`]).
+    /// (`shown_finest`, `MoveAxes::least_aim`).
     #[error(
         "parameter rotate_to_heading_min_angle_rad: move_base's drive turns toward its target again past this bearing, and its turn toward the target comes to rest within {finest} rad of it at smoothing_frequency_hz, angular_limits and min_turn_rate_rad_s, so give rotate_to_heading_min_angle_rad of at least twice that, {least}, so the drive holds its bearing, got {angle}"
     )]
@@ -470,7 +470,7 @@ pub struct BaseConfig {
     /// The axes as move_base plans and steers along them.
     pub move_axes: MoveAxes,
     /// base_state's rest bounds, the turn rate's from the wheel geometry
-    /// ([`RestBounds::of_wheels`]).
+    /// (`RestBounds::of_wheels`).
     pub rest: RestBounds,
     pub wheels: WheelGeometry,
     /// The odometry at the origin of the odometry frame, its rolling window

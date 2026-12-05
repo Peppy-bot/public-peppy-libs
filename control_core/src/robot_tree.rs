@@ -340,22 +340,22 @@ impl RobotTree {
 
     /// Takes a message of `transforms` from `publisher`. A message the tree does not refuse
     /// whole wakes the lookups that wait, and the start of the odometry the tree then holds is
-    /// noted ([`RobotTree::odometry_starts`]).
+    /// noted under the tree's lock ([`RobotTree::odometry_starts`]), so the starts it notes
+    /// follow the order of the takes.
     pub fn take_moving(
         &self,
         publisher: &Publisher,
         message: &MovingMessage,
     ) -> Result<(), Refused> {
-        let (taken, odometry_start) = self.on_the_clock(|tree| {
+        let taken = self.on_the_clock(|tree| {
             let taken = tree.take_moving(publisher, message);
-            let odometry_start = tree.start_of(&odometry_frame(), &mobile_robot_frame());
-            (taken, odometry_start)
+            if let Some(start) = tree.start_of(&odometry_frame(), &mobile_robot_frame()) {
+                self.odometry_starts
+                    .send_if_modified(|held| held.replace(start) != Some(start));
+            }
+            taken
         });
         self.wake_unless_refused_whole(&taken);
-        if let Some(start) = odometry_start {
-            self.odometry_starts
-                .send_if_modified(|held| held.replace(start) != Some(start));
-        }
         Refused::of(taken)
     }
 
@@ -625,7 +625,7 @@ impl Placer {
         self.tree.place(stamped, target, self.wait).await
     }
 
-    /// [`Placer::place_in`] from a handler the generated code calls synchronously.
+    /// `Placer::place_in` from a handler the generated code calls synchronously.
     pub fn place_in_now<T: Placed>(
         &self,
         stamped: &Stamped<T>,
@@ -820,7 +820,7 @@ macro_rules! follow_tree {
 /// `use peppygen::emitted_topics::transforms::transforms;` then
 /// `control_core::transforms_payload!(transforms);`.
 ///
-/// Emits `pub fn payload(message: MovingMessage) ->
+/// Emits `pub(crate) fn payload(message: MovingMessage) ->
 /// peppygen::Result<peppylib::Payload>`, the message's records field for field
 /// as the topic's items, built by the topic's `build_message`.
 ///
@@ -832,7 +832,7 @@ macro_rules! follow_tree {
 macro_rules! transforms_payload {
     ($topic:ident) => {
         /// `message` as the transforms topic carries it.
-        pub fn payload(
+        pub(crate) fn payload(
             message: $crate::__private::frame_tree::MovingMessage,
         ) -> ::peppygen::Result<::peppylib::Payload> {
             let $crate::__private::frame_tree::MovingMessage {
@@ -1669,6 +1669,46 @@ mod tests {
         tree.take_moving(&backbone(), &base_at(23, 0.0, 2))
             .expect("taken");
         assert!(!starts.has_changed().expect("the tree holds the sender"));
+    }
+
+    /// The waker of a wait on the starts of the odometry, which notes at its wake whether the
+    /// tree's lock is held.
+    struct LockProbe {
+        tree: Arc<RobotTree>,
+        held_at_wake: std::sync::OnceLock<bool>,
+    }
+
+    impl std::task::Wake for LockProbe {
+        fn wake(self: Arc<Self>) {
+            let held = self.tree.held.try_lock().is_err();
+            self.held_at_wake
+                .set(held)
+                .expect("one new start, one wake");
+        }
+    }
+
+    // The tree notes a new start of the odometry while it holds its lock, so the starts it
+    // notes follow the order of its takes: a wait on the starts wakes while the take that noted
+    // the new start holds the tree.
+    #[tokio::test(start_paused = true)]
+    async fn the_tree_notes_a_new_start_of_the_odometry_under_its_lock() {
+        let (tree, _ticks) = tree_at(21);
+        let mut starts = tree.odometry_starts();
+        let probe = Arc::new(LockProbe {
+            tree: Arc::clone(&tree),
+            held_at_wake: std::sync::OnceLock::new(),
+        });
+        let waker = std::task::Waker::from(Arc::clone(&probe));
+        let mut changed = std::pin::pin!(starts.changed());
+        assert!(
+            changed
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        tree.take_moving(&backbone(), &base_at(20, 1.0, 1))
+            .expect("taken");
+        assert_eq!(probe.held_at_wake.get(), Some(&true));
     }
 
     #[tokio::test(start_paused = true)]

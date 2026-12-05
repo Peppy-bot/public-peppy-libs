@@ -778,7 +778,7 @@ mod port {
         limb_states, right_arm, right_gripper, transforms,
     };
 
-    control_core::messaging!(pub Peppy);
+    control_core::messaging!(Peppy);
 
     crate::arm_port! {
         messaging: Peppy,

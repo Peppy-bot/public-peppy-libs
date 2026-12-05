@@ -132,7 +132,7 @@ impl LeaderActivity {
         *self.last.lock().expect("stamp lock poisoned") = Some(self.instants.now());
     }
 
-    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`]. A
+    /// Whether a leader command arrived within `LEADER_STREAMING_WINDOW`. A
     /// command that arrived after now, on a clock that went back, counts as
     /// arrived now, so the window starts over at the step back.
     pub fn streaming(&self) -> bool {

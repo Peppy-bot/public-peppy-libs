@@ -110,10 +110,9 @@ pub async fn declared<P, E: Display>(
 /// Declares a node's [`Messaging`] over peppylib's publishers, each message
 /// built by the node's generated crate.
 ///
-/// Input: the visibility and the name of the type, as in
-/// `control_core::messaging!(pub Peppy);`.
+/// Input: the name of the type, as in `control_core::messaging!(Peppy);`.
 ///
-/// Emits `pub struct Peppy;` and its `Messaging` impl, whose publisher is
+/// Emits `pub(crate) struct Peppy;` and its `Messaging` impl, whose publisher is
 /// `::peppylib::TopicPublisher`, whose payload is `::peppylib::Payload` and
 /// whose error is `::peppygen::Error`, the error of each generated
 /// `build_message` and of each publish. A port sends each message as
@@ -124,10 +123,10 @@ pub async fn declared<P, E: Display>(
 /// expands.
 #[macro_export]
 macro_rules! messaging {
-    ($vis:vis $name:ident) => {
+    ($name:ident) => {
         /// The node's messaging: peppylib's publishers, each message built by
         /// the generated crate.
-        $vis struct $name;
+        pub(crate) struct $name;
 
         impl $crate::port::Messaging for $name {
             type Publisher = ::peppylib::TopicPublisher;

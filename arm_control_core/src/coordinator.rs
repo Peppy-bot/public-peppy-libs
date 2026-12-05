@@ -32,9 +32,8 @@
 //! each move cancelled for its reason, then ends every move in flight on the
 //! arms and the grippers whose goal was admitted before the step back, failed
 //! with `resource_unavailable`, and holds each part as a robot stop holds it.
-//! A goal admitted before the step back fails at its start
-//! ([`StepBack`](crate::planner::StepBack)). The lift's window and its run
-//! read the same step back.
+//! A goal admitted before the step back fails at its start ([`StepBack`]).
+//! The lift's window and its run read the same step back.
 //!
 //! At the start of a tick, the loop also answers the requests of the
 //! actions and services ([`CoordinatorRequest`]):
@@ -43,7 +42,8 @@
 //!   from where it stands;
 //! - the path of an execute_joint_path goal starts on every arm it moves at
 //!   once, or fails before any arm moves, and is judged beside the loop
-//!   ([`crate::path_checks`]), its arms held until the judgment comes;
+//!   against the self-collision governor, its arms held until the judgment
+//!   comes;
 //! - a posture goal that completes or ends cancelled asks for the grasp pose
 //!   of each arm.
 
@@ -124,7 +124,7 @@ pub struct ArmChannels {
 }
 
 /// The coordinator's run parameters. A *leading node* that stops streaming is
-/// held off by the leader window ([`crate::streams::LEADER_STREAMING_WINDOW`]):
+/// held off by the leader window (`LEADER_STREAMING_WINDOW`):
 /// its last command is dropped and the limb holds its governed setpoint. A
 /// *follower* that stops delivering has its own limit, `stale_limit` (see
 /// [`crate::liveness`]).

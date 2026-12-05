@@ -123,7 +123,7 @@ pub struct MoveRequest {
     pub plan: MovePlan,
     pub tolerances: Tolerances,
     pub settle_timeout_ns: i64,
-    /// How the drive holds its target ([`MoveAxes::steering`]).
+    /// How the drive holds its target (`MoveAxes::steering`).
     pub steering: DriveSteering,
 }
 
