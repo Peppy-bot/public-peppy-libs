@@ -28,7 +28,7 @@ const MAX_VOXELS: usize = 1 << 28;
 /// GJK counts two bodies as touching, 1e-10 m. GJK measures a face that touches a voxel's
 /// face as a gap of rounding, 2e-17 m for a box from 10 cm on a grid of 10 cm voxels, and
 /// no inside test can place a point on the surface.
-const TOUCH_M: f64 = 1e-9;
+pub const TOUCH_M: f64 = 1e-9;
 
 /// How far beyond the bounds of a shape, and of a mesh's triangle, a voxel's box is
 /// measured against it: twice `TOUCH_M`, so a voxel `TOUCH_M` away lies well within it
@@ -544,8 +544,7 @@ impl VoxelMap {
         }
     }
 
-    /// Whether `shape` intersects the box of voxel `key` or comes within 1e-9 m of it,
-    /// `TOUCH_M`.
+    /// Whether `shape` intersects the box of voxel `key` or comes within [`TOUCH_M`] of it.
     pub fn touches(&self, shape: &PlacedShape, key: Key) -> bool {
         let voxel = self.voxel_box(key);
         shape.distance_to(&voxel, voxel.bounding_sphere()) <= TOUCH_M
