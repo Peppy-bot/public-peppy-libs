@@ -14,9 +14,10 @@
 #   under /.github/ has an owner here: a path under /.github/ can have none
 #   only when no job that names an environment, and no job with a secret or a
 #   token with write access that a user with no write access can start
-#   (pull_request_target, issue_comment, workflow_run), runs it. A secret of
-#   the repository or of the organization outside an environment has no such
-#   guard: a pull_request workflow of a branch reads it before any review.
+#   (pull_request_target, issue_comment, workflow_run), runs or reads it. A
+#   secret of the repository or of the organization outside an environment has
+#   no such guard: a pull_request workflow of a branch reads it before any
+#   review.
 # - The agent settings (.claude/ and .mcp.json, at any depth): .claude/ holds
 #   the hooks and the permissions of the agents, and .mcp.json starts
 #   processes, on the machine of each developer.
