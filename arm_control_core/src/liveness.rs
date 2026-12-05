@@ -85,7 +85,7 @@ pub fn stale_limit(
 
 /// A follower's delivery cadence crossed `MIN_DELIVERY_FRACTION` of its
 /// declared rate, in either direction, over the last `CADENCE_WINDOW`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum CadenceChange {
     Degraded { delivered: u32, expected: u32 },
     Recovered { delivered: u32, expected: u32 },

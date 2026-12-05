@@ -95,10 +95,10 @@ pub type JointVec = [f64; ARM_DOF];
 pub use chain_kinematics::Limit;
 pub use chain_kinematics::{OutsideLimits, TARGET_SLACK, take_targets};
 
-/// Where the arm's base stands and what carries it: the chain's own types, re-exported
-/// as [`Limit`] is, so the frames [`Arm::base_frame_at`] gives are the ones
-/// `chain_kinematics` poses in.
-pub use chain_kinematics::{BaseFrame, Mount, MountError};
+/// Where the arm's base stands, and the error of positions its mount does not take: the
+/// chain's own types, re-exported as [`Limit`] is, so the frames [`Arm::base_frame_at`]
+/// gives are the ones `chain_kinematics` poses in.
+pub use chain_kinematics::{BaseFrame, MountError};
 
 /// Smallest sine of an angle between two unit axes (or two link directions) we
 /// treat as non-degenerate (~1e-6 rad). Below it the perpendicular / cross

@@ -32,7 +32,7 @@
 //! - [`OneAxisStick`]: the stick that turns the base or steps the lift, one axis at a time,
 //!   and [`STICK_REST_BAND`], how far a stick lies from its center while it rests.
 //! - [`LiftSteps`]: the goals of the steps of the lift, from what its describe_lift gives
-//!   ([`LiftDescription`]: its [`LiftLimits`] and its [`StepTargets`]) and its newest measured
+//!   ([`LiftDescription`]: its [`LiftLimits`] and where its steps go) and its newest measured
 //!   position ([`LiftReport`]) as [`LiftView`] gives them, and the line of the steps.
 
 mod deflection;
@@ -44,15 +44,14 @@ mod stick;
 mod stream;
 mod timeline;
 
-pub use deflection::{Deflection, LiftDeflection, NotADeflection, PAGE_SILENCE, PageReport};
+pub use deflection::{Deflection, LiftDeflection, PAGE_SILENCE, PageReport};
 pub use lift::{
     DescriptionRead, LiftDescription, LiftLimits, LiftLine, LiftOrder, LiftReport, LiftStep,
-    LiftSteps, LiftView, NotAPosition, StepEnd, StepGoal, StepTargets, UnreadableDescription,
-    UnreadableLimits,
+    LiftSteps, LiftView, NotAPosition, StepEnd, StepGoal, UnreadableDescription,
 };
-pub use limits::{BaseLimits, NotARange, VelocityRanges};
+pub use limits::{BaseLimits, VelocityRanges};
 pub use line::BaseLine;
-pub use report::{BaseReport, UnreadableStates};
-pub use stick::{OneAxisStick, STICK_REST_BAND, StickAxis};
+pub use report::BaseReport;
+pub use stick::{OneAxisStick, STICK_REST_BAND};
 pub use stream::Stream;
 pub use timeline::Timeline;

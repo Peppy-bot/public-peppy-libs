@@ -112,7 +112,7 @@ pub struct PostureClaims {
 
 impl PostureClaims {
     /// The duration the goal asks for, as its admission parsed it.
-    pub fn duration(&self) -> Duration {
+    fn duration(&self) -> Duration {
         self.duration
     }
 }
@@ -167,7 +167,7 @@ pub fn admit_posture(
 
 /// How a posture goal, or its close, ends.
 #[derive(Debug, PartialEq)]
-pub enum PostureEnd {
+enum PostureEnd {
     /// Both limbs ended their shares: both arms settled at the posture
     /// ([`crate::planner::POSTURE_SETTLE`]), or both grippers closed.
     Completed,

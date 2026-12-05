@@ -151,7 +151,6 @@ const FREE: usize = FREE_END - FREE_START + 1;
 
 /// The distance field CHOMP reads: the field of a map in a frame where the robot frame stands
 /// at `robot_in_map`.
-#[derive(Clone, Copy)]
 pub(crate) struct FieldInMap<'a> {
     pub field: &'a DistanceField,
     pub robot_in_map: Isometry3<f64>,

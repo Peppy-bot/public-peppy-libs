@@ -165,7 +165,7 @@ impl CountedAt {
     }
 
     /// The time in nanoseconds of the runtime clock.
-    pub(crate) fn ns(self) -> i64 {
+    fn ns(self) -> i64 {
         self.0
     }
 
@@ -180,7 +180,6 @@ impl CountedAt {
 
 /// A measurement of the lift the loop keeps, as its follower stamped it, and
 /// the time it counts at.
-#[derive(Clone, Copy)]
 struct Kept {
     measured: LiftState,
     at: CountedAt,

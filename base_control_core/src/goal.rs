@@ -85,7 +85,7 @@ pub struct GoalTarget {
 /// A drive_base goal's fields: the velocity in its frame at its time, how long
 /// (ns) to hold it once the command reaches it, and how long (ns) the base may
 /// take to rest once the command reaches 0.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 struct DriveFields {
     velocity: Stamped<Twist>,
     hold_duration_ns: i64,
@@ -95,7 +95,7 @@ struct DriveFields {
 /// A drive_base goal: the velocity to hold in the robot frame, for how long
 /// (ns) once the command reaches it, and how long (ns) the base may take to
 /// rest once the command reaches 0.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct DriveRequest {
     pub velocity: PlanarTwist,
     pub hold_duration_ns: i64,
@@ -105,7 +105,7 @@ pub struct DriveRequest {
 /// A move_base goal's fields: the target in its frame at its time, the
 /// duration asked for (s), the tolerances, and how long (ns) the base may
 /// stand outside them after the planned end.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 struct MoveFields {
     target: Stamped<Pose>,
     duration_s: f64,
@@ -117,7 +117,7 @@ struct MoveFields {
 /// limits over the duration asked for, from where the robot frame stands at
 /// acceptance, the tolerances, and how long (ns) the base may stand outside
 /// them after the planned end.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct MoveRequest {
     pub target: PlanarPose,
     pub plan: MovePlan,

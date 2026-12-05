@@ -36,7 +36,7 @@ pub struct UnknownLink {
 
 /// A joint or a link that [`RobotDescription::carries`](crate::RobotDescription::carries) is
 /// asked about and the description's URDF lacks.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum UnknownJointOrLink {
     #[error(transparent)]
     Joint(#[from] UnknownJoint),

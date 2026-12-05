@@ -36,7 +36,7 @@ enum Holder {
 
 /// Who holds a slot that refused a claim or a hold, as the slot's lock read
 /// it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Busy {
     /// An admitted goal holds the slot.
     Goal,

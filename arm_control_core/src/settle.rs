@@ -21,7 +21,7 @@ pub struct Settle<T> {
 }
 
 /// A slack around a grasp-point pose: a position (m) and an orientation (rad).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct PoseTolerance {
     pub position_m: f64,
     pub orientation_rad: f64,

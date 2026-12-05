@@ -57,7 +57,7 @@ impl RestWindow {
 }
 
 /// How the base stands at a step of the control loop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stillness {
     /// base_state's rest does not hold, silent wheels included.
     Moving,

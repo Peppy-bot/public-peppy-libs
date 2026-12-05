@@ -284,7 +284,7 @@ fn reached(velocity: PlanarTwist, target: PlanarTwist) -> bool {
 
 /// Where the odometry places the robot frame in odom, and the time of its
 /// newest measurement: the final pose of a goal.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Located {
     pose: PlanarPose,
     timestamp: SystemTime,
@@ -589,7 +589,6 @@ impl Epoch {
 }
 
 /// The report last published, and when on the node's clock (ns).
-#[derive(Clone, Copy)]
 struct Published {
     report: StateReport,
     at_ns: i64,

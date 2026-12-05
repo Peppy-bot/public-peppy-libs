@@ -3,12 +3,13 @@
 //! handle. Build it once and everything hangs off it; the underlying FK chain and
 //! SRS model are internal.
 
+use chain_kinematics::Mount;
 use nalgebra::{Isometry3, Translation3, Vector3, Vector6};
 
 use crate::fk::ForwardKinematics;
 use crate::ik::{self, ArmAnglePolicy, Solution};
 use crate::model::ArmModel;
-use crate::{ARM_DOF, BaseFrame, ELBOW, JointVec, Limit, Mount, MountError, Posed, SrsError};
+use crate::{ARM_DOF, BaseFrame, ELBOW, JointVec, Limit, MountError, Posed, SrsError};
 
 /// Damping `lambda` for [`Arm::rate_step`] when the caller has no reason to pick
 /// another. Re-exported from `chain_kinematics`, which owns the step: an arm and

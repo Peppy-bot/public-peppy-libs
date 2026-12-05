@@ -359,7 +359,7 @@ fn shown_rounded(value: f64, round: fn(f64) -> f64) -> f64 {
 /// P / cos(Y) is at most 1.032 P. The properties of the unit tests draw
 /// limits, deadbands, floors and moves over the domain the node takes, up to
 /// that yaw, and each move settles.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct MoveAxes {
     pub linear: AxisProfile,
     pub angular: AxisProfile,
@@ -379,7 +379,7 @@ impl MoveAxes {
     /// [`MoveAxes::least_aim`] and at most `rotate_to_heading_min_angle`, as
     /// Nav2's regulated pure pursuit turns in place toward its path past its
     /// rotate_to_heading_min_angle.
-    pub fn aim(&self, yaw_tolerance: f64, rotate_to_heading_min_angle: f64) -> f64 {
+    fn aim(&self, yaw_tolerance: f64, rotate_to_heading_min_angle: f64) -> f64 {
         yaw_tolerance
             .max(self.least_aim())
             .min(rotate_to_heading_min_angle)
@@ -439,7 +439,7 @@ impl MoveAxes {
 /// (rad), the largest bearing at which it goes on toward the target, and its
 /// overshoot bound (m), the most it comes to rest past its end, past which a
 /// target behind the base is backed up to.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct DriveSteering {
     pub aim: f64,
     pub overshoot: f64,
@@ -504,7 +504,7 @@ pub fn plan_move(
 }
 
 /// The way a turn goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Turning {
     Counterclockwise,
     Clockwise,
@@ -536,7 +536,7 @@ impl Turning {
 }
 
 /// The leg a move is on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Leg {
     TurnToward(Turning),
     Drive,
@@ -546,7 +546,7 @@ enum Leg {
 }
 
 /// Where the target stands from a pose of the robot frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Offset {
     /// From the robot frame's origin to the target's (m).
     distance: f64,

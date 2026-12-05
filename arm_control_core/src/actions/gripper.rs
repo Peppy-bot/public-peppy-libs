@@ -71,7 +71,7 @@ fn gripper_goal_request(
 
 /// Admit a `move_gripper` goal of `fields`: its values parsed, a value it
 /// does not take refused with `rejected`, then its gripper free and its arm's
-/// move slot claimed ([`admit_limb`]), giving the request and its claim.
+/// move slot claimed (`admit_limb`), giving the request and its claim.
 pub fn admit_gripper_move(
     fields: &GripperGoalFields<'_>,
     readiness: &ArmReadiness,

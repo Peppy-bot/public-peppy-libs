@@ -493,7 +493,6 @@ impl PathShare {
 /// What a tick finds of the contact of a path's arms: whether the share's own
 /// arm stands on contact, and whether an arm of the path does. A contact of
 /// one arm ends every share of its path on that tick.
-#[derive(Clone, Copy)]
 pub(super) struct PathContact {
     this_arm: bool,
     on_the_path: bool,

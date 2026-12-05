@@ -1594,7 +1594,6 @@ fn lift_for(
 
 /// The limbs' live measurements a readout gathered, at the newest of the arms'
 /// joint-state times ([`newest_of`]).
-#[derive(Clone, Copy)]
 struct Gathered {
     arms: PerArm<ArmState, ARMS>,
     grippers: PerArm<GripperState, ARMS>,

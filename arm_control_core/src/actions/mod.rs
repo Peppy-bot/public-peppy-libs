@@ -39,7 +39,7 @@ use crate::streams::LeaderActivity;
 /// How long the plan check and the grasp measurement of a posture wait for
 /// the coordinator's answer before they give an error: many ticks of the
 /// slowest control rate, so only a loop that has stopped ticking runs it out.
-pub const COORDINATOR_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const COORDINATOR_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The name an ask of the coordinator gives it in its errors
 /// ([`ask_loop`](control_core::asking::ask_loop)).
@@ -47,7 +47,7 @@ pub const COORDINATOR: &str = "coordinator";
 
 /// Parse the `contact_gap_m` of an arm goal off the wire: 0 for no contact
 /// check, a positive finite number of meters for a gap, or the refusal.
-pub(crate) fn contact_gap_from_wire(value: f64) -> Result<ContactGap, String> {
+fn contact_gap_from_wire(value: f64) -> Result<ContactGap, String> {
     if value == 0.0 {
         return Ok(ContactGap::NONE);
     }
@@ -131,7 +131,7 @@ pub(crate) fn busy_refusal(busy: Busy, words: &LimbWords) -> Failure {
 /// whose slot another move or a holder holds, with its refusal
 /// ([`busy_refusal`]). A refusal drops the claims before it, so it never
 /// leaves a slot held.
-pub(crate) fn claim_slots(
+fn claim_slots(
     arms: &[ArmId],
     move_slots: &MoveSlots,
     words: &LimbWords,
@@ -150,7 +150,7 @@ pub type MoveSlots = PerArm<MoveSlot, ARMS>;
 /// move slot, or its refusal while another move or a holder holds it
 /// (`busy_refusal`). The goal carries the claim ([`Admitted`]), and the
 /// move that runs it then.
-pub fn admit_limb(
+fn admit_limb(
     readiness: &SharedReadiness,
     leader: &LeaderActivity,
     move_slot: &MoveSlot,
@@ -163,7 +163,7 @@ pub fn admit_limb(
 /// The ends the shares of a goal report on `ends`, once `pending` have
 /// reported or every share's sender is gone. The goal's cancel,
 /// `cancel_signal`, raises `cancelled`, which the shares poll.
-pub(crate) async fn collect_ends<T>(
+async fn collect_ends<T>(
     pending: usize,
     ends: &mut mpsc::Receiver<T>,
     cancel_signal: impl Future<Output = ()>,

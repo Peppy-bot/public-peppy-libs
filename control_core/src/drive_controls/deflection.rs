@@ -29,7 +29,7 @@ pub struct Deflection {
 pub struct LiftDeflection(f64);
 
 /// An axis of a reported deflection that lies outside -1 to 1, or is not a number.
-#[derive(Clone, Debug, PartialEq, Error)]
+#[derive(Debug, Error)]
 #[error(
     "a deflection {axis} of {value} lies outside -1 to 1: report each axis as a fraction of \
      full deflection from -1 to 1"

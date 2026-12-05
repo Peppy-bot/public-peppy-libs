@@ -324,7 +324,7 @@ impl GripperMove {
 /// the run of openings the jaws are judged still on. The commanded opening
 /// ramps to the target through the governor at the opening rate the operator
 /// sets, re-read every tick, and holds it while the jaws follow.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct GripperMotion {
     target_frac: f64,
     admitted: Instant,

@@ -125,7 +125,7 @@ impl Frame {
 
     /// The inverse kinematics of the frame of `chain`, its base at `base`, for a goal that
     /// names `named`.
-    pub(crate) fn ik_solver<'c, const N: usize>(
+    fn ik_solver<'c, const N: usize>(
         self,
         chain: &'c Chain<N>,
         base: &BaseFrame,
