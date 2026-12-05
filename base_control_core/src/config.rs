@@ -114,7 +114,7 @@ pub enum ConfigError {
 }
 
 /// A way move_base moves the base, by the limit of its fastest speed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum WayLimit {
     /// Ahead: linear_limits' max_velocity.
     Ahead,
@@ -236,7 +236,7 @@ impl AxisSpec {
 /// The slowest turn rate (rad/s) and drive speeds (m/s) move_base commands,
 /// each a magnitude: the node's min_turn_rate_rad_s, min_forward_speed_m_s
 /// and min_backward_speed_m_s.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct SlowestSpeeds {
     pub turn_rate: f64,
     pub forward: f64,
@@ -288,7 +288,7 @@ impl BaseAxes {
 /// largest magnitude of the measured velocity along x (m/s) and of the
 /// measured turn rate (rad/s) at which the base counts as at rest; along y,
 /// which a differential base does not move along, 0.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct RestBounds {
     velocity: f64,
     rate: f64,

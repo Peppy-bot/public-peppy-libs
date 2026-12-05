@@ -78,7 +78,7 @@ impl BaseModel {
     }
 
     /// The base `description` gives.
-    pub fn parse(description: RobotDescription) -> Result<BaseModel, BaseError> {
+    fn parse(description: RobotDescription) -> Result<BaseModel, BaseError> {
         let base = description.differential_base()?;
         let root = description.root_link();
         if root != MOBILE_ROBOT_FRAME {

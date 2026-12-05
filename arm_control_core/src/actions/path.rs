@@ -3,7 +3,7 @@
 //! the waypoints, the expected starts, the duration and the settle it asks
 //! for), refusing a value it does not take with `rejected`, refuses it while
 //! a moved arm's follower delivers no fresh state or a leader streams it, and
-//! claims the moved arms' move slots ([`admit_arms`], [`admit_joint_path`]).
+//! claims the moved arms' move slots (`admit_arms`, [`admit_joint_path`]).
 //!
 //! Each accepted goal runs on its own task. It hands the path to the
 //! coordinator and waits until the coordinator takes it: the coordinator
@@ -166,7 +166,7 @@ fn expected_start(arm: ArmId, joints: &[f64]) -> std::result::Result<Option<Join
 /// each claim in the goal's order, or refused with
 /// `precondition_failed` for the first busy arm. On a goal of both arms a
 /// refusal names the arm ([`PathOrder::failure_of`]).
-pub fn admit_arms(
+fn admit_arms(
     arms: &ArmOrder,
     readiness: &ArmReadiness,
     activity: &Activity,
@@ -184,7 +184,7 @@ pub fn admit_arms(
 /// with the share report of each arm in the order of the goal's arms, or
 /// failed.
 #[derive(Debug, PartialEq)]
-pub enum PathEnd {
+enum PathEnd {
     Completed(Vec<ShareReport>),
     Cancelled(String, Vec<ShareReport>),
     Failed(PathFailure),
@@ -286,7 +286,7 @@ fn path_cancel_reason(reason: String, reports: &[ShareReport]) -> String {
 /// coordinator's failure when it does not start the path, else as
 /// `summarize` judges the share reports. `cancel_signal` resolves on the
 /// goal's cancel, and `cancel_reason` reads its reason once the shares ended.
-pub async fn run_path(
+async fn run_path(
     requests: &mpsc::Sender<CoordinatorRequest>,
     goal: ExecuteJointPathGoal,
     move_slots: Vec<Admitted>,
@@ -362,7 +362,7 @@ pub trait JointPathContext: Send + Sync {
 
 /// Admit an `execute_joint_path` goal of `fields`: parsed against `limits`
 /// (`execute_joint_path_goal`), a value it does not take refused with
-/// `rejected`, then its arms free and claimed ([`admit_arms`]), giving the
+/// `rejected`, then its arms free and claimed (`admit_arms`), giving the
 /// goal and each claim in the goal's order.
 pub fn admit_joint_path(
     fields: &PathGoalFields<'_>,
@@ -378,7 +378,7 @@ pub fn admit_joint_path(
 }
 
 /// Run an admitted goal's path through the coordinator over `requests`
-/// ([`run_path`]), then end the goal through `ctx` from how its path ends:
+/// (`run_path`), then end the goal through `ctx` from how its path ends:
 /// completed or cancelled with each arm's result and the time since the
 /// path started, or failed. An end that does not reach the caller is logged.
 pub async fn run_joint_path_goal(

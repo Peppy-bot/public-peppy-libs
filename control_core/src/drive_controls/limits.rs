@@ -10,7 +10,7 @@ use crate::twist::PlanarTwist;
 /// The velocity ranges of a drive_states, by the names drive_link gives them: of its
 /// `linear_limits`, `min_velocity` and `max_velocity` along x and along y (m/s); of its
 /// `angular_limits`, `min_rate` and `max_rate` (rad/s).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct VelocityRanges {
     pub min_velocity: [f64; 2],
     pub max_velocity: [f64; 2],
@@ -20,7 +20,7 @@ pub struct VelocityRanges {
 
 /// A velocity range of a drive_states that is not finite or does not hold 0, by the name of
 /// its axis.
-#[derive(Clone, Debug, PartialEq, Error)]
+#[derive(Debug, Error)]
 #[error(
     "{name} runs from {min} to {max}: give a finite range that holds 0, its minimum at most 0 \
      and its maximum at least 0"

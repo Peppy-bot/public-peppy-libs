@@ -14,7 +14,7 @@
 extern crate self as peppygen;
 extern crate self as peppylib;
 
-pub use node_test_support::generated::{Error, Processor, ProducerRef, Result, Subscription};
+use node_test_support::generated::{Error, Processor, ProducerRef, Result, Subscription};
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -39,7 +39,7 @@ use tokio::sync::watch;
 /// producer `robot_init`, answers each ask of is_ready, recorded in `asked`, with the next
 /// answer of `readiness`, and not ready once they run out.
 #[derive(Default)]
-pub struct Members {
+struct Members {
     moving: Mutex<Vec<(ProducerRef, other_transforms::transforms::Message)>>,
     fixed: Mutex<Vec<(ProducerRef, other_transforms::static_transforms::Message)>>,
     followed: watch::Sender<()>,
@@ -49,11 +49,11 @@ pub struct Members {
     asked: Mutex<Vec<(String, Duration)>>,
 }
 
-pub type NodeRunner = node_test_support::generated::NodeRunner<Members, Payload>;
+type NodeRunner = node_test_support::generated::NodeRunner<Members, Payload>;
 
 /// The item of transforms each generated topic of transforms holds.
 #[derive(Debug, PartialEq)]
-pub struct TransformsItem {
+struct TransformsItem {
     pub frame: String,
     pub child_frame: String,
     pub position: [f64; 3],
@@ -62,7 +62,7 @@ pub struct TransformsItem {
 
 /// A subscription of the link: the messages queued on its topic, each with its sender, in
 /// order, then its end. It holds the node's `followed` open until its follower drops it.
-pub struct LinkSubscription<M> {
+struct LinkSubscription<M> {
     messages: Subscription<ProducerRef, M>,
     _follower: watch::Receiver<()>,
 }
@@ -83,11 +83,11 @@ impl<M> LinkSubscription<M> {
 }
 
 /// The node's generated module of its consumed link of transforms.
-pub mod other_transforms {
+mod other_transforms {
     pub mod transforms {
         use std::time::SystemTime;
 
-        pub use crate::TransformsItem as MessageTransformsItem;
+        pub(crate) use crate::TransformsItem as MessageTransformsItem;
         use crate::{LinkSubscription, NodeRunner, Result};
 
         pub struct Message {
@@ -102,7 +102,7 @@ pub mod other_transforms {
     }
 
     pub mod static_transforms {
-        pub use crate::TransformsItem as MessageTransformsItem;
+        pub(crate) use crate::TransformsItem as MessageTransformsItem;
         use crate::{LinkSubscription, NodeRunner, Result};
 
         pub struct Message {
@@ -116,7 +116,7 @@ pub mod other_transforms {
 }
 
 /// How a subscription holds the messages its caller has not read yet.
-pub mod messaging {
+mod messaging {
     pub enum TopicBuffer {
         KeepLatest,
     }
@@ -129,7 +129,7 @@ thread_local! {
 }
 
 /// The node's clock: the subscription to the ticks of its domain, and the runtime's reading.
-pub mod clock {
+mod clock {
     use std::collections::VecDeque;
 
     use crate::messaging::TopicBuffer;
@@ -165,7 +165,7 @@ pub mod clock {
 }
 
 /// The node's generated module of the services it asks.
-pub mod consumed_services {
+mod consumed_services {
     pub mod robot_init {
         pub mod is_ready {
             use std::time::Duration;
@@ -211,10 +211,10 @@ pub mod consumed_services {
 }
 
 /// The node's generated module of its emitted transforms topic.
-pub mod transforms {
+mod transforms {
     use std::time::SystemTime;
 
-    pub use crate::TransformsItem as MessageTransformsItem;
+    pub(crate) use crate::TransformsItem as MessageTransformsItem;
     use crate::{Payload, Result};
 
     pub const TOPIC: &str = module_path!();
@@ -234,13 +234,13 @@ pub mod transforms {
 
 /// A message of the transforms topic as its `build_message` builds it.
 #[derive(Debug, PartialEq)]
-pub struct Payload {
+struct Payload {
     timestamp: SystemTime,
     transforms: Vec<TransformsItem>,
     start_timestamp: SystemTime,
 }
 
-pub type TopicPublisher = node_test_support::generated::TopicPublisher<Payload>;
+type TopicPublisher = node_test_support::generated::TopicPublisher<Payload>;
 
 control_core::messaging!(Peppy);
 

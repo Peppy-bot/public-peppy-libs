@@ -27,7 +27,7 @@ use super::allowance::Allowance;
 use super::{Limiter, Step};
 
 /// A streamed hand's Jacobians for one tick's step.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct HandBasis {
     /// At the held setpoint, where the step starts.
     pub start: Jacobian,

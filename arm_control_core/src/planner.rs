@@ -621,7 +621,7 @@ struct CartesianMove {
 /// Where this tick's joint target came from. Only a streamed target carries a
 /// hand basis out for the governor's EE-speed limiter: the cap covers streams,
 /// and a planned move tracks the schedule the joint limits timed.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum Origin {
     Streamed,
     PlannedMove,

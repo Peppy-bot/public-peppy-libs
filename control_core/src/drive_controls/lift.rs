@@ -35,7 +35,7 @@ const AT_NAMED_STATE_M: f64 = 0.002;
 const LEAST_TRAVEL_M: f64 = 0.001;
 
 /// A step of the lift: up or down.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LiftStep {
     Up,
     Down,
@@ -58,7 +58,7 @@ impl LiftStep {
 
 /// The limits of a lift's motion that its steps keep within, as describe_lift gives them: the
 /// lowest and the highest position of its joint (m) and its fastest velocity (m/s).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LiftLimits {
     lower: f64,
     upper: f64,
@@ -99,18 +99,6 @@ impl LiftLimits {
             upper: upper_limit,
             max_velocity,
         })
-    }
-
-    pub fn lower(&self) -> f64 {
-        self.lower
-    }
-
-    pub fn upper(&self) -> f64 {
-        self.upper
-    }
-
-    pub fn max_velocity(&self) -> f64 {
-        self.max_velocity
     }
 }
 
@@ -171,24 +159,16 @@ impl LiftDescription {
         };
         Ok(Self { limits, targets })
     }
-
-    pub fn limits(&self) -> &LiftLimits {
-        &self.limits
-    }
-
-    pub fn targets(&self) -> &StepTargets {
-        &self.targets
-    }
 }
 
 /// A lift_states whose joint_position is not a position.
-#[derive(Clone, Debug, PartialEq, Error)]
+#[derive(Debug, Error)]
 #[error("a lift_states gives a joint_position of {0}: a finite position (m)")]
 pub struct NotAPosition(pub f64);
 
 /// A lift's newest lift_states as the leader keeps it: the measured position of its joint (m)
 /// and when it arrived on the leader's timeline (ns).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct LiftReport {
     position: f64,
     arrived_ns: i64,
@@ -207,7 +187,7 @@ impl LiftReport {
     }
 
     /// The measured position at `now_ns`, while the lift_states arrived within 0.5 s.
-    pub fn measured_at(&self, now_ns: i64) -> Option<f64> {
+    fn measured_at(&self, now_ns: i64) -> Option<f64> {
         MEASURED_WITHIN
             .streams(Some(self.arrived_ns), now_ns)
             .then_some(self.position)
@@ -263,7 +243,7 @@ impl LiftView {
 }
 
 /// A move_lift goal of a step, by the fields of its request.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct StepGoal {
     pub joint_position: f64,
     pub duration_s: f64,
@@ -272,7 +252,7 @@ pub struct StepGoal {
 }
 
 /// What the leader asks of the lift's node after a step of [`LiftSteps`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum LiftOrder {
     /// Send this goal to the lift's node of the robot the leader drives.
     Send(StepGoal),
@@ -518,12 +498,6 @@ impl LiftSteps {
             Goal::Ending => self.goal = Goal::None,
             goal => tracing::warn!("the end of a lift step came to no accepted goal ({goal:?})"),
         }
-    }
-
-    /// The leader drives another robot from now on: the line of the last step that stopped
-    /// goes with the robot it was of.
-    pub fn another_robot(&mut self) {
-        self.stopped = None;
     }
 
     /// What the leader tells of its steps, with the lift of the robot it drives as `view` gives
@@ -958,16 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn another_robot_drops_the_line_of_the_last_stop() {
-        let mut steps = steps();
-        sent_to(steps.step(Some(LiftStep::Up), &at(0.125)));
-        steps.answered(Err("rejected: out of range".into()));
-        steps.step(None, &at(0.125));
-        steps.another_robot();
-        assert_eq!(steps.line(&at(0.125)), None);
-    }
-
-    #[test]
     fn the_settle_timeout_is_the_travel_at_the_fastest_and_at_most_a_minute() {
         let slow = LiftLimits::parse(0.0, 0.375, 0.001).unwrap();
         let mut steps = steps();
@@ -1014,10 +978,10 @@ mod tests {
              lower_limit and upper_limit, from lowest to highest, at a position of its own"
         );
         assert_eq!(
-            by_states().targets(),
-            &StepTargets::NamedStates(NAMED.to_vec())
+            by_states().targets,
+            StepTargets::NamedStates(NAMED.to_vec())
         );
-        assert_eq!(by_length().targets(), &StepTargets::StepLength(STEP_M));
+        assert_eq!(by_length().targets, StepTargets::StepLength(STEP_M));
     }
 
     #[test]

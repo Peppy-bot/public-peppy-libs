@@ -9,7 +9,7 @@ use super::{Deflection, LiftDeflection, LiftStep};
 pub const STICK_REST_BAND: f64 = 0.05;
 
 /// An axis of the stick that turns the base and steps the lift.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StickAxis {
     /// Left and right: the base's turn.
     Turn,
@@ -25,7 +25,7 @@ pub enum StickAxis {
 ///
 /// The page applies the rest band before it reports, so an axis lies within the rest band
 /// exactly where its deflection is 0.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct OneAxisStick {
     holder: Option<StickAxis>,
 }
@@ -45,11 +45,6 @@ impl OneAxisStick {
             Some(StickAxis::Lift) => (deflection.without_turn(), LiftStep::of(lift)),
             Some(StickAxis::Turn) | None => (deflection, None),
         }
-    }
-
-    /// The axis that holds the stick since the last reading, none while the stick rests.
-    pub fn holder(&self) -> Option<StickAxis> {
-        self.holder
     }
 
     /// The axis that holds the stick at a reading of `turn` and `lift`.
@@ -95,9 +90,9 @@ mod tests {
             (0.0, None),
             "until both axes rest"
         );
-        assert_eq!(stick.holder(), Some(StickAxis::Turn));
+        assert_eq!(stick.holder, Some(StickAxis::Turn));
         assert_eq!(read(&mut stick, 0.0, 0.0), (0.0, None));
-        assert_eq!(stick.holder(), None);
+        assert_eq!(stick.holder, None);
         assert_eq!(
             read(&mut stick, 0.0, 0.3),
             (0.0, Some(LiftStep::Up)),
@@ -119,7 +114,7 @@ mod tests {
             (0.0, None),
             "until both axes rest"
         );
-        assert_eq!(stick.holder(), Some(StickAxis::Lift));
+        assert_eq!(stick.holder, Some(StickAxis::Lift));
         assert_eq!(read(&mut stick, 0.0, 0.0), (0.0, None));
         assert_eq!(read(&mut stick, -0.9, 0.0), (-0.9, None), "then the turn");
     }

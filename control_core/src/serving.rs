@@ -72,7 +72,7 @@ impl<T> Default for Accepted<T> {
 
 impl<T> Accepted<T> {
     /// Keep `goal`, the goal the decider accepts.
-    pub fn keep(&self, goal: T) {
+    fn keep(&self, goal: T) {
         *lock_ignoring_poison(&self.0) = Some(goal);
     }
 
@@ -82,7 +82,7 @@ impl<T> Accepted<T> {
     ///
     /// When the decider kept none: a handler takes the goal only once its
     /// decider accepted it.
-    pub fn take(&self) -> T {
+    fn take(&self) -> T {
         lock_ignoring_poison(&self.0)
             .take()
             .expect("the decider keeps the goal it accepts")
@@ -116,7 +116,7 @@ impl<T> Accepted<T> {
 ///
 /// # Panics
 ///
-/// When `next_goal` gives a context and kept no goal ([`Accepted::take`]).
+/// When `next_goal` gives a context and kept no goal.
 pub async fn serve_goals<T, C, E>(
     mut next_goal: impl AsyncFnMut(&Accepted<T>) -> Result<Option<C>, E>,
     mut start: impl AsyncFnMut(T, C) -> ControlFlow<()>,

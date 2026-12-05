@@ -7,7 +7,7 @@
 //! robot frame by the robot's tree ([`Placer`]), refused with the failure of
 //! the lookup when the tree cannot place it. Each refuses it while the arm's
 //! follower delivers no fresh state or a leader streams the arm
-//! ([`admit_limb`]); a move claims the target arm's move slot, then hands
+//! (`admit_limb`); a move claims the target arm's move slot, then hands
 //! the accepted goal, its target as placed, to that arm's planner over its
 //! goal channel. The planner runs the motion - governed against the other
 //! arm - settles it, ends the goal, and releases the move slot at the
@@ -228,7 +228,7 @@ fn joint_move_request(
 
 /// Admit a `move_arm_joints` goal of `fields`: its values parsed against
 /// `limits`, a value it does not take refused with `rejected`, then its arm
-/// free and claimed ([`admit_limb`]), giving the request and its claim.
+/// free and claimed (`admit_limb`), giving the request and its claim.
 pub fn admit_joint_move(
     fields: &JointMoveFields<'_>,
     limits: &JointLimits,
@@ -276,7 +276,7 @@ pub async fn start_joint_move(
 
 /// Admit a `move_arm` goal of `fields`: parsed and its target placed by
 /// `placer` (`move_arm_goal`), then its arm free and claimed
-/// ([`admit_limb`]), giving the goal and its claim.
+/// (`admit_limb`), giving the goal and its claim.
 pub fn admit_move_arm(
     placer: &Placer,
     fields: MoveArmFields<'_>,

@@ -12,7 +12,7 @@
 use control_core::robot_tree::{self, FailureName};
 
 /// A failure kind of the base's goals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FailureKind {
     /// A value the base does not take.
     Rejected,

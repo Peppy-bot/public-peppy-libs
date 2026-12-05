@@ -49,7 +49,7 @@
 //! - [`RobotDescription::lift`]: the robot's [`Lift`], the SRDF group of one prismatic
 //!   joint that no arm group holds and that is no end effector's group, its joint hanging
 //!   from a link fixed to the root link and moving along +z of the root link's frame, with
-//!   the joint's limits and the group's [`NamedStates`]; none for a robot of no such group,
+//!   the joint's limits and the group's named states ([`NamedState`]); none for a robot of no such group,
 //!   and a [`LiftError`] for a lift that breaks the rule.
 //!
 //! The reader is strict: an element or attribute of the SRDF or of a `<gazebo>` element of
@@ -112,7 +112,7 @@ pub use error::{
     DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownJointOrLink, UnknownLink,
     UnknownState,
 };
-pub use lift::{Lift, LiftError, NamedState, NamedStates};
+pub use lift::{Lift, LiftError, NamedState};
 pub use shape::{Body, NodeArms, OnShape, TWO_ARM_LIMBS, UnsupportedShape, on_shape};
 pub use transforms::{LinkTransform, LinkTransformError};
 

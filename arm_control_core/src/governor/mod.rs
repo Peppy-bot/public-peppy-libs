@@ -120,7 +120,7 @@ impl GovState {
 
 /// The arms a joint path moves. Each point of the path carries both arms'
 /// joints, the left arm's then the right's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PathArms {
     One(ArmId),
     Both,
@@ -161,7 +161,7 @@ impl PathArms {
 /// the DOF are now (the last governed setpoint) and where the commanded stream
 /// would put them. Flat over [`GOV_DOF`] because every stage of the pipeline
 /// treats a gripper exactly like a joint.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Step {
     prev: [f64; GOV_DOF],
     target: [f64; GOV_DOF],
@@ -240,7 +240,7 @@ const SEGMENT_SAMPLES_MIN: usize = 4;
 /// unrestricted, was scaled down to hold the band, or was denied entirely
 /// (stop floor, measured-state monitor hold, or a fault hold). Ordered by
 /// severity; transitions are logged once, not at the control rate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Guard {
     Clear,
     Throttling,

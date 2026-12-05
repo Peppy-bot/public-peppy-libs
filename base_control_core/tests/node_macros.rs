@@ -14,7 +14,7 @@
 extern crate self as peppygen;
 extern crate self as peppylib;
 
-pub use node_test_support::generated::{
+use node_test_support::generated::{
     CancelCause, Decisions, Error, GoalDecision, GoalRequest, ProducerRef, QueuedGoals, Record,
     Result, Seen, Subscription,
 };
@@ -45,21 +45,21 @@ use node_test_support::{
 use tokio::sync::{mpsc, oneshot};
 
 /// The pose of a message of base_state's topics.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct MessagePose {
     pub position: [f64; 3],
     pub orientation: [f64; 4],
 }
 
 /// The twist of a message of base_state's topics.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct MessageTwist {
     pub linear_velocity: [f64; 3],
     pub angular_velocity: [f64; 3],
 }
 
 /// drive_states' linear limits.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct MessageLinearLimits {
     pub min_velocity: [f64; 2],
     pub max_velocity: [f64; 2],
@@ -70,7 +70,7 @@ pub struct MessageLinearLimits {
 }
 
 /// drive_states' angular limits.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct MessageAngularLimits {
     pub min_rate: f64,
     pub max_rate: f64,
@@ -81,7 +81,7 @@ pub struct MessageAngularLimits {
 }
 
 /// The fields base_states and drive_states share, as their builds take them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct StateMessage {
     timestamp: SystemTime,
     odometry_start_timestamp: SystemTime,
@@ -112,10 +112,10 @@ pub enum Payload {
     Transforms(MovingMessage),
 }
 
-pub type TopicPublisher = node_test_support::generated::TopicPublisher<Payload>;
+type TopicPublisher = node_test_support::generated::TopicPublisher<Payload>;
 
 /// The peer that sent a message.
-pub struct PeerInfo {
+struct PeerInfo {
     pub producer: ProducerRef,
 }
 
@@ -131,7 +131,7 @@ pub struct Members {
     move_decisions: Decisions<move_base::FailureKind>,
 }
 
-pub type NodeRunner = node_test_support::generated::NodeRunner<Members, Payload>;
+type NodeRunner = node_test_support::generated::NodeRunner<Members, Payload>;
 
 /// A topic the base publishes on, its message built from its fields.
 macro_rules! emitted_topic {
@@ -210,7 +210,7 @@ emitted_topic!(drive_states (
 ));
 
 /// The node's payload of a message of transforms, and the topic of its publisher.
-pub mod transforms {
+mod transforms {
     use crate::{Payload, Result};
 
     pub const TOPIC: &str = module_path!();
@@ -221,14 +221,12 @@ pub mod transforms {
 }
 
 /// The wheels' joint_states on the `base` pair.
-pub mod joint_states {
+mod joint_states {
     use crate::{NodeRunner, PeerInfo, Result, Subscription};
 
     pub struct Message {
         pub timestamp: std::time::SystemTime,
         pub positions: [f64; 2],
-        pub velocities: Vec<f64>,
-        pub efforts: Vec<f64>,
     }
 
     pub async fn subscribe(runner: &NodeRunner) -> Result<Subscription<PeerInfo, Message>> {
@@ -237,7 +235,7 @@ pub mod joint_states {
 }
 
 /// The leader's drive_setpoints on the `leader_base` pair.
-pub mod drive_setpoints {
+mod drive_setpoints {
     use crate::{NodeRunner, PeerInfo, Result, Subscription};
 
     pub struct Message {
@@ -263,7 +261,7 @@ macro_rules! action {
 
             use crate::{CancelCause, NodeRunner, QueuedGoals, Record, Result, Seen};
 
-            #[derive(Clone, Debug, PartialEq)]
+            #[derive(Debug, PartialEq)]
             pub struct $final_pose {
                 pub frame: String,
                 pub timestamp: SystemTime,
@@ -271,7 +269,7 @@ macro_rules! action {
                 pub orientation: [f64; 4],
             }
 
-            #[derive(Clone, Copy, Debug, PartialEq)]
+            #[derive(Debug, PartialEq)]
             pub enum FailureKind {
                 Rejected,
                 PreconditionFailed,
@@ -443,7 +441,7 @@ action!(
 );
 
 /// A node's generated parameters: the fields base_params! reads.
-pub struct Parameters {
+struct Parameters {
     pub linear_limits: LinearLimits,
     pub angular_limits: AngularLimits,
     pub smoothing_frequency_hz: f64,
@@ -458,7 +456,7 @@ pub struct Parameters {
 }
 
 /// The generated parameters' linear_limits.
-pub struct LinearLimits {
+struct LinearLimits {
     pub min_velocity: f64,
     pub max_velocity: f64,
     pub max_acceleration: f64,
@@ -468,7 +466,7 @@ pub struct LinearLimits {
 }
 
 /// The generated parameters' angular_limits.
-pub struct AngularLimits {
+struct AngularLimits {
     pub min_rate: f64,
     pub max_rate: f64,
     pub max_acceleration: f64,
@@ -477,7 +475,7 @@ pub struct AngularLimits {
 }
 
 /// The node's wrapper of a generated goal context.
-pub struct Generated<C>(pub C);
+struct Generated<C>(pub C);
 
 mod config {
     base_control_core::base_params!();
@@ -1274,8 +1272,6 @@ async fn the_listeners_hand_each_message_to_the_control_loop_field_for_field() {
             joint_states::Message {
                 timestamp: measured_at,
                 positions: [0.25, -0.5],
-                velocities: Vec::new(),
-                efforts: Vec::new(),
             },
         ));
     runner

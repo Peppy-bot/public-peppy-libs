@@ -20,15 +20,15 @@ use crate::port::{BasePort, BaseState, DriveState, FinalPose, GoalContext, MoveF
 /// The words of a goal of another part that holds the base.
 pub const HOLDER: &str = "a goal of another part holds the base: wait for it to end";
 
-pub const MAX_LINEAR_SPEED_M_S: f64 = 0.5;
-pub const MAX_ANGULAR_SPEED_RAD_S: f64 = 1.5;
+const MAX_LINEAR_SPEED_M_S: f64 = 0.5;
+const MAX_ANGULAR_SPEED_RAD_S: f64 = 1.5;
 /// The base's acceleration and deceleration limits, each pair apart, so a
 /// ramp up tells itself from a ramp down: per step, 0.05 m/s up and 0.1 m/s
 /// down, 0.15 rad/s up and 0.2 rad/s down.
-pub const LINEAR_ACCELERATION_M_S2: f64 = 1.0;
-pub const LINEAR_DECELERATION_M_S2: f64 = 2.0;
-pub const ANGULAR_ACCELERATION_RAD_S2: f64 = 3.0;
-pub const ANGULAR_DECELERATION_RAD_S2: f64 = 4.0;
+const LINEAR_ACCELERATION_M_S2: f64 = 1.0;
+const LINEAR_DECELERATION_M_S2: f64 = 2.0;
+const ANGULAR_ACCELERATION_RAD_S2: f64 = 3.0;
+const ANGULAR_DECELERATION_RAD_S2: f64 = 4.0;
 pub const LINEAR_DEADBAND_M_S: f64 = 0.005;
 pub const ANGULAR_DEADBAND_RAD_S: f64 = 0.01;
 /// The rest velocity: botshare_openarm_sim's, botshare's measured odometry noise
@@ -50,11 +50,11 @@ pub const MIN_FORWARD_SPEED_M_S: f64 = 0.02;
 pub const MIN_BACKWARD_SPEED_M_S: f64 = 0.02;
 /// How long a stop waits for the control loop (s), as the launcher gives
 /// it.
-pub const STOP_ANSWER_TIMEOUT_S: f64 = 1.5;
+const STOP_ANSWER_TIMEOUT_S: f64 = 1.5;
 /// How long the tests' tree keeps each moving transform (s).
-pub const CACHE_WINDOW_S: f64 = 10.0;
+const CACHE_WINDOW_S: f64 = 10.0;
 /// How long a placement waits for the tests' tree (s).
-pub const LOOKUP_TIMEOUT_S: f64 = 1.0;
+const LOOKUP_TIMEOUT_S: f64 = 1.0;
 
 pub const AXES: BaseAxes = BaseAxes {
     linear: AxisSpec {

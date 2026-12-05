@@ -4,7 +4,8 @@
 
 use thiserror::Error;
 
-use super::{BaseLimits, Deflection, NotARange, VelocityRanges};
+use super::limits::NotARange;
+use super::{BaseLimits, Deflection, VelocityRanges};
 use crate::drive_link::{FollowState, UnknownFollowState};
 use crate::stream_window::StreamWindow;
 use crate::twist::PlanarTwist;
@@ -15,7 +16,7 @@ const REPORTS_WITHIN: StreamWindow<i64> = StreamWindow::new(500_000_000);
 
 /// Why a leader drops a drive_states: its follow_state is none of drive_link's, or one of its
 /// velocity ranges is not finite or does not hold 0.
-#[derive(Clone, Debug, PartialEq, Error)]
+#[derive(Debug, Error)]
 pub enum UnreadableStates {
     #[error(transparent)]
     FollowState(#[from] UnknownFollowState),
@@ -24,7 +25,7 @@ pub enum UnreadableStates {
 }
 
 /// A base's newest drive_states as the leader keeps it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BaseReport {
     arrived_ns: i64,
     follow: FollowState,
@@ -66,7 +67,7 @@ impl BaseReport {
 
     /// Whether the base follows now at `now_ns`: the drive_states says `following` and
     /// arrived within 0.5 s.
-    pub fn follows_at(&self, now_ns: i64) -> bool {
+    fn follows_at(&self, now_ns: i64) -> bool {
         self.follow == FollowState::Following && self.reports_at(now_ns)
     }
 

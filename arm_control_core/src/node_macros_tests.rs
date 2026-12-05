@@ -16,9 +16,10 @@
 //! from node_test_support. It takes this crate's test code (test_support's TestBase, arm_params,
 //! plan_config, limbs, lift_status and placer_on_a_moving_mount), so it is a unit test.
 
+use node_test_support::generated::{BOUND_CORE_NODE, BOUND_INSTANCE_ID, Decisions};
 pub use node_test_support::generated::{
-    BOUND_CORE_NODE, BOUND_INSTANCE_ID, CancelCause, CancellationToken, Decisions, Error,
-    GoalDecision, GoalRequest, QueuedGoals, Record, Result, Seen, Subscription,
+    CancelCause, CancellationToken, Error, GoalDecision, GoalRequest, QueuedGoals, Record, Result,
+    Seen, Subscription,
 };
 
 use std::fmt;
@@ -396,7 +397,7 @@ pub mod transforms {
 /// gives it.
 macro_rules! failure_kinds {
     () => {
-        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[derive(Debug, PartialEq)]
         pub enum FailureKind {
             Rejected,
             PreconditionFailed,

@@ -5,7 +5,7 @@ use super::BaseReport;
 use crate::drive_link::FollowState;
 
 /// Whether the driven base follows the controls, or why not: the first that holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BaseLine {
     /// The newest drive_states of the base was dropped: its follow_state is none of
     /// drive_link's, or one of its velocity ranges is not finite or does not hold 0.

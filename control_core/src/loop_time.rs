@@ -45,20 +45,21 @@ pub struct RuntimeInstants {
     epoch: Instant,
 }
 
-/// `reading`, a reading of the runtime clock, as nanoseconds since the Unix epoch: 0 for no
-/// reading and for one before the Unix epoch.
-fn since_epoch(reading: Option<i64>) -> u64 {
-    reading.and_then(|ns| u64::try_from(ns).ok()).unwrap_or(0)
+/// `ns`, a reading of the runtime clock in nanoseconds since the Unix epoch, as nanoseconds
+/// on from the epoch: a reading before the Unix epoch lies at the epoch.
+fn since_epoch(ns: i64) -> u64 {
+    ns.max(0).unsigned_abs()
 }
 
-/// The instant of `reading`, a reading of the runtime clock, counted on from `epoch`.
+/// The instant of `reading`, a reading of the runtime clock, counted on from `epoch`: `epoch`
+/// itself while the clock reads no time ([`RuntimeInstants`]).
 fn instant_of(epoch: Instant, reading: Option<i64>) -> Instant {
-    epoch + Duration::from_nanos(since_epoch(reading))
+    reading.map_or(epoch, |ns| epoch + Duration::from_nanos(since_epoch(ns)))
 }
 
 /// One tick's time: the instant that times the loop's moves, and the runtime clock's reading
 /// (ns), `None` while it reads no time.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct TickTime {
     pub now: Instant,
     pub now_ns: Option<i64>,
@@ -215,7 +216,8 @@ impl NodeTime {
         self.ticks.until_or(deadline_ns, before_reached).await;
         loop {
             let node_ns = self.ticks.now_ns();
-            let runtime_ns = since_epoch((self.clock)().ok());
+            // A runtime clock that reads no time reads the epoch, as its instants do.
+            let runtime_ns = (self.clock)().ok().map_or(0, since_epoch);
             let both_reached = node_ns >= deadline_ns && runtime_ns >= deadline_ns;
             if both_reached || (before_reached(node_ns) && before_reached(runtime_ns)) {
                 return;
