@@ -10,6 +10,15 @@
 //! with no step left in its direction stop the held step: nothing more is sent until the
 //! control is released, and the line says why until the next press. A change of the robot the
 //! leader drives reaches the steps as a release.
+//!
+//! The lift's node refuses a move_lift while a leader streams to the base (`leader_streaming`),
+//! through drive_link's window after the leader's last setpoint arrives. So a step held while
+//! the leader's own stream is within that window, its release burst included, sends no goal
+//! through one step of the leader's loop past it, the setpoint's transit
+//! ([`window_ends_ns`](super::window_ends_ns)): its line says it waits, and its goal goes once
+//! that passes while the step is still held, as twist_mux 4.5.1 hands the output to a lower
+//! input once the higher input's timeout passes (twist_mux.cpp:203-223). A refusal for any
+//! other leader's stream stops the held step as every refusal does.
 
 use thiserror::Error;
 
@@ -216,6 +225,9 @@ pub enum LiftView {
     DescriptionUnreadable(String),
     /// No lift_states that the leader reads has arrived for more than 0.5 s, or none has yet.
     NotReporting,
+    /// The lift reports, and the leader's own stream to the base is within drive_link's
+    /// window: the lift's node refuses a move_lift until the window passes.
+    LeaderStreaming,
     /// What describe_lift gives of the lift and its measured position (m).
     Reporting {
         description: LiftDescription,
@@ -225,20 +237,30 @@ pub enum LiftView {
 
 impl LiftView {
     /// The view at `now_ns` of a lift whose describe_lift reads as `description` and whose
-    /// newest lift_states is `report`, none before the first.
-    pub fn of(description: &DescriptionRead, report: Option<&LiftReport>, now_ns: i64) -> Self {
+    /// newest lift_states is `report`, none before the first, while drive_link's window of
+    /// the leader's own stream ends at `stream_ends_ns`, none before its first setpoint
+    /// ([`Stream::window_ends_ns`](super::Stream::window_ends_ns)).
+    pub fn of(
+        description: &DescriptionRead,
+        report: Option<&LiftReport>,
+        stream_ends_ns: Option<i64>,
+        now_ns: i64,
+    ) -> Self {
         let description = match description {
             DescriptionRead::Unread => return Self::ReadingDescription,
             DescriptionRead::Unreadable(why) => return Self::DescriptionUnreadable(why.clone()),
             DescriptionRead::Read(description) => description,
         };
-        report.and_then(|report| report.measured_at(now_ns)).map_or(
-            Self::NotReporting,
-            |measured| Self::Reporting {
-                description: description.clone(),
-                measured,
-            },
-        )
+        let Some(measured) = report.and_then(|report| report.measured_at(now_ns)) else {
+            return Self::NotReporting;
+        };
+        if stream_ends_ns.is_some_and(|ends_ns| now_ns <= ends_ns) {
+            return Self::LeaderStreaming;
+        }
+        Self::Reporting {
+            description: description.clone(),
+            measured,
+        }
     }
 }
 
@@ -303,6 +325,10 @@ pub enum LiftLine {
     DescriptionUnreadable { why: String },
     /// A step is held while the lift does not report.
     NotReporting,
+    /// A step is held while the leader's own stream to the base is within drive_link's
+    /// window, through which the lift's node refuses a move_lift: its goal goes once the
+    /// window passes.
+    Waiting,
 }
 
 impl LiftLine {
@@ -321,6 +347,7 @@ impl LiftLine {
             Self::ReadingDescription => "reading_description",
             Self::DescriptionUnreadable { .. } => "description_unreadable",
             Self::NotReporting => "not_reporting",
+            Self::Waiting => "waiting",
         }
     }
 
@@ -432,7 +459,8 @@ impl LiftSteps {
     /// withdrawn, and a running one is cancelled. With no goal of the leader in flight and a
     /// step held that has not stopped since its press, a goal goes to the next named state in
     /// the step's direction, or the measured position plus or minus the step length within the
-    /// lift's limits, while the lift reports; with no step left that way, the step stops.
+    /// lift's limits, while the lift reports and the leader's own stream is past its window;
+    /// with no step left that way, the step stops.
     pub fn step(&mut self, held: Option<LiftStep>, view: &LiftView) -> Option<LiftOrder> {
         let pressed = held.is_some() && held != self.held;
         self.held = held;
@@ -520,12 +548,13 @@ impl LiftSteps {
                 Some(LiftLine::DescriptionUnreadable { why: why.clone() })
             }
             LiftView::NotReporting => Some(LiftLine::NotReporting),
+            LiftView::LeaderStreaming => Some(LiftLine::Waiting),
             LiftView::Reporting { .. } => None,
         }
     }
 
-    /// A goal for the step held, while one may go and the lift reports; a stop where no step
-    /// is left in its direction.
+    /// A goal for the step held, while one may go and `view` gives the lift's measured
+    /// position; a stop where no step is left in its direction.
     fn send(&mut self, view: &LiftView) -> Option<LiftOrder> {
         let step = self.held?;
         if self.stopped.as_ref().is_some_and(|stopped| stopped.held) {
@@ -604,6 +633,8 @@ fn aim(step: LiftStep, description: &LiftDescription, measured: f64) -> Option<A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drive_controls::Stream;
+    use crate::twist::PlanarTwist;
 
     const MS: i64 = 1_000_000;
     /// A lift of 0.375 m stroke at 0.0625 m/s, of no named state, stepped 0.125 m at a time:
@@ -638,6 +669,19 @@ mod tests {
             description: by_states(),
             measured,
         }
+    }
+
+    /// The view at `now_ns` of the lift of no named state, measured at `measured` by a
+    /// lift_states that arrived then, while drive_link's window of the leader's own stream
+    /// ends at `stream_ends_ns`.
+    fn view_at(measured: f64, stream_ends_ns: Option<i64>, now_ns: i64) -> LiftView {
+        let report = LiftReport::parse(measured, now_ns).unwrap();
+        LiftView::of(
+            &DescriptionRead::Read(by_length()),
+            Some(&report),
+            stream_ends_ns,
+            now_ns,
+        )
     }
 
     fn steps() -> LiftSteps {
@@ -771,6 +815,113 @@ mod tests {
             0.125,
             "a released step goes again at its next press"
         );
+    }
+
+    // A step pressed while the leader's own stream is within drive_link's window waits
+    // through the window's end, its line saying so, and its goal goes once the window passes
+    // while the step is still held. After a goal that completes inside a later window, the
+    // next waits the same way.
+    #[test]
+    fn a_step_pressed_inside_the_leaders_own_window_waits_and_goes_once_it_passes() {
+        let mut steps = steps();
+        let ends_ns = Some(850 * MS);
+        for now_ns in [400 * MS, 850 * MS] {
+            let view = view_at(0.125, ends_ns, now_ns);
+            assert_eq!(steps.step(Some(LiftStep::Up), &view), None, "{now_ns}");
+            assert_eq!(
+                steps.line(&view).as_ref().map(LiftLine::as_str),
+                Some("waiting"),
+                "{now_ns}"
+            );
+        }
+        let passed = view_at(0.125, ends_ns, 850 * MS + 1);
+        assert_eq!(sent_to(steps.step(Some(LiftStep::Up), &passed)), 0.25);
+        steps.answered(Ok(()));
+        steps.ended(StepEnd::Completed);
+        let ends_ns = Some(2_000 * MS);
+        let streaming = view_at(0.25, ends_ns, 1_500 * MS);
+        assert_eq!(steps.step(Some(LiftStep::Up), &streaming), None);
+        assert_eq!(steps.line(&streaming), Some(LiftLine::Waiting));
+        let passed = view_at(0.25, ends_ns, 2_000 * MS + 1);
+        assert_eq!(sent_to(steps.step(Some(LiftStep::Up), &passed)), 0.375);
+    }
+
+    // A leader whose loop steps every 30 ms sent its last setpoint at 0 ms: drive_link's bare
+    // window ends at 500 ms, within its step from 480 ms to 510 ms. The held step still waits
+    // at 510 ms, the first step past the bare window, and its goal goes at 540 ms, the next.
+    #[test]
+    fn a_held_step_waits_one_step_of_the_leaders_loop_past_the_bare_window() {
+        const LOOP_STEP_NS: i64 = 30 * MS;
+        let forward = PlanarTwist::new(0.5, 0.0, 0.0).unwrap();
+        let mut stream = Stream::default();
+        assert_eq!(stream.step(0, Some(("alpha", forward)), |_| false).len(), 1);
+        let mut steps = steps();
+        let mut goals = Vec::new();
+        for now_ns in (1..=20).map(|step| step * LOOP_STEP_NS) {
+            assert_eq!(stream.step(now_ns, None, |_| false), []);
+            let view = view_at(0.125, stream.window_ends_ns(LOOP_STEP_NS), now_ns);
+            let order = steps.step(Some(LiftStep::Up), &view);
+            if order.is_some() {
+                goals.push((now_ns / MS, sent_to(order)));
+            }
+            if now_ns == 510 * MS {
+                assert_eq!(steps.line(&view), Some(LiftLine::Waiting));
+            }
+        }
+        assert_eq!(goals, [(540, 0.25)]);
+    }
+
+    // A step pressed once the leader's own stream has passed its window, or before the
+    // leader's first setpoint, goes at once.
+    #[test]
+    fn a_step_pressed_past_the_leaders_own_window_or_before_any_setpoint_goes_at_once() {
+        for ends_ns in [Some(850 * MS), None] {
+            let mut steps = steps();
+            let view = view_at(0.125, ends_ns, 850 * MS + 1);
+            assert_eq!(
+                sent_to(steps.step(Some(LiftStep::Up), &view)),
+                0.25,
+                "{ends_ns:?}"
+            );
+        }
+    }
+
+    // A goal sent once the leader's own stream has passed its window, refused for another
+    // leader's stream or for the base moving, stops the held step as every refusal does.
+    #[test]
+    fn a_refusal_past_the_leaders_own_window_stops_the_held_step() {
+        let ends_ns = Some(850 * MS);
+        for why in [
+            "leader_streaming: another leader of drive_link drives the base",
+            "precondition_failed: the base moves",
+        ] {
+            let mut steps = steps();
+            steps.step(Some(LiftStep::Up), &view_at(0.125, ends_ns, 800 * MS));
+            sent_to(steps.step(Some(LiftStep::Up), &view_at(0.125, ends_ns, 850 * MS + 1)));
+            assert_eq!(steps.answered(Err(why.into())), None);
+            let later = view_at(0.125, ends_ns, 2_000 * MS);
+            assert_eq!(steps.step(Some(LiftStep::Up), &later), None, "{why}");
+            assert_eq!(
+                steps.line(&later),
+                Some(LiftLine::Refused { why: why.into() })
+            );
+        }
+    }
+
+    // A step released while it waits sends nothing, then or once the window passes, and
+    // leaves no line.
+    #[test]
+    fn a_step_released_while_it_waits_sends_nothing() {
+        let mut steps = steps();
+        let ends_ns = Some(850 * MS);
+        assert_eq!(
+            steps.step(Some(LiftStep::Up), &view_at(0.125, ends_ns, 400 * MS)),
+            None
+        );
+        assert_eq!(steps.step(None, &view_at(0.125, ends_ns, 500 * MS)), None);
+        let passed = view_at(0.125, ends_ns, 850 * MS + 1);
+        assert_eq!(steps.step(None, &passed), None);
+        assert_eq!(steps.line(&passed), None);
     }
 
     #[test]
@@ -1009,17 +1160,31 @@ mod tests {
         let report = LiftReport::parse(0.25, 100 * MS).unwrap();
         let read = DescriptionRead::Read(by_length());
         assert_eq!(
-            LiftView::of(&DescriptionRead::Unread, Some(&report), 100 * MS),
+            LiftView::of(&DescriptionRead::Unread, Some(&report), None, 100 * MS),
             LiftView::ReadingDescription
         );
         assert_eq!(
-            LiftView::of(&DescriptionRead::Unreadable("why".into()), None, 0),
+            LiftView::of(&DescriptionRead::Unreadable("why".into()), None, None, 0),
             LiftView::DescriptionUnreadable("why".into())
         );
-        assert_eq!(LiftView::of(&read, None, 0), LiftView::NotReporting);
-        assert_eq!(LiftView::of(&read, Some(&report), 600 * MS), at(0.25));
+        assert_eq!(LiftView::of(&read, None, None, 0), LiftView::NotReporting);
+        assert_eq!(LiftView::of(&read, Some(&report), None, 600 * MS), at(0.25));
         assert_eq!(
-            LiftView::of(&read, Some(&report), 600 * MS + 1),
+            LiftView::of(&read, Some(&report), None, 600 * MS + 1),
+            LiftView::NotReporting
+        );
+    }
+
+    // The view of a reporting lift is the leader's own stream through the end of its window,
+    // and the measured position past it; a lift that does not report says so first.
+    #[test]
+    fn the_view_waits_through_the_leaders_own_window_once_the_lift_reports() {
+        let ends_ns = Some(850 * MS);
+        assert_eq!(view_at(0.25, ends_ns, 850 * MS), LiftView::LeaderStreaming);
+        assert_eq!(view_at(0.25, ends_ns, 850 * MS + 1), at(0.25));
+        assert_eq!(view_at(0.25, None, 0), at(0.25));
+        assert_eq!(
+            LiftView::of(&DescriptionRead::Read(by_length()), None, ends_ns, 0),
             LiftView::NotReporting
         );
     }

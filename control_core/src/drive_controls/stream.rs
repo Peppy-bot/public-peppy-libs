@@ -6,7 +6,13 @@
 //! wanted. When a pair that got the stream stops getting it, it gets the release burst while
 //! it stays paired, and a stream to it ends its burst. A burst toward a base that reports a
 //! hold runs on through the hold.
+//!
+//! The stream also tells when drive_link's window of the last setpoint it sent ends, a zero
+//! of a burst included, with one step of the leader's loop for the setpoint's transit
+//! ([`window_ends_ns`]): through that time the base it went to counts the leader as
+//! streaming, and refuses a goal that waits on the leader's silence (`leader_streaming`).
 
+use crate::drive_link;
 use crate::twist::PlanarTwist;
 
 /// A step of the stream (ns): base_state's limiter steps at least every 0.05 s, so a setpoint
@@ -57,6 +63,8 @@ pub struct Stream<P> {
     streaming: Option<Streaming<P>>,
     /// The bursts under way, one per pair at most.
     bursts: Vec<Burst<P>>,
+    /// When the last setpoint left, to any pair; none before the first.
+    last_sent_ns: Option<i64>,
 }
 
 impl<P> Default for Stream<P> {
@@ -64,7 +72,32 @@ impl<P> Default for Stream<P> {
         Self {
             streaming: None,
             bursts: Vec::new(),
+            last_sent_ns: None,
         }
+    }
+}
+
+/// When drive_link's window of a leader's own stream ends (ns), its last setpoint sent at
+/// `last_sent_ns` from a loop that steps every `loop_step_ns`: the send plus
+/// [`drive_link::WINDOW_NS`] plus one step of the loop. The base counts the window from the
+/// setpoint's arrival, as twist_mux 4.5.1 counts an input's timeout from the arrival of its
+/// newest message (topic_handle.hpp:108-112, 195-197), and the setpoint arrives after the
+/// leader sent it: the leader's first step past the bare window still counts it as streaming,
+/// and its next step does not.
+pub fn window_ends_ns(last_sent_ns: i64, loop_step_ns: i64) -> i64 {
+    last_sent_ns
+        .saturating_add(drive_link::WINDOW_NS)
+        .saturating_add(loop_step_ns)
+}
+
+impl<P> Stream<P> {
+    /// When drive_link's window of the leader's own stream ends (ns), [`window_ends_ns`] of
+    /// the last setpoint sent, to any pair and a zero of a burst included, from the leader's
+    /// loop that steps every `loop_step_ns`; none before the first. The stream is live through
+    /// that time and has passed its window after it.
+    pub fn window_ends_ns(&self, loop_step_ns: i64) -> Option<i64> {
+        self.last_sent_ns
+            .map(|sent_ns| window_ends_ns(sent_ns, loop_step_ns))
     }
 }
 
@@ -125,6 +158,9 @@ impl<P: Clone + PartialEq> Stream<P> {
             burst.due_ns = next_due(burst.due_ns, now_ns);
         }
         self.bursts.retain(|burst| !burst.done(now_ns));
+        if !sent.is_empty() {
+            self.last_sent_ns = Some(now_ns);
+        }
         sent
     }
 }
@@ -224,6 +260,37 @@ mod tests {
             run(&mut stream, (160, 170, 10), Some("alpha"), &both),
             [("alpha", 160, FORWARD), ("bravo", 160, ZERO)]
         );
+    }
+
+    // drive_link's window ends its length and one step of the leader's loop after the last
+    // setpoint sent: a step that sends nothing leaves the end where it is, and the burst's
+    // last zero moves it on.
+    #[test]
+    fn the_window_ends_drive_links_window_after_the_last_setpoint_sent_the_bursts_included() {
+        const LOOP_STEP_NS: i64 = 10 * MS;
+        let mut stream = Stream::default();
+        assert_eq!(
+            stream.window_ends_ns(LOOP_STEP_NS),
+            None,
+            "none before any setpoint"
+        );
+        run(&mut stream, (0, 100, 10), Some("alpha"), &["alpha"]);
+        assert_eq!(
+            stream.window_ends_ns(LOOP_STEP_NS),
+            Some(50 * MS + drive_link::WINDOW_NS + LOOP_STEP_NS)
+        );
+        let released = run(&mut stream, (100, 1_000, 10), None, &["alpha"]);
+        assert_eq!(released.last(), Some(&("alpha", 350, ZERO)));
+        assert_eq!(
+            stream.window_ends_ns(LOOP_STEP_NS),
+            Some(350 * MS + drive_link::WINDOW_NS + LOOP_STEP_NS)
+        );
+    }
+
+    // The window's end saturates at the ends of the timeline's nanoseconds.
+    #[test]
+    fn the_windows_end_saturates() {
+        assert_eq!(window_ends_ns(i64::MAX - 1, 10 * MS), i64::MAX);
     }
 
     #[test]
