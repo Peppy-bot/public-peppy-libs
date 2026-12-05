@@ -1,0 +1,21 @@
+[package]
+name = "drive_controls_py"
+version = "0.1.0"
+edition = "2024"
+description = "Python bindings of control_core's drive controls for a leader of drive_link in Python: a person's steps of a robot's lift as lift_motion's goals, from what its describe_lift gives, its measured position and drive_link's window of the leader's own stream, with the line of the steps."
+publish = false
+
+# A workspace root of its own, so cargo's search for one ends at this manifest
+# whatever sits above this repository, which is what lets a consumer pull the
+# package by git from any checkout layout.
+[workspace]
+
+# The extension module that Python imports as drive_controls_py.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The stable ABI of Python 3.12: one build loads on every Python from 3.12.
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+control_core = { path = "../control_core" }
+tracing = "0.1"
