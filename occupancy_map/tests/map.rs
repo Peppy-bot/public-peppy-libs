@@ -4,11 +4,11 @@
 //! chains and the body fixed around them, the frames a map refuses, the distance field
 //! against a brute-force distance inside the map and outside it, a rendered depth frame
 //! of a box, and a collision object clearing the voxels it intersects or touches, those
-//! it covers in part among them, a mesh clearing the voxels each one measured on its own
-//! finds, and cutting what the sensor sees of it, grown by a padding, out of a scan;
-//! points that clear their rays and mark nothing; one update for each voxel of a scan
-//! whose rays share voxels, the strongest; and the map's columns, each voxel's center
-//! inside its column, and the clear of a column.
+//! it covers in part among them, and no voxel its faces stop short of, a mesh clearing
+//! the voxels each one measured on its own finds, and cutting what the sensor sees of it,
+//! grown by a padding, out of a scan; points that clear their rays and mark nothing; one
+//! update for each voxel of a scan whose rays share voxels, the strongest; and the map's
+//! columns, each voxel's center inside its column, and the clear of a column.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,7 +24,7 @@ use hegel::generators as gs;
 use nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
 use occupancy_map::{
     Bounds, Columns, Cutout, DistanceField, InsertError, Key, NotANumber, Reading, RobotCutout,
-    Scan, ShapeCutout, Voxel, VoxelMap, depth_points,
+    Scan, ShapeCutout, TOUCH_M, Voxel, VoxelMap, depth_points,
 };
 
 #[path = "common/arms.rs"]
@@ -159,6 +159,12 @@ fn free_keys(map: &VoxelMap) -> Vec<Key> {
 /// Every voxel the map knows, with what it holds.
 fn voxels(map: &VoxelMap) -> Vec<(Key, Voxel)> {
     map.known().map(|key| (key, map.voxel(key))).collect()
+}
+
+/// Half the diagonal of a voxel of `map`, the farthest a point of a voxel lies from its
+/// center.
+fn half_diagonal(map: &VoxelMap) -> f64 {
+    map.voxel_size() * 3.0_f64.sqrt() / 2.0
 }
 
 // A point within range is a hit: its voxel gains log-odds and every voxel its
@@ -983,7 +989,6 @@ fn inside_the_map_the_distance_agrees_with_brute_force(tc: TestCase) {
     let map = drawn_map(&tc);
     let centers = occupied_centers(&map);
     let field = DistanceField::of(&map);
-    let half_diagonal = VOXEL_M * 3.0_f64.sqrt() / 2.0;
     for _ in 0..20 {
         let q: [f64; 3] = tc.draw(gs::arrays(
             gs::floats().min_value(-EDGE_M).max_value(EDGE_M),
@@ -993,7 +998,7 @@ fn inside_the_map_the_distance_agrees_with_brute_force(tc: TestCase) {
             brute_force(&centers, q),
         );
         assert!(
-            (d - brute).abs() <= half_diagonal + ROUNDING_M,
+            (d - brute).abs() <= half_diagonal(&map) + ROUNDING_M,
             "{d} against brute force {brute} at {q:?}"
         );
     }
@@ -1404,9 +1409,37 @@ fn turned(tc: &TestCase) -> UnitQuaternion<f64> {
     )
 }
 
+/// Clears `placed` from `map`, and checks that the voxel at `at` and every known voxel
+/// whose center the object holds take the lowest log-odds, and that every known voxel
+/// whose center lies farther from the object than half a voxel's diagonal, `TOUCH_M` and
+/// `ROUNDING_M` together stays as it was: its box lies farther than `TOUCH_M` beyond the
+/// object. A box lies within half a voxel's diagonal of its center, and GJK measures each
+/// distance within 1e-10 of itself, 5e-12 m at half the diagonal of a 5 cm voxel, well
+/// within `ROUNDING_M`.
+fn assert_clears_the_voxels_it_intersects(map: &mut VoxelMap, placed: &PlacedShape, at: [f64; 3]) {
+    let before = voxels(map);
+    map.clear_intersecting(placed);
+    let at_key = map.key(at).expect("inside the map");
+    assert_eq!(log_odds(map, at_key), Some(lowest()));
+    let beyond = half_diagonal(map) + TOUCH_M + ROUNDING_M;
+    for (key, voxel) in before {
+        let center = Point3::from(map.center(key));
+        let distance = placed.distance_to(&Vertex(center), (center, 0.0));
+        if distance <= 0.0 {
+            assert_eq!(
+                log_odds(map, key),
+                Some(lowest()),
+                "{key:?} stays as it was inside the object"
+            );
+        } else if distance > beyond {
+            assert_eq!(map.voxel(key), voxel, "{key:?} beyond the object changed");
+        }
+    }
+}
+
 // An object placed over a scanned cloud clears every voxel whose center it holds, each
-// to the lowest log-odds, and leaves every voxel whose box lies wholly beyond it as it
-// was.
+// to the lowest log-odds, and leaves as it was every voxel whose center lies farther from
+// it than half a voxel's diagonal and TOUCH_M, whose box it does not touch.
 #[hegel::test]
 fn an_object_clears_the_voxels_it_intersects(tc: TestCase) {
     let sensor = sensor(&tc);
@@ -1427,23 +1460,29 @@ fn an_object_clears_the_voxels_it_intersects(tc: TestCase) {
         &shape,
         Isometry3::from_parts(Translation3::new(at[0], at[1], at[2]), turned(&tc)),
     );
-    let before: Vec<(Key, Voxel)> = map.known().map(|key| (key, map.voxel(key))).collect();
-    map.clear_intersecting(&placed);
-    let at_key = map.key(at).expect("inside the map");
-    assert_eq!(log_odds(&map, at_key), Some(lowest()));
-    let half_diagonal = VOXEL_M * 3.0_f64.sqrt() / 2.0;
-    for (key, voxel) in before {
-        let center = Point3::from(map.center(key));
-        let distance = placed.distance_to(&Vertex(center), (center, 0.0));
-        if distance <= 0.0 {
-            assert_eq!(
-                log_odds(&map, key),
-                Some(lowest()),
-                "{key:?} stays as it was inside the object"
-            );
-        } else if distance > half_diagonal {
-            assert_eq!(map.voxel(key), voxel, "{key:?} beyond the object changed");
-        }
+    assert_clears_the_voxels_it_intersects(&mut map, &placed, at);
+}
+
+// A box five voxels across, unturned and centered on a voxel, a case the property above
+// draws: each of its eight corners meets the corner of the voxel three along each axis
+// from its own, whose center lies half a voxel's diagonal from the box, and the box
+// clears those eight voxels with the voxels it holds. A box nine voxels across marks the
+// voxels about it occupied, so the property's check holds each of them.
+#[test]
+fn an_object_clears_the_voxels_its_corners_touch() {
+    let mut map = map();
+    let own = [-4, 3, -1];
+    let at = map.center(Key(own));
+    let pose = Isometry3::translation(at[0], at[1], at[2]);
+    let around = Shape::cuboid([9.0 * VOXEL_M; 3]).expect("a box");
+    map.occupy_intersecting(&PlacedShape::new(&around, pose));
+    let object = Shape::cuboid([5.0 * VOXEL_M; 3]).expect("a box");
+    assert_clears_the_voxels_it_intersects(&mut map, &PlacedShape::new(&object, pose), at);
+    let corners = keys(own.map(|k| k - 3), own.map(|k| k + 3))
+        .into_iter()
+        .filter(|key| (0..3).all(|axis| (key.0[axis] - own[axis]).abs() == 3));
+    for corner in corners {
+        assert_eq!(log_odds(&map, corner), Some(lowest()), "{corner:?}");
     }
 }
 
@@ -1572,6 +1611,22 @@ fn an_object_clears_the_voxels_whose_faces_touch_it() {
 fn an_object_clears_the_voxels_it_covers_in_part() {
     let mut map = map_of(0.125);
     let cube = Shape::cuboid([0.1; 3]).expect("a box");
+    map.clear_intersecting(&PlacedShape::new(
+        &cube,
+        Isometry3::translation(0.25, 0.25, 0.25),
+    ));
+    assert_eq!(known(&map), keys([1; 3], [2; 3]));
+}
+
+// A box whose faces stand a micrometer inside voxel faces, past the distance within which
+// a shape touches a voxel, clears the voxels it holds and no voxel beyond those faces:
+// voxels of 12.5 cm and a box from 12.5 to 37.5 cm on each axis, less a micrometer on
+// each side.
+#[test]
+fn an_object_clears_no_voxel_its_faces_stop_short_of() {
+    let (voxel_m, gap_m) = (0.125, 1e-6);
+    let mut map = map_of(voxel_m);
+    let cube = Shape::cuboid([2.0 * (voxel_m - gap_m); 3]).expect("a box");
     map.clear_intersecting(&PlacedShape::new(
         &cube,
         Isometry3::translation(0.25, 0.25, 0.25),

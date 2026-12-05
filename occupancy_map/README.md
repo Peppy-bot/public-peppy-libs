@@ -160,8 +160,8 @@ with it (`navigation_core`).
 ## Collision objects
 
 `clear_intersecting` clears every voxel a collision object's shape touches: whose box it
-intersects or comes within 1e-9 m of, ten times the gap at which GJK counts two bodies as
-touching, since GJK measures a face that touches a voxel's face as a gap of rounding. Each
+intersects or comes within `TOUCH_M` of, ten times the gap at which GJK counts two bodies
+as touching, since GJK measures a face that touches a voxel's face as a gap of rounding. Each
 takes the lowest log-odds, as a clip point's voxel does, so the map holds nothing where
 the object stands. `occupy_intersecting` takes the same voxels to the highest log-odds,
 so a distance field of the map holds the object, as MoveIt's CHOMP holds each object of
