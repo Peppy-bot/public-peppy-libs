@@ -134,7 +134,8 @@ is one event of a run, of an `EventKind`, as the feedback of `run`, `resume`,
 result, the suspension or the assumptions that wait from its details. The
 events `stage_starts`, `stage_ends` and `stage_skipped` name their stage id in
 `step` and no role, and give the id and the label of the stage as their
-details (`StageDetails`, which `RunEvent::stage` reads). The event
+details (`StageDetails`, a `Name` and a `StageLabel`, which `RunEvent::stage`
+reads; details that do not read as these give no stage). The event
 `step_reports` gives a new sentence of the work of the call of a step: the
 sentence of the field with the mark `activity` of the feedback of its goal is
 its message, and that feedback message its details. A run result gives

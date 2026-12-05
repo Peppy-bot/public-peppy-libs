@@ -7,8 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Name;
 use crate::result::{RunResult, Suspension, ToConfirm};
-use crate::workflow::Stage;
+use crate::workflow::{Stage, StageLabel};
 
 /// What an event of a run says happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -115,19 +116,20 @@ impl EventKind {
 }
 
 /// The details of an event of a stage (`stage_starts`, `stage_ends` and
-/// `stage_skipped`): the id and the label of the stage.
+/// `stage_skipped`): the id and the label of the stage, which read as a name
+/// and a stage label do.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageDetails {
-    pub id: String,
-    pub label: String,
+    pub id: Name,
+    pub label: StageLabel,
 }
 
 impl StageDetails {
     /// The details of the events of `stage`.
     pub fn of(stage: &Stage) -> StageDetails {
         StageDetails {
-            id: stage.id.to_string(),
-            label: stage.label.as_str().to_owned(),
+            id: stage.id.clone(),
+            label: stage.label.clone(),
         }
     }
 }
@@ -167,7 +169,7 @@ impl RunEvent {
         self.details_of(EventKind::ToConfirm)
     }
 
-    /// The stage of an event of a stage.
+    /// The stage of an event of a stage, when its details read as one.
     pub fn stage(&self) -> Option<StageDetails> {
         if !self.event.is_of_a_stage() {
             return None;
@@ -188,6 +190,8 @@ mod tests {
     use serde_json::json;
 
     use super::{EventKind, RunEvent, StageDetails};
+    use crate::Name;
+    use crate::workflow::StageLabel;
 
     #[test]
     fn an_event_kind_reads_and_prints_as_its_name() {
@@ -215,17 +219,18 @@ mod tests {
 
     #[test]
     fn an_event_of_a_stage_names_its_stage_in_its_step_and_its_details() {
-        let of_a_stage = |event: &str| {
+        let with_details = |event: &str, details: serde_json::Value| {
             serde_json::from_value::<RunEvent>(json!({
                 "run": "r1", "role": "", "event": event, "step": "pick", "failure_kind": "",
-                "message": "Pick the part",
-                "details": json!({ "id": "pick", "label": "Pick the part" }).to_string(),
+                "message": "Pick the part", "details": details.to_string(),
             }))
             .unwrap()
         };
+        let of_a_stage =
+            |event: &str| with_details(event, json!({ "id": "pick", "label": "Pick the part" }));
         let pick = StageDetails {
-            id: "pick".to_owned(),
-            label: "Pick the part".to_owned(),
+            id: Name::parse("pick").unwrap(),
+            label: StageLabel::parse("Pick the part").unwrap(),
         };
         for kind in ["stage_starts", "stage_ends", "stage_skipped"] {
             let event = of_a_stage(kind);
@@ -234,5 +239,16 @@ mod tests {
         }
         assert_eq!(of_a_stage("step_starts").stage(), None);
         assert!(!EventKind::StepStarts.is_of_a_stage());
+        // Details whose id is no name, or whose label is blank, read as no
+        // stage.
+        let no_name = json!({ "id": "Pick It", "label": "Pick the part" });
+        let blank = json!({ "id": "pick", "label": " " });
+        for details in [no_name, blank] {
+            assert_eq!(
+                with_details("stage_starts", details.clone()).stage(),
+                None,
+                "{details}"
+            );
+        }
     }
 }
