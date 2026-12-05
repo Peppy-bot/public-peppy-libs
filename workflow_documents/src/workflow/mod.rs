@@ -294,6 +294,12 @@ impl Workflow {
             .filter_map(move |stage| stage.lanes.get(role).map(|lane| &lane.tree))
     }
 
+    /// The place of the stage `id` in the order of the stages: none for an
+    /// id of no stage.
+    pub fn stage_index(&self, id: &str) -> Option<usize> {
+        self.stages.iter().position(|stage| stage.id.as_str() == id)
+    }
+
     /// The calls of the `safe_state` of the role `role`: none for a role
     /// without one.
     pub fn safe_state_of(&self, role: &Name) -> &[SafeCall] {

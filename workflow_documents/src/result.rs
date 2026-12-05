@@ -135,6 +135,9 @@ pub enum RefusalCause {
     /// The judgement of the operator on the checks of a run of a trial: a
     /// work cell that is not ready, or a wrong check.
     OperatorJudgement,
+    /// The reset of the robots before the `start_stage` of the run: a
+    /// gripper that holds an item, or a call of the reset that failed.
+    Reset,
 }
 
 /// The step that failed a lane.
@@ -548,6 +551,7 @@ mod tests {
         no_cause.as_object_mut().unwrap().remove("cause");
         let refusal: RunRefusal = serde_json::from_value(no_cause).unwrap();
         assert_eq!(refusal.cause, RefusalCause::Checks);
+        assert_eq!(serde_json::to_value(RefusalCause::Reset).unwrap(), "reset");
     }
 
     /// A run has ended exactly in the states that an ending gives.
