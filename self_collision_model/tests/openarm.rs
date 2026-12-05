@@ -66,11 +66,10 @@ fn the_fingers_hang_where_the_model_places_them() {
                     .map(|finger| finger.link.as_str())
                     .collect();
                 assert_eq!(carried, named, "{} carries its gripper's fingers", arm.name);
-                let posed = geometry.chain().at(&q[index]);
                 fingers
                     .into_iter()
                     .map(|finger| {
-                        let host = posed.link_name(finger.segment).to_string();
+                        let host = geometry.chain().link_name(finger.segment).to_string();
                         (finger.name.to_string(), host, finger.offset)
                     })
                     .collect::<Vec<_>>()

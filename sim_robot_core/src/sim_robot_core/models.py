@@ -1,18 +1,20 @@
 """One entry per robot model: what a robot of that model is made of, whatever
 engine stands it.
 
-A robot's limbs, base, cameras and lidars come from its description, the URDF and
-SRDF its attach goal carries, as robot_description_py reads them: each arm
-group with the joints it moves, each gripper group with where its closed and
-open states put each finger and the finger each mimic finger follows, the
-wheels of the differential base the description gives, the optical frame of
-each camera with the depths a depth camera measures, the frame of each lidar
-with the ranges it measures, and the posture the
-robot starts in, every arm at its home state and every gripper closed. The
-limbs have the names the robot answers to in limb_motion and limb_state
-(left_arm and left_gripper on an OpenArm, arm and gripper on an SO-101), and
-the base the name it answers to in base_state (base). A robot with a base
-rolls: it stands free on the floor and its wheels carry it.
+A robot's limbs, base, lift, cameras and lidars come from its description,
+the URDF and SRDF its attach goal carries, as robot_description_py reads them:
+each arm group with the joints it moves, each gripper group with where its
+closed and open states put each finger and the finger each mimic finger
+follows, the wheels of the differential base the description gives, its lift
+group with the prismatic joint it moves and that joint's limit, the optical
+frame of each camera with the depths a depth camera measures, the frame of
+each lidar with the ranges it measures, and the posture the robot starts in,
+every arm at its home state and every gripper closed. The limbs have the
+names the robot answers to in limb_motion and limb_state (left_arm and
+left_gripper on an OpenArm, arm and gripper on an SO-101), the base the name
+it answers to in base_state (base), and the lift the name it answers to in
+lift_state, its group's (lift). A robot with a base rolls: it stands free on
+the floor and its wheels carry it.
 
 What the description does not hold, how the engines render each camera and
 sweep each lidar of a model, ships with this package under models/, one file
@@ -43,7 +45,16 @@ from sim_robot_core.cameras import (
 )
 from sim_robot_core.errors import ModelEntryError
 from sim_robot_core.lidars import LidarConfig, LidarSweep, lidar_configs, parse_sweeps
-from sim_robot_core.pairs import ARMS, BASE_NAME, BASES, DRIVEN_SLOTS, GRIPPERS, SLOTS, Held
+from sim_robot_core.pairs import (
+    ARMS,
+    BASE_NAME,
+    BASES,
+    DRIVEN_SLOTS,
+    GRIPPERS,
+    LIFTS,
+    SLOTS,
+    Held,
+)
 
 _ENTRIES_DIR = Path(__file__).parent / "models"
 _ENTRY_SUFFIX = ".json5"
@@ -103,6 +114,24 @@ class Base:
 
 
 @dataclass(frozen=True)
+class Lift:
+    """The lift of a robot, as the description's lift group gives it
+    (robot_description_py's `RobotDescription.lift`): the name the robot
+    answers to for it, its group's, the prismatic joint it moves on, which
+    carries every link below it along +z of the robot's root link, and the
+    limit the URDF gives that joint: its travel from `lower` to `upper` (m),
+    its top speed `max_velocity` (m/s) and its largest force `max_effort`
+    (N)."""
+
+    name: str
+    joint: str
+    lower: float
+    upper: float
+    max_velocity: float
+    max_effort: float
+
+
+@dataclass(frozen=True)
 class ModelEntry:
     """What a robot of one model is made of."""
 
@@ -112,10 +141,12 @@ class ModelEntry:
     cameras: tuple[CameraConfig, ...]
     lidars: tuple[LidarConfig, ...]
     # Joint name to the position the robot starts in: every arm and finger
-    # joint. A wheel starts where it stands.
+    # joint. A wheel and the lift start where they stand.
     start_posture: dict[str, float]
     # None for a robot that stands where it is placed.
     base: Base | None
+    # None for a robot whose description gives no lift.
+    lift: Lift | None
 
     @property
     def rolls(self) -> bool:
@@ -145,9 +176,20 @@ class ModelEntry:
     def wheel_joints(self) -> list[str]:
         return [] if self.base is None else list(self.base.wheels)
 
+    def lift_names(self) -> list[str]:
+        return [] if self.lift is None else [self.lift.name]
+
+    def lift_joints(self) -> list[str]:
+        return [] if self.lift is None else [self.lift.joint]
+
     def joints(self) -> list[str]:
         """Every joint a robot of this model moves."""
-        return [*self.arm_joints(), *self.finger_joints(), *self.wheel_joints()]
+        return [
+            *self.arm_joints(),
+            *self.finger_joints(),
+            *self.wheel_joints(),
+            *self.lift_joints(),
+        ]
 
     def rgb_camera_names(self) -> list[str]:
         return [camera.name for camera in self.cameras if camera.depth is None]
@@ -167,41 +209,43 @@ class ModelEntry:
             rgb_cameras=frozenset(self.rgb_camera_names()),
             rgbd_cameras=frozenset(self.rgbd_camera_names()),
             lidars=frozenset(self.lidar_names()),
+            lifts=frozenset(self.lift_names()),
         )
 
     def holds_every_driven_part(self, held: Held) -> bool:
-        """Whether `held` drives every limb and the base of this model, which
-        is what a robot's readiness asks: a setpoint reaches each of them and
-        its state comes back."""
+        """Whether `held` drives every limb, the base and the lift of this
+        model, which is what a robot's readiness asks: a setpoint reaches
+        each of them and its state comes back."""
         has = self.has()
         return all(has.of_slot(slot) <= held.of_slot(slot) for slot in DRIVEN_SLOTS)
 
     def foreign(self, held: Held) -> Held:
-        """The pairs of `held` that name a limb, a base, a camera or a lidar
-        this model lacks. Such a pair never drives or streams anything, so a robot
-        holding one does not stay."""
+        """The pairs of `held` that name a limb, a base, a camera, a lidar or
+        a lift this model lacks. Such a pair never drives or streams
+        anything, so a robot holding one does not stay."""
         has = self.has()
         return Held(**{slot: held.of_slot(slot) - has.of_slot(slot) for slot in SLOTS})
 
     def joints_of(self, slot: str, name: str) -> tuple[str, ...] | None:
-        """The joints the arm, the gripper or the base `name` of this model
-        moves, by the slot its pair is on: an arm's group's joints in the
-        order its pair carries them, a gripper's fingers, a base's wheels,
-        left then right. None for a part the model lacks, whose pair drives
-        nothing."""
+        """The joints the arm, the gripper, the base or the lift `name` of
+        this model moves, by the slot its pair is on: an arm's group's joints
+        in the order its pair carries them, a gripper's fingers, a base's
+        wheels, left then right, a lift's one joint. None for a part the
+        model lacks, whose pair drives nothing."""
         parts = {
             ARMS: [(arm.name, arm.joints) for arm in self.arms],
             GRIPPERS: [(gripper.name, gripper.joints) for gripper in self.grippers],
             BASES: [(base.name, base.wheels) for base in (self.base,) if base is not None],
+            LIFTS: [(lift.name, (lift.joint,)) for lift in (self.lift,) if lift is not None],
         }[slot]
         return next((joints for part, joints in parts if part == name), None)
 
     def mismatch(self, held: Held) -> str | None:
         """Why `held` is not what a robot of this model pairs, naming both
-        lists, or None when it is: every limb and the base of the model and
-        nothing the model lacks. A camera or a lidar the model has may go
-        unpaired, since a camera nobody views is not rendered and a lidar
-        nobody views is not swept."""
+        lists, or None when it is: every limb, the base and the lift of the
+        model and nothing the model lacks. A camera or a lidar the model has
+        may go unpaired, since a camera nobody views is not rendered and a
+        lidar nobody views is not swept."""
         if self.holds_every_driven_part(held) and self.foreign(held).is_empty():
             return None
         return (
@@ -256,6 +300,26 @@ def _carries_no_wheel(description: RobotDescription, no_base: NoDifferentialBase
     )
 
 
+def _lift(described: str, description: RobotDescription) -> Lift | None:
+    """The lift `description` gives, under the name of its group, or None
+    for a description of no lift. A lift the description gives and cannot
+    run is refused, naming the model and robot_description's cause."""
+    try:
+        lift = description.lift()
+    except ValueError as refusal:
+        raise _fail(described, str(refusal)) from refusal
+    if lift is None:
+        return None
+    return Lift(
+        name=lift.name,
+        joint=lift.joint,
+        lower=lift.lower,
+        upper=lift.upper,
+        max_velocity=lift.max_velocity,
+        max_effort=lift.max_effort,
+    )
+
+
 def _start_posture(source: str, description: RobotDescription) -> dict[str, float]:
     posture: dict[str, float] = {}
     for arm in description.arms:
@@ -285,7 +349,8 @@ def _entry_of(
     are refused naming the entry; an arm with no home state,
     a description whose wheels make no differential base, and one that names
     no arm and gives no differential base,
-    naming the model and why its wheels make no base."""
+    naming the model and why its wheels make no base; and a lift the
+    description gives and cannot run, naming the model and why."""
     described = f"model {model}"
     arms = tuple(Arm(name=arm.name, joints=arm.joints) for arm in description.arms)
     grippers = tuple(_gripper(arm.gripper) for arm in description.arms)
@@ -298,6 +363,7 @@ def _entry_of(
         lidars=lidar_configs(source, description, sweeps),
         start_posture=_start_posture(described, description),
         base=base,
+        lift=_lift(described, description),
     )
 
 

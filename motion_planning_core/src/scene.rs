@@ -10,9 +10,14 @@
 //! [`PlanObjects`]: the objects the arms carry and the [`Obstacle`]s, which stand still
 //! through the plan; a depth frame's intake cuts out the objects where they stand and the
 //! riders of each arm.
+//!
+//! The scene's poses share one frame with the map its calls clear: the robot frame, where a
+//! plan meets the scene, or the frame of a map a node holds in another frame, whose scene
+//! the node places in the robot frame for each plan ([`PlanningScene::move_objects`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chain_kinematics::BaseFrame;
 use collision_geometry::chain::{ChainGeometry, Rider, RiderBody};
 use collision_geometry::gjk::Placed;
 use collision_geometry::shapes::{PlacedShape, Shape, ShapeKind};
@@ -174,7 +179,7 @@ impl ObjectFields {
 }
 
 /// One entry of apply_collision_objects, each operation with the fields it reads, a pose in
-/// the robot frame.
+/// the scene's frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ObjectRequest {
     /// Places the object `id` at `pose` with its shapes, each posed relative to `pose`, in
@@ -362,7 +367,7 @@ impl RobotLinks {
     }
 }
 
-/// An object no link carries: its pose in the robot frame and its shapes.
+/// An object no link carries: its pose in the scene's frame and its shapes.
 #[derive(Debug, Clone, PartialEq)]
 struct WorldObject {
     pose: Isometry3<f64>,
@@ -483,7 +488,7 @@ impl PlanningScene {
 
     /// Applies apply_attached_collision_object's `request`. An attach puts an object of
     /// the scene that no link carries on an arm's grasp link, where it stands, the link
-    /// at the pose `link_pose` gives it in the robot frame; it may touch that link and
+    /// at the pose `link_pose` gives it in the scene's frame; it may touch that link and
     /// `touch_links`, and every voxel of `map` it intersects is cleared. A detach leaves the
     /// object in the scene where it stands, its link at the pose `link_pose` gives. Its
     /// allowed pairs stay through both.
@@ -589,7 +594,8 @@ impl PlanningScene {
 
     /// Moves each object no link carries to the pose `moved` gives it from its id and the pose
     /// where it stands, its shapes and its allowed pairs as they stand: the objects of a node
-    /// that holds them in a frame other than the robot frame, placed in the robot frame again.
+    /// that holds them in a frame other than the robot frame, placed in the robot frame for a
+    /// plan.
     pub fn move_objects(&mut self, moved: impl Fn(&str, &Isometry3<f64>) -> Isometry3<f64>) {
         for (id, object) in &mut self.objects {
             object.pose = moved(id, &object.pose);
@@ -664,26 +670,28 @@ impl PlanningScene {
     /// The shapes of the objects `grasp_link` carries, each a rider of the child link of
     /// the last joint of `geometry`'s chain, whose grasp point, the chain's end effector,
     /// is that link: how a plan carries the objects an arm holds and a depth frame's
-    /// intake cuts them out.
+    /// intake cuts them out. `base` is where the chain's base stands, the frame
+    /// `Chain::base_frame_at` gives at the mount's positions.
     pub fn riders<'s, const N: usize>(
         &'s self,
         grasp_link: &str,
         geometry: &ChainGeometry<N>,
+        base: &BaseFrame,
     ) -> Vec<Rider<'s>> {
         self.attached
             .iter()
             .filter(|(_, attachment)| attachment.link == grasp_link)
-            .flat_map(|(id, attachment)| riders_of(id, attachment, geometry))
+            .flat_map(|(id, attachment)| riders_of(id, attachment, geometry, base))
             .collect()
     }
 
-    /// The pose in the robot frame of the object `id` that no link carries; none for an id
+    /// The pose in the scene's frame of the object `id` that no link carries; none for an id
     /// that names an attached object or no object of the scene.
     pub fn standing_pose(&self, id: &str) -> Option<Isometry3<f64>> {
         self.objects.get(id).map(|object| object.pose)
     }
 
-    /// Each shape of each object no link carries, where it stands in the robot frame.
+    /// Each shape of each object no link carries, where it stands in the scene's frame.
     pub fn standing_shapes(&self) -> impl Iterator<Item = PlacedShape<'_>> {
         self.objects
             .values()
@@ -758,8 +766,9 @@ fn riders_of<'s, const N: usize>(
     id: &'s str,
     attachment: &'s Attachment,
     geometry: &ChainGeometry<N>,
+    base: &BaseFrame,
 ) -> impl Iterator<Item = Rider<'s>> + use<'s, N> {
-    let offset = grasp_frame(geometry.chain()) * attachment.pose;
+    let offset = grasp_frame(geometry.chain(), base) * attachment.pose;
     attachment.shapes.iter().map(move |s| Rider {
         name: id,
         segment: N - 1,

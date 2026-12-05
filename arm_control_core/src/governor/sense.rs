@@ -1,0 +1,86 @@
+//! The pre-projection model read: every clearance and gradient the limiters
+//! and the projection decide on is sampled here into an immutable [`Sensed`]
+//! before any of them run.
+//!
+//! The model rewrites its finger placement on every query
+//! ([`SelfCollisionModel::set_gripper_openings`]). Sampling once, before any
+//! limiter runs, takes every reading at the finger placement of the
+//! configuration it reads, and leaves the order of everything that decides
+//! on the snapshot free.
+//!
+//! The clip stage still probes the model live: the floor scan's whole job is
+//! to check configurations no snapshot can anticipate. That is safe because
+//! [`super::model::ConfiguredModel`] is the only door to the model and every
+//! query through it takes the whole configuration, so a read at a stale
+//! placement is unrepresentable.
+
+use self_collision_model::CollisionError;
+use tracing::error;
+
+use super::limiters::Tripwire;
+use super::{GOV_DOF, GovState, Governor, NearestPair, concat, governed_gradient};
+
+/// Everything the collision stages read, sampled once at `prev`.
+pub(super) struct Sensed {
+    /// Signed surface clearance at `prev` (m; negative is penetration).
+    pub d_prev: f64,
+    /// `d(clearance)/d(dof)` at `prev`. `None` at a touch, where the witness
+    /// points coincide and no separating direction exists: the barrier
+    /// stands down there and the floor scan alone guards the step, so the
+    /// operator can still drive out of the contact.
+    pub grad: Option<[f64; GOV_DOF]>,
+    /// The nearest checked pair at `prev`, for the log line and the readout.
+    pub pair: NearestPair,
+    /// `Some` only while the measured-state tripwire is latched.
+    pub tripwire: Option<Tripwire>,
+}
+
+impl Governor {
+    /// Sample the model at `prev` and, while the tripwire is armed, at the
+    /// commanded configurations it needs, every one on the mount at `mount`. `None` when the clearance at `prev`
+    /// cannot be obtained at all, which the caller turns into a hold.
+    pub(super) fn sense(
+        &mut self,
+        prev: &GovState,
+        cand: &GovState,
+        measured: &GovState,
+        mount: &[f64],
+    ) -> Option<Sensed> {
+        // The tripwire samples the measured state first; every later query in
+        // this function re-places the fingers, so nothing may read the model
+        // between these calls and their use.
+        let tripwire = self.sense_tripwire(prev, cand, measured, mount);
+
+        match self.model.gradient(&concat(prev), mount) {
+            Ok(g) => Some(Sensed {
+                d_prev: g.proximity.distance,
+                grad: Some(governed_gradient(&g)),
+                pair: NearestPair {
+                    distance: g.proximity.distance,
+                    link_a: g.proximity.link_a.to_string(),
+                    link_b: g.proximity.link_b.to_string(),
+                },
+                tripwire,
+            }),
+            Err(CollisionError::WitnessesCoincide { .. }) => {
+                // A touch, where no direction is defined. There is no gradient to
+                // steer on, but there is still a distance to hold, so report the
+                // reading without one, and the operator can still move out of the
+                // contact.
+                let pair = self.proximity(prev, mount)?;
+                Some(Sensed {
+                    d_prev: pair.distance,
+                    grad: None,
+                    pair,
+                    tripwire,
+                })
+            }
+            Err(e) => {
+                // NonFinite / NoPairs cannot arise from a finite, governed prev
+                // with pairs configured; treat as a fault and hold.
+                error!("collision: distance_gradient: {e}; holding");
+                None
+            }
+        }
+    }
+}

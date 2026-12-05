@@ -6,7 +6,9 @@ robot: a robot's node gives it each chain's collision geometry, the parts its li
 carry, the robot's self model where the robot has one, its links, and a goal sampler for
 each chain.
 
-- `Arm` binds a chain's collision pieces (`collision_geometry`) and the bodies its links
+- `Arm` binds a chain's collision pieces (`collision_geometry`), where its base stands
+  for the plan (a `BaseFrame`, `Chain::base_frame_at` at the mount's positions, `&[]` for
+  a base fixed joints alone carry), and the bodies its links
   carry rigidly through a plan (`Rider`, `Arm::riding`): parts of the robot, such as a
   gripper finger at the gripper's opening (`ChainGeometry::carried` reads them from the
   URDF), and the shapes of the objects attached to its grasp link
@@ -23,7 +25,10 @@ each chain.
 - `Surroundings` says whether the arms at a state keep their clearance from the map
   (`occupancy_map`) and the objects that stand still (`Objects`), within the robot's own
   body and from one another, and reads the distance of each pair it checks
-  (`Surroundings::readings`).
+  (`Surroundings::readings`). The map stands in its own frame, the robot frame placed in it
+  by `Scene::robot_in_map` (the identity for a map in the robot frame): each body meets the
+  map there, as MoveIt meets its octree where its world places it (moveit2 2.15.2,
+  planning_scene.cpp:1505-1530), and CHOMP reads the map's field there.
 - `Goal` holds the constraints an arm's last waypoint meets; `IkGoalSampler` finds
   configurations meeting them for any chain.
 - `plan_path` plans a `PlanRequest` on a `Scene` with OMPL (`ompl_bridge`), each arm to
@@ -42,35 +47,38 @@ one, `Arms<7, 7>`, and the other arm stands among the parts of the robot it keep
 of.
 
 ```rust
+use chain_kinematics::BaseFrame;
 use collision_geometry::chain::{CarriedPart, Rider};
 use motion_planning_core::{Arm, ArmGoal, Arms, IkGoalSampler, PlanRequest, Scene, plan_path};
 
-// The scene as a plan of both arms meets it.
+// The scene as a plan of both arms meets it, each arm's base where fixed joints stand it.
 let grasp_links = ["openarm_left_tcp", "openarm_right_tcp"];
+let left_base = left_geometry.chain().base_frame_at(&[])?;
+let right_base = right_geometry.chain().base_frame_at(&[])?;
 let objects = planning_scene.for_arms(&grasp_links, |grasp_link| grasp_pose(grasp_link));
 // Each arm carries its fingers and the objects its grasp link holds.
-let riders = |geometry: &ChainGeometry<7>, grasp_link: &str| -> Vec<Rider> {
+let riders = |geometry: &ChainGeometry<7>, base: &BaseFrame, grasp_link: &str| -> Vec<Rider> {
     geometry
         .carried()
         .iter()
         .map(CarriedPart::rider)
-        .chain(planning_scene.riders(grasp_link, geometry))
+        .chain(planning_scene.riders(grasp_link, geometry, base))
         .collect()
 };
 let (left_riders, right_riders) = (
-    riders(&left_geometry, grasp_links[0]),
-    riders(&right_geometry, grasp_links[1]),
+    riders(&left_geometry, &left_base, grasp_links[0]),
+    riders(&right_geometry, &right_base, grasp_links[1]),
 );
 let arms = Arms::<7, 14>::new(
     vec![
-        Arm::new("left_arm", &left_geometry).riding(&left_riders)?,
-        Arm::new("right_arm", &right_geometry).riding(&right_riders)?,
+        Arm::new("left_arm", &left_geometry, &left_base).riding(&left_riders)?,
+        Arm::new("right_arm", &right_geometry, &right_base).riding(&right_riders)?,
     ],
     Some(&self_model),
 );
 let samplers = [
-    IkGoalSampler::new(left_geometry.chain().clone()),
-    IkGoalSampler::new(right_geometry.chain().clone()),
+    IkGoalSampler::new(left_geometry.chain().clone(), &left_base),
+    IkGoalSampler::new(right_geometry.chain().clone(), &right_base),
 ];
 let field = DistanceField::of(&map);
 let waypoints = plan_path(
@@ -78,6 +86,8 @@ let waypoints = plan_path(
     &Scene {
         map: &map,
         field: &field,
+        // The map in the robot frame.
+        robot_in_map: Isometry3::identity(),
         stamp: last_frame_ns,
         // The body where it stands.
         objects: objects.objects(&standing_parts),
@@ -109,7 +119,7 @@ A robot's node and a replay of its recorded frames, such as the example
 `scenes_from_episodes`, build the map with the same calls:
 
 - `DepthCamera` holds the depth stream of a camera the robot carries: its depth optical
-  frame in the robot frame, the color optical frame's pose there composed with the depth
+  frame in the map's frame, the color optical frame's pose there composed with the depth
   frame's offset in it (`DepthCamera::new`), its lens, depth model and meters per count.
   `DepthCamera::points` reads a z16 frame's points in the depth optical frame, a sample
   of 0 making none (`occupancy_map::depth_points`).
@@ -118,16 +128,17 @@ A robot's node and a replay of its recorded frames, such as the example
   and reads them at any instant inside it, interpolated between the measurements around
   it; a measurement no newer than the newest is dropped.
 - `RobotMask` is the robot at the frame's stamp grown by a padding: each chain at its
-  joint positions (`PosedChain`), the bodies its links carry, such as a gripper's fingers
+  joint positions on its base where it stands (`PosedChain`), the bodies its links carry, such as a gripper's fingers
   at the gripper's opening and the shapes of the objects attached to its grasp link
-  (`PlanningScene::riders`), and the body fixed around the chains, each piece grown as
+  (`PlanningScene::riders`), and the body around the chains where the joints that carry
+  their bases stand (`collision_geometry`'s `PlacedBody`), each piece grown as
   `collision_geometry` grows it for MoveIt's distance rule; `RobotMask::with_objects`
-  adds the shapes of the objects no link carries where they stand
+  adds the shapes of the objects no link carries where they stand in the scan's frame
   (`PlanningScene::standing_shapes`), each shape grown by the same padding and rule
   (`PlacedShape::contains`). `insert_cut_out` inserts the scan into the voxel map with
-  the mask cut out (`occupancy_map::RobotCutout` and `ShapeCutout`), the URDF root at the
-  origin of the scan's frame: a point inside it marks nothing, and its ray clears the
-  space before it.
+  the mask cut out (`occupancy_map::RobotCutout` and `ShapeCutout`), the robot and the
+  objects its links carry where the URDF root's pose in the scan's frame places them: a
+  point inside it marks nothing, and its ray clears the space before it.
 
 ## A valid state
 
@@ -667,7 +678,7 @@ refusals (`SceneError`), each `rejected` but a link whose pose is not known yet
 (`Unplaced`).
 
 - `apply_collision_objects` applies a batch of `ObjectRequest`s in order, all or none,
-  each operation holding the fields it reads, a pose in the robot frame. "add" places an
+  each operation holding the fields it reads, a pose in the scene's frame. "add" places an
   object with its shapes, in place of one of the same id, whose allowed pairs stay; "move"
   places an object at a new pose; "remove" drops every pair that names the object.
   Refused: an empty id, an id that names a link or `"occupancy_map"`, an unknown id for
@@ -689,11 +700,16 @@ refusals (`SceneError`), each `rejected` but a link whose pose is not known yet
   attached objects, each sorted by id, the attached ones in their links' frames; each
   allowed pair once, its first name before its second in sort order, the pairs sorted; and
   the clearance and the voxel size its caller gives it.
-- `standing_pose` gives the pose in the robot frame of one object no link carries, by its
+- `standing_pose` gives the pose in the scene's frame of one object no link carries, by its
   id, or none for an attached object or an id the scene does not hold.
 - `move_objects` moves each object no link carries to the pose its caller gives it, its
   shapes and pairs as they stand, and clears no voxel of the map, for a node that holds the
-  objects in a frame other than the robot frame and places them in the robot frame again.
+  objects in a frame other than the robot frame and places them in the robot frame for a
+  plan.
+
+The scene's poses share one frame with the map its calls clear: the robot frame, where a
+plan meets the scene, or the frame of a map a node holds in another frame, whose scene the
+node places in the robot frame for each plan.
 
 Adding, moving or attaching an object clears every voxel of the map it intersects where
 it then stands (`VoxelMap::clear_intersecting`); a batch clears where it leaves each

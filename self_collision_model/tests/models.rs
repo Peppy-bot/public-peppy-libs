@@ -1,7 +1,8 @@
 //! The checks every robot model robot_description bundles passes, each at the shape of
 //! its self model: it builds from its description and stands clear at home, it checks
 //! every pair of its bodies but the pairs its SRDF disables, and the pairs its SRDF
-//! disables as never touching stay apart within its joint limits.
+//! disables as never touching stay apart within its joint limits, or, rigid to one
+//! another, touch nowhere.
 
 use std::collections::BTreeSet;
 
@@ -11,12 +12,17 @@ use robot_description::{DisabledReason, OnShape, states};
 mod fixture;
 
 use fixture::{
-    check_every_model, description, least_distance_within_the_limits, model, posture, unordered,
+    check_every_model, description, distance_between, least_distance_within_the_limits, model,
+    posture, rigid, unordered,
 };
 
 /// The least distance every pair a bundled SRDF disables as never touching keeps over the
-/// grid of [`fixture::least_distance_within_the_limits`]: the millimeter below the least
-/// such distance of every bundled model, 1.4 mm, between OpenArm v1's link3 and link5.
+/// grid of [`fixture::least_distance_within_the_limits`], where a movable joint moves its
+/// two bodies apart: the millimeter below the least such distance of every bundled model,
+/// 1.4 mm, between OpenArm v1's link3 and link5. A pair of two bodies rigid to one another
+/// ([`fixture::rigid`]) keeps the distance its model gives it, such as the 1 mm between
+/// botshare_openarm_v2's arm profile and each arm's base link on the lift's carriage, and
+/// is held to no contact alone.
 const NEVER_TOUCHING_LEAST_M: f64 = 0.001;
 
 struct BuildsAndStandsClearAtHome(&'static str);
@@ -113,6 +119,13 @@ impl OnShape for NeverTouchingPairsStayApart {
             .filter(|pair| pair.reason == DisabledReason::Never)
             .filter_map(|pair| {
                 let (a, b) = (pair.link1.as_str(), pair.link2.as_str());
+                if rigid(&description, a, b) {
+                    let home = posture::<N, K>(&description, states::HOME);
+                    let distance = distance_between(&mut model, &home, a, b);
+                    println!("{id} {a} - {b}: rigid, {distance:.4} m");
+                    return (distance <= 0.0)
+                        .then(|| format!("{a} - {b}, rigid, in contact at {distance:.4} m"));
+                }
                 let least = least_distance_within_the_limits(&mut model, &description, a, b);
                 println!("{id} {a} - {b}: least {least:.4} m");
                 (least < NEVER_TOUCHING_LEAST_M).then(|| format!("{a} - {b} at {least:.4} m"))
@@ -120,14 +133,17 @@ impl OnShape for NeverTouchingPairsStayApart {
             .collect();
         assert!(
             nearer.is_empty(),
-            "{id}: pairs nearer than {NEVER_TOUCHING_LEAST_M} m: {nearer:#?}"
+            "{id}: pairs nearer than {NEVER_TOUCHING_LEAST_M} m, or in contact where rigid to \
+             one another: {nearer:#?}"
         );
     }
 }
 
 // The pairs each model's SRDF disables as never touching stay NEVER_TOUCHING_LEAST_M or
 // farther apart over the grid of the joints between each pair's two bodies within their
-// limits.
+// limits and over the whole stroke of a lift that slides one past the other, and a pair of
+// two bodies rigid to one another, which no movable joint moves apart, stands apart,
+// checked once.
 #[test]
 fn the_pairs_disabled_as_never_touching_stay_apart_within_the_joint_limits() {
     check_every_model(NeverTouchingPairsStayApart);

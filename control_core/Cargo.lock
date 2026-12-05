@@ -87,11 +87,11 @@ dependencies = [
  "frame_tree",
  "hegeltest",
  "nalgebra",
+ "node_test_support",
  "ros_reference",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -340,6 +340,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "node_test_support"
+version = "0.1.0"
+dependencies = [
+ "control_core",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -3,7 +3,8 @@
 //! gives), the models a node lists by model id with what it holds for each
 //! ([`DrivenModels`]), and why a node does not drive a model ([`UndrivenModel`]).
 
-use crate::{Model, NodeArms, PerArm, RobotDescription, UnknownModel};
+use crate::shape::bodies;
+use crate::{Body, Model, NodeArms, PerArm, RobotDescription, UnknownModel};
 
 /// Why a node does not drive the model it is given.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -25,6 +26,25 @@ pub enum UndrivenModel {
         built_for: String,
         fitting: Vec<&'static str>,
     },
+    #[error(
+        "model {model} stands on {}, and this node runs arms on {}; the models it runs \
+         are {}", found_body(.found), bodies(.runs), ids(.fitting)
+    )]
+    OtherBody {
+        model: String,
+        /// The body the model's description gives, none for one of no kind a node runs.
+        found: Option<Body>,
+        runs: &'static [Body],
+        fitting: Vec<&'static str>,
+    },
+}
+
+/// The body a model stands on, as a refusal writes it.
+fn found_body(found: &Option<Body>) -> String {
+    found.map_or_else(
+        || format!("a body that is not {}", bodies(&Body::ALL)),
+        |body| body.to_string(),
+    )
 }
 
 /// Model ids, quoted, as a refusal lists them: "none" for no id.

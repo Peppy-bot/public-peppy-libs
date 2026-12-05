@@ -555,6 +555,35 @@ fn starts_are_compared_for_equality_and_per_publisher() {
     );
 }
 
+// The start the tree reads of a moving transform is its publisher's newest: a new start moves
+// it, and a transform the tree refuses leaves it. The tree reads none of a transform two
+// publishers hold, in another parent, of a static transform, or of one a clear emptied.
+#[test]
+fn the_start_of_a_transform_is_the_start_the_tree_reads() {
+    let mut tree = robot();
+    let (odom, base) = (frame("odom"), frame("base"));
+    assert_eq!(tree.start_of(&odom, &base), Some(start(START)));
+    let sent = vec![transform("odom", "base", [5.0, 0.0, 0.0], 0.0)];
+    tree.take_moving(&publisher("base"), &started(30, sent, 2))
+        .unwrap();
+    assert_eq!(tree.start_of(&odom, &base), Some(start(2)));
+    let not_finite = vec![transform("odom", "base", [f64::NAN, 0.0, 0.0], 0.0)];
+    let refused = tree
+        .take_moving(&publisher("base"), &started(40, not_finite, 3))
+        .unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(tree.start_of(&odom, &base), Some(start(2)));
+    assert_eq!(tree.start_of(&frame("map"), &base), None);
+    assert_eq!(tree.start_of(&base, &frame("lidar")), None);
+    let older = vec![transform("odom", "base", [5.0, 0.0, 0.0], 0.0)];
+    tree.take_moving(&publisher("impostor"), &started(31, older, 1))
+        .unwrap();
+    assert_eq!(tree.start_of(&odom, &base), None);
+    let mut cleared = robot();
+    cleared.clear_moving();
+    assert_eq!(cleared.start_of(&odom, &base), None);
+}
+
 #[test]
 fn a_stamp_sent_again_replaces_the_held_one() {
     let mut tree = robot();

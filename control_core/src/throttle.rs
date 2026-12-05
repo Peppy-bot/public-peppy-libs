@@ -1,6 +1,10 @@
-//! Rate gate for a repeating event: admits at most one per window.
+//! Rate gate for a repeating event: admits at most one per window; and a stream's log of the
+//! messages it drops, at most one line per [`LOG_WINDOW`] ([`DropLog`]).
 
+use std::fmt::Display;
 use std::time::{Duration, Instant};
+
+use tracing::warn;
 
 /// The window of a node's throttled failure log: at most one line per failing
 /// stream or publisher in it, so a misrouted producer or a stalled clock is
@@ -56,9 +60,35 @@ impl Throttle {
     }
 }
 
+/// A stream's log of the messages it drops: at most one line per [`LOG_WINDOW`].
+pub struct DropLog(Throttle);
+
+impl Default for DropLog {
+    fn default() -> Self {
+        Self(Throttle::new(LOG_WINDOW))
+    }
+}
+
+impl DropLog {
+    /// Log `dropped`, why the stream dropped a message now, at warn level, at most once per
+    /// [`LOG_WINDOW`].
+    pub fn warn(&mut self, dropped: impl Display) {
+        self.warn_at(Instant::now(), dropped);
+    }
+
+    /// Log `dropped`, why the stream dropped a message at `now`, as [`DropLog::warn`] logs it.
+    fn warn_at(&mut self, now: Instant, dropped: impl Display) {
+        if self.0.admit_at(now) {
+            warn!("{dropped}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use node_test_support::Logged;
 
     #[test]
     fn the_first_event_always_admits() {
@@ -95,5 +125,22 @@ mod tests {
         let mut throttle = Throttle::new(Duration::ZERO);
         assert!(throttle.admit());
         assert!(throttle.admit());
+    }
+
+    // A stream logs one dropped message per LOG_WINDOW: a second drop inside the window logs
+    // nothing, and the first at its end logs again.
+    #[test]
+    fn a_stream_logs_one_dropped_message_per_log_window() {
+        let (logged, _guard) = Logged::capture();
+        let start = Instant::now();
+        let mut drop_log = DropLog::default();
+        let counts: Vec<usize> = [Duration::ZERO, LOG_WINDOW / 2, LOG_WINDOW]
+            .into_iter()
+            .map(|after| {
+                drop_log.warn_at(start + after, "a dropped message");
+                logged.lines_holding("a dropped message")
+            })
+            .collect();
+        assert_eq!(counts, [1, 1, 2]);
     }
 }

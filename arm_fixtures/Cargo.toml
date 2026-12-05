@@ -1,0 +1,11 @@
+[package]
+name = "arm_fixtures"
+version = "0.1.0"
+edition = "2024"
+description = "The bundled arm robots as the tests of arm_control_core and of the backbones on it read them: the arms by their places, the OpenArm v1 and v2 and botshare's platform, each held to a backbone's two arms, their bundled descriptions and collision meshes, the platform's lift, an arm built from a description and where an OpenArm arm's base stands, the joints both arms stand at in the path tests, and the time the tests measure the arms at. A dev-dependency of those crates and nodes."
+
+[workspace]
+
+[dependencies]
+robot_description = { path = "../robot_description", features = ["meshes"] }
+srs_model = { path = "../srs_model" }

@@ -25,10 +25,10 @@ use occupancy_map::{DistanceField, VoxelMap};
 use ompl_bridge::Planner;
 
 use common::{
-    LEFT_ARM, PLAN_SPARE_M, RIGHT_ARM, an_hour_from_now, distance_to_map, map, occupied_at, placed,
-    plan_arm, positive,
+    LEFT_ARM, LEFT_BASE, PLAN_SPARE_M, RIGHT_ARM, RIGHT_BASE, an_hour_from_now, distance_to_map,
+    map, occupied_at, placed, plan_arm, positive,
 };
-use openarm_v2::{JOINTS, LEFT, RIGHT};
+use openarm_v2::{JOINTS, LEFT, RIGHT, fixed_base};
 
 const VOXEL_M: f64 = 0.04;
 /// The half side of the map, in meters: past the arms' reach.
@@ -151,7 +151,7 @@ fn found_at(
         position,
         &target(Frame::GraspPoint, orientation, AT_POSE_RAD, None),
     );
-    IkGoalSampler::new(geometry.chain().clone()).sample_from(
+    IkGoalSampler::new(geometry.chain().clone(), &fixed_base(geometry.chain())).sample_from(
         &placed(&goal),
         &[0.0; JOINTS],
         IK_ATTEMPTS,
@@ -166,8 +166,14 @@ fn found_at(
 /// the whole way. None where the walk leaves the branch or the arm's reach.
 fn walk_of_the_line(start: &[f64; JOINTS], end: [f64; 3]) -> Option<[f64; JOINTS]> {
     let chain = LEFT_ARM.chain();
-    let ik = IkSolver::new(chain, ChainFrame::EndEffector, Aims::Both, Ends::Converged);
-    let pose = chain.root_ee_pose(start);
+    let ik = IkSolver::new(
+        chain,
+        &LEFT_BASE,
+        ChainFrame::EndEffector,
+        Aims::Both,
+        Ends::Converged,
+    );
+    let pose = chain.root_ee_pose(&LEFT_BASE, start);
     let line = Vector3::from(end) - pose.translation.vector;
     let steps = (line.norm() / LINE_STEP_M).ceil() as usize;
     (1..=steps).try_fold(*start, |at, k| {
@@ -246,6 +252,7 @@ fn plan_until<const N: usize, const D: usize>(
         &Scene {
             map: &voxels,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 1,
             objects: Objects::none(),
         },
@@ -282,7 +289,7 @@ fn plan_until<const N: usize, const D: usize>(
 fn left_arm() -> (Arms<'static, JOINTS, JOINTS>, [IkGoalSampler<JOINTS>; 1]) {
     (
         Arms::new(vec![plan_arm(LEFT)], None),
-        [IkGoalSampler::new(LEFT_ARM.chain().clone())],
+        [IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE)],
     )
 }
 
@@ -296,13 +303,14 @@ fn largest_error<const D: usize>(
 ) -> f64 {
     let vectors: Vec<Vec<f64>> = waypoints.iter().map(|q| q.to_vec()).collect();
     let path = RoundedPath::joint_path(&vectors);
+    let base = fixed_base(geometry.chain());
     let step = PROBE_RAD / (JOINTS as f64).sqrt();
     let count = (path.length() / step).ceil() as usize;
     (0..=count)
         .map(|k| {
             let q = path.at((k as f64 * step).min(path.length()));
             let joints: [f64; JOINTS] = std::array::from_fn(|j| q[first + j]);
-            target.error_at(geometry.chain(), &joints)
+            target.error_at(geometry.chain(), &base, &joints)
         })
         .fold(0.0, f64::max)
 }
@@ -340,7 +348,7 @@ fn every_state_of_the_rounded_path_holds_the_orientation() {
             "free about {free_axis:?}: the path turns the hand {largest} rad"
         );
         let last = path.last().expect("a path");
-        assert!(placed(&goal).met(LEFT_ARM.chain(), last));
+        assert!(placed(&goal).met(LEFT_ARM.chain(), &LEFT_BASE, last));
     }
 }
 
@@ -403,7 +411,7 @@ fn a_goal_of_a_position_takes_the_paths_orientation() {
     let path = plan_holding(&arms, &[], start, &[&goal], &samplers, &orientations)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let last = path.last().expect("a path");
-    let error = hand.error_at(LEFT_ARM.chain(), last);
+    let error = hand.error_at(LEFT_ARM.chain(), &LEFT_BASE, last);
     assert!(
         error <= 0.9 * TOLERANCE_RAD,
         "the goal ends {error} rad from the path's orientation"
@@ -421,7 +429,7 @@ fn the_orientations_hold_in_either_order() {
     let (arms, samplers) = left_arm();
     let hand = cup_upright(Some(Axis::X));
     let start = configuration_at(&LEFT_ARM, NEAR, upright());
-    let posed = LEFT_ARM.chain().at(&start);
+    let posed = LEFT_ARM.chain().at(&LEFT_BASE, &start);
     let frame = Frame::Link {
         segment: 2,
         offset: Isometry3::identity(),
@@ -436,7 +444,7 @@ fn the_orientations_hold_in_either_order() {
     let [of_the_hand] = of_the_left_hand(hand);
     let of_the_upper_arm = PathOrientation {
         holder: Holder::Arm(0),
-        link_name: posed.link_name(2),
+        link_name: LEFT_ARM.chain().link_name(2),
         target: upper_arm,
     };
     let hand_alone = plan_holding(&arms, &[], start, &[&goal], &samplers, &[of_the_hand])
@@ -483,8 +491,8 @@ fn both_upright_at_near() -> [f64; BOTH] {
 /// `NEARBY`, holding `orientations`; the goal of the right hand with it.
 fn plan_both_arms_holding(orientations: &[PathOrientation]) -> (Vec<[f64; BOTH]>, Goal) {
     let samplers = [
-        IkGoalSampler::new(LEFT_ARM.chain().clone()),
-        IkGoalSampler::new(RIGHT_ARM.chain().clone()),
+        IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE),
+        IkGoalSampler::new(RIGHT_ARM.chain().clone(), &RIGHT_BASE),
     ];
     let hand = cup_upright(Some(Axis::X));
     let goals = [pose_goal(NEARBY, &hand), pose_goal(mirror(NEARBY), &hand)];
@@ -531,7 +539,7 @@ fn one_of_two_arms_holds_its_orientation() {
     assert!(largest <= TOLERANCE_RAD, "the left arm turns {largest} rad");
     let last = path.last().expect("a path");
     let right: [f64; JOINTS] = std::array::from_fn(|j| last[JOINTS + j]);
-    assert!(placed(&right_goal).met(RIGHT_ARM.chain(), &right));
+    assert!(placed(&right_goal).met(RIGHT_ARM.chain(), &RIGHT_BASE, &right));
 }
 
 // A start past the tolerance fails with no path, and says what to send.
@@ -636,7 +644,7 @@ fn a_goal_orientation_inside_the_allowed_angle_plans() {
         .unwrap_or_else(|failure| panic!("{failure}"));
     let largest = largest_error(&path, 0, &LEFT_ARM, &hand);
     assert!(largest <= TOLERANCE_RAD, "the hand turns {largest} rad");
-    assert!(placed(&goal).met(LEFT_ARM.chain(), path.last().expect("a path")));
+    assert!(placed(&goal).met(LEFT_ARM.chain(), &LEFT_BASE, path.last().expect("a path")));
 }
 
 /// The goal sampler of one configuration of the left arm: it finds the configuration where a
@@ -652,7 +660,7 @@ impl GoalSampler<JOINTS> for OnlyAt {
         _: &mut Draws,
         valid: &dyn Fn(&[f64; JOINTS]) -> bool,
     ) -> Option<[f64; JOINTS]> {
-        (goal.met(LEFT_ARM.chain(), &self.0) && valid(&self.0)).then_some(self.0)
+        (goal.met(LEFT_ARM.chain(), &LEFT_BASE, &self.0) && valid(&self.0)).then_some(self.0)
     }
 }
 
@@ -673,7 +681,8 @@ impl GoalSampler<JOINTS> for OnlyWhenHeld {
         _: &mut Draws,
         valid: &dyn Fn(&[f64; JOINTS]) -> bool,
     ) -> Option<[f64; JOINTS]> {
-        (!goal.met(LEFT_ARM.chain(), &self.turned) && valid(&self.upright)).then_some(self.upright)
+        (!goal.met(LEFT_ARM.chain(), &LEFT_BASE, &self.turned) && valid(&self.upright))
+            .then_some(self.upright)
     }
 }
 
@@ -872,8 +881,14 @@ fn along_x() -> OrientationTarget {
 #[test]
 fn a_passage_no_path_can_hold_fails_with_no_path() {
     let geometry = planar_arm();
-    let arms: Arms<2, 2> = Arms::new(vec![Arm::new("planar", &geometry)], None);
-    let samplers = [IkGoalSampler::new(geometry.chain().clone())];
+    let arms: Arms<2, 2> = Arms::new(
+        vec![Arm::new("planar", &geometry, &fixed_base(geometry.chain()))],
+        None,
+    );
+    let samplers = [IkGoalSampler::new(
+        geometry.chain().clone(),
+        &fixed_base(geometry.chain()),
+    )];
     let goal = Goal::new(
         2,
         [(0, 1.0), (1, -1.0)]
@@ -918,8 +933,14 @@ fn a_passage_no_path_can_hold_fails_with_no_path() {
 #[test]
 fn as_many_orientations_as_joints_are_refused() {
     let geometry = planar_arm();
-    let arms: Arms<2, 2> = Arms::new(vec![Arm::new("planar", &geometry)], None);
-    let samplers = [IkGoalSampler::new(geometry.chain().clone())];
+    let arms: Arms<2, 2> = Arms::new(
+        vec![Arm::new("planar", &geometry, &fixed_base(geometry.chain()))],
+        None,
+    );
+    let samplers = [IkGoalSampler::new(
+        geometry.chain().clone(),
+        &fixed_base(geometry.chain()),
+    )];
     let goal = Goal::new(
         2,
         vec![JointTarget {

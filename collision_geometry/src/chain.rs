@@ -11,8 +11,9 @@
 //! one fixed to the root. Such a part below a link of the chain is a part the chain
 //! carries ([`CarriedPart`]), placed with the joints between them at 0, which a
 //! [`Rider`] places on the link that carries it; a rider is also a shape of a collision
-//! object attached to a link. Placed at a configuration, each piece gives its hull and
-//! its bounding sphere in the frame of the URDF root. Each piece, and each piece of a
+//! object attached to a link. Placed at a configuration, its chain's base where a
+//! [`BaseFrame`] stands it, each piece gives its hull and its bounding sphere in the frame
+//! of the URDF root. Each piece, and each piece of a
 //! carried part, also holds the body its element's collision spheres are placed on
 //! ([`SphereSource`]), as MoveIt's CHOMP places them.
 //!
@@ -24,11 +25,13 @@
 //! a ball that holds every point of it, and the box that holds every reach, so a point
 //! screens only the pieces whose reach may hold it.
 //!
-//! A [`BodyGeometry`] holds the pieces of the links that fixed joints alone join to the
-//! URDF root, the robot's body around its chains. Its [`BodyMask`] grows them by the same
-//! rule, and stands where the body stands as a [`PlacedMask`].
+//! A [`BodyGeometry`] holds the pieces of the robot's body around its chains: the links
+//! that fixed joints alone join to the URDF root, and the links that the joints carrying
+//! the chains' bases alone move, such as a lift's carriage. Placed with those joints at
+//! their positions, a [`PlacedBody`], its [`BodyMask`] grows them by the same rule, and
+//! stands where the body stands as a [`PlacedMask`].
 
-use chain_kinematics::{Chain, ChainSpec, Joint, Posed};
+use chain_kinematics::{BaseFrame, Chain, ChainSpec, Joint, Mount, MountError, Posed};
 use nalgebra::{Isometry3, Point3, Vector3};
 
 use crate::GeometryError;
@@ -183,8 +186,7 @@ impl<const N: usize> ChainGeometry<N> {
         let robot = urdf_rs::read_from_string(urdf).map_err(|e| format!("parse URDF: {e}"))?;
         let chain = Chain::<N>::from_urdf(&robot, spec)?;
         let collisions = UrdfCollisions::from_urdf(urdf)?;
-        let posed = chain.at(&[0.0; N]);
-        let segments: Vec<String> = (0..N).map(|i| posed.link_name(i).to_owned()).collect();
+        let segments: Vec<String> = (0..N).map(|i| chain.link_name(i).to_owned()).collect();
         let path = path_to(&collisions, spec.tip_link);
         let mut links = Vec::new();
         let mut carried = Vec::new();
@@ -231,9 +233,10 @@ impl<const N: usize> ChainGeometry<N> {
         &self.carried
     }
 
-    /// Places every link at the configuration `q`.
-    pub fn place(&self, q: &[f64; N]) -> PlacedChain<'_> {
-        self.place_at(&self.chain.at(q))
+    /// Places every link at the configuration `q`, the chain's base at `base`, the frame
+    /// [`Chain::base_frame_at`] gives at the mount's positions.
+    pub fn place(&self, base: &BaseFrame, q: &[f64; N]) -> PlacedChain<'_> {
+        self.place_at(&self.chain.at(base, q))
     }
 
     /// Places every link where the chain posed at `posed` holds it.
@@ -342,9 +345,10 @@ pub struct Mask<'a, const N: usize> {
 }
 
 impl<const N: usize> Mask<'_, N> {
-    /// Places the grown chain at the configuration `q`.
-    pub fn at(&self, q: &[f64; N]) -> PlacedMask<'_> {
-        let placed = self.geometry.place(q);
+    /// Places the grown chain at the configuration `q`, the chain's base at `base`, the
+    /// frame [`Chain::base_frame_at`] gives at the mount's positions.
+    pub fn at(&self, base: &BaseFrame, q: &[f64; N]) -> PlacedMask<'_> {
+        let placed = self.geometry.place(base, q);
         PlacedMask::new(
             self.geometry
                 .links
@@ -357,41 +361,71 @@ impl<const N: usize> Mask<'_, N> {
 }
 
 /// The collision pieces of a robot's body: the links that fixed joints alone join to the
-/// URDF root, which stand where they are whatever the robot's joints do.
+/// URDF root, which stand where they are whatever the robot's joints do, and the links that
+/// the body's mount joints alone move, the joints that carry the chains' bases, such as a
+/// lift, which stand where those joints place them.
 #[derive(Debug)]
 pub struct BodyGeometry {
     links: Vec<BodyLink>,
+    /// The joints that carry the chains' bases, in the order [`place`](Self::place) takes
+    /// their positions.
+    mount_joints: Vec<String>,
 }
 
 /// The pieces of one link of a body, one per `<collision>` element in the link's frame,
-/// and where that frame lies in the frame of the URDF root.
+/// and the joints that carry that frame down from the URDF root.
 #[derive(Debug)]
 struct BodyLink {
     name: String,
-    frame: Isometry3<f64>,
+    mount: Mount,
+    /// For each movable joint of `mount`, in path order, its index among the body's mount
+    /// joints.
+    ranks: Vec<usize>,
     pieces: Vec<Piece>,
 }
 
 impl BodyGeometry {
     /// Reads the body from the URDF and fits the pieces of each of its links from the
-    /// meshes of `meshes_dir`, one per `<collision>` element.
-    pub fn from_urdf(urdf: &str, meshes_dir: &str) -> Result<Self, GeometryError> {
+    /// meshes of `meshes_dir`, one per `<collision>` element: each link that fixed joints
+    /// alone join to the URDF root, and each that the joints of `mount_joints` alone move,
+    /// the joints that carry the chains' bases, such as a lift, in the order
+    /// [`place`](Self::place) takes their positions. A link that any other movable joint
+    /// carries is no link of the body. A name of `mount_joints` that is no movable joint
+    /// of the URDF is refused, naming it.
+    pub fn from_urdf(
+        urdf: &str,
+        meshes_dir: &str,
+        mount_joints: &[String],
+    ) -> Result<Self, GeometryError> {
         let collisions = UrdfCollisions::from_urdf(urdf)?;
+        if let Some(joint) = mount_joints
+            .iter()
+            .find(|joint| !collisions.has_movable_joint(joint))
+        {
+            return Err(GeometryError::UnknownMountJoint {
+                joint: joint.clone(),
+            });
+        }
         let links = collisions
             .collision_link_names()
             .into_iter()
             .filter_map(|name| {
-                let frame = collisions.fixed_pose_in_root(&name)?;
+                let mount = collisions.mount_of(&name)?;
+                let ranks = mount_ranks(&mount, mount_joints)?;
                 Some(
                     pieces_of(&collisions, &name, meshes_dir).map(|pieces| BodyLink {
                         name,
-                        frame,
+                        mount,
+                        ranks,
                         pieces,
                     }),
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(BodyGeometry { links })
+        Ok(BodyGeometry {
+            links,
+            mount_joints: mount_joints.to_vec(),
+        })
     }
 
     /// The names of the body's links.
@@ -399,16 +433,57 @@ impl BodyGeometry {
         self.links.iter().map(|link| link.name.as_str())
     }
 
-    /// The body's pieces grown by `padding`, to test points against: an element's piece
-    /// as a chain's [`Mask`] grows it.
-    pub fn mask(&self, padding: Padding) -> BodyMask<'_> {
-        BodyMask {
-            links: self
+    /// Places every link of the body in the frame of the URDF root with each mount joint
+    /// at its position in `positions`, one for each of the body's mount joints in their
+    /// order; a body of no mount joint takes no positions (`&[]`). Any other count of
+    /// positions is refused, naming the joints.
+    pub fn place(&self, positions: &[f64]) -> Result<PlacedBody<'_>, MountError> {
+        if positions.len() != self.mount_joints.len() {
+            return Err(MountError {
+                joints: self.mount_joints.clone(),
+                found: positions.len(),
+            });
+        }
+        Ok(PlacedBody {
+            links: &self.links,
+            poses: self
                 .links
                 .iter()
-                .map(|link| GrownLink {
+                .map(|link| link.mount.pose_with(|rank| positions[link.ranks[rank]]))
+                .collect(),
+        })
+    }
+}
+
+/// For each movable joint of `mount`, in path order, its index among `mount_joints`; none
+/// when a movable joint of `mount` is none of them.
+fn mount_ranks(mount: &Mount, mount_joints: &[String]) -> Option<Vec<usize>> {
+    mount
+        .joints()
+        .map(|joint| mount_joints.iter().position(|name| *name == joint.name))
+        .collect()
+}
+
+/// The links of a body, placed at one position of its mount joints.
+#[derive(Debug)]
+pub struct PlacedBody<'a> {
+    links: &'a [BodyLink],
+    /// The pose of each link in the frame of the URDF root, in the order of `links`.
+    poses: Vec<Isometry3<f64>>,
+}
+
+impl<'a> PlacedBody<'a> {
+    /// The body's pieces grown by `padding` where they stand, to test points against: an
+    /// element's piece as a chain's [`Mask`] grows it.
+    pub fn mask(&self, padding: Padding) -> BodyMask<'a> {
+        let links: &'a [BodyLink] = self.links;
+        BodyMask {
+            links: links
+                .iter()
+                .zip(&self.poses)
+                .map(|(link, pose)| GrownLink {
                     name: &link.name,
-                    frame: link.frame,
+                    frame: *pose,
                     pieces: link
                         .pieces
                         .iter()
@@ -1033,7 +1108,11 @@ mod tests {
         assert_eq!((rider.name, rider.segment), ("finger", 0));
         assert_eq!(rider.offset, Isometry3::translation(0.1, 0.05, 0.0));
         let q = [0.7, -0.3];
-        let placed = geometry.chain().at(&q).link_pose_root(rider.segment) * rider.offset;
+        let base = geometry
+            .chain()
+            .base_frame_at(&[])
+            .expect("the chain stands on the root");
+        let placed = geometry.chain().at(&base, &q).link_pose_root(rider.segment) * rider.offset;
         let turned =
             Isometry3::rotation(Vector3::z() * 0.7) * Isometry3::translation(0.1, 0.05, 0.0);
         assert!(

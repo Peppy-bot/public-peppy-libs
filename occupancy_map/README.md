@@ -11,11 +11,17 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
   voxels inside a box, `clear`s, clears the voxels a collision object's shape intersects
   or touches, gives its voxels seen from above as `Columns` and clears every voxel of a
   column (`clear_columns`), and gives the map `recentered` over other bounds, each voxel
-  both bounds hold keeping what it held. `Scan::readings` gives each point of a scan in
+  both bounds hold keeping what it held. `Bounds::square_around` gives the square a map
+  rolling with a robot holds about it, of a fixed half side and height band, as Nav2's
+  rolling costmap keeps its size and moves its origin (Nav2 1.5.2, nav2_costmap_2d
+  layered_costmap.cpp:144-148), and `Bounds::rolled_toward` rolls that square toward the
+  robot by whole voxels, as Nav2's `updateOrigin` moves the origin by whole cells
+  (costmap_2d.cpp:353-361): its center stays within a voxel of the robot, and a move of less
+  than a voxel leaves it, and the map, as they stand. `Scan::readings` gives each point of a scan in
   the map's frame as the map inserts it (`Reading`), and `insert_clearing` inserts a scan
   with more points that clear and mark nothing.
-- `RobotCutout` is the robot's body to cut out: its chains placed and the body fixed
-  around them, grown by `collision_geometry`, where the robot's URDF root stands in the
+- `RobotCutout` is the robot's body to cut out: its chains placed and the body around
+  them where it stands, grown by `collision_geometry`, where the robot's URDF root stands in the
   map's frame; a `ShapeCutout` is a collision object's shape to cut out.
 - `depth_points` reads a z16 depth frame as the points of its valid samples, from its
   stream's pinhole model (`camera_core::pinhole`).
@@ -138,7 +144,8 @@ crossed voxel is a miss. A navigator inserts the returns of a robot's own body s
 
 A cut-out shape is any `Cutout`. A `RobotCutout` is the robot's body: a `PlacedMask`
 from `collision_geometry` for each of its chains, the chain's links at the frame's joint
-positions, and for the body fixed around them (`BodyGeometry`), each grown by a padding,
+positions, and for the body around them where it stands at the frame's instant
+(`BodyGeometry`), each grown by a padding,
 every point within the offset of each collision element scaled about its center
 (collision_geometry's README, The robot filter), in the frame of the URDF root, and the
 root's pose in the map's frame.

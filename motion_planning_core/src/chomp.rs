@@ -68,6 +68,7 @@ use std::ops::RangeInclusive;
 
 use chain_kinematics::{Draws, Limit, Posed};
 use collision_geometry::chain::RiderBody;
+use collision_geometry::shapes::PlacedShape;
 use collision_geometry::spheres::SphereSource;
 use control_core::path_timing::RoundedPath;
 use control_core::positive_finite::PositiveFinite;
@@ -148,8 +149,26 @@ const FREE_START: usize = DIFF_RULE_LENGTH - 1;
 const FREE_END: usize = PADDED - DIFF_RULE_LENGTH;
 const FREE: usize = FREE_END - FREE_START + 1;
 
-/// CHOMP's refinement of `path` of `arms`, from its start to its end, in `field`, each
-/// link's spheres grown by `padding`: its points evenly spaced along the path the robot runs
+/// The distance field CHOMP reads: the field of a map in a frame where the robot frame stands
+/// at `robot_in_map`.
+pub(crate) struct FieldInMap<'a> {
+    pub field: &'a DistanceField,
+    pub robot_in_map: Isometry3<f64>,
+}
+
+impl<'a> FieldInMap<'a> {
+    /// The field of a map in the robot frame.
+    #[cfg(test)]
+    fn in_the_robot_frame(field: &'a DistanceField) -> Self {
+        Self {
+            field,
+            robot_in_map: Isometry3::identity(),
+        }
+    }
+}
+
+/// CHOMP's refinement of `path` of `arms`, from its start to its end, in `field`, each link's
+/// spheres grown by `padding`: its points evenly spaced along the path the robot runs
 /// through `path` ([`along_the_path_run`]), and [`MAX_ITERATIONS`] steps of descent, each
 /// drawing from the stream of `seed`. It weighs the trajectories MoveIt's optimizer walks,
 /// each of a cost below that of the trajectory it starts from: the trajectory of least cost
@@ -166,7 +185,7 @@ const FREE: usize = FREE_END - FREE_START + 1;
 /// When `path` holds fewer than two waypoints.
 pub(crate) fn refine<const N: usize, const D: usize, T>(
     arms: &Arms<N, D>,
-    field: &DistanceField,
+    field: FieldInMap,
     path: &[[f64; D]],
     padding: f64,
     seed: u64,
@@ -205,8 +224,8 @@ pub(crate) fn refine<const N: usize, const D: usize, T>(
         .find_map(|(trajectory, _)| walk(&trajectory))
 }
 
-/// CHOMP's cost of the trajectory it starts from along `path`, as [`refine`] weighs the
-/// path it starts from.
+/// CHOMP's cost of the trajectory it starts from along `path`, in the field of a map in the
+/// robot frame, as [`refine`] weighs the path it starts from.
 #[cfg(test)]
 pub(crate) fn path_cost<const N: usize, const D: usize>(
     arms: &Arms<N, D>,
@@ -214,7 +233,7 @@ pub(crate) fn path_cost<const N: usize, const D: usize>(
     path: &[[f64; D]],
     padding: f64,
 ) -> f64 {
-    Chomp::of_path(arms, field, path, padding).cost()
+    Chomp::of_path(arms, FieldInMap::in_the_robot_frame(field), path, padding).cost()
 }
 
 /// CHOMP's points along the path the robot runs through `path`, one row per point: the
@@ -313,7 +332,7 @@ struct SphereAt {
 /// One CHOMP optimization of a trajectory of `arms`, `N` joints each and `D` in all.
 struct Chomp<'a, const N: usize, const D: usize> {
     arms: &'a Arms<'a, N, D>,
-    field: &'a DistanceField,
+    field: FieldInMap<'a>,
     limits: [Limit; D],
     /// The padded trajectory, one row per point and one column per joint.
     trajectory: DMatrix<f64>,
@@ -328,7 +347,7 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
     /// starts, in `field`, each link's spheres grown by `padding`.
     fn of_path(
         arms: &'a Arms<'a, N, D>,
-        field: &'a DistanceField,
+        field: FieldInMap<'a>,
         path: &[[f64; D]],
         padding: f64,
     ) -> Self {
@@ -384,7 +403,11 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
             .arms()
             .iter()
             .enumerate()
-            .map(|(k, arm)| arm.geometry().chain().at(&Arms::<N, D>::slice(&q, k)))
+            .map(|(k, arm)| {
+                arm.geometry()
+                    .chain()
+                    .at(arm.base(), &Arms::<N, D>::slice(&q, k))
+            })
             .collect()
     }
 
@@ -428,7 +451,8 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
     }
 
     /// Places each sphere at the points of `points`, with its potential and the field's
-    /// gradient, as `performForwardKinematics` does, and then gives each free point's
+    /// gradient, read where the sphere's center stands in the map's frame and turned back into
+    /// the robot frame, as `performForwardKinematics` does, and then gives each free point's
     /// spheres their velocities and accelerations by finite differences.
     fn place_spheres(&mut self, points: RangeInclusive<usize>) {
         let cap = PositiveFinite::parse(PROPAGATION_DISTANCE_M).expect("a positive cap");
@@ -440,17 +464,23 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
                 .zip(&self.at[i])
                 .map(|(sphere, at)| {
                     let position = posed[sphere.arm].link_pose_root(sphere.segment) * sphere.center;
-                    let near = self
-                        .field
-                        .gradient(position.coords.into(), cap)
+                    let FieldInMap {
+                        field,
+                        robot_in_map,
+                    } = self.field;
+                    let near = field
+                        .gradient((robot_in_map * position).coords.into(), cap)
                         .ok()
                         .flatten()
                         .filter(|near| near.distance < cap.get());
                     SphereAt {
                         position: position.coords,
                         potential: near.map_or(0.0, |near| potential(near.distance, sphere.radius)),
-                        gradient: near
-                            .map_or(Vector3::zeros(), |near| Vector3::from(near.gradient)),
+                        gradient: near.map_or(Vector3::zeros(), |near| {
+                            robot_in_map
+                                .rotation
+                                .inverse_transform_vector(&Vector3::from(near.gradient))
+                        }),
                         ..*at
                     }
                 })
@@ -565,21 +595,22 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
 /// object that stands in the world and every object an arm the plan does not move holds, as
 /// MoveIt's CHOMP holds every object of its world in one field and every object a link
 /// outside the group holds in another (collision_env_distance_field.cpp:908-930), allowed
-/// pairs included. None when the scene holds no obstacle: CHOMP's field is then the map's
-/// own. The robot's own links stay out of it, where MoveIt's second field holds every link
-/// outside the group.
+/// pairs included, each placed from the robot frame in the map's. None when the scene holds no
+/// obstacle: CHOMP's field is then the map's own. The robot's own links stay out of it, where
+/// MoveIt's second field holds every link outside the group.
 pub(crate) fn field_with_obstacles(scene: &Scene) -> Option<DistanceField> {
-    let shapes: Vec<_> = scene
+    let shapes: Vec<PlacedShape> = scene
         .objects
         .obstacles
         .iter()
         .flat_map(|obstacle| obstacle.shapes())
+        .map(|shape| PlacedShape::new(shape.shape(), scene.robot_in_map * shape.pose()))
         .collect();
     if shapes.is_empty() {
         return None;
     }
     let mut map = scene.map.clone();
-    for shape in shapes {
+    for shape in &shapes {
         map.occupy_intersecting(shape);
     }
     Some(DistanceField::of(&map))
@@ -736,7 +767,12 @@ mod tests {
         let (_, field) = gantry_world(&[[0.0, 0.06, 0.0]]);
         let geometry = gantry();
         let arms = one_arm(&geometry, None);
-        let mut chomp = Chomp::of_path(&arms, &field, &[[-0.3, 0.0], [0.3, 0.0]], 0.02);
+        let mut chomp = Chomp::of_path(
+            &arms,
+            FieldInMap::in_the_robot_frame(&field),
+            &[[-0.3, 0.0], [0.3, 0.0]],
+            0.02,
+        );
         let middle = PAD + POINTS / 2;
         let cost = chomp.collision_cost();
         assert!(
@@ -763,7 +799,12 @@ mod tests {
         let (_, field) = gantry_world(&[[0.45, 0.06, 0.0]]);
         let geometry = two_links();
         let arms = one_arm(&geometry, None);
-        let mut chomp = Chomp::of_path(&arms, &field, &[[-0.3, 0.0], [0.3, 0.0]], 0.02);
+        let mut chomp = Chomp::of_path(
+            &arms,
+            FieldInMap::in_the_robot_frame(&field),
+            &[[-0.3, 0.0], [0.3, 0.0]],
+            0.02,
+        );
         let cost = chomp.collision_cost();
         assert!(
             cost > 0.0,
@@ -789,7 +830,12 @@ mod tests {
         let (_, field) = gantry_world(&[]);
         let geometry = gantry();
         let arms = one_arm(&geometry, None);
-        let mut chomp = Chomp::of_path(&arms, &field, &[[0.0, 0.0], [0.9, 0.0]], 0.02);
+        let mut chomp = Chomp::of_path(
+            &arms,
+            FieldInMap::in_the_robot_frame(&field),
+            &[[0.0, 0.0], [0.9, 0.0]],
+            0.02,
+        );
         let row = FREE_START + FREE / 2;
         chomp.trajectory[(row, 0)] = 1.2;
         let before = chomp.trajectory.clone();
@@ -809,7 +855,12 @@ mod tests {
         let (_, field) = gantry_world(&[]);
         let geometry = gantry();
         let arms = one_arm(&geometry, None);
-        let mut chomp = Chomp::of_path(&arms, &field, &[[0.0, 0.0], [0.9, 0.0]], 0.02);
+        let mut chomp = Chomp::of_path(
+            &arms,
+            FieldInMap::in_the_robot_frame(&field),
+            &[[0.0, 0.0], [0.9, 0.0]],
+            0.02,
+        );
         chomp.trajectory[(FREE_START + 10, 0)] = 1.5;
         let waypoints = chomp.waypoints();
         assert_eq!(waypoints[FREE_START + 10 - PAD][0], 1.0);
@@ -860,6 +911,7 @@ mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: objects.objects(&[]),
         };
@@ -873,5 +925,124 @@ mod tests {
             ..scene
         };
         assert!(field_with_obstacles(&empty).is_none());
+    }
+
+    /// A quarter revolution about z and a shift of whole voxels of `gantry_world`: it carries
+    /// each voxel center onto a voxel center but for its turn's rounding, and its turn is not
+    /// its own inverse, so a gradient turned back by the turn itself points elsewhere.
+    fn turned_and_shifted() -> Isometry3<f64> {
+        Isometry3::from_parts(
+            nalgebra::Translation3::new(0.1, -0.2, 0.0),
+            nalgebra::UnitQuaternion::from_axis_angle(
+                &nalgebra::Vector3::z_axis(),
+                std::f64::consts::FRAC_PI_2,
+            ),
+        )
+    }
+
+    // A map in a frame where the robot frame stands turned and shifted, over the gantry's
+    // world and its voxel where that frame places them, gives each sphere of the path the
+    // potential and the gradient the map in the robot frame gives it: the field is read where
+    // the sphere's center stands in the map's frame, and its gradient turned back into the
+    // robot frame.
+    #[test]
+    fn a_map_in_another_frame_is_read_where_that_frame_places_each_sphere() {
+        let voxel = Point3::new(0.005, 0.065, 0.005);
+        let robot_in_map = turned_and_shifted();
+        let (_, in_robot) = gantry_world(&[voxel.coords.into()]);
+        let (_, in_map) = world(
+            0.01,
+            [-0.5, -0.8, -0.1],
+            [0.7, 0.4, 0.1],
+            &[(robot_in_map * voxel).coords.into()],
+        );
+        let geometry = gantry();
+        let arms = one_arm(&geometry, None);
+        // Off the voxels' faces: the turn carries a point on a face into the voxel across.
+        let path = [[-0.2975, 0.0025], [0.3025, 0.0025]];
+        let robot_frame = Chomp::of_path(
+            &arms,
+            FieldInMap::in_the_robot_frame(&in_robot),
+            &path,
+            0.02,
+        );
+        let map_frame = Chomp::of_path(
+            &arms,
+            FieldInMap {
+                field: &in_map,
+                robot_in_map,
+            },
+            &path,
+            0.02,
+        );
+        assert!(
+            robot_frame.collision_cost() > 0.0,
+            "the voxel lies within reach"
+        );
+        for (at_robot, at_map) in robot_frame
+            .at
+            .iter()
+            .flatten()
+            .zip(map_frame.at.iter().flatten())
+        {
+            assert!(
+                (at_robot.potential - at_map.potential).abs() < 1e-12,
+                "{} against {}",
+                at_robot.potential,
+                at_map.potential
+            );
+            assert!(
+                (at_robot.gradient - at_map.gradient).norm() < 1e-12,
+                "{:?} against {:?}",
+                at_robot.gradient,
+                at_map.gradient
+            );
+        }
+    }
+
+    // CHOMP's field of a map in another frame holds each obstacle where that frame places it:
+    // an object standing in the robot frame reads 0 where the map's frame places its center,
+    // and the field reads farther at its center taken in the map's frame.
+    #[test]
+    fn the_field_holds_each_obstacle_where_the_maps_frame_places_it() {
+        let (mut map, field) = gantry_world(&[]);
+        let hands = ["left_hand", "right_hand"].map(String::from);
+        let mut planning = PlanningScene::new(RobotLinks::new(hands.clone(), hands));
+        let standing = Point3::new(0.305, 0.005, 0.005);
+        planning
+            .apply_collision_objects(
+                &[ObjectRequest::Add {
+                    id: "box".to_string(),
+                    pose: Isometry3::translation(standing.x, standing.y, standing.z),
+                    shapes: vec![ShapeFields {
+                        kind: "box".to_string(),
+                        dimensions: vec![0.05; 3],
+                        mesh_vertices: Vec::new(),
+                        mesh_triangles: Vec::new(),
+                        position: [0.0; 3],
+                        orientation: [0.0, 0.0, 0.0, 1.0],
+                    }],
+                }],
+                &mut map,
+            )
+            .expect("the object applies");
+        let robot_in_map = turned_and_shifted();
+        let objects = planning.for_arms(&["left_hand"], |_| Isometry3::identity());
+        let scene = Scene {
+            map: &map,
+            field: &field,
+            robot_in_map,
+            stamp: 0,
+            objects: objects.objects(&[]),
+        };
+        let with_obstacles = field_with_obstacles(&scene).expect("the scene holds an obstacle");
+        let placed = robot_in_map * standing;
+        assert_eq!(with_obstacles.distance(placed.coords.into()), Ok(0.0));
+        assert!(
+            with_obstacles
+                .distance(standing.coords.into())
+                .expect("a point")
+                > 0.1
+        );
     }
 }

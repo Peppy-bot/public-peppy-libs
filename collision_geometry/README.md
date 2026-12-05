@@ -24,8 +24,10 @@ or messaging dependencies.
   spheres, or the object's shape.
   `ChainGeometry::carried` gives the parts below the chain's links across movable
   joints off its path, each a `CarriedPart` placed with those joints at 0, as riders.
-- `chain::BodyGeometry` holds the pieces of the links that fixed joints alone join to
-  the URDF root, the robot's body around its chains, and grows them by the same rule.
+- `chain::BodyGeometry` holds the pieces of the robot's body around its chains: the
+  links that fixed joints alone join to the URDF root, and those that the joints
+  carrying the chains' bases alone move, such as a lift's carriage. It places them where
+  those joints stand (`PlacedBody`) and grows them by the same rule.
 - `shapes` holds the shapes of collision objects: a box, a sphere, a cylinder, and a
   closed triangle mesh in a bounding volume hierarchy, as FCL holds one. It measures a
   convex body against a shape, a mesh by its triangles, so a body passes through the
@@ -53,23 +55,26 @@ let left = ChainGeometry::<7>::from_urdf(&urdf, &meshes_dir, &ChainSpec {
     tip_link: "openarm_left_tcp",
     joints: JointSelection::PathOrder,
 })?;
+// Where the arm's base stands: no mount joint, so no positions.
+let base = left.chain().base_frame_at(&[])?;
 
 // Every piece of every link, placed in the frame of the URDF root.
-for (link, piece) in left.place(&q).pieces() {
+for (link, piece) in left.place(&base, &q).pieces() {
     let (center, radius) = piece.bounding_sphere();
 }
 
 // The robot filter: every point within 3 cm of each element, scaled by 1.0.
 let mask = left.mask(Padding::new(1.0, 0.03)?);
-let grown = mask.at(&q);
+let grown = mask.at(&base, &q);
 let on_the_arm = grown.contains(&point);
 for link in grown.links() {
     let on_this_link = link.contains(&point);
 }
 
-// The body fixed around the arms.
-let body = BodyGeometry::from_urdf(&urdf, &meshes_dir)?;
-let grown_body = body.mask(Padding::new(1.0, 0.03)?);
+// The body around the arms: no joint carries their bases, so no mount joints and no
+// positions.
+let body = BodyGeometry::from_urdf(&urdf, &meshes_dir, &[])?;
+let grown_body = body.place(&[])?.mask(Padding::new(1.0, 0.03)?);
 let on_the_body = grown_body.placed().contains(&point);
 ```
 
@@ -91,12 +96,19 @@ error naming its link.
 
 ## The body
 
-A body holds the links that fixed joints alone join to the URDF root, the root among
-them, each with collision elements: the parts of the robot that stand where they are
-whatever its joints do, such as a torso and the mounts of its arms. A link has one piece
-per `<collision>` element, in the link's frame, as a chain's link has.
-`fit::fit_fixed_link` fits the same pieces in the frame of the URDF root, as a self
-model's fixed bodies are fitted.
+A body holds the links with collision elements that fixed joints alone join to the URDF
+root, the root among them: the parts of the robot that stand where they are whatever its
+joints do, such as a torso and the mounts of its arms. It holds as well each link that
+its mount joints alone move, the joints that carry the chains' bases, which
+`BodyGeometry::from_urdf` takes by name: a lift's carriage and the mounts of the arms on
+it. A link that any other movable joint carries, such as an arm's link, a finger or a
+wheel, is no link of the body. `BodyGeometry::place` stands each link where the joints
+from the root down to it put it, each mount joint at the position given for it, one for
+each mount joint in their order and none for a body of no mount joint; any other count
+is refused, naming the joints. A link has one piece per `<collision>` element, in the
+link's frame, as a chain's link has. `fit::fit_fixed_link` fits the same pieces of a
+link fixed to the root in the frame of the URDF root, as a self model's fixed bodies are
+fitted.
 
 ## The fit
 
@@ -269,7 +281,8 @@ src/
                      PlacedGrownLink: a serial chain's pieces and the robot filter;
                      Rider, RiderBody, CarriedPart: a body a link of a chain
                      carries;
-                     BodyGeometry, BodyMask: the body fixed to the root
+                     BodyGeometry, PlacedBody, BodyMask: the body fixed to
+                     the root or moved by the chains' mount joints
   fit.rs             fit_pieces, verify_contains: one body's pieces, and the
                      containment check
   simplify.rs        the supporting-plane fit to a deviation budget
@@ -281,7 +294,7 @@ src/
                      and inside test
   spheres.rs         CollisionSphere, SphereSource: CHOMP's collision spheres of an
                      element
-  stl.rs             binary STL reader
+  stl.rs             reads a binary STL file, as chain_kinematics parses it
   urdf_collision.rs  URDF collision elements and their surfaces, fixed poses, joint
                      transforms
   error.rs           GeometryError, ContainmentFailure
@@ -295,20 +308,21 @@ tests/
                                      properties and the MoveIt comparison read
   fixtures/thin_plate.rs             a cloud whose first hull fails on rounding
   fixtures/openarm_torso.rs          the OpenArm torso's pieces: their clip regions,
-                                     their STLs, their files and the stand's mesh
-                                     they slice
+                                     their STLs, the folder of their files and the
+                                     stand's mesh they slice
   assets/body_link0_symp.stl         the OpenArm stand's mesh, Enactic's
   fit_prints_nothing.rs              a fit prints nothing to stdout or stderr
   hull_without_a_free_descriptor.rs  a hull with no file descriptor free
   openarm_torso_pieces.rs            each OpenArm model's torso elements are the
-                                     pieces, each committed piece is the one the
+                                     pieces, each piece it bundles is the one the
                                      example writes, and they hold the stand's
                                      whole mesh
   ros_reference_chain_collision.rs   link frames, the robot filter and CHOMP's spheres
                                      against MoveIt
 examples/
-  openarm_torso_pieces.rs            writes the OpenArm torso's pieces into the
-                                     meshes of robot_description's OpenArm models
+  openarm_torso_pieces.rs            writes the OpenArm torso's pieces into the one
+                                     meshes folder of robot_description that holds
+                                     each, which both OpenArm models read
 ```
 
 ## Testing

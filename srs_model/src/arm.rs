@@ -3,12 +3,13 @@
 //! handle. Build it once and everything hangs off it; the underlying FK chain and
 //! SRS model are internal.
 
+use chain_kinematics::Mount;
 use nalgebra::{Isometry3, Translation3, Vector3, Vector6};
 
 use crate::fk::ForwardKinematics;
 use crate::ik::{self, ArmAnglePolicy, Solution};
 use crate::model::ArmModel;
-use crate::{ARM_DOF, ELBOW, JointVec, Limit, Posed, SrsError};
+use crate::{ARM_DOF, BaseFrame, ELBOW, JointVec, Limit, MountError, Posed, SrsError};
 
 /// Damping `lambda` for [`Arm::rate_step`] when the caller has no reason to pick
 /// another. Re-exported from `chain_kinematics`, which owns the step: an arm and
@@ -82,19 +83,41 @@ impl Arm {
         self.fk.chain()
     }
 
-    /// Pose the arm at configuration `q` for forward-kinematics and dynamics
-    /// reads. The returned [`Posed`] is a snapshot of that configuration's frames,
-    /// so it can be held across other reads and two configurations can be compared
-    /// side by side. See [`Posed::ee_pose`], [`Posed::gravity_torques`],
-    /// [`Posed::coriolis_torques`].
-    pub fn at(&self, q: &JointVec) -> Posed<'_> {
-        self.fk.at(q)
+    /// Pose the arm at configuration `q` with its base at `base`, the frame
+    /// [`base_frame_at`](Self::base_frame_at) gives at the mount's positions, for
+    /// forward-kinematics and dynamics reads: the root-frame reads of the returned
+    /// view, the dynamics among them, take the base there. The returned [`Posed`] is a
+    /// snapshot of that configuration's frames, so it can be held across other reads
+    /// and two configurations can be compared side by side. See [`Posed::ee_pose`],
+    /// [`Posed::gravity_torques`], [`Posed::coriolis_torques`].
+    pub fn at(&self, base: &BaseFrame, q: &JointVec) -> Posed<'_> {
+        self.fk.at(base, q)
+    }
+
+    /// The joints that carry the arm's base down from the URDF root, such as a lift.
+    /// With none that moves, the base has one frame, the one
+    /// [`base_frame_at`](Self::base_frame_at) gives for no positions (`&[]`).
+    pub fn mount(&self) -> &Mount {
+        self.fk.chain().mount()
+    }
+
+    /// Where the arm's base stands in the root frame with the mount's movable joints
+    /// at `positions`, one for each in path order ([`Mount::joints`]), and no positions
+    /// (`&[]`) for a base that fixed joints alone carry. A `Copy` value taken with no
+    /// allocation, so a control tick takes it once from the measured mount and hands it
+    /// to [`at`](Self::at), [`root_ee_pose`](Self::root_ee_pose),
+    /// [`rate_step`](Self::rate_step), [`plan_line`](crate::plan_line) and its own
+    /// [`base_pose`](BaseFrame::base_pose) and [`root_pose`](BaseFrame::root_pose).
+    /// Any other count of positions is refused, naming the joints.
+    pub fn base_frame_at(&self, positions: &[f64]) -> Result<BaseFrame, MountError> {
+        self.fk.chain().base_frame_at(positions)
     }
 
     /// Solve inverse kinematics for a `target` EE pose in the **arm base frame**,
     /// resolving the redundant arm angle per `arm_angle` and selecting the branch
-    /// nearest `seed`. Convert a root-frame target with [`base_pose`](Self::base_pose)
-    /// first. `None` if the target is unreachable or admits no in-limit solution.
+    /// nearest `seed`. Convert a root-frame target with the base's
+    /// [`BaseFrame::base_pose`] first. `None` if the target is unreachable or admits
+    /// no in-limit solution.
     /// In-limit means [`limits`](Self::limits).
     ///
     /// `target` is where the caller wants the end-effector, so on an arm with a
@@ -237,42 +260,31 @@ impl Arm {
         self.fk.tool()
     }
 
-    /// Convert a root-frame pose into the arm base frame the solver uses.
-    pub fn base_pose(&self, in_root: &Isometry3<f64>) -> Isometry3<f64> {
-        self.model.base_pose(in_root)
-    }
-
-    /// Convert an arm-base-frame pose (e.g. FK output) back into the root frame.
-    pub fn root_pose(&self, base: &Isometry3<f64>) -> Isometry3<f64> {
-        self.model.root_pose(base)
-    }
-
-    /// The end effector's pose at `q` in the root frame.
-    pub fn root_ee_pose(&self, q: &JointVec) -> Isometry3<f64> {
-        self.root_pose(&self.at(q).ee_pose())
-    }
-
-    /// The fixed `root -> base` mount transform resolved from the URDF. It is
-    /// identity when `base_link` is the URDF root (no mount tree above it); since
-    /// gravity/Coriolis are evaluated in that frame, a caller can log/verify which
-    /// frame is in play rather than assume one.
-    pub fn base_from_root(&self) -> Isometry3<f64> {
-        self.fk.base_from_root()
+    /// The end effector's pose at `q` in the root frame, with the base at `base`, the
+    /// frame [`base_frame_at`](Self::base_frame_at) gives at the mount's positions.
+    pub fn root_ee_pose(&self, base: &BaseFrame, q: &JointVec) -> Isometry3<f64> {
+        self.fk.chain().root_ee_pose(base, q)
     }
 
     /// One damped resolved-rate joint step at `q` toward a root-frame task
-    /// increment: `dp_in_root` metres of end-effector translation and `dw_in_root`
-    /// axis-angle radians of rotation, either of which may be zero to softly
-    /// hold that component. The caller caps the increments to its speed budgets;
-    /// this rotates them into the arm base frame, solves
+    /// increment, the base at `base` (the frame [`base_frame_at`](Self::base_frame_at)
+    /// gives at the mount's positions): `dp_in_root` meters of end-effector translation
+    /// and `dw_in_root` axis-angle radians of rotation, either of which may be zero to
+    /// softly hold that component. The caller caps the increments to its speed budgets;
+    /// this rotates them into the arm base frame by the rotation of `base`, solves
     /// `dq = J⁺(λ) ξ` with the damped pseudo-inverse (bounded through
     /// singularities), scales `dq` so every joint respects its velocity budget
     /// over `dt_s` while preserving direction, and keeps the result within the
     /// position limits, holding a joint the step would carry past its limit on
     /// it and solving the task again on the others: one damped step of the
     /// chain, for a streamed jog.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the inputs of chain_kinematics::rate_step, which this forwards"
+    )]
     pub fn rate_step(
         &self,
+        base: &BaseFrame,
         q: &JointVec,
         dp_in_root: Vector3<f64>,
         dw_in_root: Vector3<f64>,
@@ -283,6 +295,7 @@ impl Arm {
         let chain = self.fk.chain();
         chain_kinematics::rate_step(
             chain,
+            base,
             q,
             &Vector6::new(
                 dp_in_root.x,
@@ -307,6 +320,7 @@ mod tests {
     use kinematics_properties::{TOLERANCE, configs};
 
     use crate::openarm_v1::{base, urdf_path};
+    use crate::test_support::fixed_base;
 
     #[test]
     fn from_urdf_file_loads_and_reports_limits() {
@@ -346,13 +360,13 @@ mod tests {
     }
 
     fn ee_in_root(arm: &Arm, q: &JointVec) -> Isometry3<f64> {
-        let base = arm.at(q).ee_pose();
-        arm.root_pose(&base)
+        let base = fixed_base(&arm.fk);
+        base.root_pose(&arm.at(&base, q).ee_pose())
     }
 
     fn tip_in_root(arm: &Arm, q: &JointVec) -> Isometry3<f64> {
-        let base = arm.at(q).tip_pose();
-        arm.root_pose(&base)
+        let base = fixed_base(&arm.fk);
+        base.root_pose(&arm.at(&base, q).tip_pose())
     }
 
     #[test]
@@ -361,6 +375,7 @@ mod tests {
         let before = ee_in_root(&arm, &RATE_Q);
         let dp = Vector3::new(3e-3, 0.0, 0.0);
         let q = arm.rate_step(
+            &fixed_base(&arm.fk),
             &RATE_Q,
             dp,
             Vector3::zeros(),
@@ -386,6 +401,7 @@ mod tests {
         // An absurd demand: the scaling must keep every joint inside its budget.
         let dp = Vector3::new(1.0, -1.0, 0.5);
         let q = arm.rate_step(
+            &fixed_base(&arm.fk),
             &RATE_Q,
             dp,
             Vector3::zeros(),
@@ -405,6 +421,7 @@ mod tests {
     fn rate_step_holds_still_on_a_zero_task() {
         let arm = rate_arm();
         let q = arm.rate_step(
+            &fixed_base(&arm.fk),
             &RATE_Q,
             Vector3::zeros(),
             Vector3::zeros(),
@@ -432,13 +449,14 @@ mod tests {
     #[test]
     fn a_mounted_tool_moves_the_ee_frame_and_leaves_the_tip_where_it_was() {
         let bare = rate_arm();
-        let bare_tip = bare.at(&RATE_Q).tip_pose();
-        let bare_ee = bare.at(&RATE_Q).ee_pose();
+        let base = fixed_base(&bare.fk);
+        let bare_tip = bare.at(&base, &RATE_Q).tip_pose();
+        let bare_ee = bare.at(&base, &RATE_Q).ee_pose();
         assert_eq!(bare_tip, bare_ee, "with no tool the EE frame is the tip");
 
         let tooled = tooled_arm();
         assert_eq!(
-            tooled.at(&RATE_Q).tip_pose(),
+            tooled.at(&base, &RATE_Q).tip_pose(),
             bare_tip,
             "mounting a tool must not move the tip"
         );
@@ -447,7 +465,7 @@ mod tests {
             tool.translation.vector.norm() > 0.1,
             "the fixture's tool link should sit well off the tip, got {tool:?}"
         );
-        let ee = tooled.at(&RATE_Q).ee_pose();
+        let ee = tooled.at(&base, &RATE_Q).ee_pose();
         let expected = bare_tip * tool;
         assert!(
             (ee.translation.vector - expected.translation.vector).norm() < 1e-12
@@ -461,9 +479,10 @@ mod tests {
         // The whole point of the seam: a target expressed at the tool is reached at
         // the tool. A composition inverted anywhere lands a tool-length away.
         let arm = tooled_arm();
+        let base = fixed_base(&arm.fk);
         let q = tc.draw(configs(arm.limits()));
         let seed = tc.draw(configs(arm.limits()));
-        let target = arm.at(&q).ee_pose();
+        let target = arm.at(&base, &q).ee_pose();
         let Some(solution) = arm.solve_ik(&target, ArmAnglePolicy::FromSeed, &seed) else {
             assert!(
                 q[ELBOW] < STRAIGHT_ELBOW_BAND,
@@ -471,7 +490,7 @@ mod tests {
             );
             return;
         };
-        let reached = arm.at(&solution.q).ee_pose();
+        let reached = arm.at(&base, &solution.q).ee_pose();
         assert!(
             (reached.translation.vector - target.translation.vector).norm() < TOLERANCE,
             "IK reached {:?}, wanted {:?}",
@@ -495,6 +514,7 @@ mod tests {
         let ee_before = ee_in_root(arm, &RATE_Q);
         let dw = Vector3::new(0.0, 0.0, 1e-2);
         let q = arm.rate_step(
+            &fixed_base(&arm.fk),
             &RATE_Q,
             Vector3::zeros(),
             dw,

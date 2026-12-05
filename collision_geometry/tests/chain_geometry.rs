@@ -1,10 +1,12 @@
 //! The collision pieces of a chain of any shape: which links the chain carries, where
 //! they stand, what each piece holds, and which points each grown link holds: every
 //! point within the offset of its scaled elements, and no point farther from all of
-//! them. The body fixed to the root around a chain: which links it holds, and which
-//! points it holds, by the chain's rule.
+//! them. The body around a chain, fixed to the root or carried by the joints that carry
+//! the chain's base: which links it holds, where it stands, and which points it holds, by
+//! the chain's rule.
 
-use chain_kinematics::{Chain, ChainSpec, JointSelection};
+use chain_kinematics::{BaseFrame, Chain, ChainSpec, JointSelection, MountError};
+use collision_geometry::GeometryError;
 use collision_geometry::chain::{
     BodyGeometry, BodyMask, ChainGeometry, LinkGeometry, Padding, Piece, PlacedMask,
 };
@@ -60,6 +62,14 @@ fn geometry_of<const N: usize>(urdf: &str) -> ChainGeometry<N> {
 }
 
 /// The index of a drawn item of `items`.
+/// The frame of `geometry`'s base: every chain here stands on the root or on fixed joints.
+fn fixed_base<const N: usize>(geometry: &ChainGeometry<N>) -> BaseFrame {
+    geometry
+        .chain()
+        .base_frame_at(&[])
+        .expect("the chain stands on fixed joints")
+}
+
 fn drawn_index<T>(tc: &TestCase, items: &[T]) -> usize {
     tc.draw(
         gs::integers::<usize>()
@@ -244,6 +254,7 @@ fn the_chain_carries_the_links_its_joints_move(tc: TestCase) {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let urdf = dressed_urdf::<N>(tc, robot);
             let geometry = geometry_of::<N>(&urdf);
+            let base = fixed_base(&geometry);
             let mut carried: Vec<&str> = geometry.links().iter().map(LinkGeometry::name).collect();
             carried.sort_unstable();
             let mut moved: Vec<String> = (1..=N)
@@ -271,8 +282,13 @@ fn the_chain_carries_the_links_its_joints_move(tc: TestCase) {
                 &spec(&joints),
             )
             .expect("a drawn robot is a valid chain");
-            let tip = chain.root_ee_pose(&q);
-            let placed = geometry.place(&q);
+            let tip = chain.root_ee_pose(
+                &chain
+                    .base_frame_at(&[])
+                    .expect("the chain stands on the root"),
+                &q,
+            );
+            let placed = geometry.place(&base, &q);
             let (_, tip_pose) = placed
                 .links()
                 .find(|(link, _)| link.name() == TIP)
@@ -329,8 +345,9 @@ fn each_bounding_sphere_holds_its_piece(tc: TestCase) {
     impl ChainProperty for SphereHoldsPiece {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
+            let base = fixed_base(&geometry);
             let q = tc.draw(configs(geometry.chain().limits()));
-            for (link, piece) in geometry.place(&q).pieces() {
+            for (link, piece) in geometry.place(&base, &q).pieces() {
                 let (center, radius) = piece.bounding_sphere();
                 for vertex in piece.vertices() {
                     let from_center = (vertex - center).norm();
@@ -356,9 +373,10 @@ fn a_point_within_the_offset_of_a_scaled_element_is_inside_its_link(tc: TestCase
     impl ChainProperty for WithinTheOffsetIsInside {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
+            let base = fixed_base(&geometry);
             let q = tc.draw(configs(geometry.chain().limits()));
             let padding = tc.draw(paddings());
-            let placed = geometry.place(&q);
+            let placed = geometry.place(&base, &q);
             let links: Vec<(&LinkGeometry, &Isometry3<f64>)> = placed.links().collect();
             let index = drawn_index(tc, &links);
             let (link, pose) = links[index];
@@ -373,7 +391,7 @@ fn a_point_within_the_offset_of_a_scaled_element_is_inside_its_link(tc: TestCase
             };
             let point = pose * local;
             let mask = geometry.mask(padding);
-            let grown = mask.at(&q);
+            let grown = mask.at(&base, &q);
             assert!(
                 grown.links()[index].contains(&point),
                 "{point} lies within the offset of a scaled element of {}, padding \
@@ -400,9 +418,10 @@ fn a_point_beyond_the_offset_of_every_scaled_element_of_a_link_is_outside_it(tc:
     impl ChainProperty for BeyondTheOffsetIsOutside {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
+            let base = fixed_base(&geometry);
             let q = tc.draw(configs(geometry.chain().limits()));
             let padding = tc.draw(paddings());
-            let placed = geometry.place(&q);
+            let placed = geometry.place(&base, &q);
             let links: Vec<(&LinkGeometry, &Isometry3<f64>)> = placed.links().collect();
             let index = drawn_index(tc, &links);
             let (link, pose) = links[index];
@@ -417,7 +436,7 @@ fn a_point_beyond_the_offset_of_every_scaled_element_of_a_link_is_outside_it(tc:
             }));
             let point = pose * local;
             let mask = geometry.mask(padding);
-            let grown = mask.at(&q);
+            let grown = mask.at(&base, &q);
             assert!(
                 !grown.links()[index].contains(&point),
                 "{point} lies beyond the offset of every scaled element of {}, padding \
@@ -442,9 +461,10 @@ fn the_grown_chain_answers_as_its_links_one_by_one(tc: TestCase) {
     impl ChainProperty for AnswersAsItsLinks {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
+            let base = fixed_base(&geometry);
             let q = tc.draw(configs(geometry.chain().limits()));
             let padding = tc.draw(paddings());
-            let placed = geometry.place(&q);
+            let placed = geometry.place(&base, &q);
             let links: Vec<(&LinkGeometry, &Isometry3<f64>)> = placed.links().collect();
             let (link, pose) = links[drawn_index(tc, &links)];
             let piece = &link.pieces()[drawn_index(tc, link.pieces())];
@@ -459,7 +479,7 @@ fn the_grown_chain_answers_as_its_links_one_by_one(tc: TestCase) {
             };
             let point = pose * local;
             let mask = geometry.mask(padding);
-            let grown = mask.at(&q);
+            let grown = mask.at(&base, &q);
             let one_by_one = |point: &Point3<f64>| grown.links().iter().any(|l| l.contains(point));
             assert_eq!(
                 grown.contains(&point),
@@ -530,8 +550,9 @@ fn one_link_holds(grown: &PlacedMask, point: &Point3<f64>) -> bool {
 fn a_point_past_the_rim_or_the_side_of_a_scaled_cylinder_is_inside_it_to_the_offset() {
     let padding = one_link_padding();
     let geometry = one_link(r#"<cylinder radius="0.05" length="0.2"/>"#);
+    let base = fixed_base(&geometry);
     let mask = geometry.mask(padding);
-    let grown = mask.at(&[0.0]);
+    let grown = mask.at(&base, &[0.0]);
     let (radius, half_length) = (0.05 * padding.scale(), 0.1 * padding.scale());
     let past_the_rim = |step: f64| Point3::new(radius + step, 0.0, half_length + step);
     let point = past_the_rim(0.8 * padding.offset());
@@ -562,8 +583,9 @@ fn a_point_past_the_rim_or_the_side_of_a_scaled_cylinder_is_inside_it_to_the_off
 fn a_point_past_the_corner_or_a_face_of_a_scaled_box_is_inside_it_to_the_offset() {
     let padding = one_link_padding();
     let geometry = one_link(r#"<box size="0.1 0.2 0.3"/>"#);
+    let base = fixed_base(&geometry);
     let mask = geometry.mask(padding);
-    let grown = mask.at(&[0.0]);
+    let grown = mask.at(&base, &[0.0]);
     let corner = Vector3::new(0.05, 0.1, 0.15) * padding.scale();
     let point = Point3::from(corner.add_scalar(0.7 * padding.offset()));
     assert!(
@@ -599,10 +621,11 @@ fn a_point_past_a_vertex_or_a_face_of_a_scaled_mesh_is_inside_it_to_the_offset()
     let geometry = one_link(&format!(
         r#"<mesh filename="package://drawn/meshes/{CUBE}" scale="0.1 0.2 0.3"/>"#
     ));
+    let base = fixed_base(&geometry);
     let hull = geometry.links()[0].pieces()[0].hull();
     let center = hull.center();
     let mask = geometry.mask(padding);
-    let grown = mask.at(&[0.0]);
+    let grown = mask.at(&base, &[0.0]);
     for (face, (normal, _)) in hull.faces().iter().zip(hull.planes()) {
         for vertex in face.map(|vertex| hull.vertices()[vertex]) {
             let scaled = center + (vertex - center) * padding.scale();
@@ -682,11 +705,13 @@ fn hung(robot: &Robot, kind: JointType, origin: urdf_rs::Pose) -> String {
     urdf_rs::write_to_string(&robot).expect("a hung robot writes")
 }
 
-/// The body of a dressed robot hung by a fixed joint at a drawn placement holds the mount
-/// alone: not the empty hanger at the root, nor the stand fixed to `link_0` below the
-/// mount's continuous joint, nor any link a joint moves. Its grown mount answers for every
-/// point as the grown chain that a revolute joint at that placement carries the mount on
-/// answers at 0: a point beyond a drawn point of the surface of a scaled element of the
+/// The body of a dressed robot hung at a drawn placement, by a fixed joint or by a revolute
+/// joint it takes as its mount joint, holds the mount alone: not the empty hanger at the
+/// root, nor the stand fixed to `link_0` below the mount's continuous joint, nor any link
+/// another joint moves. Its grown mount, placed with the revolute joint at a drawn
+/// position, answers for every point as the grown chain that the revolute joint at that
+/// placement carries the mount on answers at that position, and the fixed joint's as the
+/// chain at 0: a point beyond a drawn point of the surface of a scaled element of the
 /// mount, along a direction of the normal cone there, by up to one and a half times the
 /// offset, [`TOLERANCE`] or more off the grown element's surface, or on the segment from
 /// the element's center to that surface point, short of it by [`TOLERANCE`] of the
@@ -698,14 +723,21 @@ fn the_body_answers_for_a_point_as_a_chain_carrying_its_link(tc: TestCase) {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let dressed = tc.draw(dressed(robot.clone(), N));
             let origin = tc.draw(placements());
-            let body = BodyGeometry::from_urdf(
-                &hung(&dressed, JointType::Fixed, origin.clone()),
-                meshes_dir(),
-            )
-            .expect("a dressed body fits");
+            let on_a_revolute_joint = hung(&dressed, JointType::Revolute, origin.clone());
+            // The revolute joint's position, where the body takes that joint as its mount
+            // joint; none where a fixed joint hangs the body's mount.
+            let mounted: Option<f64> = tc
+                .draw(gs::booleans())
+                .then(|| tc.draw(gs::floats().min_value(-1.0).max_value(1.0)));
+            let (body_urdf, mount_joints) = match mounted {
+                Some(_) => (on_a_revolute_joint.clone(), vec![HANG.to_owned()]),
+                None => (hung(&dressed, JointType::Fixed, origin), Vec::new()),
+            };
+            let body = BodyGeometry::from_urdf(&body_urdf, meshes_dir(), &mount_joints)
+                .expect("a dressed body fits");
             assert_eq!(body.link_names().collect::<Vec<_>>(), [MOUNT]);
             let carrier = ChainGeometry::<1>::from_urdf(
-                &hung(&dressed, JointType::Revolute, origin),
+                &on_a_revolute_joint,
                 meshes_dir(),
                 &ChainSpec {
                     base_link: None,
@@ -714,7 +746,9 @@ fn the_body_answers_for_a_point_as_a_chain_carrying_its_link(tc: TestCase) {
                 },
             )
             .expect("a dressed mount on a joint fits");
-            let placed = carrier.place(&[0.0]);
+            let base = fixed_base(&carrier);
+            let at = [mounted.unwrap_or(0.0)];
+            let placed = carrier.place(&base, &at);
             let [(link, pose)] = <[_; 1]>::try_from(placed.links().collect::<Vec<_>>())
                 .expect("the chain carries the mount alone");
             assert_eq!(link.name(), MOUNT);
@@ -731,11 +765,14 @@ fn the_body_answers_for_a_point_as_a_chain_carrying_its_link(tc: TestCase) {
                 center + (surface - center) * along
             };
             let point = pose * local;
-            let grown_body = body.mask(padding);
+            let grown_body = body
+                .place(mounted.as_slice())
+                .expect("a position for each mount joint")
+                .mask(padding);
             let grown_chain = carrier.mask(padding);
             assert_eq!(
                 grown_body.placed().contains(&point),
-                grown_chain.at(&[0.0]).contains(&point),
+                grown_chain.at(&base, &at).contains(&point),
                 "{point}, padding {padding:?}: the grown body answers on the left, the \
                  grown chain on the right"
             );
@@ -835,7 +872,7 @@ const PLACED_BODY: &str = r#"<robot name="placed_body">
 
 /// The body of [`PLACED_BODY`].
 fn placed_body() -> BodyGeometry {
-    BodyGeometry::from_urdf(PLACED_BODY, meshes_dir()).expect("the placed body fits")
+    BodyGeometry::from_urdf(PLACED_BODY, meshes_dir(), &[]).expect("the placed body fits")
 }
 
 /// The body holds the root's box, the plate's cylinder where its turned joint puts it,
@@ -850,7 +887,10 @@ fn a_body_stands_where_its_fixed_joints_place_it() {
     names.sort_unstable();
     assert_eq!(names, ["base", "plate", "torso"]);
     let offset = 0.03;
-    let grown = body.mask(Padding::new(1.0, offset).expect("a valid padding"));
+    let standing = body
+        .place(&[])
+        .expect("a body of no mount joint takes no positions");
+    let grown = standing.mask(Padding::new(1.0, offset).expect("a valid padding"));
     let placed = grown.placed();
     let within = 0.9 * offset;
     let beyond = 1.1 * offset;
@@ -872,10 +912,195 @@ fn a_body_stands_where_its_fixed_joints_place_it() {
             "{point}, inside a link a joint moves, lies inside the body"
         );
     }
-    let scaled = body.mask(Padding::new(1.5, 0.0).expect("a valid padding"));
+    let scaled = standing.mask(Padding::new(1.5, 0.0).expect("a valid padding"));
     let placed = scaled.placed();
     assert!(placed.contains(&Point3::new(0.0, 0.0, 1.295)));
     assert!(!placed.contains(&Point3::new(0.0, 0.0, 1.305)));
+}
+
+/// A robot whose arm stands on a lift: a box 0.2 m on a side at the root, a carriage box
+/// 0.1 m on a side that a prismatic joint lifts along z from 0.5 m above the root, the
+/// arm's base, a cube 0.06 m on a side fixed 0.2 m along x from the carriage, the arm's
+/// upper link on a revolute joint above its base, and a wheel on a continuous joint off
+/// the root.
+const LIFTED_BODY: &str = r#"<robot name="lifted_body">
+    <link name="base">
+      <collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision>
+    </link>
+    <joint name="lift" type="prismatic">
+      <parent link="base"/><child link="carriage"/><origin xyz="0 0 0.5"/>
+      <axis xyz="0 0 1"/><limit lower="0" upper="0.4" effort="1" velocity="1"/>
+    </joint>
+    <link name="carriage">
+      <collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>
+    </link>
+    <joint name="arm_mount" type="fixed">
+      <parent link="carriage"/><child link="arm_base"/><origin xyz="0.2 0 0"/>
+    </joint>
+    <link name="arm_base">
+      <collision><geometry><box size="0.06 0.06 0.06"/></geometry></collision>
+    </link>
+    <joint name="shoulder" type="revolute">
+      <parent link="arm_base"/><child link="upper"/><origin xyz="0 0 0.1"/>
+      <axis xyz="0 1 0"/><limit lower="-1" upper="1" effort="1" velocity="1"/>
+    </joint>
+    <link name="upper">
+      <collision><geometry><box size="0.04 0.04 0.2"/></geometry></collision>
+    </link>
+    <joint name="wheel_joint" type="continuous">
+      <parent link="base"/><child link="wheel"/><origin xyz="0 0.2 0"/><axis xyz="0 1 0"/>
+    </joint>
+    <link name="wheel">
+      <collision><geometry><cylinder radius="0.1" length="0.05"/></geometry></collision>
+    </link>
+  </robot>"#;
+
+/// The lift of [`LIFTED_BODY`], the joint that carries its arm's base.
+const LIFT: &str = "lift";
+
+/// The positions of [`LIFT`] the tests place the body at (m): its lower limit, its middle
+/// and its upper limit.
+const LIFT_POSITIONS: [f64; 3] = [0.0, 0.2, 0.4];
+
+/// The sorted names of the links of `body`.
+fn sorted_names(body: &BodyGeometry) -> Vec<&str> {
+    let mut names: Vec<&str> = body.link_names().collect();
+    names.sort_unstable();
+    names
+}
+
+/// With the lift as its mount joint, the body holds the carriage and the arm's base beside
+/// the root's box, each where the lift's position puts it: it holds the carriage's middle
+/// and the arm base's at the lift's height and neither 0.2 m above it, and the root's box
+/// up to its top, 0.1 m up, at every position of the lift. It holds no point of the arm's
+/// upper link, which a revolute joint moves, or of the wheel. With no mount joint, it holds
+/// the root's box alone.
+#[test]
+fn a_link_the_lift_carries_stands_where_the_lift_puts_it() {
+    let lifted = BodyGeometry::from_urdf(LIFTED_BODY, meshes_dir(), &[LIFT.to_owned()])
+        .expect("the lifted body fits");
+    assert_eq!(sorted_names(&lifted), ["arm_base", "base", "carriage"]);
+    let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
+    for lift in LIFT_POSITIONS {
+        let grown = lifted
+            .place(&[lift])
+            .expect("a position for the lift")
+            .mask(none);
+        let placed = grown.placed();
+        let height = 0.5 + lift;
+        for inside in [[0.0, 0.0, height], [0.2, 0.0, height], [0.0, 0.0, 0.09]] {
+            let point = Point3::from(inside);
+            assert!(
+                placed.contains(&point),
+                "{point} at lift {lift} lies outside"
+            );
+        }
+        for outside in [
+            [0.0, 0.0, height + 0.2],
+            [0.2, 0.0, height + 0.2],
+            [0.0, 0.0, 0.11],
+            [0.2, 0.0, height + 0.15],
+            [0.0, 0.2, 0.0],
+        ] {
+            let point = Point3::from(outside);
+            assert!(
+                !placed.contains(&point),
+                "{point} at lift {lift} lies inside"
+            );
+        }
+    }
+    let fixed =
+        BodyGeometry::from_urdf(LIFTED_BODY, meshes_dir(), &[]).expect("the fixed body fits");
+    assert_eq!(sorted_names(&fixed), ["base"]);
+}
+
+/// A robot of two lifts side by side: a box 0.2 m on a side at the root, and a carriage box
+/// 0.1 m on a side on each of the prismatic joints `left_lift` and `right_lift`, which lift
+/// it along z from 0.5 m above the root, 0.3 m to its side.
+const TWO_LIFTS: &str = r#"<robot name="two_lifts">
+    <link name="base">
+      <collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision>
+    </link>
+    <joint name="left_lift" type="prismatic">
+      <parent link="base"/><child link="left_carriage"/><origin xyz="0 0.3 0.5"/>
+      <axis xyz="0 0 1"/><limit lower="0" upper="0.4" effort="1" velocity="1"/>
+    </joint>
+    <link name="left_carriage">
+      <collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>
+    </link>
+    <joint name="right_lift" type="prismatic">
+      <parent link="base"/><child link="right_carriage"/><origin xyz="0 -0.3 0.5"/>
+      <axis xyz="0 0 1"/><limit lower="0" upper="0.4" effort="1" velocity="1"/>
+    </joint>
+    <link name="right_carriage">
+      <collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>
+    </link>
+  </robot>"#;
+
+/// With the two lifts as its mount joints, each carriage stands where the position of its
+/// own lift puts it: with one lift at 0 and the other at 0.3 m, the body holds the middle of
+/// each carriage at its own lift's height and neither at the other lift's.
+#[test]
+fn each_link_stands_where_its_own_mount_joint_puts_it() {
+    let lifts = ["left_lift".to_owned(), "right_lift".to_owned()];
+    let body = BodyGeometry::from_urdf(TWO_LIFTS, meshes_dir(), &lifts)
+        .expect("the body of two lifts fits");
+    assert_eq!(
+        sorted_names(&body),
+        ["base", "left_carriage", "right_carriage"]
+    );
+    let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
+    for [left, right] in [[0.0, 0.3], [0.3, 0.0]] {
+        let grown = body
+            .place(&[left, right])
+            .expect("a position for each lift")
+            .mask(none);
+        let placed = grown.placed();
+        for (carriage, y, own, other) in [
+            ("left_carriage", 0.3, left, right),
+            ("right_carriage", -0.3, right, left),
+        ] {
+            let middle_at = |lift: f64| Point3::new(0.0, y, 0.5 + lift);
+            assert!(
+                placed.contains(&middle_at(own)),
+                "{carriage} stands off its lift's {own} with the lifts at {left} and {right}"
+            );
+            assert!(
+                !placed.contains(&middle_at(other)),
+                "{carriage} stands at the other lift's {other} with the lifts at {left} and \
+                 {right}"
+            );
+        }
+    }
+}
+
+/// A body takes one position for each of its mount joints: none, or two, for the one lift
+/// are refused, naming it. A mount joint that is no movable joint of the URDF, a fixed one
+/// or one the URDF lacks, is refused, naming it.
+#[test]
+fn a_body_takes_a_position_for_each_mount_joint_of_the_urdf() {
+    let lifted = BodyGeometry::from_urdf(LIFTED_BODY, meshes_dir(), &[LIFT.to_owned()])
+        .expect("the lifted body fits");
+    for positions in [&[][..], &[0.1, 0.2][..]] {
+        assert_eq!(
+            lifted.place(positions).map(|_| ()),
+            Err(MountError {
+                joints: vec![LIFT.to_owned()],
+                found: positions.len(),
+            })
+        );
+    }
+    for joint in ["arm_mount", "no_such_joint"] {
+        let refused = BodyGeometry::from_urdf(LIFTED_BODY, meshes_dir(), &[joint.to_owned()]);
+        assert!(
+            matches!(
+                &refused,
+                Err(GeometryError::UnknownMountJoint { joint: named }) if named == joint
+            ),
+            "{joint}: {:?}",
+            refused.map(|body| sorted_names(&body).join(", "))
+        );
+    }
 }
 
 /// A cube of half side 0.1 m, as a fitted piece, rounded by `rounding` meters.

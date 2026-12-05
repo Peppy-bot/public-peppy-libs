@@ -20,7 +20,8 @@
 //!         "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll",
 //!     ]),
 //! })?;
-//! let ee = chain.at(&[0.0; 5]).ee_pose();
+//! let base = chain.base_frame_at(&[])?;
+//! let ee = chain.at(&base, &[0.0; 5]).ee_pose();
 //! # const MY_URDF: &str = "";
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -36,13 +37,22 @@
 //! child link in the parent link at a position, and its [`Mimic`] where it follows
 //! another joint. A caller walks it by name ([`Tree::link_index`],
 //! [`Tree::joint_index`]) and by link ([`Tree::parent_joint`], [`Tree::parent_of`]),
-//! [`pose_of_origin`] reads a URDF `<origin>`, and [`primitive_bounds`] gives the box along a
-//! frame's axes that holds a URDF box, cylinder or sphere at a pose.
+//! [`pose_of_origin`] reads a URDF `<origin>`, [`primitive_bounds`] gives the box along a
+//! frame's axes that holds a URDF box, cylinder or sphere at a pose, and [`stl_vertices`]
+//! the vertices of a binary STL mesh, such as a URDF's collision mesh.
 //!
 //! Frames: forward kinematics reports poses in the **base frame** named by the
-//! spec, and [`Chain::base_from_root`] relates that to the **root frame**, the
-//! frame of the URDF's root link, for a caller that needs it (gravity, or
-//! composing two chains of one robot).
+//! spec, and a [`BaseFrame`] relates that to the **root frame**, the frame of the
+//! URDF's root link, for a caller that needs it (gravity, or composing two chains
+//! of one robot).
+//!
+//! The joints above the base carry it: they are the chain's [`Mount`]
+//! ([`Chain::mount`]). A mount of fixed joints holds the base at one pose. A mount
+//! with a joint that moves, such as a lift, holds it where that joint stands.
+//! [`Chain::base_frame_at`] gives the [`BaseFrame`] at the mount's positions, no
+//! positions (`&[]`) for a mount of fixed joints, and every read that poses the
+//! chain takes that frame: [`Chain::at`], [`Chain::root_ee_pose`], [`IkSolver`],
+//! [`rate_step`] and [`rate_step_toward`].
 //!
 //! Evidence for the forward kinematics: at every configuration of the forward
 //! kinematics scenarios of the ROS reference harness (`ros_reference`), the
@@ -63,13 +73,15 @@ mod error;
 mod ik;
 mod jacobian;
 mod line;
+mod mount;
 mod payload;
 mod rate;
+mod stl;
 mod tree;
 
 pub use chain::{Chain, ChainSpec, JointSelection, Posed};
 pub use draws::Draws;
-pub use error::{ChainError, MimicError, TreeError};
+pub use error::{ChainError, MimicError, MountError, TreeError};
 pub use ik::{Aims, ChainFrame, Ends, IkSolver, RandomSource, SEARCH_ITERATIONS};
 pub use jacobian::{Jacobian, JacobianPinv, damped_pseudo_inverse};
 pub use line::{
@@ -77,10 +89,12 @@ pub use line::{
     MAX_RESOLUTION, PRECISION, PRECISION_M, PRECISION_RAD, PrecisionError, WalkEnd, interpolate,
     line_blends, line_extents, line_precision, walk_line,
 };
+pub use mount::{BaseFrame, Mount};
 pub use payload::{Payload, segments_carrying};
 pub use rate::{
     DEFAULT_DLS_LAMBDA, EeCaps, PoseMiss, StepLimits, pose_miss, rate_step, rate_step_toward,
 };
+pub use stl::stl_vertices;
 pub use tree::{Joint, JointKind, JointPlacement, Mimic, Tree, pose_of_origin, primitive_bounds};
 
 /// Re-exported so downstream crates speak the same `nalgebra` version this crate

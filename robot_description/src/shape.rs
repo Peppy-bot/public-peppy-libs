@@ -1,11 +1,13 @@
-//! The shape of a robot's arms: how many arms it has and how many joints each has. Code
-//! compiled for the shapes it serves runs at the shape of a description's arms
-//! ([`on_shape`]), and a node compiled for its own arms holds a bundled model to them
-//! ([`NodeArms`]).
+//! The shape of a robot's arms: how many arms it has and how many joints each has, and the
+//! body they stand on ([`Body`]). Code compiled for the shapes it serves runs at the shape
+//! of a description's arms ([`on_shape`]), and a node compiled for its own arms and the
+//! bodies it runs them on holds a bundled model to them ([`NodeArms`]).
 
 use std::fmt;
 
-use crate::{ArmId, Driven, Model, PerArm, RobotDescription, UndrivenModel, models};
+use crate::{
+    ArmId, Driven, Model, NoDifferentialBase, PerArm, RobotDescription, UndrivenModel, models,
+};
 
 /// The joint counts of an arm of the shapes [`on_shape`] runs.
 const ARM_JOINTS: [usize; 3] = [5, 6, 7];
@@ -94,13 +96,71 @@ fn on_counts<O: OnShape>(joints: usize, arms: usize, on: O) -> Result<O::Output,
     }
 }
 
+/// What a robot's arms stand on, as its description gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Body {
+    /// A body that stands where it is put: no wheels and no lift.
+    Fixed,
+    /// A lift ([`RobotDescription::lift`]) on a differential base
+    /// ([`RobotDescription::differential_base`]).
+    LiftOnDifferentialBase,
+}
+
+impl Body {
+    /// Every body, in the order of the variants.
+    pub(crate) const ALL: [Self; 2] = [Self::Fixed, Self::LiftOnDifferentialBase];
+}
+
+impl fmt::Display for Body {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Fixed => "a fixed body",
+            Self::LiftOnDifferentialBase => "a lift on a differential base",
+        })
+    }
+}
+
+/// Bodies as a refusal writes them: "a fixed body or a lift on a differential base".
+pub(crate) fn bodies(bodies: &[Body]) -> String {
+    let named: Vec<String> = bodies.iter().map(Body::to_string).collect();
+    named.join(" or ")
+}
+
+impl RobotDescription {
+    /// The body the robot's arms stand on: [`Body::Fixed`] for a description of no lift and
+    /// no wheels, no continuous joint that no group holds on the links fixed to its root
+    /// link, and [`Body::LiftOnDifferentialBase`] for one of a lift and a differential base.
+    /// None for any other body, such as a differential base with no lift, and for a
+    /// description whose lift or wheels are refused.
+    pub(crate) fn body(&self) -> Option<Body> {
+        let has_a_lift = self.lift().ok()?.is_some();
+        let has_wheels = match self.differential_base() {
+            Ok(_) => true,
+            Err(NoDifferentialBase::WheelCount { found, .. }) if found.is_empty() => false,
+            Err(_) => return None,
+        };
+        match (has_wheels, has_a_lift) {
+            (false, false) => Some(Body::Fixed),
+            (true, true) => Some(Body::LiftOnDifferentialBase),
+            _ => None,
+        }
+    }
+}
+
+/// A two-arm robot's arms and their grippers, in place order, each by the name its
+/// description's group gives it: the left arm and its gripper, then the right.
+pub const TWO_ARM_LIMBS: [(&str, &str); 2] =
+    [("left_arm", "left_gripper"), ("right_arm", "right_gripper")];
+
 /// The arms a node is compiled for: `K` arms of `N` joints each, in place order, each with
-/// a gripper. Each arm and each gripper goes by the name the node's pairing slots carry
-/// for it, the name its description's group gives it.
+/// a gripper, and the bodies the node runs them on. Each arm and each gripper goes by the
+/// name the node's pairing slots carry for it, the name its description's group gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeArms<const N: usize, const K: usize> {
     /// Each arm's name and its gripper's name, in place order.
     limbs: [(&'static str, &'static str); K],
+    /// The bodies the node runs the arms on, one or more.
+    bodies: &'static [Body],
 }
 
 /// One arm's shape: its name, the count of its joints and its gripper's name.
@@ -148,9 +208,14 @@ impl RobotDescription {
 }
 
 impl<const N: usize, const K: usize> NodeArms<N, K> {
-    /// The arms of `limbs`, each an arm's name and its gripper's name, in place order.
-    pub const fn new(limbs: [(&'static str, &'static str); K]) -> Self {
-        Self { limbs }
+    /// The arms of `limbs`, each an arm's name and its gripper's name, in place order, on
+    /// any of `bodies`. Panics on no body, which in a `const` fails the build.
+    pub const fn new(limbs: [(&'static str, &'static str); K], bodies: &'static [Body]) -> Self {
+        assert!(
+            !bodies.is_empty(),
+            "a node runs its arms on one body or more"
+        );
+        Self { limbs, bodies }
     }
 
     /// The name of `arm`.
@@ -174,27 +239,45 @@ impl<const N: usize, const K: usize> NodeArms<N, K> {
     }
 
     /// The bundled model `id`, as robot_identity names it, with its description, refused
-    /// unless its description's arms are these, in place order, naming both shapes and the
-    /// bundled models whose arms are these.
+    /// unless its description's arms are these, in place order, naming both shapes, and
+    /// unless they stand on one of these bodies, naming the body; each refusal names the
+    /// bundled models whose arms are these on one of these bodies.
     pub fn model(&self, id: &str) -> Result<Driven<N, K>, UndrivenModel> {
         let model = crate::model(id)?;
         let description = model.description();
-        if let Some(joint_limits) = self.joint_limits_of(&description) {
-            return Ok(Driven::new(model, description, *self, joint_limits));
+        let Some(joint_limits) = self.joint_limits_of(&description) else {
+            return Err(UndrivenModel::OtherArms {
+                model: id.to_owned(),
+                found: Shapes(&description.arm_shapes()).to_string(),
+                built_for: Shapes(&self.shapes()).to_string(),
+                fitting: self.models().map(Model::id).collect(),
+            });
+        };
+        let found = description.body();
+        if !self.runs_on(found) {
+            return Err(UndrivenModel::OtherBody {
+                model: id.to_owned(),
+                found,
+                runs: self.bodies,
+                fitting: self.models().map(Model::id).collect(),
+            });
         }
-        Err(UndrivenModel::OtherArms {
-            model: id.to_owned(),
-            found: Shapes(&description.arm_shapes()).to_string(),
-            built_for: Shapes(&self.shapes()).to_string(),
-            fitting: self.models().map(Model::id).collect(),
+        Ok(Driven::new(model, description, *self, joint_limits))
+    }
+
+    /// The bundled models whose arms are these on one of these bodies, in the order of
+    /// their ids: each model [`Self::model`] accepts.
+    pub fn models(&self) -> impl Iterator<Item = &'static Model> + use<N, K> {
+        let arms = *self;
+        models().filter(move |model| {
+            let description = model.description();
+            arms.joint_limits_of(&description).is_some() && arms.runs_on(description.body())
         })
     }
 
-    /// The bundled models whose arms are these, in the order of their ids: each model
-    /// [`Self::model`] accepts.
-    pub fn models(&self) -> impl Iterator<Item = &'static Model> + use<N, K> {
-        let arms = *self;
-        models().filter(move |model| arms.joint_limits_of(&model.description()).is_some())
+    /// Whether the node runs its arms on `body`, the body a description gives.
+    fn runs_on(&self, body: Option<Body>) -> bool {
+        body.is_some_and(|body| self.bodies.contains(&body))
     }
 
     /// Each arm's joint limits, `[lower, upper]` per joint, in place order, when the arms
@@ -341,10 +424,16 @@ mod tests {
             let model = self.0;
             let description = model.description();
             let described = description.arms();
-            let arms = NodeArms::<N, K>::new(std::array::from_fn(|place| {
-                let arm = &described[place];
-                (lasting(&arm.name), lasting(&arm.gripper.name))
-            }));
+            let body = description
+                .body()
+                .unwrap_or_else(|| panic!("{} stands on no body a node runs", model.id()));
+            let arms = NodeArms::<N, K>::new(
+                std::array::from_fn(|place| {
+                    let arm = &described[place];
+                    (lasting(&arm.name), lasting(&arm.gripper.name))
+                }),
+                Vec::leak(vec![body]),
+            );
             let id = model.id();
             let driven = arms.model(id).expect("its own arms");
             assert_eq!(driven.model().id(), id);
@@ -379,7 +468,7 @@ mod tests {
             };
             let mut renamed = arms.limbs;
             renamed[0].0 = "no_such_arm";
-            let refused = NodeArms::<N, K>::new(renamed)
+            let refused = NodeArms::<N, K>::new(renamed, arms.bodies)
                 .model(id)
                 .expect_err("a node of another arm")
                 .to_string();
@@ -408,5 +497,145 @@ mod tests {
             on_shape(&model.description(), DrivesANodeOfItsArms(model))
                 .unwrap_or_else(|error| panic!("{}: {error}", model.id()));
         }
+    }
+
+    // A bundled model stands on its body: botshare's platform on a lift on its differential
+    // base, the OpenArms and the SO-101 on a fixed body, and the botshare base, a
+    // differential base with no lift, on no body a node runs.
+    #[test]
+    fn each_bundled_model_stands_on_its_body() {
+        let bodies: Vec<(&str, Option<Body>)> = models()
+            .map(|model| (model.id(), model.description().body()))
+            .collect();
+        assert_eq!(
+            bodies,
+            [
+                ("botshare_base", None),
+                ("botshare_openarm_v2", Some(Body::LiftOnDifferentialBase)),
+                ("openarm_v1", Some(Body::Fixed)),
+                ("openarm_v2", Some(Body::Fixed)),
+                ("so101", Some(Body::Fixed)),
+            ]
+        );
+    }
+
+    /// Two wheels on continuous joints off the root link `base_link`, 0.4 m apart on one axle
+    /// through its origin, each link one cylinder about its joint's axis.
+    const WHEELS: &str = r#"<link name="left_wheel"><collision><origin rpy="1.5707963267948966 0 0"/>
+        <geometry><cylinder length="0.04" radius="0.05"/></geometry></collision></link>
+      <joint name="left_wheel_joint" type="continuous"><origin xyz="0 0.2 0.05"/>
+        <parent link="base_link"/><child link="left_wheel"/><axis xyz="0 1 0"/></joint>
+      <link name="right_wheel"><collision><origin rpy="1.5707963267948966 0 0"/>
+        <geometry><cylinder length="0.04" radius="0.05"/></geometry></collision></link>
+      <joint name="right_wheel_joint" type="continuous"><origin xyz="0 -0.2 0.05"/>
+        <parent link="base_link"/><child link="right_wheel"/><axis xyz="0 1 0"/></joint>"#;
+
+    /// A continuous joint off the root link of no group: one wheel, which no differential
+    /// base runs on.
+    const ONE_WHEEL: &str = r#"<link name="wheel"/>
+      <joint name="wheel_joint" type="continuous">
+        <parent link="base_link"/><child link="wheel"/><axis xyz="0 1 0"/></joint>"#;
+
+    /// A carriage on the prismatic joint `lift_joint` off the root link, along `axis`.
+    fn lift_along(axis: &str) -> String {
+        format!(
+            r#"<link name="carriage"/>
+               <joint name="lift_joint" type="prismatic"><origin xyz="0 0 0.5"/>
+                 <parent link="base_link"/><child link="carriage"/><axis xyz="{axis}"/>
+                 <limit lower="0" upper="0.35" effort="800" velocity="0.018"/></joint>"#
+        )
+    }
+
+    /// The SRDF group that makes `lift_joint` the lift.
+    const LIFT_GROUP: &str = r#"<group name="lift"><joint name="lift_joint"/></group>"#;
+
+    /// The body of the robot of the URDF parts `parts` on its root link `base_link`, its
+    /// SRDF the groups `groups`.
+    fn body_of(parts: &str, groups: &str) -> Option<Body> {
+        RobotDescription::parse(
+            &format!(r#"<robot name="body"><link name="base_link"/>{parts}</robot>"#),
+            &format!(r#"<robot name="body">{groups}</robot>"#),
+        )
+        .unwrap_or_else(|error| panic!("{error}: {parts}"))
+        .body()
+    }
+
+    // A robot of no lift and no wheels stands on a fixed body and one of a lift and two
+    // wheels on a lift on a differential base; a lift with no wheels, wheels with no lift,
+    // wheels the description refuses and a lift it refuses stand on no body a node runs.
+    #[test]
+    fn a_body_is_a_fixed_one_or_a_lift_on_wheels_the_description_gives() {
+        let lift = lift_along("0 0 1");
+        let sideways = lift_along("0 1 0");
+        assert_eq!(body_of("", ""), Some(Body::Fixed));
+        assert_eq!(
+            body_of(&format!("{WHEELS}{lift}"), LIFT_GROUP),
+            Some(Body::LiftOnDifferentialBase)
+        );
+        assert_eq!(body_of(&lift, LIFT_GROUP), None, "a lift with no wheels");
+        assert_eq!(body_of(WHEELS, ""), None, "wheels with no lift");
+        assert_eq!(body_of(ONE_WHEEL, ""), None, "one wheel");
+        assert_eq!(
+            body_of(&format!("{ONE_WHEEL}{lift}"), LIFT_GROUP),
+            None,
+            "a lift on one wheel"
+        );
+        assert_eq!(body_of(&sideways, LIFT_GROUP), None, "a lift along y");
+        assert_eq!(
+            body_of(&format!("{WHEELS}{sideways}"), LIFT_GROUP),
+            None,
+            "a lift along y on two wheels"
+        );
+    }
+
+    // A node runs the models of its arms on its bodies alone: one of the OpenArm's arms on a
+    // fixed body refuses the platform, naming its body and the models it runs, as one on the
+    // platform's body refuses the OpenArm; a node that runs both bodies runs the three.
+    #[test]
+    fn a_node_refuses_a_model_of_its_arms_on_another_body() {
+        let on_a_table = NodeArms::<7, 2>::new(TWO_ARM_LIMBS, &[Body::Fixed]);
+        let on_the_platform = NodeArms::<7, 2>::new(TWO_ARM_LIMBS, &[Body::LiftOnDifferentialBase]);
+        let on_either = NodeArms::<7, 2>::new(TWO_ARM_LIMBS, &Body::ALL);
+        assert_eq!(
+            on_a_table
+                .model("botshare_openarm_v2")
+                .unwrap_err()
+                .to_string(),
+            "model botshare_openarm_v2 stands on a lift on a differential base, and this node \
+             runs arms on a fixed body; the models it runs are \"openarm_v1\" and \"openarm_v2\""
+        );
+        assert_eq!(
+            on_the_platform.model("openarm_v2").unwrap_err().to_string(),
+            "model openarm_v2 stands on a fixed body, and this node runs arms on a lift on a \
+             differential base; the models it runs are \"botshare_openarm_v2\""
+        );
+        let ids = |arms: NodeArms<7, 2>| -> Vec<&str> { arms.models().map(Model::id).collect() };
+        assert_eq!(ids(on_a_table), ["openarm_v1", "openarm_v2"]);
+        assert_eq!(ids(on_the_platform), ["botshare_openarm_v2"]);
+        assert_eq!(
+            ids(on_either),
+            ["botshare_openarm_v2", "openarm_v1", "openarm_v2"]
+        );
+        assert!(matches!(
+            on_the_platform.model("botshare_base"),
+            Err(UndrivenModel::OtherArms { .. })
+        ));
+    }
+
+    // A model of no body a node runs is refused, naming the bodies there are.
+    #[test]
+    fn a_body_of_no_kind_a_node_runs_is_named_by_the_kinds() {
+        let refused = UndrivenModel::OtherBody {
+            model: "botshare_base".to_owned(),
+            found: None,
+            runs: &[Body::Fixed],
+            fitting: vec![],
+        };
+        assert_eq!(
+            refused.to_string(),
+            "model botshare_base stands on a body that is not a fixed body or a lift on a \
+             differential base, and this node runs arms on a fixed body; the models it runs \
+             are none"
+        );
     }
 }

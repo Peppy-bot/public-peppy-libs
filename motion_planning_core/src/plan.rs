@@ -119,6 +119,7 @@ use std::time::{Duration, Instant};
 
 use chain_kinematics::{Chain, Draws, Limit};
 use control_core::path_timing::{MIN_JOINT_CHANGE_RAD, RoundedPath, distinct_joint_waypoints};
+use nalgebra::Isometry3;
 use occupancy_map::{DistanceField, VoxelMap};
 use ompl_bridge::{
     CheckError, Checks, Ending, GoalSample, GoalSampling, Goals, Motion, Plan, PlanError, Planner,
@@ -183,11 +184,16 @@ const ROUNDING_SLACK_M: f64 = 1e-9;
 /// meters long to well under a nanometer.
 const BISECTIONS: usize = 48;
 
-/// What a plan keeps clear of: the map as it stood at `stamp`, and the objects of the
-/// planning scene.
+/// What a plan keeps clear of: the map as it stood at `stamp`, in its own frame, and the
+/// objects of the planning scene.
 pub struct Scene<'a> {
     pub map: &'a VoxelMap,
     pub field: &'a DistanceField,
+    /// Where the robot frame stands in the map's frame: each body of the arms, placed in the
+    /// robot frame, meets the map there, as MoveIt meets its octree where the pose its world
+    /// gives it places it (moveit2 2.15.2, planning_scene.cpp:1505-1530). The identity for a
+    /// map in the robot frame.
+    pub robot_in_map: Isometry3<f64>,
     /// The stamp of the last frame the map took in, in nanoseconds. It joins the
     /// request's seed, so the same request on the same map gives the same path.
     pub stamp: u64,
@@ -198,7 +204,9 @@ impl<'a> Scene<'a> {
     /// The surroundings of a state in the scene at the clearance of each term of
     /// `clearances`.
     fn surroundings(&self, clearances: [f64; TERMS]) -> Surroundings<'a> {
-        Surroundings::new(self.map, self.field, clearances).with_objects(self.objects)
+        Surroundings::new(self.map, self.field, clearances)
+            .with_objects(self.objects)
+            .with_robot_in_map(self.robot_in_map)
     }
 }
 
@@ -540,7 +548,10 @@ fn refined<const N: usize, const D: usize>(
     let seed = u64::from(mixed_seed(request.seed, scene.stamp).get());
     let refinement = chomp::refine(
         arms,
-        field,
+        chomp::FieldInMap {
+            field,
+            robot_in_map: scene.robot_in_map,
+        },
         &path,
         request.min_clearance_m,
         seed,
@@ -1424,6 +1435,7 @@ fn sample_group<const N: usize, const D: usize>(
         !goal.goal.referenced_arms().any(|arm| arm != k)
             || placed_at(goal.goal, k, arms, &state).met(
                 arms.arms()[k].geometry().chain(),
+                arms.arms()[k].base(),
                 &Arms::<N, D>::slice(&state, k),
             )
     };
@@ -1439,8 +1451,13 @@ fn placed_at<const N: usize, const D: usize>(
     state: &[f64; D],
 ) -> PlacedGoal {
     goal.placed_for(own, |arm, frame| {
-        let chain = arms.arms()[arm].geometry().chain();
-        frame_pose_at(&chain.at(&Arms::<N, D>::slice(state, arm)), frame)
+        let of = &arms.arms()[arm];
+        frame_pose_at(
+            &of.geometry()
+                .chain()
+                .at(of.base(), &Arms::<N, D>::slice(state, arm)),
+            frame,
+        )
     })
 }
 
@@ -2215,6 +2232,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::arm::{Arm, Body, SelfModel};
+    use crate::goal::tests::fixed_base;
     use crate::goal::{Frame, JointTarget, OrientationTarget, PositionTarget, Reference};
     use crate::scene::{ObjectRequest, PlanningScene, RobotLinks, ShapeFields};
 
@@ -2388,7 +2406,10 @@ pub(crate) mod tests {
         geometry: &'a ChainGeometry<N>,
         self_model: Option<&'a dyn SelfModel<N>>,
     ) -> Arms<'a, N, N> {
-        Arms::new(vec![Arm::new("arm", geometry)], self_model)
+        Arms::new(
+            vec![Arm::new("arm", geometry, &fixed_base(geometry.chain()))],
+            self_model,
+        )
     }
 
     /// A self model whose pair stands `apart` meters apart at every configuration.
@@ -2415,6 +2436,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -2473,7 +2495,11 @@ pub(crate) mod tests {
         OrientationTarget {
             reference: Reference::Robot,
             frame,
-            orientation: geometry.chain().at(q).link_pose_root(2).rotation
+            orientation: geometry
+                .chain()
+                .at(&fixed_base(geometry.chain()), q)
+                .link_pose_root(2)
+                .rotation
                 * nalgebra::UnitQuaternion::from_axis_angle(
                     &nalgebra::Vector3::x_axis(),
                     std::f64::consts::PI,
@@ -2499,7 +2525,7 @@ pub(crate) mod tests {
                     .as_slice()
                     .try_into()
                     .expect("a state of the wrist");
-                target.error_at(geometry.chain(), &q)
+                target.error_at(geometry.chain(), &fixed_base(geometry.chain()), &q)
             })
             .fold(0.0, f64::max)
     }
@@ -2516,6 +2542,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -2583,6 +2610,7 @@ pub(crate) mod tests {
             let scene = Scene {
                 map: &map,
                 field: &field,
+                robot_in_map: Isometry3::identity(),
                 stamp: 0,
                 objects: Objects::none(),
             };
@@ -2672,6 +2700,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -2776,6 +2805,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -2877,6 +2907,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3022,7 +3053,7 @@ pub(crate) mod tests {
     #[test]
     fn the_reach_of_a_turn_covers_the_slide_past_it() {
         let geometry = turn_and_slide();
-        let arm = Arm::new("arm", &geometry);
+        let arm = Arm::new("arm", &geometry, &fixed_base(geometry.chain()));
         let (from, to) = ([-0.6, 0.5], [0.6, 0.5]);
         let pieces = |q: &[f64; 2]| -> Vec<Placed> {
             arm.bodies(q)
@@ -3068,6 +3099,7 @@ pub(crate) mod tests {
             &Scene {
                 map: &map,
                 field: &field,
+                robot_in_map: Isometry3::identity(),
                 stamp: 1,
                 objects: Objects::none(),
             },
@@ -3117,6 +3149,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3246,6 +3279,7 @@ pub(crate) mod tests {
             Scene {
                 map: &self.map,
                 field: &self.field,
+                robot_in_map: Isometry3::identity(),
                 stamp: 1,
                 objects: Objects::none(),
             }
@@ -3407,6 +3441,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3457,6 +3492,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3498,6 +3534,7 @@ pub(crate) mod tests {
             let scene = Scene {
                 map: &map,
                 field: &field,
+                robot_in_map: Isometry3::identity(),
                 stamp: 0,
                 objects: Objects::none(),
             };
@@ -3563,6 +3600,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3708,6 +3746,7 @@ pub(crate) mod tests {
         let met = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: objects.objects(&[]),
         };
@@ -3895,6 +3934,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -3953,6 +3993,7 @@ pub(crate) mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };

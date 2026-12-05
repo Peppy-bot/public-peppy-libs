@@ -87,7 +87,11 @@ pub fn on_the_arms<const N: usize, const K: usize, R>(
         .zip(&geometries)
         .zip(&riders)
         .map(|((arm, geometry), riders)| {
-            Arm::new(&arm.name, geometry)
+            let base = geometry
+                .chain()
+                .base_frame_at(&[])
+                .expect("a scenario's arm stands on fixed joints");
+            Arm::new(&arm.name, geometry, &base)
                 .riding(riders)
                 .expect("the parts ride the arm's links")
         })
@@ -99,7 +103,7 @@ pub fn on_the_arms<const N: usize, const K: usize, R>(
 /// Each arm's goal sampler, of the arms `arms`.
 pub fn samplers<const N: usize>(arms: &[Arm<N>]) -> Vec<IkGoalSampler<N>> {
     arms.iter()
-        .map(|arm| IkGoalSampler::new(arm.geometry().chain().clone()))
+        .map(|arm| IkGoalSampler::new(arm.geometry().chain().clone(), arm.base()))
         .collect()
 }
 
@@ -239,7 +243,7 @@ impl<const N: usize, const K: usize> Standing<N, K> {
                 .any(|(arm, held)| !self.planned.contains(&arm) && held.grasp_link == link),
             "{link} is the grasp link of an arm the scenario does not plan"
         );
-        ChainGeometry::<N>::from_urdf(
+        let to_the_link = ChainGeometry::<N>::from_urdf(
             &self.urdf,
             &self.meshes,
             &ChainSpec {
@@ -248,9 +252,12 @@ impl<const N: usize, const K: usize> Standing<N, K> {
                 joints: JointSelection::PathOrder,
             },
         )
-        .expect("the chain to the grasp link")
-        .chain()
-        .root_ee_pose(&[0.0; N])
+        .expect("the chain to the grasp link");
+        let chain = to_the_link.chain();
+        let root = chain
+            .base_frame_at(&[])
+            .expect("the chain from the root stands on the root");
+        chain.root_ee_pose(&root, &[0.0; N])
     }
 
     /// What a plan of `arms` from `start`, which holds their joints in their order, meets
@@ -644,9 +651,9 @@ impl<const N: usize> Frames<'_, N> {
         if link == self.grasp_links[arm] {
             return Some(motion_planning_core::Frame::GraspPoint);
         }
-        let posed = self.arms[arm].geometry().chain().at(&[0.0; N]);
+        let chain = self.arms[arm].geometry().chain();
         (0..N)
-            .find(|&segment| posed.link_name(segment) == link)
+            .find(|&segment| chain.link_name(segment) == link)
             .map(|segment| motion_planning_core::Frame::Link {
                 segment,
                 offset: Isometry3::identity(),
@@ -863,7 +870,7 @@ pub fn in_the_scene<const N: usize, const D: usize, const K: usize, R>(
         Some(k) => arms[k]
             .geometry()
             .chain()
-            .root_ee_pose(&Arms::<N, D>::slice(start, k)),
+            .root_ee_pose(arms[k].base(), &Arms::<N, D>::slice(start, k)),
         None => standing.idle_grasp_pose(link),
     };
     let planning = planning_scene_of(arms, &tips, scene, &grasp_pose, &mut map);
@@ -876,7 +883,7 @@ pub fn in_the_scene<const N: usize, const D: usize, const K: usize, R>(
         .map(|(arm, tip)| {
             parts(arm.geometry())
                 .into_iter()
-                .chain(planning.riders(tip, arm.geometry()))
+                .chain(planning.riders(tip, arm.geometry(), arm.base()))
                 .collect()
         })
         .collect();
@@ -884,7 +891,7 @@ pub fn in_the_scene<const N: usize, const D: usize, const K: usize, R>(
         arms.iter()
             .zip(&riders)
             .map(|(arm, riders)| {
-                Arm::new(arm.name(), arm.geometry())
+                Arm::new(arm.name(), arm.geometry(), arm.base())
                     .riding(riders)
                     .expect("the parts and the held objects ride the arm's links")
             })
@@ -896,6 +903,7 @@ pub fn in_the_scene<const N: usize, const D: usize, const K: usize, R>(
         &Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: objects.objects(&standing_parts),
         },

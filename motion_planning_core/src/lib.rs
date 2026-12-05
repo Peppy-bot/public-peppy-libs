@@ -3,7 +3,8 @@
 //! robot: a robot's node gives it the chains, the parts their links carry, the robot's
 //! self model where the robot has one, its links, and a goal sampler for each chain.
 //!
-//! - [`Arm`]: a chain, the collision pieces of its links and the
+//! - [`Arm`]: a chain, where its base stands for the plan
+//!   ([`BaseFrame`](chain_kinematics::BaseFrame)), the collision pieces of its links and the
 //!   [`Rider`](collision_geometry::chain::Rider)s its links carry, parts of the robot and
 //!   the shapes of objects attached to its grasp link, each placed as a [`Body`], and how
 //!   far a joint moves any point of them. [`Arms`]: the arms a plan moves together, a

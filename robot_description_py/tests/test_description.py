@@ -1,6 +1,6 @@
 """A description from Python: read from its two files, its arms with their
-grippers, its named states, its cameras, its lidars, its joint limits and its
-transforms."""
+grippers, its named states, its cameras, its lidars, its joint limits, its
+differential base, its lift and its transforms."""
 
 import xml.etree.ElementTree as ET
 
@@ -13,6 +13,7 @@ from robot_description_py import (
     READY,
     START,
     FingerSpan,
+    LiftError,
     Mimic,
     NoDifferentialBase,
     RobotDescription,
@@ -309,3 +310,82 @@ def test_each_link_stands_in_the_root_link_as_the_joints_above_it_at_zero_place_
             tuple(a + b for a, b in zip(base_link.position, joint.position))
         ), joint.child
         assert link.orientation == pytest.approx(joint.orientation), joint.child
+
+
+def test_the_platform_gives_its_lift_and_an_arm_on_its_stand_none():
+    lift = model("botshare_openarm_v2").description().lift()
+    assert lift is not None
+    assert (lift.name, lift.joint) == ("lift", "lift_joint")
+    assert (lift.lower, lift.upper, lift.max_velocity, lift.max_effort) == pytest.approx((0.0, 0.35, 0.018, 800.0))
+    assert [(state.name, state.joint_position) for state in lift.named_states] == [
+        ("L1000", 0.0),
+        ("L1175", 0.175),
+        ("L1350", 0.35),
+    ]
+    assert lift.step_length == 0.175
+    assert model("openarm_v2").description().lift() is None
+
+
+_LIFTED = """<robot name="lifted"><link name="base"/><link name="carriage"/>{parts}
+  <joint name="lift_joint" type="prismatic"><parent link="{parent}"/><child link="carriage"/>
+    <axis xyz="{axis}"/><limit lower="{lower}" upper="0.35" effort="800" velocity="0.018"/>{mimic}
+  </joint>
+</robot>"""
+
+_LIFT_GROUP = '<group name="lift"><joint name="lift_joint"/></group>'
+
+
+def _lift_refusal(
+    parts: str = "", parent: str = "base", axis: str = "0 0 1", lower: float = 0.0, mimic: str = "", groups: str = ""
+) -> LiftError:
+    """The refusal of the lift of a carriage on the prismatic joint lift_joint off `parent`,
+    along `axis`, from `lower` to 0.35 m, with `mimic` in the joint, the URDF parts `parts`
+    beside it and the SRDF groups `groups` beside the lift's group."""
+    urdf = _LIFTED.format(parts=parts, parent=parent, axis=axis, lower=lower, mimic=mimic)
+    with pytest.raises(LiftError) as refused:
+        RobotDescription.parse(urdf, f'<robot name="lifted">{_LIFT_GROUP}{groups}</robot>').lift()
+    return refused.value
+
+
+def test_a_lift_robot_description_refuses_raises_naming_its_cause():
+    """A lift along y breaks the rule of the axis: a ValueError with robot_description's message."""
+    sideways = _lift_refusal(axis="0 1 0")
+    assert isinstance(sideways, ValueError)
+    assert sideways.kind == LiftError.AXIS == "axis"
+    assert str(sideways).startswith("lift lift: its joint lift_joint moves along [0.0, 1.0, 0.0]")
+
+
+_SECOND_SLIDE = """<link name="second"/>
+  <joint name="second_joint" type="prismatic"><parent link="base"/><child link="second"/>
+    <axis xyz="0 0 1"/><limit lower="0" upper="0.1" effort="1" velocity="1"/></joint>"""
+
+_TURNTABLE = """<link name="turntable"/>
+  <joint name="turn" type="revolute"><parent link="base"/><child link="turntable"/>
+    <axis xyz="0 0 1"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>"""
+
+
+def _lift_states(*positions: float) -> str:
+    """A state of the lift's group at each of `positions`."""
+    return "".join(
+        f'<group_state name="at_{index}" group="lift"><joint name="lift_joint" value="{position}"/></group_state>'
+        for index, position in enumerate(positions)
+    )
+
+
+def test_each_kind_of_a_lift_refusal_is_a_class_attribute_of_the_exception():
+    """Each class attribute names the kind that a lift breaking its rule raises, and the class
+    holds one attribute for each kind."""
+    mast = '<group name="mast"><joint name="second_joint"/></group>'
+    breaking = {
+        LiftError.TWO_LIFTS: _lift_refusal(_SECOND_SLIDE, groups=mast),
+        LiftError.ON_A_MOVING_LINK: _lift_refusal(_TURNTABLE, parent="turntable"),
+        LiftError.AXIS: _lift_refusal(axis="0 1 0"),
+        LiftError.LIMITS: _lift_refusal(lower=0.35),
+        LiftError.MIMICS: _lift_refusal(_SECOND_SLIDE, mimic='<mimic joint="second_joint"/>'),
+        LiftError.SHARED_POSITION: _lift_refusal(groups=_lift_states(0.1, 0.1)),
+    }
+    for kind, refusal in breaking.items():
+        assert refusal.kind == kind, str(refusal)
+    attributes = {name: value for name, value in vars(LiftError).items() if name.isupper()}
+    assert sorted(attributes.values()) == sorted(breaking)
+    assert attributes["ON_A_MOVING_LINK"] == "on_a_moving_link"

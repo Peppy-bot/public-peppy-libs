@@ -10,7 +10,8 @@
 use std::borrow::Cow;
 
 use chain_kinematics::{
-    Aims, Chain, ChainFrame, Draws, Ends, IkSolver, Limit, Posed, SEARCH_ITERATIONS, all_within,
+    Aims, BaseFrame, Chain, ChainFrame, Draws, Ends, IkSolver, Limit, Posed, SEARCH_ITERATIONS,
+    all_within,
 };
 use collision_geometry::chain::Rider;
 use control_core::positive_finite::PositiveFinite;
@@ -122,14 +123,16 @@ impl Frame {
         }
     }
 
-    /// The inverse kinematics of the frame of `chain`, for a goal that names `named`.
-    pub(crate) fn ik_solver<const N: usize>(
+    /// The inverse kinematics of the frame of `chain`, its base at `base`, for a goal that
+    /// names `named`.
+    fn ik_solver<'c, const N: usize>(
         self,
-        chain: &Chain<N>,
+        chain: &'c Chain<N>,
+        base: &BaseFrame,
         named: Aims,
-    ) -> IkSolver<'_, N> {
+    ) -> IkSolver<'c, N> {
         let (aims, ends) = self.search_of(chain, named);
-        IkSolver::new(chain, self.into(), aims, ends)
+        IkSolver::new(chain, base, self.into(), aims, ends)
     }
 }
 
@@ -269,19 +272,25 @@ impl OrientationTarget {
         }
     }
 
-    /// How far the target's frame of `chain` at `q` lies from the target, in radians, as
-    /// the tolerance bounds it.
+    /// How far the target's frame of `chain` at `q`, its base at `base` (the frame
+    /// `Chain::base_frame_at` gives at the mount's positions), lies from the target, in
+    /// radians, as the tolerance bounds it.
     ///
     /// # Panics
     ///
     /// When the target's reference is a frame of an arm, which a state of the group places.
-    pub fn error_at<const N: usize>(&self, chain: &Chain<N>, q: &[f64; N]) -> f64 {
+    pub fn error_at<const N: usize>(
+        &self,
+        chain: &Chain<N>,
+        base: &BaseFrame,
+        q: &[f64; N],
+    ) -> f64 {
         assert_eq!(
             self.reference,
             Reference::Robot,
             "a target in the robot frame alone is judged by its arm's joints alone"
         );
-        self.error(&frame_pose(chain, q, self.frame).rotation)
+        self.error(&frame_pose(chain, base, q, self.frame).rotation)
     }
 
     /// The unit axis, in the robot frame, about which turning `actual` grows its error by
@@ -575,11 +584,12 @@ impl Goal {
 }
 
 impl PlacedGoal {
-    /// Whether `chain` at `q` meets every constraint of the goal, each target in a frame of
+    /// Whether `chain` at `q`, its base at `base` (the frame `Chain::base_frame_at` gives at
+    /// the mount's positions), meets every constraint of the goal, each target in a frame of
     /// the arm placed where `q` puts that frame, as MoveIt judges a constraint in a link at the
     /// state it judges.
-    pub fn met<const N: usize>(&self, chain: &Chain<N>, q: &[f64; N]) -> bool {
-        let posed = chain.at(q);
+    pub fn met<const N: usize>(&self, chain: &Chain<N>, base: &BaseFrame, q: &[f64; N]) -> bool {
+        let posed = chain.at(base, q);
         let placed = self.own_placed(&posed);
         let pose = |frame: Frame| frame_pose_at(&posed, frame);
         let held = |t: &JointTarget| {
@@ -612,9 +622,14 @@ impl PlacedGoal {
     }
 }
 
-/// The pose of `frame` of `chain` at `q`, in the robot frame.
-fn frame_pose<const N: usize>(chain: &Chain<N>, q: &[f64; N], frame: Frame) -> Isometry3<f64> {
-    frame_pose_at(&chain.at(q), frame)
+/// The pose of `frame` of `chain` at `q`, its base at `base`, in the robot frame.
+fn frame_pose<const N: usize>(
+    chain: &Chain<N>,
+    base: &BaseFrame,
+    q: &[f64; N],
+    frame: Frame,
+) -> Isometry3<f64> {
+    frame_pose_at(&chain.at(base, q), frame)
 }
 
 /// The pose of `frame` of the chain `posed` holds, in the robot frame.
@@ -650,7 +665,8 @@ impl Goal {
         drawn
     }
 
-    /// A pose of `frame` of `chain` drawn inside the goal, its targets in the robot frame, as
+    /// A pose of `frame` of `chain`, its base at `base`, drawn inside the goal, its targets in
+    /// the robot frame, as
     /// `IKConstraintSampler::samplePose` draws one
     /// (default_constraint_samplers.cpp:441-557): a position drawn uniformly inside the
     /// position's tolerance, or, for a goal that names none, the frame's position at a
@@ -659,6 +675,7 @@ impl Goal {
     fn draw_pose<const N: usize>(
         &self,
         chain: &Chain<N>,
+        base: &BaseFrame,
         frame: Frame,
         limits: &[Limit; N],
         draws: &mut Draws,
@@ -666,7 +683,7 @@ impl Goal {
         let position = match self.position {
             Some(t) => t.draw(draws),
             None => {
-                frame_pose(chain, &draws.within(limits), frame)
+                frame_pose(chain, base, &draws.within(limits), frame)
                     .translation
                     .vector
             }
@@ -725,11 +742,16 @@ pub trait GoalSampler<const N: usize>: Sync {
 /// `validate` judges the state found (:653-660).
 pub struct IkGoalSampler<const N: usize> {
     chain: Chain<N>,
+    /// Where the chain's base stands for the plan.
+    base: BaseFrame,
 }
 
 impl<const N: usize> IkGoalSampler<N> {
-    pub fn new(chain: Chain<N>) -> Self {
-        Self { chain }
+    /// The sampler of `chain`, its base standing at `base` for the plan: the frame
+    /// [`Chain::base_frame_at`] gives at the mount's positions, no positions (`&[]`) for a
+    /// base fixed joints alone carry.
+    pub fn new(chain: Chain<N>, base: &BaseFrame) -> Self {
+        Self { chain, base: *base }
     }
 }
 
@@ -743,7 +765,7 @@ impl<const N: usize> GoalSampler<N> for IkGoalSampler<N> {
         valid: &dyn Fn(&[f64; N]) -> bool,
     ) -> Option<[f64; N]> {
         let limits = self.chain.limits();
-        let accepted = |q: &[f64; N]| goal.met(&self.chain, q) && valid(q);
+        let accepted = |q: &[f64; N]| goal.met(&self.chain, &self.base, q) && valid(q);
         let Some((frame, named)) = goal.0.named_frame() else {
             let drawn = goal.0.draw_joints(&limits, draws);
             return accepted(&drawn).then_some(drawn);
@@ -752,10 +774,10 @@ impl<const N: usize> GoalSampler<N> for IkGoalSampler<N> {
             all_within(&limits, working),
             "a goal sample's working state lies inside the joint limits, and {working:?} does not"
         );
-        let ik = frame.ik_solver(&self.chain, named);
-        let drawn = goal.own_placed(&self.chain.at(working));
+        let ik = frame.ik_solver(&self.chain, &self.base, named);
+        let drawn = goal.own_placed(&self.chain.at(&self.base, working));
         (0..attempts).find_map(|attempt| {
-            let target = drawn.draw_pose(&self.chain, frame, &limits, draws);
+            let target = drawn.draw_pose(&self.chain, &self.base, frame, &limits, draws);
             let seed = if attempt == 0 {
                 *working
             } else {
@@ -809,6 +831,14 @@ pub(crate) mod tests {
             },
         )
         .unwrap_or_else(|error| panic!("{}: {error}", arm.name))
+    }
+
+    /// The frame of `chain`'s base, which fixed joints alone carry on the robots these
+    /// tests build.
+    pub(crate) fn fixed_base<const N: usize>(chain: &Chain<N>) -> BaseFrame {
+        chain
+            .base_frame_at(&[])
+            .expect("the tests' chains stand on fixed joints")
     }
 
     /// OpenArm v2's left arm from its base to its grasp point.
@@ -987,8 +1017,9 @@ pub(crate) mod tests {
     #[test]
     fn a_goal_holding_a_path_orientation_meets_both() {
         let chain = left_arm();
+        let base = fixed_base(&chain);
         let q = [0.1; 7];
-        let pose = frame_pose(&chain, &q, Frame::GraspPoint);
+        let pose = frame_pose(&chain, &base, &q, Frame::GraspPoint);
         let at = PositionTarget {
             reference: Reference::Robot,
             frame: Frame::GraspPoint,
@@ -1000,9 +1031,9 @@ pub(crate) mod tests {
             ..hand_within(tolerance, None)
         };
         let goal = Goal::new(7, Vec::new(), vec![at], vec![turned_by(0.0, 0.1)]).expect("a goal");
-        assert!(alone(&goal).met(&chain, &q));
-        assert!(alone(&goal.holding(&[turned_by(0.05, 0.1)])).met(&chain, &q));
-        assert!(!alone(&goal.holding(&[turned_by(0.5, 0.1)])).met(&chain, &q));
+        assert!(alone(&goal).met(&chain, &base, &q));
+        assert!(alone(&goal.holding(&[turned_by(0.05, 0.1)])).met(&chain, &base, &q));
+        assert!(!alone(&goal.holding(&[turned_by(0.5, 0.1)])).met(&chain, &base, &q));
     }
 
     // The grasp point, and a link fixed below the last joint's link, are solved exactly,
@@ -1104,8 +1135,9 @@ pub(crate) mod tests {
     #[test]
     fn a_target_in_a_frame_of_another_arm_is_placed_where_the_state_puts_it() {
         let chain = left_arm();
+        let base = fixed_base(&chain);
         let q = BENT;
-        let hand = frame_pose(&chain, &q, Frame::GraspPoint);
+        let hand = frame_pose(&chain, &base, &q, Frame::GraspPoint);
         let other = Isometry3::from_parts(
             Translation3::new(0.1, -0.5, 0.9),
             UnitQuaternion::from_euler_angles(0.4, -0.3, 1.2),
@@ -1123,9 +1155,9 @@ pub(crate) mod tests {
             assert_eq!((arm, frame), (1, Frame::GraspPoint));
             other
         });
-        assert!(placed.met(&chain, &q));
+        assert!(placed.met(&chain, &base, &q));
         let unplaced = goal.placed_for(0, |_, _| Isometry3::identity());
-        assert!(!unplaced.met(&chain, &q));
+        assert!(!unplaced.met(&chain, &base, &q));
         assert_eq!(placed.0.referenced_arms().count(), 0);
         assert_eq!(goal.referenced_arms().collect::<Vec<_>>(), [1, 1]);
     }
@@ -1137,9 +1169,10 @@ pub(crate) mod tests {
     #[test]
     fn a_target_in_a_frame_of_its_own_arm_moves_with_that_frame() {
         let chain = left_arm();
+        let base = fixed_base(&chain);
         let q = BENT;
-        let relative =
-            frame_pose(&chain, &q, link_3()).inverse() * frame_pose(&chain, &q, Frame::GraspPoint);
+        let relative = frame_pose(&chain, &base, &q, link_3()).inverse()
+            * frame_pose(&chain, &base, &q, Frame::GraspPoint);
         let goal = alone(&in_frame(
             Reference::Arm {
                 arm: 0,
@@ -1148,14 +1181,14 @@ pub(crate) mod tests {
             relative.translation.vector,
             Some(relative.rotation),
         ));
-        assert!(goal.met(&chain, &q));
+        assert!(goal.met(&chain, &base, &q));
         let mut before = q;
         before[0] += 0.3;
         before[2] -= 0.2;
-        assert!(goal.met(&chain, &before));
+        assert!(goal.met(&chain, &base, &before));
         let mut after = q;
         after[4] += 0.3;
-        assert!(!goal.met(&chain, &after));
+        assert!(!goal.met(&chain, &base, &after));
     }
 
     // A goal in a frame of its own arm draws its pose where the working state puts that
@@ -1165,9 +1198,10 @@ pub(crate) mod tests {
     #[test]
     fn a_goal_in_a_frame_of_its_own_arm_draws_where_the_working_state_puts_it() {
         let chain = left_arm();
+        let base = fixed_base(&chain);
         let q = BENT;
-        let hand = frame_pose(&chain, &q, Frame::GraspPoint);
-        let relative = frame_pose(&chain, &q, link_3()).inverse() * hand;
+        let hand = frame_pose(&chain, &base, &q, Frame::GraspPoint);
+        let relative = frame_pose(&chain, &base, &q, link_3()).inverse() * hand;
         let goal = alone(&in_frame(
             Reference::Arm {
                 arm: 0,
@@ -1177,9 +1211,10 @@ pub(crate) mod tests {
             None,
         ));
         let drawn_from = |working: &[f64; 7]| {
-            goal.own_placed(&chain.at(working))
+            goal.own_placed(&chain.at(&base, working))
                 .draw_pose(
                     &chain,
+                    &base,
                     Frame::GraspPoint,
                     &chain.limits(),
                     &mut Draws::new(3),
@@ -1190,8 +1225,8 @@ pub(crate) mod tests {
         assert!((drawn_from(&q) - hand.translation.vector).norm() <= 1e-3);
         let mut turned = q;
         turned[0] += 0.5;
-        let carried =
-            frame_pose(&chain, &turned, link_3()) * Point3::from(relative.translation.vector);
+        let carried = frame_pose(&chain, &base, &turned, link_3())
+            * Point3::from(relative.translation.vector);
         assert!((drawn_from(&turned) - carried.coords).norm() <= 1e-3);
         assert!((carried.coords - hand.translation.vector).norm() > 0.1);
     }

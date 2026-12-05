@@ -83,6 +83,17 @@ pub enum TreeError {
     JointMimic { joint: String, error: MimicError },
 }
 
+/// Positions given to a [`Mount`](crate::Mount) other than one for each of its movable
+/// joints.
+#[derive(Debug, PartialEq, thiserror::Error)]
+#[error("{found} positions were given for {}", mount_positions(.joints))]
+pub struct MountError {
+    /// The mount's movable joints, in path order.
+    pub joints: Vec<String>,
+    /// How many positions were given.
+    pub found: usize,
+}
+
 /// A mimic that [`Mimic::new`](crate::Mimic::new) refuses: its multiplier or its offset
 /// is not finite.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -94,6 +105,15 @@ pub struct MimicError {
     pub joint: String,
     pub multiplier: f64,
     pub offset: f64,
+}
+
+/// The mount of the movable joints `joints` and the positions it takes, as a refusal
+/// writes them.
+fn mount_positions(joints: &[String]) -> String {
+    match joints {
+        [] => "a mount of no joint that moves: give none, `&[]`".to_owned(),
+        _ => format!("the mount joints {joints:?}: give one for each, in that order"),
+    }
 }
 
 /// The links that hang on no joint, as a refusal writes them.

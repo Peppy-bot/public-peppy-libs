@@ -1,24 +1,26 @@
-"""The six pairing slots of a simulation engine, and what each pair names.
+"""The seven pairing slots of a simulation engine, and what each pair names.
 
 An engine declares one slot per kind of pair, each holding any number of
 pairs: `arms` and `grippers` for the limbs it follows, `bases` for the wheels
 of the robots' bases it follows, `rgb_cameras` and `rgbd_cameras` for the
-cameras it renders and `lidars` for the 2-D lidars it sweeps. Nothing in a
-slot's name says which robot, limb, base, camera or lidar a pair is, so every
-pair is read for it:
+cameras it renders, `lidars` for the 2-D lidars it sweeps and `lifts` for the
+robots' lifts it follows. Nothing in a slot's name says which robot, limb,
+base, camera, lidar or lift a pair is, so every pair is read for it:
 
 - its robot is the copy the pair carries, the name the robot attached under.
   A pair with no copy belongs to a robot launched outside one, and outside a
   copy there is one robot in the scene for it to belong to;
 - a limb pair's limb is the link the pair comes from on the robot's side, so
   a backbone names its downstream links after its limbs (`left_arm`, `arm`),
-  and a base pair's base is named the same way, by the link its base node
-  pairs it from, `base` (BASE_NAME);
+  a base pair's base is named the same way, by the link its base node pairs
+  it from, `base` (BASE_NAME), and a lift pair's lift by the link its
+  backbone pairs it from, the name of the lift group of the robot's
+  description (`lift`);
 - a camera pair's camera and a lidar pair's lidar is its relay's name in the
   copy (`wrist_left`, `wrist`, `lidar`): the relay's instance id without the
   copy's prefix.
 
-A new robot, limb, base, camera or lidar therefore changes no engine's
+A new robot, limb, base, camera, lidar or lift therefore changes no engine's
 interface.
 """
 
@@ -33,10 +35,13 @@ BASES = "bases"
 RGB_CAMERAS = "rgb_cameras"
 RGBD_CAMERAS = "rgbd_cameras"
 LIDARS = "lidars"
-# The slots a driven part of a robot pairs on: its limbs and its base.
-DRIVEN_SLOTS = (ARMS, GRIPPERS, BASES)
+LIFTS = "lifts"
+# The slots a driven part of a robot pairs on: its limbs, its base and its
+# lift.
+DRIVEN_SLOTS = (ARMS, GRIPPERS, BASES, LIFTS)
 CAMERA_SLOTS = (RGB_CAMERAS, RGBD_CAMERAS)
-SLOTS = (*DRIVEN_SLOTS, *CAMERA_SLOTS, LIDARS)
+# Every slot, in the order a refusal lists them.
+SLOTS = (ARMS, GRIPPERS, BASES, *CAMERA_SLOTS, LIDARS, LIFTS)
 
 # The name a robot answers to for its base, in base_state and on its base
 # pair: the link its base node pairs its wheels from.
@@ -44,8 +49,8 @@ BASE_NAME = "base"
 
 
 def limb_of(member) -> str:
-    """The limb a limb pair drives, or the base a base pair drives: the link
-    it comes from on the robot's side."""
+    """The limb a limb pair drives, the base a base pair drives or the lift
+    a lift pair drives: the link it comes from on the robot's side."""
     return member.info.peer_link_id
 
 
@@ -71,13 +76,14 @@ _NAME_OF = {
     RGB_CAMERAS: relay_of,
     RGBD_CAMERAS: relay_of,
     LIDARS: relay_of,
+    LIFTS: limb_of,
 }
 
 
 @dataclass(frozen=True)
 class Held:
-    """What one robot holds, or what one model can hold, on the six slots:
-    the limb, base, camera and lidar names, by slot."""
+    """What one robot holds, or what one model can hold, on the seven slots:
+    the limb, base, camera, lidar and lift names, by slot."""
 
     arms: frozenset = frozenset()
     grippers: frozenset = frozenset()
@@ -85,13 +91,14 @@ class Held:
     rgb_cameras: frozenset = frozenset()
     rgbd_cameras: frozenset = frozenset()
     lidars: frozenset = frozenset()
+    lifts: frozenset = frozenset()
 
     def of_slot(self, slot: str) -> frozenset:
         return getattr(self, slot)
 
     def holds_a_driven_part(self) -> bool:
-        """Whether an arm, a gripper or a base is paired: the pairs that
-        drive."""
+        """Whether an arm, a gripper, a base or a lift is paired: the pairs
+        that drive."""
         return any(self.of_slot(slot) for slot in DRIVEN_SLOTS)
 
     def is_empty(self) -> bool:
@@ -103,8 +110,8 @@ class Held:
 
 
 class PairTable:
-    """Reads the members of the six slots into robots, limbs, bases,
-    cameras and lidars.
+    """Reads the members of the seven slots into robots, limbs, bases,
+    cameras, lidars and lifts.
 
     `members` gives, per slot, the callable that returns the slot's live
     members (a generated `peers(node_runner)` bound to the runner), and

@@ -1,7 +1,9 @@
 """The setpoints an engine takes on its driven slots: one position per joint, no velocities or one
 per joint, every value a number the simulation holds; a gripper's opening and max effort; the
 base's setpoint, which belongs to the pair it came on and drives its wheels for the window of its
-leader's stream; and the intake that takes each setpoint a pair carries for its robot's part."""
+leader's stream; a lift's, and the command its servo runs on each physics step, its target
+slewed at the lift's top speed; and the intake that takes each setpoint a pair carries for its
+robot's part."""
 
 from __future__ import annotations
 
@@ -15,16 +17,18 @@ from control_core_py import runtime
 from members import member, table
 from robot_description_py import model
 
-from sim_robot_core.models import shipped_entry
-from sim_robot_core.pairs import ARMS, BASE_NAME, BASES, GRIPPERS, SLOTS, PairTable
+from sim_robot_core.models import Lift, shipped_entry
+from sim_robot_core.pairs import ARMS, BASE_NAME, BASES, GRIPPERS, LIFTS, SLOTS, PairTable
 from sim_robot_core.registry import Caller, Registry
 from sim_robot_core.setpoints import (
     LEADER_STREAMING_WINDOW_S,
     MAX_VALUE,
     GripperSetpoint,
     JointSetpoint,
+    LiftCommand,
     Setpoints,
     _BaseSetpoints,
+    lift_command,
 )
 
 
@@ -80,6 +84,12 @@ class TestTheParse:
     def test_a_setpoint_at_the_bound_either_way_is_taken(self):
         JointSetpoint.parse([MAX_VALUE, -MAX_VALUE], [-MAX_VALUE, MAX_VALUE], 2, "joints")
 
+    def test_a_lifts_setpoint_is_the_one_position_of_its_slide_with_its_velocity_or_none(self):
+        assert JointSetpoint.parse_lift([0.2], [0.018]) == JointSetpoint((0.2,), (0.018,))
+        assert JointSetpoint.parse_lift([0.2], []).velocities == ()
+        with pytest.raises(ValueError, match="^has 1 joint, and the command carries 2 positions$"):
+            JointSetpoint.parse_lift([0.2, 0.3], [])
+
     def test_a_gripper_setpoint_carries_its_opening_and_its_max_effort(self):
         assert GripperSetpoint.parse(0.25, 4.0) == GripperSetpoint(opening=0.25, max_effort=4.0)
 
@@ -100,6 +110,58 @@ class TestTheParse:
     ):
         with pytest.raises(ValueError, match=f"^{re.escape(refusal)}$"):
             GripperSetpoint.parse(opening, max_effort)
+
+
+# The platform's lift as its URDF's limit gives it: 0 to 0.35 m at up to
+# 0.018 m/s with up to 800 N.
+LIFT = Lift(name="lift", joint="lift_joint", lower=0.0, upper=0.35, max_velocity=0.018, max_effort=800.0)
+# The physics step of Waldo and MuJoCo on the platform, its MJCF's option
+# timestep (s), and the farthest its servo's target moves in one (m): 36 um.
+STEP_S = 0.002
+REACH_M = LIFT.max_velocity * STEP_S
+
+
+class TestTheLiftsCommand:
+    def test_the_target_starts_where_the_slide_stands_and_moves_at_the_lifts_top_speed(self):
+        up = JointSetpoint.parse_lift([0.3], [0.018])
+        first = lift_command(LIFT, up, STEP_S, None, 0.1)
+        assert first == LiftCommand(target=0.1 + REACH_M, velocity=0.018)
+        second = lift_command(LIFT, up, STEP_S, first, 0.05)
+        assert second.target == first.target + REACH_M, (
+            "from where the step before left the target, whatever the slide measures"
+        )
+
+    def test_the_target_moves_down_as_it_moves_up(self):
+        down = JointSetpoint.parse_lift([0.0], [-0.018])
+        assert lift_command(LIFT, down, STEP_S, LiftCommand(0.2, 0.0), 0.2) == LiftCommand(
+            target=0.2 - REACH_M, velocity=-0.018
+        )
+
+    def test_the_target_stands_on_the_setpoint_once_it_reaches_it(self):
+        near = JointSetpoint.parse_lift([0.1 + REACH_M / 2], [])
+        command = lift_command(LIFT, near, STEP_S, None, 0.1)
+        assert command == LiftCommand(target=0.1 + REACH_M / 2, velocity=0.0)
+        assert lift_command(LIFT, near, STEP_S, command, 0.1) == command
+
+    @pytest.mark.parametrize(("position", "start", "end"), [(0.5, 0.34, 0.35), (-0.1, 0.01, 0.0)])
+    def test_a_setpoint_past_the_travel_aims_at_the_end_it_lies_past(self, position, start, end):
+        """A step of 1 s reaches 0.018 m, past the 0.01 m to the end."""
+        past = JointSetpoint.parse_lift([position], [])
+        assert lift_command(LIFT, past, 1.0, LiftCommand(start, 0.0), start).target == end
+
+    @pytest.mark.parametrize("velocity", [0.05, -0.05])
+    def test_the_setpoints_velocity_is_held_within_the_lifts_top_speed(self, velocity):
+        fast = JointSetpoint.parse_lift([0.2], [velocity])
+        command = lift_command(LIFT, fast, STEP_S, LiftCommand(0.2, 0.0), 0.2)
+        assert command.velocity == math.copysign(LIFT.max_velocity, velocity)
+
+    def test_a_step_of_no_time_leaves_the_target_where_it_starts(self):
+        assert lift_command(LIFT, JointSetpoint.parse_lift([0.3], []), 0.0, None, 0.1).target == 0.1
+
+    @pytest.mark.parametrize("step_s", [-STEP_S, math.nan, math.inf])
+    def test_a_step_that_is_no_finite_time_of_0_s_or_more_is_refused(self, step_s):
+        with pytest.raises(ValueError, match="^a physics step lasts a finite time of 0 s or more"):
+            lift_command(LIFT, JointSetpoint.parse_lift([0.3], []), step_s, None, 0.1)
 
 
 DRIVE = JointSetpoint.parse_wheels([0.0, 0.0], [1.0, 1.5], 2)
@@ -248,13 +310,19 @@ class _Token:
 ARM_NODE = member("alpha_backbone_inst", "arm")
 GRIPPER_NODE = member("alpha_backbone_inst", "gripper")
 INDIA_BASE = member("india_base_inst", BASE_NAME, copy="india")
+LIMA_LIFT = member("lima_backbone_inst", "lift", copy="lima")
 
 
 def _intake(**members) -> Setpoints:
-    """The setpoints of an SO-101 standing as alpha and a botshare base as
-    india, the slots holding `members`, by slot, as `table` reads them."""
+    """The setpoints of an SO-101 standing as alpha, a botshare base as india
+    and botshare's OpenArm-ready platform as lima, the slots holding
+    `members`, by slot, as `table` reads them."""
     robots = Registry()
-    for name, robot_model in (("alpha", "so101"), ("india", "botshare_base")):
+    for name, robot_model in (
+        ("alpha", "so101"),
+        ("india", "botshare_base"),
+        ("lima", "botshare_openarm_v2"),
+    ):
         entry = shipped_entry(robot_model, model(robot_model).description())
         robots.admit(name, entry, Caller("sim16", f"{name}_init"))
     return Setpoints(table(**members), robots)
@@ -351,6 +419,41 @@ class TestTheIntake:
         assert [record.getMessage() for record in caplog.records] == [
             "bases setpoints receive error: RuntimeError('a frame that does not read'); suppressing repeats"
         ]
+
+    def test_a_lift_takes_the_latest_setpoint_of_its_own_pair_and_holds_it(self):
+        intake = _intake(lifts=[LIMA_LIFT])
+        _consume(intake, LIFTS, _joints(LIMA_LIFT, [0.1]), _joints(LIMA_LIFT, [0.2], [0.018]))
+
+        assert intake.lift("lima", "lift") == JointSetpoint((0.2,), (0.018,))
+        assert intake.lift("lima", "lift") == JointSetpoint((0.2,), (0.018,)), "it holds"
+
+    def test_a_lift_pair_of_a_robot_with_no_lift_drives_nothing(self):
+        alpha_lift = member("alpha_backbone_inst", "lift")
+        intake = _intake(lifts=[alpha_lift])
+        _consume(intake, LIFTS, _joints(alpha_lift, [0.1]))
+
+        assert intake.lift("alpha", "lift") is None
+
+    def test_a_lift_setpoint_that_does_not_fit_is_logged_once_until_one_fits(self, caplog):
+        intake = _intake(lifts=[LIMA_LIFT])
+        unfit = _joints(LIMA_LIFT, [0.1, 0.2])
+        with caplog.at_level("WARNING"):
+            _consume(intake, LIFTS, unfit, unfit, _joints(LIMA_LIFT, [0.1]), unfit)
+
+        dropped = [record.getMessage() for record in caplog.records if "dropping" in record.getMessage()]
+        assert dropped == [
+            "dropping the setpoints for 'lima' lift until one fits: it has 1 joint, and the command "
+            "carries 2 positions"
+        ] * 2
+        assert intake.lift("lima", "lift") == JointSetpoint((0.1,), ())
+
+    def test_a_robot_that_left_takes_its_lifts_setpoint_with_it(self):
+        intake = _intake(lifts=[LIMA_LIFT])
+        _consume(intake, LIFTS, _joints(LIMA_LIFT, [0.1]))
+
+        intake.forget("lima")
+
+        assert intake.lift("lima", "lift") is None
 
     def test_a_base_whose_pair_is_gone_holds_where_it_stands(self):
         bases = [INDIA_BASE]

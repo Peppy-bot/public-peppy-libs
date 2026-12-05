@@ -15,7 +15,7 @@ pub struct Model {
     urdf: &'static str,
     srdf: &'static str,
     digest: &'static str,
-    #[cfg(feature = "meshes")]
+    /// Each collision mesh by its file name: none without the `meshes` feature.
     meshes: &'static [(&'static str, &'static [u8])],
 }
 
@@ -73,8 +73,10 @@ impl Model {
     }
 
     /// The directory of `models/` the build bundled the model from, on the machine that
-    /// built this crate: `<id>.urdf`, `<id>.srdf` and the collision meshes under
-    /// `meshes/`, for a reader there that takes the files from disk.
+    /// built this crate, which holds `<id>.urdf` and `<id>.srdf`, for a reader there that
+    /// takes the two files from disk. A reader of the collision meshes takes them from
+    /// [`Self::meshes`], [`Self::write_meshes_to`] or [`Self::meshes_folder`], behind the
+    /// `meshes` feature, since a model's meshes may lie in another model's folder.
     pub fn directory(&self) -> &'static Path {
         Path::new(self.directory)
     }
@@ -109,11 +111,13 @@ impl Model {
         })
     }
 
-    /// The model's description. Panics only if a bundled file is malformed, which this
-    /// crate's tests rule out.
+    /// The model's description, holding the model's collision meshes behind the `meshes`
+    /// feature. Panics only if a bundled file is malformed, which this crate's tests rule
+    /// out.
     pub fn description(&self) -> RobotDescription {
         RobotDescription::parse(self.urdf, self.srdf)
             .unwrap_or_else(|error| panic!("the bundled description of {}: {error}", self.id))
+            .holding(self.meshes)
     }
 }
 
@@ -128,6 +132,27 @@ impl Model {
     /// Writes the collision meshes into `dir`, as [`write_meshes`] writes them.
     pub fn write_meshes_to(&self, dir: &Path) -> std::io::Result<()> {
         write_meshes(dir, self.meshes.iter().copied())
+    }
+
+    /// A folder of the system's temporary directory that holds the collision meshes, for a
+    /// reader that takes them from disk and outlives no process: named by the model's
+    /// digest, so every writer writes the same files, and written once. A writer writes its
+    /// own copy beside the folder and moves the copy in place only where no other writer
+    /// has.
+    pub fn meshes_folder(&self) -> std::io::Result<std::path::PathBuf> {
+        static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let named = format!("robot_description_meshes_{}", self.digest);
+        let folder = std::env::temp_dir().join(&named);
+        if folder.is_dir() {
+            return Ok(folder);
+        }
+        let copy = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let copy = std::env::temp_dir().join(format!("{named}_{}_{copy}", std::process::id()));
+        self.write_meshes_to(&copy)?;
+        if std::fs::rename(&copy, &folder).is_err() {
+            std::fs::remove_dir_all(&copy)?;
+        }
+        Ok(folder)
     }
 }
 
@@ -228,8 +253,20 @@ mod tests {
     fn the_models_with_arms_are_every_model_but_the_armless_base() {
         let all: Vec<&str> = models().map(Model::id).collect();
         let with_arms: Vec<&str> = models_with_arms().map(Model::id).collect();
-        assert_eq!(all, ["botshare_base", "openarm_v1", "openarm_v2", "so101"]);
-        assert_eq!(with_arms, ["openarm_v1", "openarm_v2", "so101"]);
+        assert_eq!(
+            all,
+            [
+                "botshare_base",
+                "botshare_openarm_v2",
+                "openarm_v1",
+                "openarm_v2",
+                "so101"
+            ]
+        );
+        assert_eq!(
+            with_arms,
+            ["botshare_openarm_v2", "openarm_v1", "openarm_v2", "so101"]
+        );
     }
 
     #[test]
@@ -411,26 +448,78 @@ mod tests {
         }
     }
 
+    // A model's meshes folder holds each of its meshes under its name with its bytes, and
+    // a second call gives the same folder, written once.
+    #[cfg(feature = "meshes")]
+    #[test]
+    fn a_models_meshes_folder_holds_its_meshes_and_is_written_once() {
+        let model = model("openarm_v2").expect("a bundled model");
+        let folder = model.meshes_folder().expect("the folder writes");
+        assert!(folder.ends_with(format!("robot_description_meshes_{}", model.digest())));
+        for (name, bytes) in model.meshes() {
+            assert_eq!(
+                &std::fs::read(folder.join(name)).expect("a mesh"),
+                bytes,
+                "{name}"
+            );
+        }
+        assert_eq!(model.meshes_folder().expect("the folder stands"), folder);
+    }
+
     #[cfg(feature = "meshes")]
     #[test]
     fn the_bundled_meshes_are_the_collision_meshes_the_urdf_names() {
         use std::collections::BTreeSet;
 
-        use crate::description::mesh_name;
+        use crate::collision_meshes::{collision_mesh_paths, mesh_name};
         for bundled in models() {
             let description = bundled.description();
-            let named: BTreeSet<&str> = description
-                .robot()
-                .links
-                .iter()
-                .flat_map(|link| &link.collision)
-                .filter_map(|collision| match &collision.geometry {
-                    urdf_rs::Geometry::Mesh { filename, .. } => Some(mesh_name(filename)),
-                    _ => None,
-                })
+            let named: BTreeSet<&str> = collision_mesh_paths(description.robot())
+                .map(mesh_name)
                 .collect();
             let held: BTreeSet<&str> = bundled.meshes().iter().map(|(name, _)| *name).collect();
             assert_eq!(held, named, "{}", bundled.id());
         }
+    }
+
+    /// The meshes the bundled model `id` bundles, by name.
+    #[cfg(feature = "meshes")]
+    fn meshes_of(id: &str) -> std::collections::BTreeMap<&'static str, &'static [u8]> {
+        model(id)
+            .expect("a bundled model")
+            .meshes()
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    // The platform's arm and gripper meshes are openarm_v2's, as OpenArm v1's torso pieces
+    // are: a mesh name the build bundles comes from the one folder that holds it.
+    #[cfg(feature = "meshes")]
+    #[test]
+    fn the_platforms_arms_and_openarm_v1s_torso_read_openarm_v2s_meshes() {
+        let openarm_v2 = meshes_of("openarm_v2");
+        let platform = meshes_of("botshare_openarm_v2");
+        assert!(
+            !platform.is_empty(),
+            "the platform's arms collide by meshes"
+        );
+        assert!(
+            platform.keys().all(|name| openarm_v2.contains_key(name)),
+            "{:?}",
+            platform.keys()
+        );
+        let torso: Vec<&str> = meshes_of("openarm_v1")
+            .into_keys()
+            .filter(|name| name.starts_with("body_link0_"))
+            .collect();
+        assert!(
+            !torso.is_empty(),
+            "OpenArm v1's torso collides by its pieces"
+        );
+        assert!(
+            torso.iter().all(|name| openarm_v2.contains_key(name)),
+            "{torso:?}"
+        );
     }
 }

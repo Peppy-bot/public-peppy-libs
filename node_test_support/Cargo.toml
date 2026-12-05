@@ -1,0 +1,16 @@
+[package]
+name = "node_test_support"
+version = "0.1.0"
+edition = "2024"
+description = "What the tests of control_core, of the crates on it and of the robot nodes share: how long a node's test rig waits in real time for what the node answers, the wait within it, a wire time as nanoseconds of the rig's clock, the text logged while a test runs, the runtime clocks a test sets, and the stand-ins of a node's generated crate that the tests of the macros a node expands share. A dev-dependency of those crates and nodes."
+
+[workspace]
+
+[dependencies]
+control_core = { path = "../control_core" }
+tokio = { version = "1", features = ["sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }

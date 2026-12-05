@@ -38,10 +38,44 @@ const REACH_M: f64 = 2.0 * TOUCH_M;
 
 /// The region a map holds, in its frame: the voxels from the one holding
 /// `min` to the one holding `max`, both included.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
     pub min: [f64; 3],
     pub max: [f64; 3],
+}
+
+impl Bounds {
+    /// The square along the frame's x and y axes centered on `center`, reaching
+    /// `half_side_m` from it along each, over the heights of `z_band`, its
+    /// lowest then its highest: the window of a map that rolls with a robot,
+    /// which keeps its size and moves its center with the robot, as Nav2's
+    /// rolling costmap moves its origin (Nav2 1.5.2, nav2_costmap_2d
+    /// layered_costmap.cpp:144-148).
+    pub fn square_around(center: [f64; 2], half_side_m: f64, z_band: [f64; 2]) -> Self {
+        Self {
+            min: [center[0] - half_side_m, center[1] - half_side_m, z_band[0]],
+            max: [center[0] + half_side_m, center[1] + half_side_m, z_band[1]],
+        }
+    }
+
+    /// The window `self` rolled toward a robot at `center`, as Nav2's rolling costmap moves
+    /// its origin (Nav2 1.5.2, nav2_costmap_2d costmap_2d.cpp:353-361): along the frame's x
+    /// and y axes by the whole voxels of `voxel_m` in the distance from the window's center to
+    /// `center`, counted toward zero, so its center stays within a voxel of `center` along
+    /// each axis. It keeps its size and its heights, and a move of less than a voxel leaves
+    /// it as it stands, so a map that rolls over it copies nothing.
+    pub fn rolled_toward(&self, center: [f64; 2], voxel_m: PositiveFinite) -> Self {
+        let voxel_m = voxel_m.get();
+        let shift = |axis: usize| {
+            let held = (self.min[axis] + self.max[axis]) / 2.0;
+            ((center[axis] - held) / voxel_m).trunc() * voxel_m
+        };
+        let [dx, dy] = [shift(0), shift(1)];
+        Self {
+            min: [self.min[0] + dx, self.min[1] + dy, self.min[2]],
+            max: [self.max[0] + dx, self.max[1] + dy, self.max[2]],
+        }
+    }
 }
 
 /// Why a map cannot be built.
@@ -98,7 +132,8 @@ pub trait Cutout {
 /// The robot's body as a cutout: its parts grown by a padding by
 /// `collision_geometry` where they stood when the frame was taken, in the
 /// frame of the URDF root, its chains at the frame's joint positions and the
-/// body fixed around them, and where that root stands in the cutout's frame.
+/// body around them where it stood, and where that root stands in the cutout's
+/// frame.
 pub struct RobotCutout<'a> {
     frame: &'a FrameName,
     /// The cutout's frame placed in the URDF root's: the root's pose,
@@ -735,6 +770,38 @@ mod tests {
 
     use super::*;
     use frame_tree::UnitQuaternion;
+
+    // The square around a center reaches its half side from the center along x
+    // and along y, over the band's heights.
+    #[test]
+    fn the_square_reaches_its_half_side_each_way_over_the_band() {
+        assert_eq!(
+            Bounds::square_around([1.0, -2.0], 0.5, [0.25, 2.0]),
+            Bounds {
+                min: [0.5, -2.5, 0.25],
+                max: [1.5, -1.5, 2.0],
+            }
+        );
+    }
+
+    // The window rolls toward a robot by the whole voxels between its center and the robot,
+    // counted toward zero, keeping its size and its heights: a move of less than a voxel
+    // along an axis leaves it there.
+    #[test]
+    fn the_window_rolls_toward_the_robot_by_whole_voxels() {
+        let voxel = PositiveFinite::parse(0.25).expect("positive");
+        let window = Bounds::square_around([0.0, 0.0], 1.0, [0.25, 2.0]);
+        assert_eq!(window.rolled_toward([0.2, -0.2], voxel), window);
+        let rolled = window.rolled_toward([0.6, -0.9], voxel);
+        assert_eq!(
+            rolled,
+            Bounds {
+                min: [-0.5, -1.75, 0.25],
+                max: [1.5, 0.25, 2.0],
+            }
+        );
+        assert_eq!(rolled.rolled_toward([0.7, -0.9], voxel), rolled);
+    }
 
     fn map() -> VoxelMap {
         VoxelMap::new(

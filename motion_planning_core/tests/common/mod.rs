@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use chain_kinematics::{Draws, PRECISION_M, PRECISION_RAD, interpolate};
+use chain_kinematics::{BaseFrame, Draws, PRECISION_M, PRECISION_RAD, interpolate};
 use collision_geometry::chain::{CarriedPart, ChainGeometry, Rider, RiderBody};
 use collision_geometry::gjk::{self, Placed};
 use control_core::positive_finite::PositiveFinite;
@@ -25,7 +25,7 @@ use nalgebra::{Isometry3, Point3};
 use occupancy_map::{Bounds, Scan, VoxelBox, VoxelMap};
 use robot_description::ArmId;
 
-use crate::openarm_v2::{self, JOINTS, LEFT, RIGHT};
+use crate::openarm_v2::{self, JOINTS, LEFT, RIGHT, fixed_base};
 
 /// The samples of a line `on_line` compares a pose with: the pose's nearest sample lies at
 /// most half a sample from its nearest point of the line, which `on_line` allows.
@@ -63,11 +63,21 @@ pub static LEFT_ARM: LazyLock<ChainGeometry<JOINTS>> =
 pub static RIGHT_ARM: LazyLock<ChainGeometry<JOINTS>> =
     LazyLock::new(|| openarm_v2::arm_geometry(RIGHT, &MESHES));
 
+/// Where the base of `LEFT_ARM` stands, on fixed joints.
+pub static LEFT_BASE: LazyLock<BaseFrame> = LazyLock::new(|| fixed_base(LEFT_ARM.chain()));
+
+/// Where the base of `RIGHT_ARM` stands, on fixed joints.
+pub static RIGHT_BASE: LazyLock<BaseFrame> = LazyLock::new(|| fixed_base(RIGHT_ARM.chain()));
+
 /// OpenArm v2's arm `id` as a plan holds it: by its name in the description, with the
-/// collision pieces of `LEFT_ARM` or `RIGHT_ARM`.
+/// collision pieces of `LEFT_ARM` or `RIGHT_ARM` on the base `LEFT_BASE` or `RIGHT_BASE`.
 pub fn plan_arm(id: ArmId) -> Arm<'static, JOINTS> {
-    let geometry: &'static ChainGeometry<JOINTS> = if id == LEFT { &LEFT_ARM } else { &RIGHT_ARM };
-    Arm::new(&openarm_v2::arm(id).name, geometry)
+    let (geometry, base): (&'static ChainGeometry<JOINTS>, &'static BaseFrame) = if id == LEFT {
+        (&*LEFT_ARM, &*LEFT_BASE)
+    } else {
+        (&*RIGHT_ARM, &*RIGHT_BASE)
+    };
+    Arm::new(&openarm_v2::arm(id).name, geometry, base)
 }
 
 /// OpenArm v2's left arm alone, the right arm outside the group, with no self model.
@@ -227,7 +237,7 @@ pub fn distance_to_map<const N: usize, const D: usize>(
 /// distance from the bare arm. Each finger stands where its hand carries it.
 pub fn voxel_in_a_finger(map: &VoxelMap, q: &[f64; JOINTS]) -> ([f64; 3], f64) {
     let bare = plan_arm(LEFT).bodies(q);
-    let posed = LEFT_ARM.chain().at(q);
+    let posed = LEFT_ARM.chain().at(&LEFT_BASE, q);
     let fingers: Vec<Placed> = left_fingers()
         .into_iter()
         .flat_map(|rider| {

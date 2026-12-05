@@ -37,7 +37,7 @@
 //! and the lookup of one frame in another.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::arithmetic::{self, Quaternion, Vector};
 use crate::cache::{HeldStamps, NoValue, Sample, TimeCache};
@@ -418,6 +418,18 @@ impl FrameTree {
                 },
             };
             frame = step_up(&mut visited, frame, parent)?;
+        }
+    }
+
+    /// When the moving transform of `child` in `parent` that the tree reads last started over,
+    /// as its publisher gave it: none for a frame with no moving transform that holds a sample,
+    /// for one whose newest sample names another parent, and for one two publishers hold.
+    pub fn start_of(&self, parent: &FrameName, child: &FrameName) -> Option<SystemTime> {
+        match self.history_of(child)? {
+            Ok(History::Moving(cache)) if cache.newest().parent == *parent => {
+                Some(cache.start().time())
+            }
+            _ => None,
         }
     }
 

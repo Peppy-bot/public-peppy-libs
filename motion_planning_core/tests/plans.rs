@@ -38,9 +38,9 @@ use occupancy_map::{DistanceField, VoxelMap};
 use ompl_bridge::Planner;
 
 use common::{
-    LEFT_ARM, PLAN_SPARE_M, an_hour_from_now, branch, distance_to_map, held_from_its_arm,
-    left_fingers, map, occupied_at, off_the_branch_seams, placed, plan_arm, positive,
-    voxel_in_a_finger,
+    LEFT_ARM, LEFT_BASE, PLAN_SPARE_M, an_hour_from_now, branch, distance_to_map,
+    held_from_its_arm, left_fingers, map, occupied_at, off_the_branch_seams, placed, plan_arm,
+    positive, voxel_in_a_finger,
 };
 use openarm_v2::{DESCRIPTION, JOINTS, LEFT, RIGHT};
 
@@ -65,7 +65,11 @@ fn solid(min: Vector3<f64>, max: Vector3<f64>) -> Vec<[f64; 3]> {
 
 /// The grasp point of the left arm at `q`.
 fn hand(q: &[f64; JOINTS]) -> Vector3<f64> {
-    LEFT_ARM.chain().root_ee_pose(q).translation.vector
+    LEFT_ARM
+        .chain()
+        .root_ee_pose(&LEFT_BASE, q)
+        .translation
+        .vector
 }
 
 /// A map holding `points`, seen from above the robot.
@@ -178,11 +182,12 @@ fn box_between() -> Vec<[f64; 3]> {
 fn a_plan_around_a_box_keeps_its_clearance_on_its_rounded_path() {
     let (map, field) = world(&box_between());
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -206,7 +211,7 @@ fn a_plan_around_a_box_keeps_its_clearance_on_its_rounded_path() {
         assert_eq!(waypoints.first(), Some(&LOW), "{planner} starts elsewhere");
         let last = waypoints.last().expect("a waypoint");
         assert!(
-            placed(&goal).met(LEFT_ARM.chain(), last),
+            placed(&goal).met(LEFT_ARM.chain(), &LEFT_BASE, last),
             "{planner} ends off the goal"
         );
         assert_dense_clear(&arms, &map, &field, &waypoints);
@@ -219,12 +224,13 @@ fn a_plan_around_a_box_keeps_its_clearance_on_its_rounded_path() {
 fn the_same_request_on_the_same_map_gives_the_same_path() {
     let (map, field) = world(&box_between());
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let plan_at = |stamp: u64| {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp,
             objects: Objects::none(),
         };
@@ -269,13 +275,15 @@ fn a_short_pose_move_from_the_start_ends_on_its_branches() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let (mut longest, mut planned, mut drawn): (f64, usize, usize) = (0.0, 0, 0);
     let ik = IkSolver::new(
         LEFT_ARM.chain(),
+        &LEFT_BASE,
         ChainFrame::EndEffector,
         Aims::Both,
         Ends::Converged,
@@ -285,7 +293,7 @@ fn a_short_pose_move_from_the_start_ends_on_its_branches() {
             break;
         }
         drawn += 1;
-        let pose = LEFT_ARM.chain().root_ee_pose(&start);
+        let pose = LEFT_ARM.chain().root_ee_pose(&LEFT_BASE, &start);
         let lowered = pose.translation.vector - Vector3::z() * LOWERING_M;
         let reached = ik.search(
             start,
@@ -360,11 +368,12 @@ fn a_goal_inside_an_obstacle_is_unreachable() {
         goal_hand + Vector3::repeat(0.1),
     ));
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -402,11 +411,12 @@ fn a_goal_within_the_clearance_of_its_own_body_names_the_pair() {
         radius: 0.0,
     };
     let arms = Arms::new(vec![plan_arm(LEFT)], Some(&model));
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -438,11 +448,12 @@ fn a_goal_within_the_clearance_of_its_own_body_names_the_pair() {
 fn a_plan_its_iterations_end_gives_no_path() {
     let (map, field) = world(&box_between());
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -517,11 +528,12 @@ impl GoalSampler<JOINTS> for OneGoal {
 fn a_plan_samples_its_goals_while_its_planner_plans() {
     let (map, field) = world(&box_between());
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -553,11 +565,12 @@ fn a_plan_samples_its_goals_while_its_planner_plans() {
 fn a_plan_whose_sampling_takes_its_time_gives_no_path() {
     let (map, field) = world(&[]);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -738,11 +751,12 @@ fn a_goal_sampling_the_deadline_ends_says_more_time_may_help() {
         goal_hand + Vector3::repeat(0.1),
     ));
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -829,11 +843,12 @@ impl GoalSampler<JOINTS> for AllButAttemptZero {
 fn an_attempt_with_no_goal_leaves_the_plan_no_path() {
     let (map, field) = world(&box_between());
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -872,11 +887,12 @@ fn a_first_corner_from_a_start_near_the_slab_gets_waypoints_until_it_clears() {
     let NearTheSlab { start, .. } = near_the_slab(IN_THE_SPARE_M);
     let (map, field) = world(&[slab(), box_between()].concat());
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -930,11 +946,12 @@ fn on_drawn_worlds_every_returned_path_clears_its_rounding(tc: hegel::TestCase) 
     let (map, field) = world(&points);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
     let surroundings = Surroundings::new(&map, &field, term_clearances(MIN_CLEARANCE_M));
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1002,11 +1019,12 @@ fn a_path_keeps_its_clearance_from_the_self_model() {
         model.clearance(&mid, Moving::All, f64::INFINITY) < MIN_CLEARANCE_M,
         "the ball stands off the straight way"
     );
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1034,11 +1052,12 @@ fn a_path_keeps_its_clearance_from_the_self_model() {
 fn a_start_moves_onto_a_limit_within_its_tolerance() {
     let (map, field) = world(&[]);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1080,11 +1099,12 @@ fn a_start_inside_an_obstacle_is_refused() {
         start_hand + Vector3::repeat(0.05),
     ));
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1135,7 +1155,7 @@ fn a_start_inside_the_clearance_of_an_object_is_refused() {
         })
         .expect("a box that stands the arm inside its clearance, out of contact");
     let objects = left_objects(&scene);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let refused = plan_path(
         &arms,
@@ -1167,11 +1187,12 @@ fn a_start_inside_the_clearance_of_an_object_is_refused() {
 fn a_request_without_distances_is_refused() {
     let (map, field) = world(&[]);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1231,11 +1252,12 @@ fn from_a_start_near_the_slab_and_its_own_body_both_clearances_rise() {
         own_start < MIN_CLEARANCE_M,
         "the hand starts {own_start} from the ball"
     );
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1323,11 +1345,12 @@ fn plan_from_a_pair(stands: Stands) -> Result<Vec<[f64; JOINTS]>, PlanFailure> {
         per_rad: plan_arm(LEFT).reach()[0],
     };
     let arms = Arms::new(vec![plan_arm(LEFT)], Some(&model));
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1419,11 +1442,12 @@ fn plan_from_near_the_slab(start_distance_m: f64) -> Result<Vec<[f64; JOINTS]>, 
         map, field, start, ..
     } = near_the_slab(start_distance_m);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1454,11 +1478,12 @@ fn assert_answers_from_near_the_slab(distance: f64, planner: Planner, seed: u32)
         map, field, start, ..
     } = near_the_slab(distance);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1509,11 +1534,12 @@ fn a_start_whose_finger_touches_the_map_is_refused_naming_it() {
         ],
         None,
     );
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1561,11 +1587,12 @@ impl GoalSampler<JOINTS> for StoppingOnceDrawn<'_> {
 fn a_stopped_plan_says_so() {
     let (map, field) = world(&box_between());
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1586,7 +1613,7 @@ fn a_stopped_plan_says_so() {
     );
     let stop = AtomicBool::new(false);
     let stopping = StoppingOnceDrawn {
-        sampler: IkGoalSampler::new(LEFT_ARM.chain().clone()),
+        sampler: IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE),
         stop: &stop,
     };
     let stopped_while_sampling = PlanRequest {
@@ -1609,11 +1636,12 @@ fn a_stopped_plan_says_so() {
 fn a_plan_of_several_attempts_repeats_and_keeps_its_clearance() {
     let (map, field) = world(&box_between());
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1628,7 +1656,11 @@ fn a_plan_of_several_attempts_repeats_and_keeps_its_clearance() {
         "three attempts repeat"
     );
     assert_eq!(waypoints.first(), Some(&LOW));
-    assert!(placed(&goal).met(LEFT_ARM.chain(), waypoints.last().expect("a waypoint")));
+    assert!(placed(&goal).met(
+        LEFT_ARM.chain(),
+        &LEFT_BASE,
+        waypoints.last().expect("a waypoint")
+    ));
     assert_dense_clear(&arms, &map, &field, &waypoints);
 }
 
@@ -1666,11 +1698,12 @@ fn plan_with_a_stopping_self_model(
     attempts: u32,
 ) -> (Result<Vec<[f64; JOINTS]>, PlanFailure>, usize) {
     let (map, field) = world(&[]);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1751,7 +1784,7 @@ fn passing(waypoints: &[[f64; JOINTS]]) -> PathCheck {
 
 /// The path around the box from `LOW` to `HIGH` that RRTConnect plans under seed 7.
 fn around_the_box(arms: &Arms<JOINTS, JOINTS>, scene: &Scene) -> Vec<[f64; JOINTS]> {
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     plan_path(
         arms,
@@ -1800,6 +1833,7 @@ fn a_check_answers_the_waypoints_before_the_first_fault() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1817,6 +1851,7 @@ fn a_check_answers_the_waypoints_before_the_first_fault() {
     let open_scene = Scene {
         map: &open,
         field: &open_field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1861,6 +1896,7 @@ fn a_waypoint_far_outside_a_limit_answers_promptly() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1892,6 +1928,7 @@ fn a_check_answers_the_faults_of_its_start() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1910,6 +1947,7 @@ fn a_check_answers_the_faults_of_its_start() {
     let clear = Scene {
         map: &empty,
         field: &empty_field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -1954,11 +1992,12 @@ fn a_check_walks_the_run_from_its_start_by_the_start_rule() {
         map, field, start, ..
     } = near_the_slab(IN_THE_SPARE_M);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -2007,6 +2046,7 @@ fn a_check_refuses_a_request_out_of_range_and_ends_by_its_deadline() {
     let scene = Scene {
         map: &map,
         field: &field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects: Objects::none(),
     };
@@ -2085,6 +2125,7 @@ fn among<'a>(map: &'a VoxelMap, field: &'a DistanceField, objects: Objects<'a>) 
     Scene {
         map,
         field,
+        robot_in_map: Isometry3::identity(),
         stamp: 1,
         objects,
     }
@@ -2108,7 +2149,7 @@ fn scene_of_grasp_links(grasp_links: &[&str]) -> PlanningScene {
 
 /// The grasp point of the left arm at `q`.
 fn grasp_pose(q: &[f64; JOINTS]) -> Isometry3<f64> {
-    LEFT_ARM.chain().root_ee_pose(q)
+    LEFT_ARM.chain().root_ee_pose(&LEFT_BASE, q)
 }
 
 /// A shape of `kind` and `dimensions` centered `position` from its object's origin,
@@ -2194,7 +2235,7 @@ fn riders<'a>(scene: &'a PlanningScene, fingers: &[Rider<'a>]) -> Vec<Rider<'a>>
     fingers
         .iter()
         .copied()
-        .chain(scene.riders(grasp_link(), &LEFT_ARM))
+        .chain(scene.riders(grasp_link(), &LEFT_ARM, &LEFT_BASE))
         .collect()
 }
 
@@ -2294,7 +2335,7 @@ fn a_goal_inside_an_object_names_the_object() {
     );
     let field = DistanceField::of(&voxels);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let boxed = left_objects(&with_box);
     let failure = plan_path(
         &arms,
@@ -2323,7 +2364,7 @@ fn an_attached_item_is_carried_around_the_box() {
     let scene = scene_with(&mut voxels, &[item]);
     let field = DistanceField::of(&voxels);
     let fingers = left_fingers();
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let plan = |held: &PlanningScene| {
         let objects = left_objects(held);
@@ -2359,13 +2400,20 @@ fn an_attached_item_is_carried_around_the_box() {
         "an item touching the gripper with no touch links gives {refused:?}"
     );
     let carried = plan(&holding(&scene, &LOW, &GRIPPER)).expect("the item carried around the box");
-    assert!(placed(&goal).met(LEFT_ARM.chain(), carried.last().expect("a waypoint")));
+    assert!(placed(&goal).met(
+        LEFT_ARM.chain(),
+        &LEFT_BASE,
+        carried.last().expect("a waypoint")
+    ));
 }
 
 /// The grasp point's frame at `q` moved `ahead_m` along the way from the hand's origin to
 /// the grasp point: past every link.
 fn ahead_of_the_grasp_point(q: &[f64; JOINTS], ahead_m: f64) -> Isometry3<f64> {
-    let hand = LEFT_ARM.chain().at(q).link_pose_root(JOINTS - 1);
+    let hand = LEFT_ARM
+        .chain()
+        .at(&LEFT_BASE, q)
+        .link_pose_root(JOINTS - 1);
     let grasp = grasp_pose(q);
     let out = (grasp.translation.vector - hand.translation.vector).normalize();
     Isometry3::from_parts(
@@ -2393,7 +2441,7 @@ fn last_joint_at(angle: f64) -> [f64; JOINTS] {
 /// of the way that bisection finds.
 fn held_apart_from_its_arm(empty: &VoxelMap, q: &[f64; JOINTS], apart: f64) -> PlanningScene {
     let tcp = grasp_pose(q);
-    let joint = LEFT_ARM.chain().at(q).origin_root(JOINTS - 1);
+    let joint = LEFT_ARM.chain().at(&LEFT_BASE, q).origin_root(JOINTS - 1);
     let held_at = |t: f64| {
         let at = Isometry3::from_parts(
             Translation3::from(tcp.translation.vector + (joint - tcp.translation.vector) * t),
@@ -2824,7 +2872,10 @@ fn cube_mesh(side: f64) -> ShapeFields {
 fn a_body_passes_the_corner_of_an_l_and_collides_inside_a_mesh() {
     let q = [0.0; JOINTS];
     let grasp = grasp_pose(&q);
-    let hand = LEFT_ARM.chain().at(&q).link_pose_root(JOINTS - 1);
+    let hand = LEFT_ARM
+        .chain()
+        .at(&LEFT_BASE, &q)
+        .link_pose_root(JOINTS - 1);
     let out = (grasp.translation.vector - hand.translation.vector).normalize();
     let center = grasp.translation.vector + out * 0.15;
     let turned = UnitQuaternion::rotation_between(&Vector3::z(), &out).unwrap_or_else(|| {
@@ -2926,7 +2977,7 @@ fn a_path_from_a_start_near_an_object_must_move_away() {
         &check(&arms, &scene, start, &[toward]),
         0
     ));
-    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
+    let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone(), &LEFT_BASE);
     let goal = at(&HIGH);
     let waypoints = plan_path(
         &arms,

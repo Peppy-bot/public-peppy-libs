@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use chain_kinematics::{ChainSpec, JointSelection, Tree};
+use chain_kinematics::{BaseFrame, Chain, ChainSpec, JointSelection, Tree};
 use collision_geometry::chain::{BodyGeometry, ChainGeometry, Padding, Rider};
 use motion_planning_core::{PosedChain, RobotMask};
 use robot_description::{Arm, ArmId, Model, PerArm, RobotDescription};
@@ -23,6 +23,14 @@ pub const RIGHT: ArmId = ArmId::new(1);
 
 /// OpenArm v2's self model: both arms, left then right.
 pub type SelfModel = SelfCollisionModel<JOINTS, ARMS>;
+
+/// The frame of `chain`'s base, which fixed joints alone carry: OpenArm v2's arms, and every
+/// chain the tests build, take no mount positions.
+pub fn fixed_base<const N: usize>(chain: &Chain<N>) -> BaseFrame {
+    chain
+        .base_frame_at(&[])
+        .expect("the tests' chains stand on fixed joints")
+}
 
 /// OpenArm v2's model in robot_description.
 pub fn model() -> &'static Model {
@@ -98,7 +106,7 @@ impl Robot {
     pub fn new(meshes: &str) -> Self {
         Self {
             arms: PerArm::from_fn(|id| arm_geometry(id, meshes)),
-            body: BodyGeometry::from_urdf(DESCRIPTION.urdf(), meshes).expect("the body fits"),
+            body: BodyGeometry::from_urdf(DESCRIPTION.urdf(), meshes, &[]).expect("the body fits"),
             self_model: SelfCollisionModel::from_description(&DESCRIPTION, meshes)
                 .expect("the self model"),
         }
@@ -123,10 +131,15 @@ impl Robot {
         let chains: Vec<PosedChain<'a, JOINTS>> = PerArm::<(), ARMS>::ids()
             .map(|id| PosedChain {
                 geometry: &self.arms[id],
+                base: fixed_base(self.arms[id].chain()),
                 joints: arms[id],
                 riders: &fingers[id],
             })
             .collect();
-        RobotMask::new(&chains, &self.body, padding)
+        let body = self
+            .body
+            .place(&[])
+            .expect("OpenArm v2's body stands on fixed joints");
+        RobotMask::new(&chains, &body, padding)
     }
 }

@@ -5,6 +5,7 @@ mod common;
 
 use chain_kinematics::nalgebra::{Point3, Vector3};
 use chain_kinematics::{Chain, ChainSpec, JointSelection};
+use common::fixed_base;
 use common::properties::{chain_of, named_chain_of, permutations};
 use hegel::TestCase;
 use hegel::generators as gs;
@@ -72,7 +73,7 @@ fn a_vertical_slider_holds_its_own_weight(tc: TestCase) {
     )
     .expect("lift fixture is a one-joint chain");
     let tau = chain
-        .at(&tc.draw(configs(chain.limits())))
+        .at(&fixed_base(&chain), &tc.draw(configs(chain.limits())))
         .gravity_torques();
     // Holding still against gravity takes exactly the weight, at any height.
     assert!(
@@ -89,10 +90,11 @@ fn the_polar_slider_matches_the_textbook_coriolis(tc: TestCase) {
     //   swing torque: 2 m r rdot w      (Coriolis)
     //   slide force: -m r w^2           (centripetal)
     let chain = polar();
+    let base = fixed_base(&chain);
     let m = 0.7;
     let [swing, r] = tc.draw(configs(chain.limits()));
     let [w, rdot] = rates::<2>(&tc);
-    let tau = chain.at(&[swing, r]).coriolis_torques(&[w, rdot]);
+    let tau = chain.at(&base, &[swing, r]).coriolis_torques(&[w, rdot]);
     let expected_swing = 2.0 * m * r * rdot * w;
     let expected_slide = -m * r * w * w;
     assert!(
@@ -107,7 +109,7 @@ fn the_polar_slider_matches_the_textbook_coriolis(tc: TestCase) {
     );
     // And the boom's gravity torque is zero: the mass moves in a horizontal
     // plane, while the slide axis is horizontal too.
-    let grav = chain.at(&[swing, r]).gravity_torques();
+    let grav = chain.at(&base, &[swing, r]).gravity_torques();
     assert!(
         grav[0].abs() < TOLERANCE && grav[1].abs() < TOLERANCE,
         "{grav:?}"
@@ -122,14 +124,15 @@ fn gravity_is_the_potential_energy_gradient(tc: TestCase) {
     impl ChainProperty for PotentialGradient {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let potential = |q: &[f64; N]| -> f64 {
-                let posed = chain.at(q);
+                let posed = chain.at(&base, q);
                 (0..N)
                     .map(|segment| posed.mass(segment) * GRAVITY * posed.com_root(segment).z)
                     .sum()
             };
             let q = tc.draw(configs(chain.limits()));
-            let tau = chain.at(&q).gravity_torques();
+            let tau = chain.at(&base, &q).gravity_torques();
             for joint in 0..N {
                 let (mut ahead, mut behind) = (q, q);
                 ahead[joint] += STEP;
@@ -158,10 +161,11 @@ fn the_coriolis_torques_are_lagrange_equations_of_the_kinetic_energy(tc: TestCas
     impl ChainProperty for Lagrange {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
+            let base = fixed_base(&chain);
             let q = tc.draw(configs(chain.limits()));
             let qdot = rates::<N>(tc);
             let kinetic = |q: &[f64; N], qdot: &[f64; N]| -> f64 {
-                let posed = chain.at(q);
+                let posed = chain.at(&base, q);
                 (0..N)
                     .map(|segment| {
                         let com = Point3::from(posed.com_root(segment));
@@ -191,7 +195,7 @@ fn the_coriolis_torques_are_lagrange_equations_of_the_kinetic_energy(tc: TestCas
                     - kinetic(q, &shifted(&qdot, &unit(joint), -1.0)))
                     / 2.0
             };
-            let tau = chain.at(&q).coriolis_torques(&qdot);
+            let tau = chain.at(&base, &q).coriolis_torques(&qdot);
             let scale = kinetic(&q, &qdot).max(1.0);
             for (joint, &torque) in tau.iter().enumerate() {
                 let momentum_rate = (momentum(&shifted(&q, &qdot, STEP), joint)
@@ -218,7 +222,12 @@ fn zero_velocity_couples_no_torque(tc: TestCase) {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let chain = chain_of::<N>(robot);
             let q = tc.draw(configs(chain.limits()));
-            assert_eq!(chain.at(&q).coriolis_torques(&[0.0; N]), [0.0; N]);
+            assert_eq!(
+                chain
+                    .at(&fixed_base(&chain), &q)
+                    .coriolis_torques(&[0.0; N]),
+                [0.0; N]
+            );
         }
     }
     on_a_drawn_robot::<Still>(&tc);
@@ -239,7 +248,10 @@ fn the_torques_follow_the_chain_and_not_the_order_of_q(tc: TestCase) {
             let permuted: [f64; N] = std::array::from_fn(|i| q[order[i]]);
             let permuted_dot: [f64; N] = std::array::from_fn(|i| qdot[order[i]]);
 
-            let (want, got) = (path_order.at(&q), named.at(&permuted));
+            let (want, got) = (
+                path_order.at(&fixed_base(&path_order), &q),
+                named.at(&fixed_base(&named), &permuted),
+            );
             assert!(
                 (want.ee_pose().translation.vector - got.ee_pose().translation.vector).norm()
                     < TOLERANCE,
@@ -282,7 +294,10 @@ fn the_joints_that_move_a_point_are_the_ones_above_it_on_the_chain(tc: TestCase)
             let (path_order, named) = (chain_of::<N>(robot), named_chain_of::<N>(robot, &order));
             let q = tc.draw(configs(path_order.limits()));
             let permuted: [f64; N] = std::array::from_fn(|i| q[order[i]]);
-            let (posed, posed_named) = (path_order.at(&q), named.at(&permuted));
+            let (posed, posed_named) = (
+                path_order.at(&fixed_base(&path_order), &q),
+                named.at(&fixed_base(&named), &permuted),
+            );
 
             for segment in 0..N {
                 let point = Point3::from(posed.link_pose_root(segment).translation.vector);

@@ -10,12 +10,18 @@ carries.
 ## The models
 
 Each directory of `models/` is one model, named by its model id, and holds
-`<id>.urdf`, `<id>.srdf` and, where the URDF names collision meshes, those
-meshes under `meshes/`:
+`<id>.urdf`, `<id>.srdf` and, where it holds collision meshes, those meshes
+under `meshes/`. Each collision mesh a model's URDF names comes, by its file
+name, from the one `meshes/` folder of `models/` that holds a file of that
+name, so models that name one mesh read one file: botshare_openarm_v2's arms
+and grippers and openarm_v1's torso pieces read openarm_v2's files. A mesh
+resolves by its file name alone, whatever path the URDF gives it, and the build
+fails on a name that no folder holds or that two folders hold.
 
 | Model id | Robot |
 |---|---|
 | `botshare_base` | botshare.ai's OpenAMRobot 2.0 base, a differential base of two driven hub-motor wheels and four casters, with an Orbbec Gemini 336L depth camera at its front and an RPLIDAR S3 2-D lidar |
+| `botshare_openarm_v2` | botshare.ai's OpenArm-ready platform: the OpenAMRobot 2.0 base with a DOLD Hexalift V4 lift and two OpenArm 2.0 arms with their grippers, a ZED Mini on the lift's carriage, a camera on each wrist, the base's Gemini 336L and RPLIDAR S3 |
 | `openarm_v1` | OpenArm v1.0, two seven-joint arms with a parallel gripper each |
 | `openarm_v2` | OpenArm v2.0, two seven-joint arms with a two-finger revolute gripper each, two wrist cameras and a chest camera |
 | `so101` | SO-101, one five-joint arm with a one-jaw gripper and a wrist camera |
@@ -28,11 +34,16 @@ hull of each part's mesh as its collision mesh, which
 expansion of botshare's `openamrobot_description` (MIT) at a pinned commit, and
 its SRDF disables each pair of its links, both written by
 `tools/botshare_base.py`, whose `--check` fails unless the two files are what it
-writes. Each file says what it adds to its upstream or changes in it, such as
-the optical frame of each camera. The
-OpenArm torso collides as eight pieces, each a collision element of the torso
+writes. The platform's URDF is the expansion of botshare's
+`combined_robot.xacro` (`openamr-upperbody-sw`, MIT) at a pinned commit, on the
+base of botshare_base and with the arms of Enactic's `openarm_description`
+(Apache-2.0), and its SRDF holds the lift group of botshare's
+`openamrobot.srdf` and the arm and gripper groups and states of openarm_v2,
+both written by `tools/botshare_openarm_v2.py`, whose `--check` works as
+botshare_base.py's. Each file says what it adds to its upstream or changes in
+it, such as the optical frame of each camera. The OpenArm torso collides as eight pieces, each a collision element of the torso
 link: the slices of the stand's mesh that collision_geometry's example
-`openarm_torso_pieces` writes into both OpenArm models.
+`openarm_torso_pieces` writes, each into the one models folder that holds its file.
 
 The SRDF of every model gives:
 
@@ -77,6 +88,22 @@ a name.
   </sensor>
 </gazebo>
 ```
+
+A robot's lift, as [`RobotDescription::lift`] reads it, is the SRDF group of one
+prismatic joint that no arm group holds and that is no end effector's group, as
+lift_state defines a lift: its joint hangs from a link that fixed joints alone join to
+the root link and moves along +z of the root link's frame, and its `<limit>` gives its
+lowest and highest positions, its velocity and its effort, each finite, the highest above
+the lowest and the velocity and the effort above 0. A robot has at most one lift. The
+lift carries every link below its joint.
+
+[`RobotDescription::outline`] is the rectangle on the floor that holds the parts of the
+robot's base, as base_state's footprint names them: each link above which every joint
+that moves is a wheel of the differential base or a prismatic joint along the vertical,
+such as a lift's, with every joint at zero; the links an arm's joints move are none. A
+box, a cylinder and a sphere reach to their bounds, and a mesh to its vertices, scaled as
+the URDF gives them, from the meshes a bundled model's description holds with the
+`meshes` feature.
 
 A differential base's wheels, as `RobotDescription::differential_base` reads them, are
 the URDF's two continuous joints that no group of the SRDF holds, on a link that fixed
@@ -140,11 +167,15 @@ Code compiled for the shapes of a robot's arms runs at a description's with
 joints in all, and a description of no arm, of arms of two joint counts or of a
 shape no code is compiled for is refused ([`UnsupportedShape`]). A node compiled
 for its own arms holds the table of them, [`NodeArms`]: each arm's name and its
-gripper's name, the names its pairing slots carry, in place order. It names an
-arm by its [`ArmId`] and gives the bundled model a launcher names as a
-[`Driven`]: the model, its description, and each arm's joint limits and states,
-one value per joint. A model whose arms are not these is refused
-([`UndrivenModel`]), naming both and the bundled models whose arms are these. A
+gripper's name, the names its pairing slots carry, in place order, and the
+bodies it runs them on ([`Body`]): a fixed body, of no wheels and no lift, or a
+lift on a differential base. The names of a two-arm robot's arms and grippers
+are [`TWO_ARM_LIMBS`]: `left_arm` and `left_gripper`, then `right_arm` and
+`right_gripper`. A [`NodeArms`] names an arm by its [`ArmId`] and gives the
+bundled model a launcher names as a [`Driven`]: the model, its description, and
+each arm's joint limits and states, one value per joint. A model whose arms are
+not these, or that stands on another body, is refused ([`UndrivenModel`]),
+naming both and the bundled models whose arms are these on one of its bodies. A
 node that holds something of its own for each model it drives, such as the
 friction constants of its arms, lists them by model id in a [`DrivenModels`]
 table, which gives a listed model with what the node holds for it and refuses
@@ -157,10 +188,12 @@ name that is not one file's.
 
 ## Adding a robot
 
-1. Put its files in `models/<id>/`: `<id>.urdf`, `<id>.srdf` and the collision
-   meshes the URDF names, if any, under `meshes/`. A description holds its meshes by
-   file name, so two collision meshes of one file name from different paths
-   are refused.
+1. Put its files in `models/<id>/`: `<id>.urdf`, `<id>.srdf` and, under
+   `meshes/`, the collision meshes the URDF names that no other model's
+   `meshes/` holds. A description holds its meshes by file name, so two
+   collision meshes of one file name from different paths are refused, and the
+   build fails on a name that no folder holds or that two folders hold, and on
+   a file that no model names.
 2. The URDF is one tree: its links and its joints are each named once, each
    joint is revolute, continuous, prismatic or fixed and names two of its
    links, and the links hang from one root link, every other link on one
@@ -175,8 +208,8 @@ name that is not one file's.
    `ready`, `home` and `start` states; and every pair of links whose collisions it
    disables, with its reason.
 4. Build: `build.rs` bundles the model by its id with the digest of its
-   files, and the crate's tests hold every bundled model to the rules above,
-   naming none of them.
+   files, each of its meshes from the folder that holds it, and the crate's
+   tests hold every bundled model to the rules above, naming none of them.
 5. The generic suites take it with no edit when its arms are one or two of
    five, six or seven joints each, all of one joint count, the shapes
    [`on_shape`] runs at. They check [`models_with_arms`], the bundled models
@@ -185,7 +218,9 @@ name that is not one file's.
    self model, which stands clear at home and checks every pair of bodies but
    the disabled ones, and holds each `Never` pair apart over a grid of the
    joints between the pair's two bodies, which walks a pair of at most three
-   such joints. The motion planner's model tests build its planning model.
+   such arm joints, and of a joint that carries one of the two and not the
+   other, such as a lift, at its limits and midway. The motion planner's model
+   tests build its planning model.
 6. The self model takes each link with collision geometry on a moving joint
    off an arm's chain as a finger, which the arm's gripper group names, and
    gives each arm its own base link. The motion planner plans an arm whose
@@ -210,7 +245,10 @@ its `ready`, `home` and `start` states, each finger's `closed` and `open` positi
 joint's limits, the origin of each gripper link with collision geometry at -z
 of its grasp frame, its digest, its meshes the ones its URDF names, and its
 files in its directory; each bundled model with arms drives a node compiled for its
-own arms, and a node's table of the models it drives gives each listed model. They
+own arms and its body, and a node's table of the models it drives gives each listed
+model. They read botshare_openarm_v2's base, lift and arms, each arm's chain
+openarm_v2's joint for joint, and its shoulders at botshare's heights at the lift's
+lowest and highest. They
 run each shape [`on_shape`] names at its counts, read each disabled pair's
 reason back from its name, read each camera's depth range from its depth
 sensor, and refuse, by name, every element and attribute the reader does not
@@ -219,5 +257,6 @@ lidar, a clip that is not a range of depths, a lidar's range that is not a range
 meters, two sensors of one name, every name the URDF lacks, a link or a joint given twice,
 a joint naming a link the URDF lacks, a joint of more than one position, a link
 on two joints, joints in a loop, links on no joint beside the root, two meshes
-of one file name, a model of other arms than a node's and a model a node's
-table does not list.
+of one file name, a lift off the vertical, on a moving link, of a limit that is no
+range of motion or given twice, a mesh of no one folder, a model of other arms or
+on another body than a node's and a model a node's table does not list.

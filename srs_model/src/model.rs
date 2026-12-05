@@ -10,7 +10,7 @@
 use nalgebra::{Isometry3, Matrix3, Vector3};
 
 use crate::fk::ForwardKinematics;
-use crate::{ARM_DOF, ELBOW, PARALLEL_SIN_EPS, SHOULDER, WRIST};
+use crate::{ARM_DOF, BaseFrame, ELBOW, PARALLEL_SIN_EPS, SHOULDER, WRIST};
 
 /// Constant kinematic model of one OpenArm: PoE screw data plus the SRS
 /// shoulder/elbow/wrist centers and link lengths.
@@ -37,9 +37,6 @@ pub(crate) struct ArmModel {
     pub l_su: f64,
     /// Forearm length |E*-W|.
     pub l_uw: f64,
-    /// Constant `root -> arm base` transform (this arm's fixed mounting). The
-    /// IK/FK work in the arm base frame; this converts root-frame poses.
-    pub base_from_root: Isometry3<f64>,
 }
 
 /// Tolerance (meters) for the SRS coincidence checks in [`ArmModel::from_fk`]:
@@ -62,7 +59,10 @@ impl ArmModel {
     /// The [`Arm`](crate::Arm) facade builds the FK once and calls this so the
     /// URDF is parsed a single time for both FK/dynamics and IK.
     pub fn from_fk(fk: &ForwardKinematics) -> Result<Self, String> {
-        let fk = fk.at(&[0.0; ARM_DOF]); // pose at home; read everything off this view
+        // The model is in the base frame, which the mount carries as a whole: it is read
+        // at home, every joint at zero, the mount's joints among them.
+        let home = BaseFrame::new(fk.chain().mount().pose_with(|_| 0.0));
+        let fk = fk.at(&home, &[0.0; ARM_DOF]); // pose at home; read everything off this view
         let home_tip = fk.tip_pose();
         let axes: [Vector3<f64>; ARM_DOF] = std::array::from_fn(|i| fk.axis_base(i));
         let points: [Vector3<f64>; ARM_DOF] = std::array::from_fn(|i| fk.origin_base(i));
@@ -142,18 +142,7 @@ impl ArmModel {
             wrist_home,
             l_su: (shoulder - elbow_home).norm(),
             l_uw: (elbow_home - wrist_home).norm(),
-            base_from_root: fk.base_from_root(),
         })
-    }
-
-    /// Convert a root-frame pose into the arm base frame the solver uses.
-    pub fn base_pose(&self, in_root: &Isometry3<f64>) -> Isometry3<f64> {
-        self.base_from_root * in_root
-    }
-
-    /// Convert an arm-base-frame pose (e.g. FK output) back into the root frame.
-    pub fn root_pose(&self, base: &Isometry3<f64>) -> Isometry3<f64> {
-        self.base_from_root.inverse() * base
     }
 }
 
@@ -214,7 +203,7 @@ fn closest_point_on_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{v1_fk, v1_model};
+    use crate::test_support::{fixed_base, v1_fk, v1_model};
 
     fn model() -> ArmModel {
         v1_model("left")
@@ -229,7 +218,7 @@ mod tests {
     fn fixture_shoulder_and_wrist_axes_orthonormal_at_home() {
         for side in ["left", "right"] {
             let fk = v1_fk(side);
-            let posed = fk.at(&[0.0; ARM_DOF]);
+            let posed = fk.at(&fixed_base(fk), &[0.0; ARM_DOF]);
             let axes: [Vector3<f64>; ARM_DOF] = std::array::from_fn(|i| posed.axis_base(i));
             for (label, [i, j, k]) in [("shoulder", SHOULDER), ("wrist", WRIST)] {
                 for idx in [i, j, k] {
@@ -324,18 +313,18 @@ mod tests {
     #[test]
     fn root_base_transform_matches_mount_and_round_trips() {
         use nalgebra::{Point3, Translation3, UnitQuaternion};
-        let m = v1_model("left");
+        let base = fixed_base(v1_fk("left"));
         // The arm base (link0) origin sits at the body->link0 mount in the root frame:
         // (0, 0.031, 0.698). root->base must map that point to the origin.
         let base_origin = Point3::new(0.0, 0.031, 0.698);
-        let in_base = m.base_from_root.transform_point(&base_origin);
+        let in_base = base.base_from_root().transform_point(&base_origin);
         assert!(in_base.coords.norm() < 1e-6, "base origin -> {:?}", in_base);
         // base_pose / root_pose round-trip an arbitrary pose exactly.
         let p = Isometry3::from_parts(
             Translation3::new(0.1, -0.2, 0.6),
             UnitQuaternion::from_euler_angles(0.3, -0.4, 0.5),
         );
-        let back = m.root_pose(&m.base_pose(&p));
+        let back = base.root_pose(&base.base_pose(&p));
         assert!((back.translation.vector - p.translation.vector).norm() < 1e-9);
         assert!(back.rotation.angle_to(&p.rotation) < 1e-9);
     }

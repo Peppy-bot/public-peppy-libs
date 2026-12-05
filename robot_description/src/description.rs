@@ -7,10 +7,13 @@ use std::collections::{HashMap, HashSet};
 use chain_kinematics::{JointKind, Mimic, Tree};
 use urdf_rs::{Joint, JointType, Robot};
 
+use crate::collision_meshes::{collision_mesh_paths, mesh_name};
 use crate::error::{
-    DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownLink, UnknownState,
+    DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownJointOrLink, UnknownLink,
+    UnknownState,
 };
 use crate::gazebo::{self, DepthSensor, LidarSensor};
+use crate::lift::LiftGroup;
 use crate::srdf::{self, Srdf};
 use crate::states;
 
@@ -286,6 +289,35 @@ pub struct RobotDescription {
     disabled_pairs: Vec<DisabledPair>,
     cameras: Vec<CameraFrame>,
     lidars: Vec<LidarFrame>,
+    /// Each group that a lift may be, in the SRDF's order.
+    pub(crate) lift_groups: Vec<LiftGroup>,
+    /// The collision meshes the description holds.
+    pub(crate) meshes: HeldMeshes,
+}
+
+/// The collision meshes a description holds, each its file name ([`mesh_name`]) and its
+/// bytes: a bundled model's, behind the `meshes` feature ([`crate::Model::description`]),
+/// and none for a description read from its two files ([`RobotDescription::parse`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HeldMeshes(&'static [(&'static str, &'static [u8])]);
+
+impl HeldMeshes {
+    /// The bytes of the mesh `name`; none for a mesh the description does not hold.
+    pub(crate) fn bytes(self, name: &str) -> Option<&'static [u8]> {
+        self.0
+            .iter()
+            .find(|(held, _)| *held == name)
+            .map(|(_, bytes)| *bytes)
+    }
+}
+
+impl std::fmt::Debug for HeldMeshes {
+    /// The names of the meshes, without their bytes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name))
+            .finish()
+    }
 }
 
 /// A group's state: a value for each joint of the group that moves of its own, in the
@@ -332,6 +364,7 @@ impl RobotDescription {
             .collect();
         let states = states(&semantics.states, &groups, &model)?;
         let arms = arms(&semantics, &groups, &states, &model)?;
+        let lift_groups = lift_groups(&semantics, &groups, &arms, &model);
         for joint in &semantics.passive_joints {
             model.joint("passive_joint", joint)?;
         }
@@ -364,7 +397,18 @@ impl RobotDescription {
             disabled_pairs,
             cameras,
             lidars,
+            lift_groups,
+            meshes: HeldMeshes::default(),
         })
+    }
+
+    /// This description holding the collision meshes `meshes`, each its file name and its
+    /// bytes, which [`Self::outline`] reads.
+    pub(crate) fn holding(self, meshes: &'static [(&'static str, &'static [u8])]) -> Self {
+        Self {
+            meshes: HeldMeshes(meshes),
+            ..self
+        }
     }
 
     /// The URDF's text.
@@ -435,6 +479,18 @@ impl RobotDescription {
             })
     }
 
+    /// Each state the SRDF gives `group`, its name and its positions as [`Self::state`]
+    /// gives them, in the SRDF's order.
+    pub(crate) fn states_of<'d>(
+        &'d self,
+        group: &'d str,
+    ) -> impl Iterator<Item = (&'d str, &'d [f64])> {
+        self.states
+            .iter()
+            .filter(move |state| state.group == group)
+            .map(|state| (state.name.as_str(), state.values.as_slice()))
+    }
+
     /// The pairs of links whose collisions are disabled, each of two links with collision
     /// geometry, each pair once.
     pub fn disabled_pairs(&self) -> &[DisabledPair] {
@@ -487,6 +543,19 @@ impl RobotDescription {
                 let joint = &self.tree.joint(joint).name;
                 self.arms.iter().find(|arm| arm.joints.contains(joint))
             }))
+    }
+
+    /// Whether the joint `joint` carries the link `link`: whether it stands on the path
+    /// from the root link down to the link, as a lift's joint carries every link that
+    /// rides it. A joint or a link the URDF lacks is refused ([`UnknownJointOrLink`]).
+    pub fn carries(&self, joint: &str, link: &str) -> Result<bool, UnknownJointOrLink> {
+        let joint = self.tree.joint_index(joint).ok_or_else(|| UnknownJoint {
+            joint: joint.to_string(),
+        })?;
+        let link = self.tree.link_index(link).ok_or_else(|| UnknownLink {
+            link: link.to_string(),
+        })?;
+        Ok(self.tree.path_to(link).contains(&joint))
     }
 }
 
@@ -560,15 +629,7 @@ impl<'a> Urdf<'a> {
 /// holds its meshes by file name ([`crate::Model::meshes`]).
 fn mesh_names(robot: &Robot) -> Result<(), DescriptionError> {
     let mut paths: HashMap<&str, &str> = HashMap::new();
-    let meshes = robot
-        .links
-        .iter()
-        .flat_map(|link| &link.collision)
-        .filter_map(|collision| match &collision.geometry {
-            urdf_rs::Geometry::Mesh { filename, .. } => Some(filename.as_str()),
-            _ => None,
-        });
-    for path in meshes {
+    for path in collision_mesh_paths(robot) {
         let name = mesh_name(path);
         match paths.insert(name, path) {
             Some(first) if first != path => {
@@ -582,12 +643,6 @@ fn mesh_names(robot: &Robot) -> Result<(), DescriptionError> {
         }
     }
     Ok(())
-}
-
-/// The file name a description holds the collision mesh at `path` by: the last part of
-/// the path.
-pub fn mesh_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn moves(joint: &Joint) -> bool {
@@ -855,6 +910,45 @@ fn arms(
                     .map(|joint| limits_of(urdf.tree_joint(joint)))
                     .collect(),
                 gripper: gripper(&end_effector.group, groups, states, urdf)?,
+            })
+        })
+        .collect()
+}
+
+/// The groups that a lift may be, in the SRDF's order: each group of whose joints one
+/// moves, a prismatic joint that no arm of `arms` holds, and that no end effector names.
+fn lift_groups(semantics: &Srdf, groups: &Groups, arms: &[Arm], urdf: &Urdf) -> Vec<LiftGroup> {
+    groups
+        .resolved
+        .iter()
+        .filter(|(group, _)| {
+            !semantics
+                .end_effectors
+                .iter()
+                .any(|end_effector| end_effector.group == group.name)
+        })
+        .filter_map(|(group, joints)| {
+            let moving: Vec<&Joint> = joints
+                .iter()
+                .copied()
+                .filter(|joint| moves(joint))
+                .collect();
+            let [joint] = moving.as_slice() else {
+                return None;
+            };
+            if arms.iter().any(|arm| arm.joints.contains(&joint.name)) {
+                return None;
+            }
+            let JointKind::Prismatic { axis } = urdf.tree_joint(joint).placement.kind else {
+                return None;
+            };
+            Some(LiftGroup {
+                name: group.name.clone(),
+                joint: urdf
+                    .tree
+                    .joint_index(&joint.name)
+                    .expect("every joint of the URDF is a joint of its tree"),
+                axis,
             })
         })
         .collect()
@@ -2077,6 +2171,38 @@ mod tests {
             Err(UnknownLink {
                 link: "nowhere".to_string()
             })
+        );
+    }
+
+    // A joint carries every link below it, and neither the link above it nor a link
+    // beside it; a joint or a link the URDF lacks is refused, naming it.
+    #[test]
+    fn a_joint_carries_the_links_below_it_alone() {
+        let description = RobotDescription::parse(URDF, SRDF).expect("the description");
+        for link in ["hand", "grasp", "finger_a", "eye_optical_frame"] {
+            assert_eq!(description.carries("turn", link), Ok(true), "{link}");
+        }
+        assert_eq!(description.carries("turn", "upper"), Ok(false));
+        assert_eq!(description.carries("pinch", "finger_b"), Ok(false));
+        assert_eq!(description.carries("lift", "base"), Ok(false));
+        assert_eq!(
+            description.carries("turn", "nowhere"),
+            Err(UnknownJointOrLink::Link(UnknownLink {
+                link: "nowhere".to_string()
+            }))
+        );
+        let misspelled = description
+            .carries("nowhere", "hand")
+            .expect_err("a joint the URDF lacks");
+        assert_eq!(
+            misspelled,
+            UnknownJointOrLink::Joint(UnknownJoint {
+                joint: "nowhere".to_string()
+            })
+        );
+        assert_eq!(
+            misspelled.to_string(),
+            "the URDF has no joint named \"nowhere\""
         );
     }
 

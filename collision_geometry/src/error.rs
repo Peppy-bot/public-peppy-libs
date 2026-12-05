@@ -27,6 +27,10 @@ pub enum GeometryError {
         "'{link}' hangs below a movable joint: fixed joints alone do not join it to the URDF root"
     )]
     NotFixedToTheRoot { link: String },
+    /// A joint named as one that carries a chain's base, whose positions place the links
+    /// of a body it moves, that is no movable joint of the URDF.
+    #[error("the mount joint '{joint}' is no movable joint of the URDF")]
+    UnknownMountJoint { joint: String },
     /// The chain itself could not be built from the URDF.
     #[error(transparent)]
     Chain(#[from] chain_kinematics::ChainError),

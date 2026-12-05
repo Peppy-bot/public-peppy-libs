@@ -22,8 +22,8 @@ use urdf_rs::{
     Axis, Collision, Geometry, Joint, JointLimit, JointType, Link, LinkName, Robot, Vec3,
 };
 
-use common::{LEFT_ARM, left_fingers, plan_arm};
-use openarm_v2::{JOINTS, LEFT};
+use common::{LEFT_ARM, LEFT_BASE, left_fingers, plan_arm};
+use openarm_v2::{JOINTS, LEFT, fixed_base};
 
 /// The points of `body` in its own frame that move farthest under a rigid motion, with
 /// the pose that places them: a piece's vertices, each pushed out by the hull's inflation
@@ -117,8 +117,11 @@ fn no_point_of_openarm_moves_farther_than_its_reach(tc: TestCase) {
     let object = Shape::cuboid([0.06, 0.04, 0.08]).expect("a box");
     let zero = [0.0; JOINTS];
     let chain = LEFT_ARM.chain();
-    let grasp_point =
-        chain.at(&zero).link_pose_root(JOINTS - 1).inverse() * chain.root_ee_pose(&zero);
+    let grasp_point = chain
+        .at(&LEFT_BASE, &zero)
+        .link_pose_root(JOINTS - 1)
+        .inverse()
+        * chain.root_ee_pose(&LEFT_BASE, &zero);
     let held = Rider {
         name: "object",
         segment: JOINTS - 1,
@@ -218,7 +221,7 @@ impl ChainProperty for MovesWithinReach {
             [PART],
             "the chain carries the part"
         );
-        let arm = Arm::new("arm", &geometry)
+        let arm = Arm::new("arm", &geometry, &fixed_base(geometry.chain()))
             .riding(&riders)
             .expect("the part rides a link of the chain");
         assert_moves_within_reach(tc, &arm);

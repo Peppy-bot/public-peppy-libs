@@ -1,7 +1,7 @@
 //! Properties of the voxel map on drawn scenes: what one point does to the voxels of its
 //! ray, what an empty depth sample and a point that is not a number do, what repeated
 //! scans of a still scene make of a surface, the robot cut out where it stands, its
-//! chains and the body fixed around them, the frames a map refuses, the distance field
+//! chains and the body around them, the frames a map refuses, the distance field
 //! against a brute-force distance inside the map and outside it, a rendered depth frame
 //! of a box, and a collision object clearing the voxels it intersects or touches, those
 //! it covers in part among them, and no voxel its faces stop short of, a mesh clearing
@@ -35,7 +35,7 @@ mod ball;
 mod meshes;
 #[path = "common/slab.rs"]
 mod slab;
-use arms::{LEFT, OPENARM_V2_ARMS, RIGHT};
+use arms::{LEFT, OPENARM_V2_ARMS, RIGHT, fixed_base};
 use ball::Ball;
 use slab::box_entry;
 
@@ -722,7 +722,8 @@ fn the_padded_robot_is_cut_out_where_it_stands(tc: TestCase) {
     .expect("a valid padding");
     // A tenth of a millimeter past a drawn vertex of a drawn piece, straight
     // out from the piece's center: outside the bare piece.
-    let placed = arm.place(&q);
+    let base = fixed_base(arm);
+    let placed = arm.place(&base, &q);
     let pieces: Vec<Vec<Point3<f64>>> = placed
         .pieces()
         .map(|(_, piece)| piece.vertices().collect())
@@ -735,7 +736,7 @@ fn the_padded_robot_is_cut_out_where_it_stands(tc: TestCase) {
     let in_root = vertex + (vertex - center).normalize() * 1e-4;
     let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
     let (padded, bare) = (arm.mask(padding), arm.mask(none));
-    let (padded, bare) = (padded.at(&q), bare.at(&q));
+    let (padded, bare) = (padded.at(&base, &q), bare.at(&base, &q));
     tc.assume(padded.contains(&in_root) && !bare.contains(&in_root));
 
     let root = Isometry3::from_parts(
@@ -800,9 +801,13 @@ const FAR_BOX_BODY: &str = r#"<robot name="far_box_body">
 // takes the lowest log-odds. The same scan with nothing cut out marks it.
 #[test]
 fn a_point_inside_the_robots_body_is_cut_out() {
-    let body = BodyGeometry::from_urdf(BOX_BODY, "").expect("a box body");
-    let far = BodyGeometry::from_urdf(FAR_BOX_BODY, "").expect("a box body");
+    let body = BodyGeometry::from_urdf(BOX_BODY, "", &[]).expect("a box body");
+    let far = BodyGeometry::from_urdf(FAR_BOX_BODY, "", &[]).expect("a box body");
     let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
+    let (body, far) = (
+        body.place(&[]).expect("a box body has no mount joint"),
+        far.place(&[]).expect("a box body has no mount joint"),
+    );
     let (grown, far) = (body.mask(none), far.mask(none));
     let root = Isometry3::translation(0.4, -0.3, -0.6);
     let in_map = root * Point3::new(0.05, -0.02, 0.03);

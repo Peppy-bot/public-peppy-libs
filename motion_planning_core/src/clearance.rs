@@ -30,10 +30,10 @@
 //! sphere does not is measured exactly: against the box of each occupied voxel near it,
 //! against the shape, a mesh by its triangles, or against the piece's hull.
 
-use collision_geometry::gjk::Placed;
+use collision_geometry::gjk::{Placed, Support};
 use collision_geometry::shapes::PlacedShape;
-use nalgebra::{Point3, Vector3};
-use occupancy_map::{DistanceField, Key, VoxelMap};
+use nalgebra::{Isometry3, Point3, Vector3};
+use occupancy_map::{DistanceField, Key, VoxelBox, VoxelMap};
 
 use crate::arm::{ArmSet, Body, Moving};
 use crate::arms::{Arms, GroupBody};
@@ -118,19 +118,22 @@ pub fn term_clearances(min_clearance_m: f64) -> [f64; TERMS] {
 pub struct Surroundings<'a> {
     map: &'a VoxelMap,
     field: &'a DistanceField,
+    /// Where the robot frame stands in the map's frame.
+    robot_in_map: Isometry3<f64>,
     objects: Objects<'a>,
     /// The clearance of each term.
     clearances: [f64; TERMS],
 }
 
 impl<'a> Surroundings<'a> {
-    /// The surroundings of a state on `map`, whose distances `field` holds, with no
-    /// object, at which each pair of each term keeps the term's clearance of `clearances`,
-    /// in meters.
+    /// The surroundings of a state on `map`, whose distances `field` holds, in the robot
+    /// frame, with no object, at which each pair of each term keeps the term's clearance of
+    /// `clearances`, in meters.
     pub fn new(map: &'a VoxelMap, field: &'a DistanceField, clearances: [f64; TERMS]) -> Self {
         Self {
             map,
             field,
+            robot_in_map: Isometry3::identity(),
             objects: Objects::none(),
             clearances,
         }
@@ -139,6 +142,15 @@ impl<'a> Surroundings<'a> {
     /// The surroundings with the scene's `objects`.
     pub fn with_objects(self, objects: Objects<'a>) -> Self {
         Self { objects, ..self }
+    }
+
+    /// The surroundings with the map in a frame where the robot frame stands at
+    /// `robot_in_map`: each body, placed in the robot frame, meets the map there.
+    pub fn with_robot_in_map(self, robot_in_map: Isometry3<f64>) -> Self {
+        Self {
+            robot_in_map,
+            ..self
+        }
     }
 
     /// Whether `arms` at `q` keep their clearances.
@@ -500,7 +512,7 @@ impl<'a> Surroundings<'a> {
     /// `body_clear` says. None at a center that is not a number, where the body keeps no
     /// clearance.
     fn screened(&self, body: &Body) -> Option<f64> {
-        let (center, radius) = body.bounding_sphere();
+        let (center, radius) = self.sphere_in_map(body);
         let distance = self.field.distance(center.into()).ok()?;
         Some(distance - self.half_diagonal() * 2.0 - radius)
     }
@@ -521,7 +533,7 @@ impl<'a> Surroundings<'a> {
         if screen >= self.clearances[WORLD] {
             return least.min(screen);
         }
-        let (center, radius) = body.bounding_sphere();
+        let (center, radius) = self.sphere_in_map(body);
         let slack = radius + self.half_diagonal() + SPHERE_BOUND_MARGIN_M;
         self.near_voxels(body)
             .fold(least.min(self.clearances[WORLD]), |nearest, key| {
@@ -537,14 +549,17 @@ impl<'a> Surroundings<'a> {
     /// The distance from `body` to the box of voxel `key`, minus infinity where it is not
     /// a number.
     fn voxel_distance(&self, body: &Body, key: Key) -> f64 {
-        let voxel = self.map.voxel_box(key);
+        let voxel = VoxelInRobot {
+            voxel: self.map.voxel_box(key),
+            robot_in_map: &self.robot_in_map,
+        };
         short_if_nan(body.distance_to_convex(&voxel, voxel.bounding_sphere()))
     }
 
     /// The occupied voxels whose boxes may lie within the world clearance of `body`:
     /// those within its bounding sphere grown by the clearance.
     fn near_voxels(&self, body: &Body) -> impl Iterator<Item = Key> + use<> {
-        let (center, radius) = body.bounding_sphere();
+        let (center, radius) = self.sphere_in_map(body);
         let reach = radius + self.clearances[WORLD] + self.half_diagonal();
         let min = (center.coords - Vector3::repeat(reach)).into();
         let max = (center.coords + Vector3::repeat(reach)).into();
@@ -553,6 +568,34 @@ impl<'a> Surroundings<'a> {
 
     fn half_diagonal(&self) -> f64 {
         self.map.voxel_size() * 3.0_f64.sqrt() / 2.0
+    }
+
+    /// The bounding sphere of `body` in the map's frame.
+    fn sphere_in_map(&self, body: &Body) -> (Point3<f64>, f64) {
+        let (center, radius) = body.bounding_sphere();
+        (self.robot_in_map * center, radius)
+    }
+}
+
+/// The box of a voxel of the map, placed in the robot frame, which stands at `robot_in_map`
+/// in the map's frame.
+struct VoxelInRobot<'a> {
+    voxel: VoxelBox,
+    robot_in_map: &'a Isometry3<f64>,
+}
+
+impl VoxelInRobot<'_> {
+    /// The center and the radius of the sphere through the box's corners.
+    fn bounding_sphere(&self) -> (Point3<f64>, f64) {
+        let (center, radius) = self.voxel.bounding_sphere();
+        (self.robot_in_map.inverse_transform_point(&center), radius)
+    }
+}
+
+impl Support for VoxelInRobot<'_> {
+    fn core_support(&self, dir: &Vector3<f64>) -> Point3<f64> {
+        let in_map = self.voxel.core_support(&(self.robot_in_map.rotation * dir));
+        self.robot_in_map.inverse_transform_point(&in_map)
     }
 }
 
@@ -742,6 +785,7 @@ mod tests {
     use super::*;
     use crate::arm::tests::turn;
     use crate::arm::{Arm, SelfModel};
+    use crate::goal::tests::fixed_base;
     use crate::scene::{
         AttachRequest, ObjectRequest, PlanningScene, RobotLinks, RobotPart, ShapeFields,
     };
@@ -791,7 +835,10 @@ mod tests {
         geometry: &'a ChainGeometry<N>,
         self_model: Option<&'a dyn SelfModel<N>>,
     ) -> Arms<'a, N, N> {
-        Arms::new(vec![Arm::new("arm", geometry)], self_model)
+        Arms::new(
+            vec![Arm::new("arm", geometry, &fixed_base(geometry.chain()))],
+            self_model,
+        )
     }
 
     fn geometry<const N: usize>(urdf: &str, tip_link: &str) -> ChainGeometry<N> {
@@ -966,7 +1013,10 @@ mod tests {
         let second = geometry::<2>(&beside(), "b_link_2");
         let both = |self_model: Option<&'static dyn SelfModel<4>>| {
             Arms::<2, 4>::new(
-                vec![Arm::new("first", &first), Arm::new("second", &second)],
+                vec![
+                    Arm::new("first", &first, &fixed_base(first.chain())),
+                    Arm::new("second", &second, &fixed_base(second.chain())),
+                ],
                 self_model,
             )
         };
@@ -980,7 +1030,10 @@ mod tests {
         assert!(surroundings.clear_moving(&arms, &q, turn(0, &[])));
         assert!(!surroundings.clear_moving(&arms, &q, turn(1, &[0])));
         for (k, geometry) in [(0, &first), (1, &second)] {
-            let alone = Arms::<2, 2>::new(vec![Arm::new("alone", geometry)], None);
+            let alone = Arms::<2, 2>::new(
+                vec![Arm::new("alone", geometry, &fixed_base(geometry.chain()))],
+                None,
+            );
             assert_eq!(
                 surroundings.distances(&arms, &q, turn(k, &[0][..k]))[WORLD],
                 surroundings.distances(&alone, &[0.0; 2], Moving::All)[WORLD],
@@ -1011,6 +1064,72 @@ mod tests {
         );
     }
 
+    /// A quarter revolution about z and a shift of whole voxels of 2 cm and of 4 cm: it
+    /// carries each voxel center onto a voxel center but for its turn's rounding, and its
+    /// turn is not its own inverse, so a placement by the inverse turn meets other voxels.
+    fn turned_and_shifted() -> Isometry3<f64> {
+        Isometry3::from_parts(
+            nalgebra::Translation3::new(0.08, -0.16, 0.0),
+            nalgebra::UnitQuaternion::from_axis_angle(
+                &nalgebra::Vector3::z_axis(),
+                std::f64::consts::FRAC_PI_2,
+            ),
+        )
+    }
+
+    // On drawn configurations of an arm of boxes and a ball among drawn voxels near its
+    // pieces, at a drawn clearance, a map in a frame where the robot frame stands turned and
+    // shifted, its voxels where that frame places the voxels of a map in the robot frame,
+    // reads the distance and the contact the map in the robot frame reads: each body meets
+    // the map where the map's frame places it, screened, gathered and measured there.
+    #[hegel::test(test_cases = 100)]
+    fn a_map_in_another_frame_meets_each_body_where_that_frame_places_it(tc: TestCase) {
+        let geometry = geometry::<2>(BOXES_AND_A_BALL, "link_2");
+        let arms = one_arm(&geometry, None);
+        let limits = geometry.chain().limits();
+        let q: [f64; 2] = std::array::from_fn(|i| {
+            tc.draw(gs::floats().min_value(limits[i].lo).max_value(limits[i].hi))
+        });
+        let pieces = arms.bodies(&q);
+        let voxel_m = tc.draw(gs::sampled_from(&[0.02, 0.04]));
+        let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+        let voxels: Vec<Point3<f64>> = (0..count)
+            .map(|_| {
+                let piece = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(pieces.len() - 1),
+                );
+                let (center, radius) = pieces[piece].body.bounding_sphere();
+                let beyond: f64 = tc.draw(gs::floats().min_value(-0.02).max_value(0.12));
+                let p = center + tc.draw(unit_vectors()) * (radius + beyond);
+                p.map(|c| ((c / voxel_m).floor() + 0.5) * voxel_m)
+            })
+            .collect();
+        let robot_in_map = turned_and_shifted();
+        let in_robot_frame: Vec<[f64; 3]> = voxels.iter().map(|p| p.coords.into()).collect();
+        let in_other_frame: Vec<[f64; 3]> = voxels
+            .iter()
+            .map(|p| (robot_in_map * p).coords.into())
+            .collect();
+        let (robot_map, robot_field) = world(voxel_m, &in_robot_frame);
+        let (other_map, other_field) = world(voxel_m, &in_other_frame);
+        let clearance: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.15));
+        let clearances = [clearance, 0.0, 0.0];
+        let in_robot = Surroundings::new(&robot_map, &robot_field, clearances);
+        let in_other =
+            Surroundings::new(&other_map, &other_field, clearances).with_robot_in_map(robot_in_map);
+        let (robot_reads, other_reads) = (
+            in_robot.distances(&arms, &q, Moving::All)[WORLD],
+            in_other.distances(&arms, &q, Moving::All)[WORLD],
+        );
+        assert!(
+            (robot_reads - other_reads).abs() < 1e-9,
+            "{other_reads} against {robot_reads}"
+        );
+        assert_eq!(in_other.contact(&arms, &q), in_robot.contact(&arms, &q));
+    }
+
     // On drawn configurations of an arm of boxes and a ball among drawn voxels just
     // outside the bounding spheres of its pieces, at a drawn clearance, the distance the
     // screens and the bounds set aside measure equals the least distance GJK measures
@@ -1021,7 +1140,7 @@ mod tests {
     #[hegel::test(test_cases = 300)]
     fn the_distance_from_the_map_sets_aside_no_nearer_body_or_voxel(tc: TestCase) {
         let geometry = geometry::<2>(BOXES_AND_A_BALL, "link_2");
-        let arm = Arm::new("arm", &geometry);
+        let arm = Arm::new("arm", &geometry, &fixed_base(geometry.chain()));
         let limits = geometry.chain().limits();
         let q: [f64; 2] = std::array::from_fn(|i| {
             tc.draw(gs::floats().min_value(limits[i].lo).max_value(limits[i].hi))
@@ -1167,7 +1286,7 @@ mod tests {
         let still: [f64; 2] = std::array::from_fn(|i| {
             tc.draw(gs::floats().min_value(limits[i].lo).max_value(limits[i].hi))
         });
-        let parts: Vec<RobotPart> = Arm::new("standing", &geometry)
+        let parts: Vec<RobotPart> = Arm::new("standing", &geometry, &fixed_base(geometry.chain()))
             .bodies(&still)
             .into_iter()
             .map(|(_, body)| match body {
@@ -1178,11 +1297,12 @@ mod tests {
                 Body::Shape(_) => panic!("the bare arm carries no object"),
             })
             .collect();
-        let spheres: Vec<(Point3<f64>, f64)> = Arm::new("arm", &geometry)
-            .bodies(&q)
-            .iter()
-            .map(|(_, body)| body.bounding_sphere())
-            .collect();
+        let spheres: Vec<(Point3<f64>, f64)> =
+            Arm::new("arm", &geometry, &fixed_base(geometry.chain()))
+                .bodies(&q)
+                .iter()
+                .map(|(_, body)| body.bounding_sphere())
+                .collect();
         // The drawing closures take `tc` from the test, so an explicit case draws through
         // them too.
         let near_a_body = || -> [f64; 3] {
@@ -1253,14 +1373,20 @@ mod tests {
                     link_name: "link_2".to_string(),
                     touch_links: Vec::new(),
                 },
-                |_| Some(geometry.chain().root_ee_pose(&q)),
+                |_| {
+                    Some(
+                        geometry
+                            .chain()
+                            .root_ee_pose(&fixed_base(geometry.chain()), &q),
+                    )
+                },
                 &mut map,
             )
             .expect("the held object attaches to the tip");
         let field = DistanceField::of(&map);
         let objects = scene.for_arms(&["link_2"], |link| panic!("{link} is no other arm's"));
-        let riders = scene.riders("link_2", &geometry);
-        let arm = Arm::new("arm", &geometry)
+        let riders = scene.riders("link_2", &geometry, &fixed_base(geometry.chain()));
+        let arm = Arm::new("arm", &geometry, &fixed_base(geometry.chain()))
             .riding(&riders)
             .expect("the held object rides the tip");
         let [world_clearance, held_clearance]: [f64; 2] =
@@ -1355,8 +1481,12 @@ mod tests {
         });
         let (q_first, q_second) = (Arms::<2, 4>::slice(&q, 0), Arms::<2, 4>::slice(&q, 1));
         let grasp = |link: &str| match link {
-            "link_2" => first.chain().root_ee_pose(&q_first),
-            _ => second.chain().root_ee_pose(&q_second),
+            "link_2" => first
+                .chain()
+                .root_ee_pose(&fixed_base(first.chain()), &q_first),
+            _ => second
+                .chain()
+                .root_ee_pose(&fixed_base(second.chain()), &q_second),
         };
         // Each object stands up to 12 cm off its arm's tip.
         let near_the_tip = |link: &str| -> [f64; 3] {
@@ -1428,15 +1558,15 @@ mod tests {
             panic!("{link} is the grasp link of an arm of the plan")
         });
         let (first_riders, second_riders) = (
-            scene.riders("link_2", &first),
-            scene.riders("b_link_2", &second),
+            scene.riders("link_2", &first, &fixed_base(first.chain())),
+            scene.riders("b_link_2", &second, &fixed_base(second.chain())),
         );
         let arms = Arms::<2, 4>::new(
             vec![
-                Arm::new("first", &first)
+                Arm::new("first", &first, &fixed_base(first.chain()))
                     .riding(&first_riders)
                     .expect("its object rides the tip"),
-                Arm::new("second", &second)
+                Arm::new("second", &second, &fixed_base(second.chain()))
                     .riding(&second_riders)
                     .expect("its object rides the tip"),
             ],

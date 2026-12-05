@@ -84,6 +84,11 @@ impl Start {
     pub(crate) fn from_time(time: SystemTime) -> Result<Self, TimeError> {
         nanos_since_epoch(time).map(Self)
     }
+
+    /// The start as a time, as a message carries one.
+    pub(crate) fn time(self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_nanos(self.0)
+    }
 }
 
 /// A time that a stamp or a start does not hold: one before the Unix epoch, or one more

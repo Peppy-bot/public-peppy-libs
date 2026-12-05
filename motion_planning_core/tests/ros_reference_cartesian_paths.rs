@@ -29,7 +29,7 @@ use cartesian_scenes::corners;
 #[cfg(target_arch = "x86_64")]
 use cartesian_scenes::path_answer;
 use common::on_line;
-use openarm_v2::{ARMS, JOINTS, LEFT};
+use openarm_v2::{ARMS, JOINTS, LEFT, fixed_base};
 
 /// The difference allowed between two fractions of the same steps: their rounding.
 const FRACTION_TOLERANCE: f64 = 1e-12;
@@ -126,11 +126,12 @@ impl Compared<'_> {
 /// The cases of `case`, each as the tests read it.
 fn compared(case: &Case) -> Vec<Compared<'_>> {
     let geometry = geometry::<JOINTS>(&case.arm, &case.robot);
+    let base = fixed_base(geometry.chain());
     case.cases
         .iter()
         .enumerate()
         .map(|(index, c)| {
-            let corners = corners(geometry.chain(), &case.arm.grasp_link, &c.request);
+            let corners = corners(geometry.chain(), &base, &case.arm.grasp_link, &c.request);
             Compared {
                 index,
                 case: c,

@@ -41,7 +41,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use chain_kinematics::{
-    Aims, Chain, Draws, Ends, IkSolver, JointKind, LinePrecision, LineSolver, LineState,
+    Aims, BaseFrame, Chain, Draws, Ends, IkSolver, JointKind, LinePrecision, LineSolver, LineState,
     MAX_RESOLUTION, PRECISION, PRECISION_M, PRECISION_RAD, SEARCH_ITERATIONS, WalkEnd, interpolate,
     line_blends, line_extents, line_precision, walk_line,
 };
@@ -148,14 +148,16 @@ pub fn cartesian_path<const N: usize>(
     arms: &Arms<N, N>,
     request: &CartesianRequest<N>,
 ) -> Result<CartesianPath<N>, CartesianFailure> {
-    let chain = arms.arms()[0].geometry().chain();
+    let arm = &arms.arms()[0];
+    let (chain, base) = (arm.geometry().chain(), arm.base());
     let FollowedFrame(frame) = request.frame;
     poses_in_range(request.waypoints).map_err(CartesianFailure::Request)?;
     let start = start_of(arms, request)?;
     let follower = Follower {
         chain,
+        base: *base,
         frame,
-        ik: IkSolver::new(chain, frame.into(), Aims::Both, Ends::Converged),
+        ik: IkSolver::new(chain, base, frame.into(), Aims::Both, Ends::Converged),
         draws: RefCell::new(Draws::new(request.seed)),
         judge: match request.collisions {
             Collisions::Checked {
@@ -170,7 +172,7 @@ pub fn cartesian_path<const N: usize>(
             Collisions::Unchecked => Judge::Unchecked,
         },
         stop: request.stop,
-        probe_spacing: probe_spacing(chain, frame),
+        probe_spacing: probe_spacing(chain, base, frame),
     };
     let (reached, lines) = follower.walk(start, request.waypoints)?;
     let reached = follower.moved_path(arms, request, reached, &Lines::new(lines))?;
@@ -364,6 +366,8 @@ impl<const N: usize> Judge<'_, N> {
 /// What follows the lines with the frame.
 struct Follower<'a, const N: usize> {
     chain: &'a Chain<N>,
+    /// Where the chain's base stands: the frame of the lines' poses.
+    base: BaseFrame,
     frame: Frame,
     ik: IkSolver<'a, N>,
     draws: RefCell<Draws>,
@@ -379,7 +383,7 @@ impl<const N: usize> LineSolver<N> for Follower<'_, N> {
     }
 
     fn pose(&self, q: &[f64; N]) -> Isometry3<f64> {
-        frame_pose_at(&self.chain.at(q), self.frame)
+        frame_pose_at(&self.chain.at(&self.base, q), self.frame)
     }
 }
 
@@ -636,14 +640,18 @@ fn share_along<const N: usize>(q: &[f64; N], a: &[f64; N], b: &[f64; N]) -> f64 
     (ahead / run).clamp(0.0, 1.0)
 }
 
-/// The spacing of the probes of a rounded path of `chain` that follows `frame`, in the
-/// joints' L2 distance: so short that the frame moves at most `PROBE_MOTION_M` and turns
-/// at most `PROBE_TURN_RAD` between two. The frame moves at most its lever times the
-/// distance (`frame_lever`), and turns at most the sum of the joints' turns, at most the
-/// square root of N times their L2 distance.
-fn probe_spacing<const N: usize>(chain: &Chain<N>, frame: Frame) -> PositiveFinite {
+/// The spacing of the probes of a rounded path of `chain`, its base at `base`, that follows
+/// `frame`, in the joints' L2 distance: so short that the frame moves at most
+/// `PROBE_MOTION_M` and turns at most `PROBE_TURN_RAD` between two. The frame moves at most
+/// its lever times the distance (`frame_lever`), and turns at most the sum of the joints'
+/// turns, at most the square root of N times their L2 distance.
+fn probe_spacing<const N: usize>(
+    chain: &Chain<N>,
+    base: &BaseFrame,
+    frame: Frame,
+) -> PositiveFinite {
     let spacing =
-        (PROBE_MOTION_M / frame_lever(chain, frame)).min(PROBE_TURN_RAD / (N as f64).sqrt());
+        (PROBE_MOTION_M / frame_lever(chain, base, frame)).min(PROBE_TURN_RAD / (N as f64).sqrt());
     PositiveFinite::parse(spacing).expect("a lever and a joint count give a positive spacing")
 }
 
@@ -652,9 +660,10 @@ fn probe_spacing<const N: usize>(chain: &Chain<N>, frame: Frame) -> PositiveFini
 /// across the links between them, at most the sum of the distances from each joint's
 /// origin to the next one's and from the last one's to the frame, each fixed by the link
 /// between them, a prismatic joint's grown by its farthest travel; a prismatic joint
-/// moves the frame as far as it slides.
-fn frame_lever<const N: usize>(chain: &Chain<N>, frame: Frame) -> f64 {
-    let posed = chain.at(&[0.0; N]);
+/// moves the frame as far as it slides. The chain is posed on its base at `base`; the
+/// distances are the same wherever the base stands.
+fn frame_lever<const N: usize>(chain: &Chain<N>, base: &BaseFrame, frame: Frame) -> f64 {
+    let posed = chain.at(base, &[0.0; N]);
     let limits = chain.limits();
     let travel = |j: usize| match posed.kind(j) {
         JointKind::Prismatic { .. } => limits[j].lo.abs().max(limits[j].hi.abs()),
@@ -690,7 +699,7 @@ mod tests {
 
     use super::*;
     use crate::arm::Arm;
-    use crate::goal::tests::{LEFT, left_arm, openarm_v2};
+    use crate::goal::tests::{LEFT, fixed_base, left_arm, openarm_v2};
     use crate::plan::tests::world;
     use crate::scene::Objects;
 
@@ -715,18 +724,19 @@ mod tests {
     const SHORT_TURN_RAD: f64 = 0.01;
     const LONG_TURN_RAD: f64 = 0.6;
 
-    /// The closed form of `srs_model`, from the state before at its arm angle.
-    struct ClosedForm<'a>(&'a srs_model::Arm);
+    /// The closed form of `srs_model`, from the state before at its arm angle, the arm's
+    /// base at the frame it holds.
+    struct ClosedForm<'a>(&'a srs_model::Arm, BaseFrame);
 
     impl LineSolver<7> for ClosedForm<'_> {
         fn solve(&self, pose: &Isometry3<f64>, from: &LineState<7>, _to: f64) -> Option<[f64; 7]> {
             self.0
-                .solve_ik(&self.0.base_pose(pose), ArmAnglePolicy::FromSeed, &from.q)
+                .solve_ik(&self.1.base_pose(pose), ArmAnglePolicy::FromSeed, &from.q)
                 .map(|solution| solution.q)
         }
 
         fn pose(&self, q: &[f64; 7]) -> Isometry3<f64> {
-            self.0.root_ee_pose(q)
+            self.0.root_ee_pose(&self.1, q)
         }
     }
 
@@ -739,20 +749,28 @@ mod tests {
         judge: Judge<'a, N>,
         stop: Option<&'a AtomicBool>,
     ) -> Follower<'a, N> {
+        let base = fixed_base(chain);
         Follower {
             chain,
+            base,
             frame: Frame::GraspPoint,
-            ik: IkSolver::new(chain, Frame::GraspPoint.into(), Aims::Both, Ends::Converged),
+            ik: IkSolver::new(
+                chain,
+                &base,
+                Frame::GraspPoint.into(),
+                Aims::Both,
+                Ends::Converged,
+            ),
             draws: RefCell::new(Draws::new(1)),
             judge,
             stop,
-            probe_spacing: probe_spacing(chain, Frame::GraspPoint),
+            probe_spacing: probe_spacing(chain, &base, Frame::GraspPoint),
         }
     }
 
     /// The grasp point's pose at `q`, 0.1 m lower.
     fn lowered(chain: &Chain<7>, q: &[f64; 7]) -> Isometry3<f64> {
-        let pose = chain.root_ee_pose(q);
+        let pose = chain.root_ee_pose(&fixed_base(chain), q);
         Isometry3::from_parts(
             Translation3::from(pose.translation.vector - Vector3::z() * 0.1),
             pose.rotation,
@@ -797,7 +815,7 @@ mod tests {
     /// The grasp point's line 0.1 m down from `GRIPPER_DOWN`.
     fn line_down(chain: &Chain<7>) -> Lines {
         Lines::new(vec![Line {
-            from: chain.root_ee_pose(&GRIPPER_DOWN),
+            from: chain.root_ee_pose(&fixed_base(chain), &GRIPPER_DOWN),
             to: lowered(chain, &GRIPPER_DOWN),
         }])
     }
@@ -842,11 +860,12 @@ mod tests {
     #[test]
     fn a_halved_state_takes_its_place_along_the_lines() {
         let chain = left_arm();
+        let base = fixed_base(&chain);
         let follower = follower_of(&chain, Judge::Unchecked, None);
         let end = lowered(&chain, &GRIPPER_DOWN);
         let lines = Lines::new(vec![
             Line {
-                from: chain.root_ee_pose(&GRIPPER_DOWN),
+                from: chain.root_ee_pose(&base, &GRIPPER_DOWN),
                 to: end,
             },
             Line { from: end, to: end },
@@ -912,14 +931,18 @@ mod tests {
             .expect("an SRS arm")
             .with_tool_link(&left.grasp_link)
             .expect("its grasp point");
+        let closed_form_base = closed_form
+            .base_frame_at(&[])
+            .expect("OpenArm v2's arms stand on fixed joints");
         let chain = left_arm();
+        let base = fixed_base(&chain);
         let limits = chain.limits();
         let kdl = follower_of(&chain, Judge::Unchecked, None);
         let mut draws = Draws::new(20261105);
         let (mut steps, mut completed) = (0_usize, 0_usize);
         for _ in 0..LINES {
             let start = draws.within(&limits);
-            let from = chain.root_ee_pose(&start);
+            let from = chain.root_ee_pose(&base, &start);
             let moved: Vector3<f64> =
                 Vector3::from_fn(|_, _| draws.between(-LINE_REACH_M, LINE_REACH_M));
             let turned: Vector3<f64> =
@@ -936,7 +959,12 @@ mod tests {
                 q: start,
             };
             for blend in line.blends() {
-                let Some(next) = step_of(&ClosedForm(&closed_form), &line, here, blend) else {
+                let Some(next) = step_of(
+                    &ClosedForm(&closed_form, closed_form_base),
+                    &line,
+                    here,
+                    blend,
+                ) else {
                     break;
                 };
                 steps += 1;
@@ -1008,7 +1036,9 @@ mod tests {
     /// The end of the line from `UPPER_BRANCH` on which the shoulder reaches its limit on
     /// the start's elbow branch, while the other branch still reaches the line.
     fn past_the_shoulder_limit(geometry: &ChainGeometry<3>) -> Isometry3<f64> {
-        let from = geometry.chain().root_ee_pose(&UPPER_BRANCH);
+        let from = geometry
+            .chain()
+            .root_ee_pose(&fixed_base(geometry.chain()), &UPPER_BRANCH);
         Isometry3::from_parts(
             Translation3::new(from.translation.x, -from.translation.y, 0.0),
             UnitQuaternion::identity(),
@@ -1024,11 +1054,15 @@ mod tests {
     /// the states at the ends of the first two, and at `blend` of the long one, its end's
     /// joints.
     fn past_a_line_that_stands_still(chain: &Chain<3>, blend: f64) -> (Vec<Reached<3>>, Lines) {
+        let base = fixed_base(chain);
         let (near, far) = (turned(SHORT_TURN_RAD), turned(LONG_TURN_RAD));
-        let (near_pose, far_pose) = (chain.root_ee_pose(&near), chain.root_ee_pose(&far));
+        let (near_pose, far_pose) = (
+            chain.root_ee_pose(&base, &near),
+            chain.root_ee_pose(&base, &far),
+        );
         let lines = Lines::new(vec![
             Line {
-                from: chain.root_ee_pose(&UPPER_BRANCH),
+                from: chain.root_ee_pose(&base, &UPPER_BRANCH),
                 to: near_pose,
             },
             Line {
@@ -1072,9 +1106,12 @@ mod tests {
     #[test]
     fn a_fault_past_a_line_that_stands_still_counts_that_line_whole() {
         let geometry = elbow_arm();
+        let base = fixed_base(geometry.chain());
         let chain = geometry.chain();
-        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry)], None);
-        let on_the_way = chain.root_ee_pose(&turned(LONG_TURN_RAD / 2.0)).translation;
+        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry, &base)], None);
+        let on_the_way = chain
+            .root_ee_pose(&base, &turned(LONG_TURN_RAD / 2.0))
+            .translation;
         let (map, field) = world(
             VOXEL_M,
             [-0.7, -0.7, -0.1],
@@ -1084,6 +1121,7 @@ mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -1109,8 +1147,9 @@ mod tests {
     #[test]
     fn a_leg_no_state_halves_past_a_line_that_stands_still_counts_that_line_whole() {
         let geometry = elbow_arm();
+        let base = fixed_base(geometry.chain());
         let chain = geometry.chain();
-        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry)], None);
+        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry, &base)], None);
         let (reached, lines) = past_a_line_that_stands_still(chain, MAX_RESOLUTION / 2.0);
         let request = elbow_request(&geometry, Collisions::Unchecked);
         let path = follower_of(chain, Judge::Unchecked, None)
@@ -1124,8 +1163,9 @@ mod tests {
     #[test]
     fn a_set_stop_ends_the_moved_path() {
         let geometry = elbow_arm();
+        let base = fixed_base(geometry.chain());
         let chain = geometry.chain();
-        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry)], None);
+        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry, &base)], None);
         let stop = AtomicBool::new(true);
         let (reached, lines) = past_a_line_that_stands_still(chain, 1.0);
         let request = elbow_request(&geometry, Collisions::Unchecked);
@@ -1142,8 +1182,9 @@ mod tests {
     #[test]
     fn a_stray_beside_the_run_halves_the_leg_it_can() {
         let geometry = elbow_arm();
+        let base = fixed_base(geometry.chain());
         let chain = geometry.chain();
-        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry)], None);
+        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry, &base)], None);
         let (map, field) = world(
             VOXEL_M,
             [-0.7, -0.7, -0.1],
@@ -1153,6 +1194,7 @@ mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
@@ -1175,7 +1217,8 @@ mod tests {
     #[test]
     fn the_search_answers_the_branch_that_keeps_the_clearance() {
         let geometry = elbow_arm();
-        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry)], None);
+        let base = fixed_base(geometry.chain());
+        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry, &base)], None);
         let (map, field) = world(
             VOXEL_M,
             [-0.7, -0.7, -0.1],
@@ -1185,12 +1228,13 @@ mod tests {
         let scene = Scene {
             map: &map,
             field: &field,
+            robot_in_map: Isometry3::identity(),
             stamp: 0,
             objects: Objects::none(),
         };
         let checks = PathChecks::new(&arms, &scene, OTHER_BRANCH, MIN_CLEARANCE_M);
         let follower = follower_of(geometry.chain(), Judge::Checked(Box::new(checks)), None);
-        let pose = geometry.chain().root_ee_pose(&UPPER_BRANCH);
+        let pose = geometry.chain().root_ee_pose(&base, &UPPER_BRANCH);
         let q = follower
             .solve_from(&UPPER_BRANCH, &OTHER_BRANCH, &pose)
             .expect("the other branch keeps the clearance");
@@ -1219,7 +1263,8 @@ mod tests {
     #[test]
     fn a_line_that_needs_a_jump_in_joint_space_ends_before_it() {
         let geometry = elbow_arm();
-        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry)], None);
+        let base = fixed_base(geometry.chain());
+        let arms: Arms<3, 3> = Arms::new(vec![Arm::new("arm", &geometry, &base)], None);
         let start = UPPER_BRANCH;
         let target = past_the_shoulder_limit(&geometry);
         let path = cartesian_path(

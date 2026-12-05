@@ -122,12 +122,13 @@
 
 use std::collections::BTreeMap;
 
+use control_core::footprint::is_point_inside_polygon;
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
 use control_core::time::{elapsed_ns, nanoseconds, seconds};
 use control_core::twist::PlanarTwist;
 
-use crate::footprint::{PaddedFootprint, is_point_inside_polygon};
+use crate::footprint::PaddedFootprint;
 use crate::grid::CostGrid;
 use crate::obstacles::LiveObstacles;
 

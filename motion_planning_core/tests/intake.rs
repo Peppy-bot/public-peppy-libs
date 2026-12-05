@@ -3,8 +3,9 @@
 //! took between them, each arriving after the next measurement. Each frame, cut out where
 //! the history puts the robot at its stamp, marks nothing; cut out where the robot stood at
 //! the newest measurement, it marks the arm. A depth point inside an object of the planning
-//! scene, or inside an object the left hand holds where the hand stood at the frame's
-//! stamp, marks nothing.
+//! scene, inside an object the left hand holds where the hand stood at the frame's stamp, or
+//! inside the arm, marks nothing, in a map in the root's frame and in a map in odom, where the
+//! root stands turned and shifted.
 
 mod common;
 mod openarm_v2;
@@ -15,7 +16,7 @@ use std::time::{Duration, SystemTime};
 use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
 use collision_geometry::chain::{BodyMask, Padding, PlacedMask, Rider, RiderBody};
 use control_core::positive_finite::PositiveFinite;
-use frame_tree::Transform;
+use frame_tree::{FrameName, Transform};
 use motion_planning_core::{
     Arms, AttachRequest, DepthCamera, JointHistory, ObjectRequest, PlanningScene, RobotLinks,
     RobotMask, ShapeFields, insert_cut_out,
@@ -25,7 +26,7 @@ use occupancy_map::{Bounds, Scan, VoxelMap};
 use robot_description::{ArmId, PerArm, states};
 
 use common::{MESHES, root_frame};
-use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, Robot, posture};
+use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, Robot, fixed_base, posture};
 
 /// The joints of both arms.
 const BOTH: usize = ARMS * JOINTS;
@@ -125,11 +126,15 @@ fn depth_camera() -> DepthCamera {
 /// renderer places the pieces itself.
 fn frame_of(joints: &Joints) -> Vec<u8> {
     let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
-    let chains = PerArm::<_, ARMS>::from_fn(|id| (id, OPENARM_V2.arms[id].mask(none)));
+    let chains = PerArm::<_, ARMS>::from_fn(|id| {
+        let geometry = &OPENARM_V2.arms[id];
+        (id, fixed_base(geometry.chain()), geometry.mask(none))
+    });
     let riders = fingers();
     let carried = BodyMask::of(
         PerArm::<(), ARMS>::ids().flat_map(|id| {
-            let posed = OPENARM_V2.arms[id].chain().at(&arm(joints, id));
+            let chain = OPENARM_V2.arms[id].chain();
+            let posed = chain.at(&fixed_base(chain), &arm(joints, id));
             riders[id].iter().map(move |finger| {
                 let hand = posed.link_pose_root(finger.segment);
                 let RiderBody::Part(part) = finger.body else {
@@ -140,10 +145,14 @@ fn frame_of(joints: &Joints) -> Vec<u8> {
         }),
         none,
     );
-    let body = OPENARM_V2.body.mask(none);
+    let body = OPENARM_V2
+        .body
+        .place(&[])
+        .expect("OpenArm v2's body stands on fixed joints")
+        .mask(none);
     let parts: Vec<PlacedMask> = chains
         .iter()
-        .map(|(id, mask)| mask.at(&arm(joints, *id)))
+        .map(|(id, base, mask)| mask.at(base, &arm(joints, *id)))
         .chain([carried.placed(), body.placed()])
         .collect();
     let camera = camera_pose();
@@ -196,14 +205,46 @@ enum CutAt {
     Newest,
 }
 
+/// The box about the robot and the camera, in the frame of the URDF root.
+const ABOUT_THE_ROBOT: Bounds = Bounds {
+    min: [-0.4, -1.0, 0.0],
+    max: [1.2, 1.0, 1.6],
+};
+
 /// An empty map of 2.5 cm voxels about the robot and the camera.
 fn empty_map() -> VoxelMap {
+    map_about_the_robot(&root_frame(), &Isometry3::identity())
+}
+
+/// An empty map of 2.5 cm voxels in `frame`, over the box along its axes that holds
+/// `ABOUT_THE_ROBOT` where `root` places it.
+fn map_about_the_robot(frame: &FrameName, root: &Isometry3<f64>) -> VoxelMap {
+    let Bounds { min, max } = ABOUT_THE_ROBOT;
+    let corners: Vec<Point3<f64>> = (0..8)
+        .map(|k| {
+            let pick = |axis: usize| {
+                if k >> axis & 1 == 0 {
+                    min[axis]
+                } else {
+                    max[axis]
+                }
+            };
+            root * Point3::new(pick(0), pick(1), pick(2))
+        })
+        .collect();
+    let along = |axis: usize, pick: fn(f64, f64) -> f64| {
+        corners
+            .iter()
+            .map(|corner| corner[axis])
+            .reduce(pick)
+            .expect("eight corners")
+    };
     VoxelMap::new(
-        root_frame(),
+        frame.clone(),
         PositiveFinite::parse(0.025).expect("a positive voxel size"),
         Bounds {
-            min: [-0.4, -1.0, 0.0],
-            max: [1.2, 1.0, 1.6],
+            min: std::array::from_fn(|axis| along(axis, f64::min)),
+            max: std::array::from_fn(|axis| along(axis, f64::max)),
         },
     )
     .expect("a map")
@@ -233,8 +274,13 @@ fn replay(recording: &[Event], cut_at: CutAt) -> VoxelMap {
                     points: &points,
                     max_range_m: PositiveFinite::parse(2.0).expect("a positive range"),
                 };
-                insert_cut_out(&mut map, &scan, &robot_at(&joints, &riders, padding))
-                    .expect("the scan stands in the map's frame");
+                insert_cut_out(
+                    &mut map,
+                    &scan,
+                    &robot_at(&joints, &riders, padding),
+                    Transform::IDENTITY,
+                )
+                .expect("the scan stands in the map's frame");
             }
         }
     }
@@ -302,14 +348,15 @@ fn occupied(map: &VoxelMap, point: [f64; 3]) -> bool {
     map.is_occupied(map.key(point).expect("a point inside the map"))
 }
 
-// The left hand holds a block 8 cm past its grasp point, attached where the arm stands
-// now; a table stands apart from the robot. A frame taken with the left elbow bent half a
-// radian from now sees a point on the table, a point at the block's center where the hand
-// then held it, and one at its center where the hand holds it now. Cut out with the
-// scene, the first two mark nothing and the third is a hit; cut out with the robot alone,
-// the first two are hits.
-#[test]
-fn a_depth_point_inside_an_object_or_a_held_one_marks_nothing() {
+/// What a frame marks of the scene where the left hand holds a block 8 cm past its grasp
+/// point, attached where the arm stands now, and a table stands apart from the robot, in a
+/// map in `frame` where the robot's URDF root stands at `root`, the scene holding the table
+/// there. The frame, taken with the left elbow bent half a radian from now, sees a point on
+/// the table, a point at the block's center where the hand then held it, one at its center
+/// where the hand holds it now, and the origin of a link of the left arm inside the arm, each
+/// placed by `root`: whether each marks the map, cut out with the scene, and cut out with the
+/// robot alone.
+fn marks_with_the_root_at(frame: &FrameName, root: &Isometry3<f64>) -> ([bool; 4], [bool; 4]) {
     let grasp_links: Vec<String> = DESCRIPTION
         .arms()
         .iter()
@@ -317,21 +364,19 @@ fn a_depth_point_inside_an_object_or_a_held_one_marks_nothing() {
         .collect();
     let left_grasp = grasp_links[LEFT.place()].as_str();
     let mut scene = PlanningScene::new(RobotLinks::new(grasp_links.clone(), grasp_links.clone()));
-    let mut map = empty_map();
+    let mut map = map_about_the_robot(frame, root);
     let (now, then) = (bent(0.0), bent(0.5));
     let left = &OPENARM_V2.arms[LEFT];
-    let hand_at = |joints: &Joints| left.chain().root_ee_pose(&arm(joints, LEFT));
-    let held_at = |joints: &Joints| -> [f64; 3] {
-        (hand_at(joints) * Point3::new(0.0, 0.0, 0.08))
-            .coords
-            .into()
-    };
-    let table = [1.0, 0.0, 0.1];
+    let left_base = fixed_base(left.chain());
+    let hand_at = |joints: &Joints| left.chain().root_ee_pose(&left_base, &arm(joints, LEFT));
+    let held_at = |joints: &Joints| hand_at(joints) * Point3::new(0.0, 0.0, 0.08);
+    let table = Point3::new(1.0, 0.0, 0.1);
+    let in_map = |point: Point3<f64>| -> [f64; 3] { (root * point).coords.into() };
     scene
         .apply_collision_objects(
             &[
-                add_box("table", table, [0.3, 0.3, 0.04]),
-                add_box("block", held_at(&now), [0.04; 3]),
+                add_box("table", in_map(table), [0.3, 0.3, 0.04]),
+                add_box("block", in_map(held_at(&now)), [0.04; 3]),
             ],
             &mut map,
         )
@@ -343,15 +388,14 @@ fn a_depth_point_inside_an_object_or_a_held_one_marks_nothing() {
                 link_name: left_grasp.to_string(),
                 touch_links: Vec::new(),
             },
-            |link| (link == left_grasp).then(|| hand_at(&now)),
+            |link| (link == left_grasp).then(|| root * hand_at(&now)),
             &mut map,
         )
         .expect("the block attaches to the left hand");
-    let points = [table, held_at(&then), held_at(&now)];
     let fingers = fingers();
     let riders = PerArm::from_fn(|id| {
         let held = if id == LEFT {
-            scene.riders(left_grasp, left)
+            scene.riders(left_grasp, left, &left_base)
         } else {
             Vec::new()
         };
@@ -363,32 +407,77 @@ fn a_depth_point_inside_an_object_or_a_held_one_marks_nothing() {
         .mask(&joints, &riders, padding)
         .with_objects(scene.standing_shapes());
     let robot_alone = OPENARM_V2.mask(&joints, &fingers, padding);
-    let sensor =
-        Transform::new([0.4, 0.0, 1.5], frame_tree::UnitQuaternion::IDENTITY).expect("a pose");
+    let inside_the_arm = {
+        let posed = left.chain().at(&left_base, &arm(&then, LEFT));
+        let parts = robot_alone.placed();
+        (0..JOINTS)
+            .map(|k| Point3::from(posed.link_pose_root(k).translation.vector))
+            .find(|origin| parts.iter().any(|part| part.contains(origin)))
+            .expect("the origin of a link of the left arm inside the arm")
+    };
+    let points = [table, held_at(&then), held_at(&now), inside_the_arm].map(in_map);
+    let sensor = Transform::new(
+        in_map(Point3::new(0.4, 0.0, 1.5)),
+        frame_tree::UnitQuaternion::IDENTITY,
+    )
+    .expect("a pose");
     let relative: Vec<[f32; 3]> = points
         .iter()
         .map(|p| std::array::from_fn(|i| (p[i] - sensor.position()[i]) as f32))
         .collect();
-    let root = root_frame();
     let scan = Scan {
-        frame: &root,
+        frame,
         sensor,
         points: &relative,
         max_range_m: PositiveFinite::parse(3.0).expect("a positive range"),
     };
+    let root_pose = Transform::try_from(root).expect("a finite pose");
     let marked = |robot: &RobotMask<JOINTS>| {
-        let mut fresh = empty_map();
-        insert_cut_out(&mut fresh, &scan, robot).expect("the scan stands in the map's frame");
+        let mut fresh = map_about_the_robot(frame, root);
+        insert_cut_out(&mut fresh, &scan, robot, root_pose)
+            .expect("the scan stands in the map's frame");
         points.map(|point| occupied(&fresh, point))
     };
+    (marked(&with_scene), marked(&robot_alone))
+}
+
+// A frame cut out with the scene marks nothing on the table or in the block where the hand
+// held it at the frame's stamp, nor inside the arm, and marks the block where the hand holds
+// it now; cut out with the robot alone, it marks the table and the block both times.
+#[test]
+fn a_depth_point_inside_an_object_or_a_held_one_marks_nothing() {
+    let (with_scene, robot_alone) = marks_with_the_root_at(&root_frame(), &Isometry3::identity());
     assert_eq!(
-        marked(&with_scene),
-        [false, false, true],
+        with_scene,
+        [false, false, true, false],
         "cut out with the scene"
     );
     assert_eq!(
-        marked(&robot_alone),
-        [true, true, true],
+        robot_alone,
+        [true, true, true, false],
+        "cut out with the robot alone"
+    );
+}
+
+// A frame in odom, where the robot's root stands turned and shifted, as on a mobile base: the
+// map cuts the arm and the block the hand holds out where the root places them, and the table
+// where it stands in odom, so each point marks as it does in the root's own frame.
+#[test]
+fn a_frame_in_another_frame_cuts_the_robot_out_where_its_root_stands() {
+    let odom = FrameName::parse("odom").expect("a frame name");
+    let root = Isometry3::from_parts(
+        Translation3::new(2.0, 1.0, 0.0),
+        UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 0.7),
+    );
+    let (with_scene, robot_alone) = marks_with_the_root_at(&odom, &root);
+    assert_eq!(
+        with_scene,
+        [false, false, true, false],
+        "cut out with the scene"
+    );
+    assert_eq!(
+        robot_alone,
+        [true, true, true, false],
         "cut out with the robot alone"
     );
 }

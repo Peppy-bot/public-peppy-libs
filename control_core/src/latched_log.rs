@@ -65,7 +65,7 @@ impl LatchedLog {
 mod tests {
     use super::*;
 
-    use crate::test_support::Logged;
+    use node_test_support::Logged;
 
     #[test]
     fn a_run_latches_until_a_success_rearms_it() {

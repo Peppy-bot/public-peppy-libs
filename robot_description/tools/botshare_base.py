@@ -104,27 +104,28 @@ SRDF_HEADER = """<!--
 -->"""
 
 
-def fetch_package(dest: Path) -> None:
-    """Writes PACKAGE_FILES under `dest`, each from SOURCE at COMMIT."""
-    for path in PACKAGE_FILES:
+def fetch(source: str, files: list[str], dest: Path) -> None:
+    """Writes each of `files` under `dest` at its path, from `source`, a directory of a
+    repository at a commit."""
+    for path in files:
         target = dest / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        with urlopen(f"{SOURCE}/{path}") as response:
+        with urlopen(f"{source}/{path}") as response:
             target.write_bytes(response.read())
 
 
-def upstream_license() -> str:
-    """The licence of the repository at COMMIT, its LICENSE file."""
-    with urlopen(f"{REPOSITORY}/LICENSE") as response:
+def license_of(repository: str) -> str:
+    """The license of `repository`, a repository at a commit: its LICENSE file."""
+    with urlopen(f"{repository}/LICENSE") as response:
         return response.read().decode()
 
 
-def license_comment(license_text: str) -> str:
-    """`license_text` as an XML comment, each line indented."""
+def license_comment(name: str, license_text: str) -> str:
+    """`license_text`, the license of the repository `name`, as an XML comment, each line indented."""
     if "--" in license_text:
-        sys.exit("the upstream licence holds '--', which an XML comment cannot carry")
+        sys.exit(f"the license of {name} holds '--', which an XML comment cannot carry")
     lines = [f"  {line}".rstrip() for line in license_text.strip().splitlines()]
-    return "<!--\n  The licence of openamr-platform-sw, which covers this file:\n\n" + "\n".join(lines) + "\n-->"
+    return f"<!--\n  The licence of {name}, which covers this file:\n\n" + "\n".join(lines) + "\n-->"
 
 
 def expanded(package: Path) -> ET.Element:
@@ -257,38 +258,47 @@ def disabled_pairs(root: ET.Element) -> list[tuple[str, str, str]]:
     ]
 
 
-def urdf_text(root: ET.Element, license_text: str) -> str:
+def urdf_text(header: str, licenses: list[str], root: ET.Element) -> str:
+    """A model's URDF: `header`, then each of `licenses`, then `root`."""
     ET.indent(root, space="  ")
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
-        + URDF_HEADER
+        + header
         + "\n"
-        + license_comment(license_text)
-        + "\n"
+        + "".join(f"{license}\n" for license in licenses)
         + ET.tostring(root, encoding="unicode")
         + "\n"
     )
 
 
-def srdf_text(pairs: list[tuple[str, str, str]]) -> str:
-    lines = [f'    <disable_collisions link1="{a}" link2="{b}" reason="{reason}"/>' for a, b, reason in pairs]
+def srdf_text(header: str, model: str, lines: list[str]) -> str:
+    """A model's SRDF: `header`, then the robot `model` holding `lines`."""
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
-        + SRDF_HEADER
-        + f'\n<robot name="{MODEL}">\n'
+        + header
+        + f'\n<robot name="{model}">\n'
         + "\n".join(lines)
         + "\n</robot>\n"
     )
 
 
+def pair_lines(pairs: list[tuple[str, str, str]]) -> list[str]:
+    """The SRDF lines that disable `pairs`, each (link1, link2, reason)."""
+    return [f'    <disable_collisions link1="{a}" link2="{b}" reason="{reason}"/>' for a, b, reason in pairs]
+
+
 def model_files() -> dict[str, str]:
     with tempfile.TemporaryDirectory() as scratch:
         package = Path(scratch)
-        fetch_package(package)
+        fetch(SOURCE, PACKAGE_FILES, package)
         depth, scan = sensor_ranges(package)
         root = adapted(expanded(package), depth, scan)
         pairs = disabled_pairs(root)
-        return {f"{MODEL}.urdf": urdf_text(root, upstream_license()), f"{MODEL}.srdf": srdf_text(pairs)}
+        licenses = [license_comment("openamr-platform-sw", license_of(REPOSITORY))]
+        return {
+            f"{MODEL}.urdf": urdf_text(URDF_HEADER, licenses, root),
+            f"{MODEL}.srdf": srdf_text(SRDF_HEADER, MODEL, pair_lines(pairs)),
+        }
 
 
 def main() -> None:
