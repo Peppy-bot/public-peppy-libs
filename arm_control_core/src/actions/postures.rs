@@ -128,7 +128,7 @@ impl PostureClaims {
 /// - a leader that streams a gripper the goal closes: `leader_streaming`.
 ///   A gripper whose follower delivers no fresh state refuses nothing: the
 ///   coordinator gives it no command
-///   ([`GripperGoal::end_on_stale_follower`]), so a robot with a silent
+///   (`GripperGoal::end_on_stale_follower`), so a robot with a silent
 ///   gripper still parks its arms;
 /// - a limb that executes another move: `precondition_failed`.
 ///
@@ -436,9 +436,9 @@ async fn measured_arm_poses(
 }
 
 /// Run the admitted goal `ctx` of `action`, its `claims` the ones its
-/// admission made ([`run_posture`]), each arm to its `posture`, then end it:
+/// admission made (`run_posture`), each arm to its `posture`, then end it:
 /// a goal that completes or ends cancelled gives the grasp poses that the
-/// coordinator measures then over `requests` ([`measured_arm_poses`], on
+/// coordinator measures then over `requests` (`measured_arm_poses`, on
 /// `clock`, the node's clock), in `robot_frame`; one that fails, or whose
 /// poses have no time, fails. An end that does not reach the caller is
 /// logged.

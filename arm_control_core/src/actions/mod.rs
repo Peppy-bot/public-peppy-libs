@@ -5,7 +5,7 @@
 //! every limb and on the base ([`lift`]); a posture goal also waits for the
 //! shares of the limbs it moves and ends with their one result, and an
 //! execute_joint_path goal for the share of each of its arms
-//! ([`collect_ends`]); the stop and the plan check ask the coordinator and
+//! (`collect_ends`); the stop and the plan check ask the coordinator and
 //! answer what it says. The contact gap every arm goal names is parsed here,
 //! the times and the tolerances every move goal names by control_core's parses
 //! ([`MoveSeconds`](control_core::move_seconds::MoveSeconds),
@@ -148,7 +148,7 @@ pub type MoveSlots = PerArm<MoveSlot, ARMS>;
 
 /// Admit a move on one limb: [`check_limb_free`], then claim the limb's
 /// move slot, or its refusal while another move or a holder holds it
-/// ([`busy_refusal`]). The goal carries the claim ([`Admitted`]), and the
+/// (`busy_refusal`). The goal carries the claim ([`Admitted`]), and the
 /// move that runs it then.
 pub fn admit_limb(
     readiness: &SharedReadiness,

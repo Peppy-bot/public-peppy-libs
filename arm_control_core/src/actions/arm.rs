@@ -275,7 +275,7 @@ pub async fn start_joint_move(
 }
 
 /// Admit a `move_arm` goal of `fields`: parsed and its target placed by
-/// `placer` ([`move_arm_goal`]), then its arm free and claimed
+/// `placer` (`move_arm_goal`), then its arm free and claimed
 /// ([`admit_limb`]), giving the goal and its claim.
 pub fn admit_move_arm(
     placer: &Placer,

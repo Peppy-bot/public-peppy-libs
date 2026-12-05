@@ -435,7 +435,7 @@ impl Stopped {
 /// The leader's steps of the lift, as the module states. Each goal asks for the fastest move
 /// the lift's limits allow, and settles within the time its travel takes at the lift's
 /// max_velocity after its planned end, at most lift_motion's 60 s: a step to a named state
-/// within [`AT_NAMED_STATE_M`] of it, and a step by the step length within half its travel,
+/// within `AT_NAMED_STATE_M` of it, and a step by the step length within half its travel,
 /// so a step that completes moves the lift at least half of it.
 #[derive(Debug, Default)]
 pub struct LiftSteps {

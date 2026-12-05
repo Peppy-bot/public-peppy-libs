@@ -466,7 +466,7 @@ macro_rules! arm_port {
 /// }
 /// ```
 ///
-/// Emits `pub(crate) type Port = LiftPort<Peppy>;` and `pub async fn
+/// Emits `pub(crate) type Port = LiftPort<Peppy>;` and `pub(crate) async fn
 /// publishers(runner: &NodeRunner) -> peppygen::Result<Port>`, which declares
 /// each publisher on `runner`, its failure logged naming its output
 /// ([`setpoints_output`](crate::lift::setpoints_output) of the slot's link id,

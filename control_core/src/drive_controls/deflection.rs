@@ -76,7 +76,7 @@ impl PageReport {
     }
 
     /// The controls that drive the base, as the report gives them at `now_ns` to a leader
-    /// whose count is `change`: its deflection while it stands ([`Self::stands_at`]), every
+    /// whose count is `change`: its deflection while it stands (`Self::stands_at`), every
     /// control at rest otherwise.
     pub fn controls_at(&self, now_ns: i64, change: u64) -> Deflection {
         if self.stands_at(now_ns, change) {
@@ -86,7 +86,7 @@ impl PageReport {
     }
 
     /// The control of the lift, as the report gives it at `now_ns` to a leader whose count is
-    /// `change`: its deflection while it stands ([`Self::stands_at`]), at rest otherwise.
+    /// `change`: its deflection while it stands (`Self::stands_at`), at rest otherwise.
     pub fn lift_at(&self, now_ns: i64, change: u64) -> LiftDeflection {
         if self.stands_at(now_ns, change) {
             return self.lift;

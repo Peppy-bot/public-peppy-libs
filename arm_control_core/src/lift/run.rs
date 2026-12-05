@@ -5,15 +5,15 @@
 //!
 //! A goal the loop takes is judged first: the loop checks the move over the
 //! span that holds the lift's measured position, its command and the target
-//! against the robot's body ([`check_span`]), and the plan starts on the
+//! against the robot's body (`check_span`), and the plan starts on the
 //! runtime clock once the check passes. The plan runs from the command sent
 //! last to the target in T = max(duration, |target - command| / max_velocity),
-//! sampled at the runtime clock's time each tick ([`Plan::sample`]), and the
+//! sampled at the runtime clock's time each tick (`Plan::sample`), and the
 //! command chases the sample from the command sent last by at most
 //! max_velocity times the loop's period, so time a late tick leaves behind is
 //! made up on the next ticks wherever the plan runs below max_velocity.
 //!
-//! Each tick of a goal, the first end that holds ends it ([`ending`]): a
+//! Each tick of a goal, the first end that holds ends it (`ending`): a
 //! cancel or robot_stop's stop; the lift's or the base's silence, or a clock
 //! gone back; the base's motion; a failed check; a settle at or after the
 //! planned end; the settle timeout. A goal that ends once the lift moved and

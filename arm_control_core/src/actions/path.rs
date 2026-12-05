@@ -9,7 +9,7 @@
 //! coordinator and waits until the coordinator takes it: the coordinator
 //! starts it on every moved arm at once, or fails it before any arm moves
 //! ([`crate::planner::start_path`]), and the stop ends a path it has not
-//! started. The task then waits for each arm's share ([`collect_ends`]) and
+//! started. The task then waits for each arm's share (`collect_ends`) and
 //! ends the goal from them: a goal that completes or ends cancelled gives
 //! each arm's joints as its share reports them and the time since the path
 //! started ([`run_joint_path_goal`], through a node's [`JointPathContext`]).
@@ -162,7 +162,7 @@ fn expected_start(arm: ArmId, joints: &[f64]) -> std::result::Result<Option<Join
 }
 
 /// Admit a goal on the arms `arms` names: each free in the goal's order
-/// ([`check_limb_free`]), then each claimed ([`claim_slots`]), giving the
+/// ([`check_limb_free`]), then each claimed (`claim_slots`), giving the
 /// each claim in the goal's order, or refused with
 /// `precondition_failed` for the first busy arm. On a goal of both arms a
 /// refusal names the arm ([`PathOrder::failure_of`]).
@@ -284,7 +284,7 @@ fn path_cancel_reason(reason: String, reports: &[ShareReport]) -> String {
 /// made on its arms in the order of its arms, to the coordinator, waiting for
 /// it however long the coordinator takes, and give how the goal ends: the
 /// coordinator's failure when it does not start the path, else as
-/// [`summarize`] judges the share reports. `cancel_signal` resolves on the
+/// `summarize` judges the share reports. `cancel_signal` resolves on the
 /// goal's cancel, and `cancel_reason` reads its reason once the shares ended.
 pub async fn run_path(
     requests: &mpsc::Sender<CoordinatorRequest>,
@@ -361,7 +361,7 @@ pub trait JointPathContext: Send + Sync {
 }
 
 /// Admit an `execute_joint_path` goal of `fields`: parsed against `limits`
-/// ([`execute_joint_path_goal`]), a value it does not take refused with
+/// (`execute_joint_path_goal`), a value it does not take refused with
 /// `rejected`, then its arms free and claimed ([`admit_arms`]), giving the
 /// goal and each claim in the goal's order.
 pub fn admit_joint_path(

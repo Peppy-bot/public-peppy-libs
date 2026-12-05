@@ -90,7 +90,7 @@ fn hold_limbs(
 /// lift's claim last, or refuse it, in lift_motion's order:
 /// 1. `rejected`: a duration or a settle timeout outside 0 to 60 s, a settle
 ///    tolerance that is not positive, a target that is not finite;
-/// 2. a target up to [`LIMIT_MARGIN_M`] outside the lift's limits runs at the
+/// 2. a target up to `LIMIT_MARGIN_M` outside the lift's limits runs at the
 ///    nearer limit, and one farther out is `rejected`, naming it and both
 ///    limits;
 /// 3. a move from the lift's newest measurement, fresh or not, that its

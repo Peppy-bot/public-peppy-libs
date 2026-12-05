@@ -100,7 +100,7 @@ pub trait PathGuard: Send {
 /// the words of the goal.
 pub trait PathOrder {
     /// `failure` of the arm `arm` in a goal of these arms, as
-    /// [`share_failure`] gives it.
+    /// `share_failure` gives it.
     fn failure_of(&self, arm: ArmId, failure: Failure) -> Failure;
 
     /// The arms the governor steps along the path as one.
@@ -284,7 +284,7 @@ impl PathJudgment {
 
 /// How the share of the arm `arm` ended: its outcome, and what its
 /// arm's result gives when the goal completes or ends cancelled: the joints
-/// [`Planner::reported_joints`] reports for `measured`, the arm's
+/// `Planner::reported_joints` reports for `measured`, the arm's
 /// measurement when the share ended, and the seconds since its path started.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShareReport {
@@ -781,7 +781,7 @@ fn settle_outcome(
 
 /// Start `goal` on every arm its path names at once, or fail it before any
 /// arm moves, freeing its arms:
-/// - with `resource_unavailable` ([`clock_went_back_failure`]) when it was
+/// - with `resource_unavailable` (`clock_went_back_failure`) when it was
 ///   admitted before the step back of the runtime clock that `step_back`
 ///   names ([`StepBack`]);
 /// - with `precondition_failed` when an arm runs another move, with the
@@ -790,7 +790,7 @@ fn settle_outcome(
 ///   the loop holds the arms for it (`lift_held`), each as
 ///   [`PathOrder::failure_of`] gives it;
 /// - with `precondition_failed` when an arm measures outside the start
-///   tolerance of its expected start ([`check_start`]).
+///   tolerance of its expected start (`check_start`).
 ///
 /// The path starts at the joints each named arm measures in `measured`,
 /// clamped into the arm's joint limits, the arms it does not name held at
@@ -892,7 +892,7 @@ pub fn start_path(
 
 /// Judge the path `plan` times for `arms` against `guard`, before any arm moves
 /// along it: `rejected` when the joint velocity and acceleration caps cannot
-/// run it within [`MAX_MOVE_DURATION_S`] ([`check_move_time`]), and
+/// run it within [`MAX_MOVE_DURATION_S`] (`check_move_time`), and
 /// `unreachable` when `checker` finds that the guard would hold an arm short of
 /// it, both from the path's start. The coordinator runs it beside the
 /// loop, so it takes as long as the path is long and the loop ticks on, and
@@ -942,7 +942,7 @@ pub enum Resumed {
     /// An arm of the path has no measurement yet: the path waits for a later
     /// tick.
     AwaitsMeasurement,
-    /// An arm of the path stands farther than [`RUN_START_SLACK_RAD`] from
+    /// An arm of the path stands farther than `RUN_START_SLACK_RAD` from
     /// the start the path was judged from: the shares wait for this judgment
     /// of the path from where its arms stand now.
     JudgeAgain(Box<PathJudgment>),
@@ -960,11 +960,11 @@ pub enum Resumed {
 ///   expected start in a joint, or whose run start stands that far from where
 ///   it measured when the coordinator took the goal, ends each share with
 ///   `precondition_failed`, naming the arm and the joint
-///   ([`ShareStart::check_run_start`]);
-/// - a run start farther than [`RUN_START_SLACK_RAD`] from the path's start
+///   (`ShareStart::check_run_start`);
+/// - a run start farther than `RUN_START_SLACK_RAD` from the path's start
 ///   in a joint has the path judged again from the run starts, the arm the
 ///   path does not name where the path holds it ([`Resumed::JudgeAgain`]),
-///   and after [`max_path_judgments`] judgments ends each share with
+///   and after `max_path_judgments` judgments ends each share with
 ///   `precondition_failed`, naming the arm that still moves.
 ///
 /// A share its goal's cancel, the stop or a stale follower already ended

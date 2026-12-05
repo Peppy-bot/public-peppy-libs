@@ -62,7 +62,7 @@ pub struct StaleLimitOutOfRange {
 /// The silence a limb is allowed before it must not be acted on: four periods
 /// of the follower's declared state rate. Deliveries are observed once per
 /// control tick, so a window under one period can never be met; the ceiling
-/// is [`MAX_STALE_LIMIT`]. The launcher declares the rate because followers
+/// is `MAX_STALE_LIMIT`. The launcher declares the rate because followers
 /// report on their own cadence: the real arms deliver every control period,
 /// a rendered simulator only once per frame.
 pub fn stale_limit(
@@ -83,8 +83,8 @@ pub fn stale_limit(
     Ok(limit)
 }
 
-/// A follower's delivery cadence crossed [`MIN_DELIVERY_FRACTION`] of its
-/// declared rate, in either direction, over the last [`CADENCE_WINDOW`].
+/// A follower's delivery cadence crossed `MIN_DELIVERY_FRACTION` of its
+/// declared rate, in either direction, over the last `CADENCE_WINDOW`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CadenceChange {
     Degraded { delivered: u32, expected: u32 },

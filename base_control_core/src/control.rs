@@ -16,7 +16,7 @@
 //! [`BaseConfig::wheel_reach_rad`], the wheels fall silent after
 //! [`SILENT_AFTER_NS`](control_core::stream_window::SILENT_AFTER_NS), and the
 //! last report goes out again, while it is at most that old, before
-//! [`REPORT_PERIOD_NS`] pass without one.
+//! `REPORT_PERIOD_NS` pass without one.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};

@@ -488,7 +488,7 @@ mod port {
 
     use crate::{Generated, transforms};
 
-    control_core::messaging!(pub Peppy);
+    control_core::messaging!(Peppy);
 
     base_control_core::base_port! {
         messaging: Peppy,

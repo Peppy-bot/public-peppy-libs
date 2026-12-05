@@ -86,10 +86,10 @@ pub struct GripperGoal {
 impl GripperGoal {
     /// The close of the gripper of `arm` for a `move_to_home` goal, which
     /// `share` reports to, holding `move_slot`, the goal's claim
-    /// on the gripper: to [`CLOSED_OPENING`] under the effort cap of the last
+    /// on the gripper: to `CLOSED_OPENING` under the effort cap of the last
     /// setpoint the gripper got, its travel ending within
-    /// [`CLOSE_TRAVEL_TIMEOUT`] and its jaws settling within
-    /// [`CLOSE_SETTLE_TIMEOUT`].
+    /// `CLOSE_TRAVEL_TIMEOUT` and its jaws settling within
+    /// `CLOSE_SETTLE_TIMEOUT`.
     pub fn close(arm: ArmId, share: PostureShare, move_slot: Admitted) -> Self {
         Self {
             opening: CLOSED_OPENING,
@@ -464,7 +464,7 @@ impl CommandedOpening {
 
     /// The opening the governor published, `governed`, from the chase's step
     /// from `prev` to `chased`: held when the governor let through under
-    /// [`GUARD_HOLD_STEP_FRAC`] of that step.
+    /// `GUARD_HOLD_STEP_FRAC` of that step.
     pub fn published(governed: f64, prev: f64, chased: f64) -> Self {
         Self {
             frac: governed,
@@ -546,14 +546,14 @@ fn gripper_move_terminal(
 
 /// Admit a queued gripper goal into a free arm, the move taking the goal's
 /// claim, and end an in-flight move on the terminal
-/// [`gripper_move_terminal`] decides. A queued goal does not start, and frees
+/// `gripper_move_terminal` decides. A queued goal does not start, and frees
 /// the move slot its admission claimed:
 /// - after a stop that came since its admission ([`MoveSlot::take_stop`]):
 ///   it ends cancelled for the stop's reason;
 /// - when it was admitted before the step back of the runtime clock that
 ///   `step_back` names: it fails `resource_unavailable`
-///   ([`clock_went_back_failure`]);
-/// - while the follower is stale ([`GripperGoal::end_on_stale_follower`]);
+///   (`clock_went_back_failure`);
+/// - while the follower is stale (`GripperGoal::end_on_stale_follower`);
 /// - while the loop holds the gripper for the lift's silence (`readiness`):
 ///   it is refused ([`lift_silent_refusal`]).
 ///
@@ -615,7 +615,7 @@ pub async fn service_gripper_move(
     end_gripper_move(m, terminal, measured.frac, now).await;
 }
 
-/// End a gripper move on `terminal` at `now` ([`GripperReply::finish`]), with
+/// End a gripper move on `terminal` at `now` (`GripperReply::finish`), with
 /// `measured_frac`, the opening the gripper measured then, and the time
 /// since the move's admission. The move slot releases with the move, before
 /// the end is built.
