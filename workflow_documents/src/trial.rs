@@ -119,8 +119,9 @@ impl Trial {
     }
 
     /// The settings of each run of the trial: unattended, with the roles,
-    /// the work cell and the incidents of the trial, and refused on any
-    /// difference from the lock of the bundle.
+    /// the work cell and the incidents of the trial, refused on any
+    /// difference from the lock of the bundle, and started at the first
+    /// stage.
     pub fn run_config(&self) -> RunConfig {
         let config = &self.config;
         RunConfig {
@@ -136,6 +137,7 @@ impl Trial {
             versions: VersionPolicy::Refuse,
             work_cell: config.work_cell.clone(),
             watch: BTreeMap::new(),
+            start_stage: None,
         }
     }
 }

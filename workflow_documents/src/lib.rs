@@ -44,7 +44,7 @@ pub use archive::{ARCHIVE_LIMITS, ArchiveLimits};
 pub use arguments::{IncidentArguments, MonitorArguments, RunArguments, TrialArguments};
 pub use bundle::{Bundle, BundleFile};
 pub use documents_core::{Revision, parse};
-pub use event::{EventKind, RunEvent};
+pub use event::{EventKind, RunEvent, StageDetails};
 pub use expression::Expression;
 pub use locations::{KnownLocation, LocationKind};
 pub use lock::{Lock, LockedNode};

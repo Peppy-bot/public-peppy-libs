@@ -157,6 +157,10 @@ fn the_settings_of_a_run_survive_their_text(tc: TestCase) {
                 },
             )]),
         },
+        start_stage: match tc.draw(gs::booleans()) {
+            true => None,
+            false => Some(Name::parse("pick").unwrap()),
+        },
     };
     let text = config.to_json5();
     assert_eq!(RunConfig::parse(&text).unwrap(), config, "{text}");

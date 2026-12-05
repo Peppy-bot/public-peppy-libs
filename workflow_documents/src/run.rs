@@ -1,6 +1,6 @@
 //! The settings of one run of a workflow revision: each role bound to a robot
-//! or to `"auto"`, who attends the run, and what the run does on incidents
-//! and on a difference from the lock of its bundle. A caller gives them to
+//! or to `"auto"`, who attends the run, what the run does on incidents and
+//! on a difference from the lock of its bundle, and the stage it starts at. A caller gives them to
 //! the workflow director as the arguments of its `run`, and the director
 //! gives them back as a plain record, which is no versioned document.
 
@@ -176,6 +176,10 @@ pub struct RunConfig {
     /// the initialization, with those of the bundle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub watch: BTreeMap<Name, WatchParameter>,
+    /// The stage that the run starts at, after a reset of its robots; none
+    /// for a run that starts at the first stage with no reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_stage: Option<Name>,
 }
 
 impl RunConfig {
@@ -197,8 +201,8 @@ impl RunConfig {
     /// The settings of a run of `workflow` that binds the roles given and
     /// leaves every other role to `"auto"`, each other setting as a caller
     /// that does not say leaves it: attended, with no confirmation, no
-    /// monitor, no work cell value and no watch parameter, and refused on a
-    /// difference from a lock.
+    /// monitor, no work cell value and no watch parameter, refused on a
+    /// difference from a lock, and started at the first stage.
     pub fn of_roles(
         workflow: &Workflow,
         roles: BTreeMap<Name, RoleBinding>,
@@ -234,6 +238,7 @@ impl RunConfig {
             versions: VersionPolicy::default(),
             work_cell: WorkCell::new(),
             watch: BTreeMap::new(),
+            start_stage: None,
         })
     }
 }
@@ -241,8 +246,9 @@ impl RunConfig {
 /// The settings of a run that fit its workflow: the same name and revision,
 /// every role bound and no other, no robot named for two roles, `confirmed`
 /// naming only assumptions without a check, a value per role of the work
-/// cell only for roles of the workflow, and each watch parameter reading
-/// observations of the workflow.
+/// cell only for roles of the workflow, each watch parameter reading
+/// observations of the workflow, and `start_stage` naming a stage of the
+/// workflow.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub config: RunConfig,
@@ -287,6 +293,22 @@ impl Run {
                 .iter()
                 .map(|(name, watch)| (name, &watch.observation)),
         ));
+        if let Some(stage) = &config.start_stage
+            && workflow.stage_index(stage.as_str()).is_none()
+        {
+            let ids: Vec<String> = workflow
+                .stages
+                .iter()
+                .map(|stage| format!("`{}`", stage.id))
+                .collect();
+            refusals.push(Refusal::new(
+                At::field("start_stage"),
+                format!(
+                    "names `{stage}`, which is no stage of the workflow; name one of {}",
+                    ids.join(", ")
+                ),
+            ));
+        }
         Refusals::or_ok(refusals, Run { config })
     }
 }
@@ -610,6 +632,31 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("the unit is blank"),
+        );
+    }
+
+    #[test]
+    fn a_start_stage_of_the_workflow_reads_and_writes_back_and_another_is_refused() {
+        let workflow = workflow();
+        let given = config(
+            r#"roles: { arm: "alpha", helper: "beta" }, attendance: "unattended", start_stage: "home""#,
+        )
+        .unwrap();
+        assert_eq!(given.start_stage, Some(name("home")));
+        assert_eq!(RunConfig::parse(&given.to_json5()).unwrap(), given);
+        assert!(Run::new(&workflow, given).is_ok());
+        let plain =
+            config(r#"roles: { arm: "alpha", helper: "beta" }, attendance: "attended""#).unwrap();
+        assert_eq!(plain.start_stage, None);
+        assert!(!plain.to_json5().contains("start_stage"));
+        let elsewhere = config(
+            r#"roles: { arm: "alpha", helper: "beta" }, attendance: "attended", start_stage: "away""#,
+        );
+        assert_eq!(
+            Run::new(&workflow, elsewhere.unwrap())
+                .unwrap_err()
+                .to_string(),
+            "start_stage: names `away`, which is no stage of the workflow; name one of `home`"
         );
     }
 }

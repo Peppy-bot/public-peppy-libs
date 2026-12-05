@@ -62,20 +62,25 @@ of each role, by name or `"auto"`, whether a person attends the run
 (`attended` when it says nothing), which assumptions the caller confirms, how
 incidents are monitored, whether a difference from the lock of a bundle
 refuses the run, the measured value of each parameter of its work cell
-(`work_cell`, one value or one per role) and the observations that the
-director reads before the initialization (`watch`, `{ unit, observation }`).
+(`work_cell`, one value or one per role), the observations that the
+director reads before the initialization (`watch`, `{ unit, observation }`)
+and the stage that the run starts at (`start_stage`, none for the first
+stage).
 A caller gives the settings as the arguments of `run` of the workflow
 director, each one optional (`RunArguments`), as the message of the contract
 holds them: `roles`, `work_cell` and `watch`, whose keys are names of the
-workflow, are JSON5 text, and `attendance`, `versions` and each severity of
-`incidents` (`IncidentArguments`) are strings. `RunConfig::of_arguments`
-reads them, each refusal at the name of its argument, a role that `roles`
-leaves out takes `"auto"`, and `RunConfig::arguments` gives the arguments of
-the settings back.
+workflow, are JSON5 text, and `attendance`, `versions`, `start_stage` and
+each severity of `incidents` (`IncidentArguments`) are strings.
+`RunConfig::of_arguments` reads them, each refusal at the name of its
+argument, a role that `roles` leaves out takes `"auto"`, an empty
+`start_stage` gives no stage, and `RunConfig::arguments` gives the arguments
+of the settings back.
 `RunConfig::of_roles` gives the settings of a run that names its roles alone.
 `RunConfig::to_json5` writes the record of the settings and
 `RunConfig::parse` reads it. `Run::new` checks the
-settings against their workflow. `robots_named_twice` refuses each role that
+settings against their workflow: a `start_stage` names a stage of it.
+`Workflow::stage_index` gives the place of a stage in the order of the
+stages. `robots_named_twice` refuses each role that
 names the robot of another role, for a run and for the check of a binding.
 `run_lease_name` writes, and `run_of_lease_name` reads, the name of the leases
 that the director takes for a run.
@@ -124,9 +129,12 @@ The results (`result`) are the JSON texts the director gives: the `RunResult`
 of a run that ended, the `Suspension` of a suspended run, each
 `IncidentRecord`, and the `RunStatus` of a run. Each writes every field but an
 empty optional one, and its read refuses any other missing field. A `RunEvent`
-is one event of a run, of an `EventKind`, as the feedback of `run`, `resume`
-and `abort` and the topic `run_events` give it, and reads the result, the
-suspension or the assumptions that wait from its details. The event
+is one event of a run, of an `EventKind`, as the feedback of `run`, `resume`,
+`jump_to_stage` and `abort` and the topic `run_events` give it, and reads the
+result, the suspension or the assumptions that wait from its details. The
+events `stage_starts`, `stage_ends` and `stage_skipped` name their stage id in
+`step` and no role, and give the id and the label of the stage as their
+details (`StageDetails`, which `RunEvent::stage` reads). The event
 `step_reports` gives a new sentence of the work of the call of a step: the
 sentence of the field with the mark `activity` of the feedback of its goal is
 its message, and that feedback message its details. A run result gives
