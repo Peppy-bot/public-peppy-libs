@@ -1077,11 +1077,61 @@ mod tests {
         )
     }
 
+    /// The exact least distance from each of `bodies` that keeps a clearance from the map
+    /// to the box of any occupied voxel of `surroundings`' map.
+    fn least_to_the_map(surroundings: &Surroundings, bodies: &[GroupBody]) -> f64 {
+        surroundings
+            .on_the_map(bodies, Moving::All)
+            .flat_map(|body| {
+                surroundings
+                    .map
+                    .occupied()
+                    .map(move |key| surroundings.voxel_distance(&body.body, key))
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// How far the turned frame's reading of a distance may lie from the robot frame's:
+    /// the quarter turn rounds a point at |p| ≤ 1 m by a few ulps, about 2.2e-16 m per
+    /// operation, far inside it. A voxel that lies within it of a body reads a contact in
+    /// one frame and none in the other by that rounding alone, and the contact of another
+    /// body then reads first in that frame.
+    const FRAME_TOLERANCE_M: f64 = 1e-9;
+
+    // At q = 0 the arm's boxes stand along the voxel grid, so a voxel of 2 cm can meet
+    // link_1 face to face: the map reads it at a distance of exactly 0, a contact.
+    #[test]
+    fn a_voxel_touching_a_body_face_to_face_is_a_contact() {
+        let geometry = geometry::<2>(BOXES_AND_A_BALL, "link_2");
+        let arms = one_arm(&geometry, None);
+        let q = [0.0; 2];
+        let (map, field) = world(0.02, &[[0.03, 0.03, 0.01]]);
+        let surroundings = Surroundings::new(&map, &field, [0.0; 3]);
+        let bodies = arms.bodies(&q);
+        let link_1 = bodies
+            .iter()
+            .find(|body| body.name == "link_1")
+            .expect("link_1");
+        let distances: Vec<f64> = surroundings
+            .near_voxels(&link_1.body)
+            .map(|key| surroundings.voxel_distance(&link_1.body, key))
+            .collect();
+        assert_eq!(distances, [0.0]);
+        assert_eq!(
+            surroundings.contact(&arms, &q),
+            Some(Contact::Map {
+                body: "link_1".to_owned()
+            })
+        );
+    }
+
     // On drawn configurations of an arm of boxes and a ball among drawn voxels near its
     // pieces, at a drawn clearance, a map in a frame where the robot frame stands turned and
     // shifted, its voxels where that frame places the voxels of a map in the robot frame,
     // reads the distance and the contact the map in the robot frame reads: each body meets
-    // the map where the map's frame places it, screened, gathered and measured there.
+    // the map where the map's frame places it, screened, gathered and measured there: the
+    // distance as `distances` promises it, exact within the clearance and a lower bound
+    // above it. A draw with a voxel within FRAME_TOLERANCE_M of a body is left out.
     #[hegel::test(test_cases = 100)]
     fn a_map_in_another_frame_meets_each_body_where_that_frame_places_it(tc: TestCase) {
         let geometry = geometry::<2>(BOXES_AND_A_BALL, "link_2");
@@ -1119,14 +1169,39 @@ mod tests {
         let in_robot = Surroundings::new(&robot_map, &robot_field, clearances);
         let in_other =
             Surroundings::new(&other_map, &other_field, clearances).with_robot_in_map(robot_in_map);
+        let bodies = arms.bodies(&q);
+        let off_the_boundary = in_robot
+            .on_the_map(&bodies, Moving::All)
+            .flat_map(|body| {
+                in_robot
+                    .near_voxels(&body.body)
+                    .map(|key| in_robot.voxel_distance(&body.body, key))
+            })
+            .all(|distance| distance.abs() > FRAME_TOLERANCE_M);
+        tc.assume(off_the_boundary);
         let (robot_reads, other_reads) = (
             in_robot.distances(&arms, &q, Moving::All)[WORLD],
             in_other.distances(&arms, &q, Moving::All)[WORLD],
         );
-        assert!(
-            (robot_reads - other_reads).abs() < 1e-9,
-            "{other_reads} against {robot_reads}"
-        );
+        // Within the clearance each frame reads the distance exactly, so the two agree. Across
+        // the clearance's edge one frame may read the field's screen instead, which then lies
+        // between the clearance and the other frame's exact distance, within the tolerance of
+        // it. Above the clearance each frame reads a lower bound: no more than its own exact
+        // least distance to the map.
+        if robot_reads.min(other_reads) < clearance {
+            assert!(
+                (robot_reads - other_reads).abs() < FRAME_TOLERANCE_M,
+                "{other_reads} against {robot_reads}"
+            );
+        } else {
+            for (surroundings, reads) in [(&in_robot, robot_reads), (&in_other, other_reads)] {
+                let exact = least_to_the_map(surroundings, &bodies);
+                assert!(
+                    reads <= exact + FRAME_TOLERANCE_M,
+                    "{reads} past the exact {exact}"
+                );
+            }
+        }
         assert_eq!(in_other.contact(&arms, &q), in_robot.contact(&arms, &q));
     }
 
