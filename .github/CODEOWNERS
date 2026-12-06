@@ -1,9 +1,11 @@
-# A change to CI (the workflows and their actions), to the agent settings
-# (.claude/ and .mcp.json, at any depth) or to the rules of OpenCodeReview
-# (.opencodereview/) needs the review of an owner. The workflows run with the
-# secrets of the repository. .claude/ holds the hooks and the permissions of
-# the agents, and .mcp.json starts processes, on the machine of each
-# developer. .opencodereview/ gives the rules of each later review.
+# A change to CI (the workflows, their lockfile and their actions), to the
+# agent settings (.claude/ and .mcp.json, at any depth) or to the rules of
+# OpenCodeReview (.opencodereview/) needs the review of an owner. Each
+# workflow file can name the environment open-code-review, which holds the
+# private key of the App, and no review reads the lockfile of the actions.
+# .claude/ holds the hooks and the permissions of the agents, and .mcp.json
+# starts processes, on the machine of each developer. .opencodereview/ gives
+# the rules of each later review.
 #
 # The App `peppy-open-code-review` approves a pull request of a set when no
 # finding of the set is open, and the author controls that approval: a user
