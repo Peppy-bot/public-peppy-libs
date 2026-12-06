@@ -4,7 +4,8 @@
 //! workflow (`roles`, `work_cell` and `watch`) is JSON5 text, since the
 //! message format of a contract has no type for an object with such keys,
 //! and a word of a closed set (`attendance`, `versions`, a severity) is a
-//! string.
+//! string. `start_stage` is the id of a stage, and an empty one gives no
+//! stage.
 
 use documents_core::{Manifest, Revision};
 use serde::de::DeserializeOwned;
@@ -44,6 +45,9 @@ pub struct RunArguments {
     /// `{ unit, observation }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<String>,
+    /// The id of the stage that the run starts at; empty for the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_stage: Option<String>,
 }
 
 /// The argument `incidents` of a run and of a trial.
@@ -86,8 +90,9 @@ impl RunConfig {
     /// The settings of a run of `workflow` from the arguments of its caller.
     /// A role that `roles` leaves out takes `"auto"`, and a run whose caller
     /// leaves the argument out is attended, confirms nothing, has no monitor,
-    /// no work cell value and no watch parameter, and refuses a difference
-    /// from a lock. Each refusal names its argument.
+    /// no work cell value and no watch parameter, refuses a difference from
+    /// a lock, and starts at the first stage, as a run with an empty
+    /// `start_stage` does. Each refusal names its argument.
     pub fn of_arguments(
         workflow: &Workflow,
         arguments: &RunArguments,
@@ -117,6 +122,13 @@ impl RunConfig {
             of_value("incidents", arguments.incidents.as_ref()),
             &mut refusals,
         );
+        let start_stage: Option<Name> = taken(
+            of_value(
+                "start_stage",
+                arguments.start_stage.as_ref().filter(|id| !id.is_empty()),
+            ),
+            &mut refusals,
+        );
         Refusals::or_ok(refusals, ())?;
         Ok(RunConfig {
             attendance,
@@ -125,6 +137,7 @@ impl RunConfig {
             versions,
             work_cell,
             watch,
+            start_stage,
             ..RunConfig::of_roles(workflow, roles)?
         })
     }
@@ -139,6 +152,7 @@ impl RunConfig {
             incidents: incident_arguments(&self.incidents),
             work_cell: (!self.work_cell.is_empty()).then(|| text_of(&self.work_cell)),
             watch: (!self.watch.is_empty()).then(|| text_of(&self.watch)),
+            start_stage: self.start_stage.as_ref().map(Name::to_string),
         }
     }
 }
@@ -351,6 +365,7 @@ mod tests {
             watch: Some(
                 r#"{ loose_items: { unit: "items", observation: "posture.count" } }"#.to_owned(),
             ),
+            start_stage: Some("home".to_owned()),
         };
         let config = RunConfig::of_arguments(&workflow, &arguments).unwrap();
         assert_eq!(config.workflow.name, "home");
@@ -375,6 +390,7 @@ mod tests {
             RoleValues::PerRole(BTreeMap::from([(name("arm"), 0.4), (name("helper"), 0.5)]))
         );
         assert_eq!(config.watch[&name("loose_items")].unit, "items");
+        assert_eq!(config.start_stage, Some(name("home")));
         assert!(Run::new(&workflow, config.clone()).is_ok());
         let given = config.arguments();
         assert_eq!(
@@ -382,13 +398,15 @@ mod tests {
                 given.attendance.as_deref(),
                 given.versions.as_deref(),
                 &given.confirmed,
-                &given.incidents
+                &given.incidents,
+                &given.start_stage
             ),
             (
                 Some("unattended"),
                 Some("warn"),
                 &arguments.confirmed,
-                &arguments.incidents
+                &arguments.incidents,
+                &arguments.start_stage
             )
         );
         assert_eq!(RunConfig::of_arguments(&workflow, &given).unwrap(), config);
@@ -399,11 +417,27 @@ mod tests {
                 &given.confirmed,
                 &given.incidents,
                 &given.work_cell,
-                &given.watch
+                &given.watch,
+                &given.start_stage
             ),
-            (&None, &None, &None, &None)
+            (&None, &None, &None, &None, &None)
         );
         assert_eq!(RunConfig::of_arguments(&workflow, &given).unwrap(), plain);
+    }
+
+    #[test]
+    fn an_empty_start_stage_starts_the_run_at_the_first_stage() {
+        let workflow = workflow();
+        let arguments = RunArguments {
+            start_stage: Some(String::new()),
+            ..RunArguments::default()
+        };
+        let config = RunConfig::of_arguments(&workflow, &arguments).unwrap();
+        assert_eq!(config.start_stage, None);
+        assert_eq!(
+            config,
+            RunConfig::of_roles(&workflow, BTreeMap::new()).unwrap()
+        );
     }
 
     #[test]
@@ -420,6 +454,7 @@ mod tests {
             }),
             work_cell: Some("[".to_owned()),
             watch: Some(r#"{ loose_items: { unit: "items" } }"#.to_owned()),
+            start_stage: Some("Go Home".to_owned()),
         };
         let refused = texts(RunConfig::of_arguments(&workflow, &arguments).unwrap_err());
         let places: Vec<&str> = refused
@@ -435,7 +470,8 @@ mod tests {
                 "attendance",
                 "versions",
                 "confirmed",
-                "incidents"
+                "incidents",
+                "start_stage"
             ],
             "{refused:?}"
         );
