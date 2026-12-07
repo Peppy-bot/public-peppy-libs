@@ -150,10 +150,11 @@ async fn wait_for_tick(ticks: &watch::Receiver<u64>, mut ends: impl FnMut(u64) -
 }
 
 /// Whether a node's clock went back between one look and the next, as tf2_ros's buffer
-/// watches its clock for a jump back in time (tf2_ros/src/buffer.cpp:70-80). A simulation
-/// clock's feed counts each tick before the tick before it, so a step back is seen even
-/// where the clock went forward again before the next look. The wall clock is read at each
-/// look, and a reading before the one at the look before is a step back.
+/// watches its clock for a jump back in time (geometry2 rolling @8899fb6c,
+/// tf2_ros/src/buffer.cpp:76-86). A simulation clock's feed counts each tick before the tick
+/// before it, so a step back is seen even where the clock went forward again before the next
+/// look. The wall clock is read at each look, and a reading before the one at the look before
+/// is a step back.
 #[derive(Debug)]
 pub struct BackSteps(Watched);
 
