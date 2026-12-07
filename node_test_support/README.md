@@ -23,6 +23,7 @@ node_test_support = { git = "https://github.com/Peppy-bot/public-peppy-libs", pa
 | `RUNTIME_NS`, `runtime_clock` | the runtime clock a test sets on its own thread |
 | `SharedRuntimeClock`, `shared_runtime_clock` | the runtime clock every thread of a test reads, held by one test at a time |
 | `unticked` | a runtime clock before its domain's first tick |
+| `clock_closed_reason(waiting)` | the reason a node ends for once its simulation clock's ticks end, `waiting` its `WAITS_ON_THE_CLOCK` |
 | `generated` | the stand-ins of a node's generated crate that the tests of the macros a node expands hold at their root, where the macros reach them as `::peppygen` and `::peppylib` |
 | `parameters` | the launch parameters the tests run a backbone with: the base's (`base`), the arms' (`arms`), and `CACHE_WINDOW_S` and `LOOKUP_TIMEOUT_S`, which both take |
 | `get_identity_answer!` | the robot's model as the robot's initializer answers it, which a node's test rig declares over its generated mocks: `name_model` on robot_identity |

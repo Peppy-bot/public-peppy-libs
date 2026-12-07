@@ -4,11 +4,13 @@
 //! the text logged while a test runs ([`Logged`]), a runtime clock a test sets
 //! ([`runtime_clock`]), one every thread of a test reads
 //! ([`shared_runtime_clock`]) and one before its first tick ([`unticked`]);
-//! the stand-ins of a node's generated crate that the tests of the macros a
-//! node expands share ([`generated`]); the launch parameters the tests run a
-//! backbone with ([`parameters`]); and the answers of the robot's initializer
-//! a node's test rig declares by [`initializer_answers!`], or the robot's
-//! model alone by [`get_identity_answer!`].
+//! the reason a node ends for once its simulation clock's ticks end
+//! ([`clock_closed_reason`]); the stand-ins of a node's generated crate that
+//! the tests of the macros a node expands share ([`generated`]); the launch
+//! parameters the tests run a backbone with ([`parameters`]); and the answers
+//! of the robot's initializer a node's test rig declares by
+//! [`initializer_answers!`], or the robot's model alone by
+//! [`get_identity_answer!`].
 
 use std::cell::Cell;
 use std::fmt::Display;
@@ -17,7 +19,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use control_core::node_clock::ns_from_wire;
+use control_core::fault::Fault;
+use control_core::node_clock::{clock_closed, ns_from_wire};
 use control_core::sync::lock_ignoring_poison;
 
 pub mod generated;
@@ -70,6 +73,17 @@ pub fn shared_runtime_clock() -> Result<i64, String> {
 /// A runtime clock before its domain's first tick, which gives no time.
 pub fn unticked() -> Result<i64, String> {
     Err("clock not ready: no tick yet".to_owned())
+}
+
+/// The reason a node ends for at the end of its simulation clock's ticks ([`clock_closed`]),
+/// `waiting` naming what of the node waits on the clock: a node's `WAITS_ON_THE_CLOCK`.
+pub fn clock_closed_reason(waiting: &'static str) -> String {
+    let fault = Fault::default();
+    clock_closed(&fault, waiting, || ());
+    fault
+        .take()
+        .expect("the end of the ticks raises the fault")
+        .to_string()
 }
 
 /// How long a rig waits in real time for what the node answers: a bound on a
@@ -289,6 +303,15 @@ mod tests {
     #[should_panic(expected = "the rig waited 30s for the lift's result")]
     async fn an_answer_that_never_comes_fails_the_test_naming_it() {
         within("the lift's result", std::future::pending::<()>()).await;
+    }
+
+    #[test]
+    fn the_reason_of_a_closed_clock_names_what_of_the_node_waits_on_it() {
+        assert_eq!(
+            clock_closed_reason("no wait of a lookup ends"),
+            "the simulation clock of the node closed: no wait of a lookup ends past its last \
+             tick, so the node exits for its restart policy to subscribe again"
+        );
     }
 
     #[test]
