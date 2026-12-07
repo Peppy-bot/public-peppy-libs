@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 use control_core::drive_link;
 use control_core::footprint::Footprint;
 use control_core::limiter::{AxisLimits, AxisLimitsParams, Limiter, LimiterError, LimiterParams};
-use control_core::non_negative_finite::{NonNegativeFinite, NotNonNegativeFinite};
+use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::odometry::{Odometry, WheelGeometry};
 use control_core::positive_finite::{NotPositiveFinite, PositiveFinite};
 use control_core::time::{SecondsParameterError, duration_parameter, seconds, wait_parameter};
@@ -52,13 +52,6 @@ pub enum ConfigError {
         example: &'static str,
         #[source]
         source: NotPositiveFinite,
-    },
-    #[error("parameter {axis}.{limit}")]
-    NotNonNegative {
-        axis: &'static str,
-        limit: &'static str,
-        #[source]
-        source: NotNonNegativeFinite,
     },
     #[error("parameter {name}")]
     Axis {
@@ -194,22 +187,15 @@ impl AxisSpec {
     };
 
     /// The axis `name` as base_state's limiter takes it: control_core's
-    /// limiter checks the range, the acceleration, the deceleration and the
-    /// deadband.
+    /// limiter checks the acceleration, the deceleration and the deadband,
+    /// then the range.
     fn limits(&self, name: &'static str) -> Result<AxisLimits, ConfigError> {
-        let non_negative = |limit, value| {
-            NonNegativeFinite::parse(value).map_err(|source| ConfigError::NotNonNegative {
-                axis: name,
-                limit,
-                source,
-            })
-        };
         AxisLimits::parse(AxisLimitsParams {
             min_velocity: self.min_velocity,
             max_velocity: self.max_velocity,
-            max_acceleration: non_negative("max_acceleration", self.max_acceleration)?,
-            max_deceleration: non_negative("max_deceleration", self.max_deceleration)?,
-            deadband: non_negative("deadband", self.deadband)?,
+            max_acceleration: self.max_acceleration,
+            max_deceleration: self.max_deceleration,
+            deadband: self.deadband,
         })
         .map_err(|source| ConfigError::Axis { name, source })
     }
@@ -1136,8 +1122,16 @@ mod tests {
                 }),
             ],
             |error, field| {
-                matches!(error, ConfigError::NotNonNegative { axis, limit, .. }
-                    if format!("{axis}.{limit}") == field)
+                let (axis, limit) = field.split_once('.').expect("an axis's limit");
+                let ConfigError::Axis { name, source } = error else {
+                    return false;
+                };
+                let words = format!("{error}: {source}");
+                *name == axis
+                    && matches!(source, LimiterError::NotNonNegative { name, .. } if *name == limit)
+                    && words.starts_with(&format!(
+                        "parameter {axis}: {limit} must be a finite number of at least 0, got "
+                    ))
             },
         );
     }

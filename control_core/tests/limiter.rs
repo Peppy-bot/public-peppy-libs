@@ -42,9 +42,9 @@ fn axis_params(
     AxisLimitsParams {
         min_velocity,
         max_velocity,
-        max_acceleration: non_negative(max_acceleration),
-        max_deceleration: non_negative(max_deceleration),
-        deadband: non_negative(deadband),
+        max_acceleration,
+        max_deceleration,
+        deadband,
     }
 }
 
@@ -105,11 +105,7 @@ fn setpoint(tc: &TestCase) -> PlanarTwist {
 
 /// The largest change of an axis in one step at 20 Hz.
 fn largest_step(params: &AxisLimitsParams) -> f64 {
-    params
-        .max_acceleration
-        .get()
-        .max(params.max_deceleration.get())
-        / FREQUENCY_HZ
+    params.max_acceleration.max(params.max_deceleration) / FREQUENCY_HZ
 }
 
 /// How far a step can land past `end`, an end of its axis's range: the
@@ -186,8 +182,7 @@ fn a_limited_velocity_ramps_within_the_acceleration_and_deceleration_limits(tc: 
             // sign of the velocity times the setpoint, a product that rounds to 0 when
             // the velocity is subnormal, so a step from a subnormal velocity through 0
             // takes either limit.
-            let (acceleration, deceleration) =
-                (params.max_acceleration.get(), params.max_deceleration.get());
+            let (acceleration, deceleration) = (params.max_acceleration, params.max_deceleration);
             let crosses_zero = (before < 0.0 && *now > 0.0) || (before > 0.0 && *now < 0.0);
             let limit = if crosses_zero && before.is_subnormal() {
                 acceleration.max(deceleration)
@@ -229,9 +224,9 @@ fn a_stream_that_stops_rests_by_its_timeout_and_deceleration_time(tc: TestCase) 
     let steps_to_rest = params
         .iter()
         .zip(at_timeout.axes())
-        .filter(|(params, _)| params.max_deceleration.get() > 0.0)
+        .filter(|(params, _)| params.max_deceleration > 0.0)
         .map(|(params, current)| {
-            let deceleration = params.max_deceleration.get();
+            let deceleration = params.max_deceleration;
             ((current.abs() * FREQUENCY_HZ / deceleration) + WHOLE_STEP_SLACK).ceil() as i64
         })
         .max()
@@ -412,6 +407,41 @@ fn limits_that_cannot_bound_a_velocity_are_refused_naming_the_limit() {
     }
 }
 
+// Each of max_acceleration, max_deceleration and deadband is a finite number of at least
+// 0: a value below 0, NaN or infinite is refused naming the limit and the value, ahead of
+// the axis's range, which a range that does not hold 0 shows.
+#[test]
+fn a_limit_below_0_or_not_finite_is_refused_naming_it() {
+    for name in ["max_acceleration", "max_deceleration", "deadband"] {
+        for value in [
+            -1.0,
+            -f64::MIN_POSITIVE,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let [mut acceleration, mut deceleration, mut deadband] = [1.0, 1.0, 0.0];
+            match name {
+                "max_acceleration" => acceleration = value,
+                "max_deceleration" => deceleration = value,
+                _ => deadband = value,
+            }
+            for range in [[-1.0, 1.0], [0.2, 0.5]] {
+                let refused = axis_limits(range, [acceleration, deceleration], deadband)
+                    .expect_err("a limit below 0 or not finite");
+                assert!(
+                    matches!(refused, LimiterError::NotNonNegative { name: named, .. } if named == name),
+                    "{name} = {value} on {range:?}: {refused:?}"
+                );
+                assert_eq!(
+                    refused.to_string(),
+                    format!("{name} must be a finite number of at least 0, got {value}")
+                );
+            }
+        }
+    }
+}
+
 /// The frequencies the limiter takes, in Hz, as its refusal names them.
 const FREQUENCIES_NAMED: &str = "20, 25, 40, 50, 100, 125, 200, 250, 500, 1000 Hz";
 
@@ -483,9 +513,9 @@ fn the_limits_of_an_axis_give_back_their_range_deadband_acceleration_and_deceler
         limits.velocity_range(),
         (params.min_velocity, params.max_velocity)
     );
-    assert_eq!(limits.deadband(), params.deadband.get());
-    assert_eq!(limits.max_acceleration(), params.max_acceleration.get());
-    assert_eq!(limits.max_deceleration(), params.max_deceleration.get());
+    assert_eq!(limits.deadband(), params.deadband);
+    assert_eq!(limits.max_acceleration(), params.max_acceleration);
+    assert_eq!(limits.max_deceleration(), params.max_deceleration);
 }
 
 // An axis that speeds up at 1.0 per second gives 1.0, and the still axis gives 0.

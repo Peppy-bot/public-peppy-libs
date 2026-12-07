@@ -81,7 +81,7 @@
 
 use thiserror::Error;
 
-use crate::non_negative_finite::NonNegativeFinite;
+use crate::non_negative_finite::{NonNegativeFinite, NotNonNegativeFinite};
 use crate::positive_finite::{NotPositiveFinite, PositiveFinite};
 use crate::time::{elapsed_ns, nanoseconds};
 use crate::twist::PlanarTwist;
@@ -102,6 +102,11 @@ const NANOSECONDS_PER_MILLISECOND: i64 = 1_000_000;
 /// A limit that cannot bound a velocity, or a frequency the limiter cannot step at.
 #[derive(Debug, Clone, Error)]
 pub enum LimiterError {
+    #[error("{name} {reason}")]
+    NotNonNegative {
+        name: &'static str,
+        reason: NotNonNegativeFinite,
+    },
     #[error("{name} {reason}: give {name} above 0 for an axis the base moves along")]
     NotPositive {
         name: &'static str,
@@ -141,22 +146,24 @@ pub enum LimiterError {
     Frequency(f64),
 }
 
-/// The limits of one axis of a body velocity, by the names of an axis of
-/// describe_base's `linear_limits` (its `angular_limits` names the range
-/// `min_rate` and `max_rate`): an axis the base does not move along, of range
-/// 0 to 0 and 0 limits, or one it moves along.
+/// The limits of one axis of a body velocity as a launch or an answer gives
+/// them, each a plain value, by the names of an axis of describe_base's
+/// `linear_limits` (its `angular_limits` names the range `min_rate` and
+/// `max_rate`): an axis the base does not move along, of range 0 to 0 and 0
+/// limits, or one it moves along. [`AxisLimits::parse`] holds each to its
+/// rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AxisLimitsParams {
     /// The lowest velocity, at most 0.
     pub min_velocity: f64,
     /// The highest velocity, at least 0.
     pub max_velocity: f64,
-    /// How fast the axis speeds up, a magnitude per second.
-    pub max_acceleration: NonNegativeFinite,
-    /// How fast the axis slows down, a magnitude per second.
-    pub max_deceleration: NonNegativeFinite,
-    /// The magnitude below which a command executes as 0.
-    pub deadband: NonNegativeFinite,
+    /// How fast the axis speeds up, a magnitude per second, at least 0.
+    pub max_acceleration: f64,
+    /// How fast the axis slows down, a magnitude per second, at least 0.
+    pub max_deceleration: f64,
+    /// The magnitude below which a command executes as 0, at least 0.
+    pub deadband: f64,
 }
 
 /// The limits of one axis, of either shape.
@@ -180,8 +187,10 @@ impl AxisLimits {
         deadband: 0.0,
     };
 
-    /// The limits of `params`: a range that holds 0 and has a finite width;
-    /// an axis of range 0 to 0 takes 0 for each limit; any other axis takes a
+    /// The limits of `params`: `max_acceleration`, `max_deceleration` and
+    /// `deadband` each a finite number of at least 0, refused naming the first
+    /// that is not; a range that holds 0 and has a finite width; an axis of
+    /// range 0 to 0 takes 0 for each limit; any other axis takes a
     /// `max_acceleration` and a `max_deceleration` above 0 and a deadband
     /// below its fastest velocity.
     pub fn parse(params: AxisLimitsParams) -> Result<Self, LimiterError> {
@@ -192,11 +201,14 @@ impl AxisLimits {
             max_deceleration,
             deadband,
         } = params;
-        let (max_acceleration, max_deceleration, deadband) = (
-            max_acceleration.get(),
-            max_deceleration.get(),
-            deadband.get(),
-        );
+        let non_negative = |name, value| {
+            NonNegativeFinite::parse(value)
+                .map(NonNegativeFinite::get)
+                .map_err(|reason| LimiterError::NotNonNegative { name, reason })
+        };
+        let max_acceleration = non_negative("max_acceleration", max_acceleration)?;
+        let max_deceleration = non_negative("max_deceleration", max_deceleration)?;
+        let deadband = non_negative("deadband", deadband)?;
         if !(min_velocity <= 0.0 && max_velocity >= 0.0) {
             return Err(LimiterError::Range {
                 min: min_velocity,

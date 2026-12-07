@@ -23,9 +23,9 @@ fn params(smoother: &SmootherParameters) -> LimiterParams {
         AxisLimits::parse(AxisLimitsParams {
             min_velocity: smoother.min_velocity[i],
             max_velocity: smoother.max_velocity[i],
-            max_acceleration: non_negative(smoother.max_accel[i]),
-            max_deceleration: non_negative(-smoother.max_decel[i]),
-            deadband: non_negative(smoother.deadband_velocity[i]),
+            max_acceleration: smoother.max_accel[i],
+            max_deceleration: -smoother.max_decel[i],
+            deadband: smoother.deadband_velocity[i],
         })
         .expect("the scenario's limits")
     };
