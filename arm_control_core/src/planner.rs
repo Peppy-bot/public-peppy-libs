@@ -1564,6 +1564,7 @@ mod tests {
     };
     use arm_fixtures::{LEFT, PLATFORM, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, driven};
     use kinematics_properties::fixed_base;
+    use node_test_support::parameters::arms;
 
     /// The slack the stream test reads its arrival against.
     const ARRIVED: PoseTolerance = PoseTolerance {
@@ -3177,9 +3178,7 @@ mod tests {
         let arm = RIGHT;
         let model = bundled_arm(V2, arm);
         let base = fixed_base(model.chain());
-        let max_joint_velocity_rad_s = [
-            16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
-        ];
+        let max_joint_velocity_rad_s = arms::MAX_JOINT_VELOCITY_RAD_S;
         let limits = model.limits();
         let cfg = PlanConfig {
             max_joint_velocity_rad_s,
@@ -3236,9 +3235,7 @@ mod tests {
         let model = bundled_arm(V2, arm);
         let base = fixed_base(model.chain());
         let cfg = PlanConfig {
-            max_joint_velocity_rad_s: [
-                16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
-            ],
+            max_joint_velocity_rad_s: arms::MAX_JOINT_VELOCITY_RAD_S,
             stream_ee_velocity_m_s: 0.5,
             limits: model.limits(),
             ..plan_config()
@@ -3280,9 +3277,7 @@ mod tests {
     }
 
     /// The launcher's limits on the v2 arm, at the test period.
-    const LAUNCHER_VELOCITY_RAD_S: JointVec = [
-        16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
-    ];
+    const LAUNCHER_VELOCITY_RAD_S: JointVec = arms::MAX_JOINT_VELOCITY_RAD_S;
     const LAUNCHER_ACCELERATION_RAD_S2: JointVec = [0.5; ARM_DOF];
 
     /// A planner of the v2 arm `arm` at the launcher's limits, holding `held`.

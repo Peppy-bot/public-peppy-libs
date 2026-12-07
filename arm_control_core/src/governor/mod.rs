@@ -813,6 +813,7 @@ mod tests {
     use control_core::chase::{chase_step, rate_limited};
     use control_core::path_timing::RoundedPath;
     use kinematics_properties::fixed_base;
+    use node_test_support::parameters::arms;
     use robot_description::states;
 
     const D_STOP: f64 = 0.005;
@@ -2218,7 +2219,7 @@ mod tests {
 
         /// The fastest joint-velocity limit the chase drives (J1/J2, rad/s), so
         /// each rate is measured at the longest segment it can be asked for.
-        const J12_LIMIT_RAD_S: f64 = 16.754666;
+        const J12_LIMIT_RAD_S: f64 = arms::MAX_JOINT_VELOCITY_RAD_S[0];
         for rate_hz in [100.0_f64, 250.0, 500.0, 1000.0] {
             let dt = 1.0 / rate_hz;
             let budget_us = 1e6 / rate_hz;
@@ -2495,9 +2496,7 @@ max={} us | over budget {over}/{}",
                 .map(|k| wrists_inward(1.2 - 0.05 * k as f64))
                 .find(|arms| distance(&mut g, &closed(*arms)) > D_STOP + 0.003)
                 .expect("a fold clear of the stop");
-            let arm_velocity = [
-                16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
-            ];
+            let arm_velocity = arms::MAX_JOINT_VELOCITY_RAD_S;
             let plan_of = |legs: usize| {
                 let waypoints = std::iter::once(home())
                     .chain((0..legs).map(|leg| if leg % 2 == 0 { fold } else { home() }))
@@ -2547,7 +2546,7 @@ max={} us | over budget {over}/{}",
         // budget). The fastest entry is the shipped J1/J2 limit, the fastest
         // any joint is chased at; J3/J4 are clamped to their own lower limits
         // by `DofSpeed` before the scan sees them.
-        for jog_rad_s in [2.0_f64, 5.0, 16.754666] {
+        for jog_rad_s in [2.0, 5.0, arms::MAX_JOINT_VELOCITY_RAD_S[0]] {
             let chase_rad = jog_rad_s * DT;
             let mut g = v2_governor(true);
             let mut rng = Lcg(0x5eed_1729);
@@ -3919,14 +3918,11 @@ max={} us | over budget {over}/{}",
         use srs_model::JointVec;
         use tokio::sync::mpsc;
 
-        const VELOCITY_RAD_S: JointVec = [
-            16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
-        ];
         let model = bundled_arm(V2, LEFT);
         let base = fixed_base(model.chain());
         let limits = model.limits();
         let cfg = PlanConfig {
-            max_joint_velocity_rad_s: VELOCITY_RAD_S,
+            max_joint_velocity_rad_s: arms::MAX_JOINT_VELOCITY_RAD_S,
             stream_ee_velocity_m_s: TEST_EE_CAP_M_S,
             limits,
             cycle_period: std::time::Duration::from_secs_f64(DT),
@@ -3974,7 +3970,7 @@ max={} us | over budget {over}/{}",
             let hands = PerArm::new([tick.streamed_hand, None]);
             let governed =
                 governor.govern_along(&held, &candidate, &held, &hands, NO_PATHS, FIXED_MOUNT, DT);
-            for (i, limit) in VELOCITY_RAD_S.iter().enumerate() {
+            for (i, limit) in arms::MAX_JOINT_VELOCITY_RAD_S.iter().enumerate() {
                 let speed = (governed.arms[LEFT][i] - held.arms[LEFT][i]).abs() / DT;
                 assert!(
                     speed <= limit * (1.0 + 1e-9),
@@ -4014,9 +4010,6 @@ max={} us | over budget {over}/{}",
         use srs_model::{ELBOW, JointVec};
         use tokio::sync::mpsc;
 
-        const VELOCITY_RAD_S: JointVec = [
-            16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
-        ];
         /// Ticks the stream holds each way: 5 s at the test period.
         const TICKS_EACH_WAY: u32 = 500;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4028,7 +4021,7 @@ max={} us | over budget {over}/{}",
             let model = bundled_arm(V2, RIGHT);
             let base = fixed_base(model.chain());
             let cfg = PlanConfig {
-                max_joint_velocity_rad_s: VELOCITY_RAD_S,
+                max_joint_velocity_rad_s: arms::MAX_JOINT_VELOCITY_RAD_S,
                 stream_ee_velocity_m_s: TEST_EE_CAP_M_S,
                 limits: model.limits(),
                 cycle_period: std::time::Duration::from_secs_f64(DT),
