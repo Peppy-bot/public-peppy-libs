@@ -67,7 +67,7 @@ mod rest;
 pub mod status;
 pub mod streams;
 #[cfg(test)]
-mod test_rig;
+mod test_support;
 pub mod transforms;
 
 /// The crates the macros' bodies name, reached through this crate from the

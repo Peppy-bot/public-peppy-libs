@@ -545,7 +545,7 @@ mod tests {
     use frame_tree::TransformRecord;
 
     use crate::config::{AngularLimits, LinearLimits};
-    use crate::test_rig::NoGoal;
+    use crate::test_support::NoGoal;
 
     /// A message as its topic's build builds it, field for field: a drive_states its base state,
     /// its limits in their contract order, and its follow_state.

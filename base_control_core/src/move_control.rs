@@ -854,7 +854,7 @@ mod tests {
     use hegel::generators as gs;
 
     use crate::config::{AxisSpec, BaseAxes, BaseParameters, BaseParams, SlowestSpeeds};
-    use crate::test_rig::{
+    use crate::test_support::{
         AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, MIN_TURN_RATE_RAD_S, PLATFORM_AXES,
         ROTATE_TO_HEADING_MIN_ANGLE_RAD, move_axes, params, params_with, platform_move_axes,
     };

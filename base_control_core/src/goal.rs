@@ -608,7 +608,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::config::{BaseParameters, SlowestSpeeds};
-    use crate::test_rig::{
+    use crate::test_support::{
         AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, Named,
         ROTATE_TO_HEADING_MIN_ANGLE_RAD, SMOOTHING_FREQUENCY_HZ, Unsent, at_one_second, move_axes,
         params, placer, placer_holding, platform_move_axes,

@@ -792,7 +792,7 @@ mod tests {
 
     use control_core::odometry::WheelGeometry;
 
-    use crate::test_rig::{
+    use crate::test_support::{
         ANGULAR_DEADBAND_RAD_S, LINEAR_DEADBAND_M_S, PLATFORM_AXES, PLATFORM_SLOWEST,
         REST_LINEAR_M_S, SMOOTHING_FREQUENCY_HZ, params as parameters, params_with,
     };

@@ -227,7 +227,7 @@ impl Admitted {
 mod tests {
     use super::*;
 
-    use crate::test_rig::HOLDER;
+    use crate::test_support::HOLDER;
 
     /// The odometry_start_timestamp of an odometry the base reported.
     const REPORTED: Option<SystemTime> = Some(SystemTime::UNIX_EPOCH);

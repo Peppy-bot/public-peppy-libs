@@ -314,7 +314,7 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use crate::test_loops::{Listened, cancel, cancellation};
+    use crate::test_support::{Listened, cancel, cancellation};
     use node_test_support::Logged;
 
     #[tokio::test]

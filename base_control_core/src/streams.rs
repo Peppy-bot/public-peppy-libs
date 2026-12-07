@@ -284,7 +284,7 @@ mod tests {
     use node_test_support::{Logged, unticked};
     use tokio::sync::mpsc;
 
-    use crate::test_rig::{Unsent, at_one_second, placer, placer_holding};
+    use crate::test_support::{Unsent, at_one_second, placer, placer_holding};
 
     /// A subscription that gives each of `messages` in order, then closes; a read past the
     /// first `reads` fails the test at once.

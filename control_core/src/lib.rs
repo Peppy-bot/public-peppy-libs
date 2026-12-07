@@ -207,7 +207,7 @@ pub mod stream_window;
 pub mod supervision;
 pub mod sync;
 #[cfg(test)]
-mod test_loops;
+mod test_support;
 pub mod throttle;
 pub mod time;
 pub mod timing;

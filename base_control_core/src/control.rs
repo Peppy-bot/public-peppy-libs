@@ -1268,7 +1268,7 @@ mod tests {
     use node_test_support::{RUNTIME_NS, runtime_clock};
 
     use crate::config::BaseParameters;
-    use crate::test_rig::{AXES, HOLDER, NoGoal, params};
+    use crate::test_support::{AXES, HOLDER, NoGoal, params};
 
     /// The rig's port: it keeps each base_states and the follow_state of each
     /// drive_states it sends.
