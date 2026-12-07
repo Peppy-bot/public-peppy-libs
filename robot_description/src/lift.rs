@@ -12,7 +12,7 @@ use crate::base::{VERTICAL, same};
 /// is no end effector's group, the joint hanging from a link that fixed joints alone join
 /// to the root link and moving along +z of the root link's frame. The lift carries every
 /// link below its joint.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Lift {
     /// The group's name, the lift's part name.
     pub name: String,
@@ -53,7 +53,7 @@ pub struct NamedState {
 
 /// A lift's named states, by joint position from lowest to highest, each at a position of
 /// its own.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NamedStates(Vec<NamedState>);
 
 impl NamedStates {
