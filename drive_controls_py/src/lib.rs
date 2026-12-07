@@ -4,22 +4,24 @@
 mod warnings;
 
 use control_core::drive_controls::{
-    self, DescriptionRead, LiftDeflection, LiftDescription, LiftLimits, LiftLine, LiftOrder,
-    LiftReport, LiftStep, LiftSteps, LiftView, StepEnd, StepGoal,
+    self, Deflection, DescriptionRead, LiftDeflection, LiftDescription, LiftLimits, LiftLine,
+    LiftOrder, LiftReport, LiftStep, LiftSteps, LiftView, OneAxisStick, StepEnd, StepGoal,
 };
 use control_core::drive_link::WINDOW_NS;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 /// The Python bindings of control_core's drive controls, for a leader of drive_link in
-/// Python: drive_link's window (`WINDOW_NS`), its end for the leader's own stream, and a person's steps of a robot's
-/// lift as lift_motion's move_lift goals, from what its describe_lift gives, its newest
-/// measured position and that window, with the line of the steps.
+/// Python: drive_link's window (`WINDOW_NS`), its end for the leader's own stream, the stick
+/// that turns the base or steps the lift one axis at a time, and a person's steps of a
+/// robot's lift as lift_motion's move_lift goals, from what its describe_lift gives, its
+/// newest measured position and that window, with the line of the steps.
 #[pymodule]
 fn drive_controls_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("WINDOW_NS", WINDOW_NS)?;
     module.add_function(wrap_pyfunction!(window_ends_ns, module)?)?;
     module.add_class::<PyLiftStep>()?;
+    module.add_class::<PyOneAxisStick>()?;
     module.add_class::<PyLiftLimits>()?;
     module.add_class::<PyLiftDescription>()?;
     module.add_class::<PyDescriptionRead>()?;
@@ -84,6 +86,35 @@ impl From<PyLiftStep> for LiftStep {
             PyLiftStep::Up => Self::Up,
             PyLiftStep::Down => Self::Down,
         }
+    }
+}
+
+/// The stick that turns the base with its left and right and steps the lift with its up and
+/// down, as control_core's OneAxisStick registers it: the axis that leaves the rest band first
+/// takes the stick until the stick is back within the rest band on both axes, and the other
+/// axis counts as at rest meanwhile; when both leave the rest band in the same reading, the
+/// axis of the larger deflection takes the stick, the turn on a tie.
+#[pyclass(name = "OneAxisStick", module = "drive_controls_py")]
+struct PyOneAxisStick(OneAxisStick);
+
+#[pymethods]
+impl PyOneAxisStick {
+    /// A stick at rest: no axis holds it.
+    #[new]
+    fn new() -> Self {
+        Self(OneAxisStick::default())
+    }
+
+    /// A reading of the stick, its `turn` and its `lift` each a deflection from -1 to 1 with
+    /// the rest band applied, 0 within it: the turn as the stick registers it, 0 while the
+    /// lift holds the stick, and the step the lift asks for while the lift holds it, None
+    /// otherwise. Raises ValueError for a deflection that is not a finite number from -1 to
+    /// 1, and the stick stays as it was.
+    fn register(&mut self, turn: f64, lift: f64) -> PyResult<(f64, Option<PyLiftStep>)> {
+        let deflection = Deflection::parse(0.0, 0.0, turn).map_err(refusal)?;
+        let lift = LiftDeflection::parse(lift).map_err(refusal)?;
+        let (registered, step) = self.0.register(deflection, lift);
+        Ok((registered.turn(), step.map(PyLiftStep::from)))
     }
 }
 

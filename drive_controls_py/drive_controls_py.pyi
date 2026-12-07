@@ -19,6 +19,11 @@ class LiftStep:
     def of(lift: float) -> LiftStep | None: ...
 
 @final
+class OneAxisStick:
+    def __new__(cls) -> OneAxisStick: ...
+    def register(self, turn: float, lift: float) -> tuple[float, LiftStep | None]: ...
+
+@final
 class LiftLimits:
     __hash__: ClassVar[None]  # type: ignore[assignment]
     @staticmethod
