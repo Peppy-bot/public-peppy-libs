@@ -509,6 +509,10 @@ impl BaseConfig {
     }
 }
 
+/// The odometry_source describe_base answers: base_state's `measured`, as the base's odometry
+/// integrates the wheel states the base measures.
+pub const ODOMETRY_SOURCE: &str = "measured";
+
 /// Declares a node's handler of base_state's `describe_base` service.
 ///
 /// Input: the generated module of the service, as the node has `use`d it, and the base's part
@@ -556,7 +560,7 @@ macro_rules! describe_base_handler {
                         );
                         Ok($describe::Response::new(
                             $name.to_string(),
-                            "measured".to_string(),
+                            $crate::config::ODOMETRY_SOURCE.to_owned(),
                             linear_limits,
                             angular_limits,
                             $describe::ResponseFootprint {
