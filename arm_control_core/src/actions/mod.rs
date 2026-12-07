@@ -57,7 +57,7 @@ fn contact_gap_from_wire(value: f64) -> Result<ContactGap, String> {
 }
 
 /// The words of the refusals of a move on one kind of limb.
-pub struct LimbWords {
+pub(crate) struct LimbWords {
     /// The name of the limb of this kind on an arm.
     pub(crate) limb: fn(ArmId) -> &'static str,
     /// The follower of the limb delivers no fresh state: before its first
@@ -70,7 +70,7 @@ pub struct LimbWords {
 }
 
 /// The refusals of an arm goal, and of a plan check.
-pub const ARM_WORDS: LimbWords = LimbWords {
+pub(crate) const ARM_WORDS: LimbWords = LimbWords {
     limb: |arm| arm_name(arm),
     no_fresh_state: "no fresh follower state to anchor the move from",
     leader_streaming: "a leader is streaming arm commands; release the headset's grip, switch off the browser panel's stream, or stop the leader node, then retry",
@@ -78,7 +78,7 @@ pub const ARM_WORDS: LimbWords = LimbWords {
 };
 
 /// The refusals of a gripper goal.
-pub const GRIPPER_WORDS: LimbWords = LimbWords {
+pub(crate) const GRIPPER_WORDS: LimbWords = LimbWords {
     limb: |arm| gripper_name(arm),
     no_fresh_state: "no fresh gripper state to anchor the move from",
     leader_streaming: "a leader is streaming gripper commands; release the headset's grip, switch off the browser panel's stream, or stop the leader node, then retry",
@@ -91,7 +91,7 @@ pub const GRIPPER_WORDS: LimbWords = LimbWords {
 /// - the loop holds the limb for the lift's silence: `resource_unavailable`
 ///   ([`lift_silent_refusal`]);
 /// - a leader streams it: `leader_streaming`.
-pub fn check_limb_free(
+pub(crate) fn check_limb_free(
     readiness: Readiness,
     streaming: bool,
     words: &LimbWords,

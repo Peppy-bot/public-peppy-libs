@@ -25,10 +25,10 @@ pub(in crate::governor) struct Allowance([f64; GOV_DOF]);
 
 impl Allowance {
     /// Take all of the proposed motion.
-    pub const FULL: Self = Self([1.0; GOV_DOF]);
+    pub(crate) const FULL: Self = Self([1.0; GOV_DOF]);
 
     /// Freeze every DOF at `prev`.
-    pub const FREEZE: Self = Self([0.0; GOV_DOF]);
+    pub(super) const FREEZE: Self = Self([0.0; GOV_DOF]);
 
     pub fn new(fractions: [f64; GOV_DOF]) -> Self {
         Self(std::array::from_fn(|i| {
@@ -79,7 +79,7 @@ pub(in crate::governor) struct Limits {
 
 impl Limits {
     /// Nothing restricted yet.
-    pub fn unrestricted() -> Self {
+    pub(crate) fn unrestricted() -> Self {
         Self {
             allowance: Allowance::FULL,
             binding: [UNRESTRICTED; GOV_DOF],
@@ -104,7 +104,7 @@ impl Limits {
     }
 
     /// Whether any DOF is restricted at all.
-    pub fn restricted(&self) -> bool {
+    pub(crate) fn restricted(&self) -> bool {
         (0..GOV_DOF).any(|i| self.allowance.get(i) < 1.0)
     }
 
@@ -126,7 +126,7 @@ impl Limits {
     /// of them has, named by the limiter that set it: the step of a joint
     /// path then keeps its direction, scaled along its path and never turned
     /// off it.
-    pub fn along_paths(mut self, paths: &[PathArms]) -> Self {
+    pub(crate) fn along_paths(mut self, paths: &[PathArms]) -> Self {
         for &arms in paths {
             let joints = || arms.joints();
             let tightest = joints()

@@ -7,8 +7,8 @@
 //! settle timeout, at its travel timeout when it has one, on a cancel, on a
 //! follower gone stale, once the loop holds the gripper for the lift's
 //! silence, or once the runtime clock goes back. The coordinator hands in the
-//! opening the governor published last tick ([`CommandedOpening`]) and the
-//! opening the follower measured ([`MeasuredOpening`]). The move holds its
+//! opening the governor published last tick (`CommandedOpening`) and the
+//! opening the follower measured (`MeasuredOpening`). The move holds its
 //! arm's move slot until it ends.
 
 use std::time::{Duration, Instant};
@@ -56,7 +56,7 @@ pub enum EffortCap {
 impl EffortCap {
     /// The cap to relay, `kept` being the cap of the last setpoint the
     /// gripper got.
-    pub fn relayed(self, kept: Option<f64>) -> Option<f64> {
+    pub(crate) fn relayed(self, kept: Option<f64>) -> Option<f64> {
         match self {
             Self::Named(cap) => cap,
             Self::Kept => kept,
@@ -308,7 +308,7 @@ impl GripperMove {
     }
 
     /// The opening the move commands.
-    pub fn target_frac(&self) -> f64 {
+    pub(crate) fn target_frac(&self) -> f64 {
         self.motion.target_frac
     }
 
@@ -437,7 +437,7 @@ impl GripperMotion {
 /// A gripper follower's measured opening as one tick sees it: the latest
 /// opening, and whether the follower delivered it since the last tick.
 #[derive(Clone, Copy, Debug)]
-pub struct MeasuredOpening {
+pub(crate) struct MeasuredOpening {
     pub frac: f64,
     pub fresh: bool,
 }
@@ -446,7 +446,7 @@ pub struct MeasuredOpening {
 /// governor published last tick, and whether its collision guard held the
 /// opening where it stood then.
 #[derive(Clone, Copy, Debug)]
-pub struct CommandedOpening {
+pub(crate) struct CommandedOpening {
     pub frac: f64,
     held: bool,
 }
@@ -475,7 +475,7 @@ impl CommandedOpening {
 
 /// How a gripper move ended.
 #[derive(Debug, PartialEq)]
-pub enum GripperTerminal {
+pub(crate) enum GripperTerminal {
     /// The measured opening stood still, on the target or short of it where
     /// an object or the effort cap stopped the jaws.
     Settled,
@@ -566,7 +566,7 @@ fn gripper_move_terminal(
     clippy::too_many_arguments,
     reason = "the parts of a gripper's tick its move and its queued goals read"
 )]
-pub async fn service_gripper_move(
+pub(crate) async fn service_gripper_move(
     mv: &mut Option<GripperMove>,
     goals: &mut mpsc::Receiver<GripperGoal>,
     move_slot: &MoveSlot,
@@ -619,7 +619,7 @@ pub async fn service_gripper_move(
 /// `measured_frac`, the opening the gripper measured then, and the time
 /// since the move's admission. The move slot releases with the move, before
 /// the end is built.
-pub async fn end_gripper_move(
+pub(crate) async fn end_gripper_move(
     m: GripperMove,
     terminal: GripperTerminal,
     measured_frac: f64,

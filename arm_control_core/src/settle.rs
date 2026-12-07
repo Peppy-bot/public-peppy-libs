@@ -35,7 +35,7 @@ pub struct ContactGap(Option<PositiveFinite>);
 
 impl ContactGap {
     /// No contact check: the move ends by its settle alone.
-    pub const NONE: Self = Self(None);
+    pub(crate) const NONE: Self = Self(None);
 
     /// The gap `gap_m` meters.
     pub fn of(gap_m: PositiveFinite) -> Self {
@@ -44,14 +44,14 @@ impl ContactGap {
 
     /// Whether a measured grasp point `distance_m` from the commanded one
     /// stands farther than the gap allows.
-    pub fn is_exceeded_by(self, distance_m: f64) -> bool {
+    pub(crate) fn is_exceeded_by(self, distance_m: f64) -> bool {
         self.0.is_some_and(|gap_m| distance_m > gap_m.get())
     }
 }
 
 /// How a move ends on a tick.
 #[derive(Debug, PartialEq)]
-pub enum Verdict {
+pub(crate) enum Verdict {
     /// The measured limb stands within the tolerance of the target.
     Settled,
     /// The measured grasp point stands farther from the commanded one than
@@ -70,7 +70,7 @@ pub enum Verdict {
 /// nothing short of the target; else it ends on contact; else it has timed
 /// out once `timeout` has passed since the planned end; and it is in flight
 /// otherwise. `shortfall` is asked from the planned end on.
-pub fn verdict(
+pub(crate) fn verdict(
     shortfall: impl FnOnce() -> Option<String>,
     contact: bool,
     planned_end: Instant,
@@ -93,7 +93,7 @@ pub fn verdict(
 
 /// Where `measured` stands outside `tolerances` of `target`, at the joint
 /// farthest outside its own tolerance; `None` with every joint within it.
-pub fn joint_shortfall(
+pub(crate) fn joint_shortfall(
     measured: &JointVec,
     target: &JointVec,
     tolerances: &JointVec,
@@ -108,7 +108,7 @@ pub fn joint_shortfall(
 /// The joint, counted from 0, at which `measured` stands farthest outside
 /// its tolerance in `tolerances` of `target`, and how far it stands from the
 /// target there; `None` with every joint within its tolerance.
-pub fn farthest_outside(
+pub(crate) fn farthest_outside(
     measured: &JointVec,
     target: &JointVec,
     tolerances: &JointVec,
@@ -125,7 +125,7 @@ pub fn farthest_outside(
 /// Where `measured` stands outside `tolerance` of `target`: the distance
 /// between the grasp points and the angle between the orientations; `None`
 /// within both.
-pub fn pose_shortfall(
+pub(crate) fn pose_shortfall(
     measured: &Isometry3<f64>,
     target: &Isometry3<f64>,
     tolerance: &PoseTolerance,

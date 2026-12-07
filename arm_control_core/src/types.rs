@@ -9,15 +9,15 @@ use srs_model::{ARM_DOF, JointVec};
 use crate::robot::{ARMS, DUAL_DOF, arm_names, gripper_names};
 
 /// Every arm's joints, in place order.
-pub type DualJointVec = [f64; DUAL_DOF];
+pub(crate) type DualJointVec = [f64; DUAL_DOF];
 
 /// Every arm's joints in one vector, in place order.
-pub fn dual_joints(arms: &PerArm<JointVec, ARMS>) -> DualJointVec {
+pub(crate) fn dual_joints(arms: &PerArm<JointVec, ARMS>) -> DualJointVec {
     std::array::from_fn(|i| arms[ArmId::new(i / ARM_DOF)][i % ARM_DOF])
 }
 
 /// The joints of `arm` in `q`.
-pub fn arm_joints(q: &DualJointVec, arm: ArmId) -> JointVec {
+pub(crate) fn arm_joints(q: &DualJointVec, arm: ArmId) -> JointVec {
     std::array::from_fn(|i| q[arm.place() * ARM_DOF + i])
 }
 

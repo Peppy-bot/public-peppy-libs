@@ -21,7 +21,7 @@ use control_core::drive_link::{self, FollowState};
 
 /// The leader's stream and the holds that wait on it.
 #[derive(Clone, Debug)]
-pub struct Follower {
+pub(crate) struct Follower {
     /// When the leader's newest setpoint arrived (ns on the node's clock).
     last_ns: Option<i64>,
     /// Whether the wheels are silent: before their first measurement and

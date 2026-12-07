@@ -4,7 +4,7 @@
 
 /// The path of each collision mesh `robot` names, in the order of its links and of their
 /// collision elements.
-pub fn collision_mesh_paths(robot: &urdf_rs::Robot) -> impl Iterator<Item = &str> {
+pub(crate) fn collision_mesh_paths(robot: &urdf_rs::Robot) -> impl Iterator<Item = &str> {
     robot
         .links
         .iter()

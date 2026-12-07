@@ -12,8 +12,8 @@
 //! ("The step", "The follower", "The robot stop", "The odometry and the
 //! reports", "Goals"):
 //! each wheel setpoint is control_core's [`WheelSetpoint::next`] within
-//! [`BaseConfig::anchor_bound_rad`], an odometry epoch ends on
-//! [`BaseConfig::wheel_reach_rad`], the wheels fall silent after
+//! `BaseConfig::anchor_bound_rad`, an odometry epoch ends on
+//! `BaseConfig::wheel_reach_rad`, the wheels fall silent after
 //! [`SILENT_AFTER_NS`](control_core::stream_window::SILENT_AFTER_NS), and the
 //! last report goes out again, while it is at most that old, before
 //! `REPORT_PERIOD_NS` pass without one.

@@ -304,7 +304,7 @@ impl Governor {
     /// A failed query, or a closing step while the measured-state tripwire
     /// holds, gives `from`. A disabled governor gives `to`. Free space costs
     /// one query, the band two.
-    pub fn guard_lift_step(
+    pub(crate) fn guard_lift_step(
         &mut self,
         governed: &GovState,
         measured: f64,

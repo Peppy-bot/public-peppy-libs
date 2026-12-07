@@ -213,7 +213,7 @@ pub struct Admitted {
 
 impl Admitted {
     /// When the admission admitted the goal, on the runtime clock (ns).
-    pub fn admitted_ns(&self) -> i64 {
+    pub(crate) fn admitted_ns(&self) -> i64 {
         self.admitted_ns
     }
 

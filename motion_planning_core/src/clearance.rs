@@ -146,7 +146,7 @@ impl<'a> Surroundings<'a> {
 
     /// The surroundings with the map in a frame where the robot frame stands at
     /// `robot_in_map`: each body, placed in the robot frame, meets the map there.
-    pub fn with_robot_in_map(self, robot_in_map: Isometry3<f64>) -> Self {
+    pub(crate) fn with_robot_in_map(self, robot_in_map: Isometry3<f64>) -> Self {
         Self {
             robot_in_map,
             ..self

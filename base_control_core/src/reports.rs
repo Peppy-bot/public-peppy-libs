@@ -14,7 +14,7 @@ use control_core::stream_window::fresh_at;
 /// where the odometry places the robot frame, and the velocity it measures
 /// (m/s, rad/s).
 #[derive(Clone, Copy)]
-pub struct StateReport {
+pub(crate) struct StateReport {
     pub timestamp_ns: i64,
     pub odometry_start: SystemTime,
     pub pose: PlanarPose,
@@ -24,7 +24,7 @@ pub struct StateReport {
 
 /// The reports of an epoch's measurements that no publish has taken.
 #[derive(Default)]
-pub struct PendingReports {
+pub(crate) struct PendingReports {
     reports: Vec<StateReport>,
 }
 
@@ -39,7 +39,7 @@ impl PendingReports {
 
     /// The newest report whose stamp the clock, at `now_ns`, has reached; it
     /// and every other report the clock has reached leave.
-    pub fn take_newest_reached(&mut self, now_ns: i64) -> Option<StateReport> {
+    pub(crate) fn take_newest_reached(&mut self, now_ns: i64) -> Option<StateReport> {
         let newest = self
             .reports
             .iter()

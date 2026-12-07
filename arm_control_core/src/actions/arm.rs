@@ -325,7 +325,7 @@ pub async fn start_move_arm(
 }
 
 /// Whether a `move_arm` goal of these fields has a plan: its fields parsed and
-/// its target placed as `move_arm`'s, its arm free ([`check_limb_free`]),
+/// its target placed as `move_arm`'s, its arm free (`check_limb_free`),
 /// then the coordinator asked over `requests`, which asks the arm's planner
 /// for a plan from the held setpoint and moves nothing. A coordinator that
 /// does not answer gives `attempt_failed`, logged.

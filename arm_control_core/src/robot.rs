@@ -18,7 +18,7 @@ pub type JointLimits = PerArm<[Limit; ARM_DOF], ARMS>;
 pub type Posture = PerArm<JointVec, ARMS>;
 
 /// Every arm's joints, in place order.
-pub const DUAL_DOF: usize = ARMS * ARM_DOF;
+pub(crate) const DUAL_DOF: usize = ARMS * ARM_DOF;
 
 /// The name of `arm`.
 pub fn arm_name(arm: ArmId) -> &'static str {
@@ -42,13 +42,13 @@ pub fn gripper_names() -> [&'static str; ARMS] {
 
 /// The arm a request's `field` names by `name`, or the refusal that names the
 /// arms of this robot.
-pub fn arm_in(field: &str, name: &str) -> Result<ArmId, String> {
+pub(crate) fn arm_in(field: &str, name: &str) -> Result<ArmId, String> {
     place_of_arm(field, name, &arm_names()).map(ArmId::new)
 }
 
 /// The arm whose gripper a request's `field` names by `name`, or the refusal
 /// that names the grippers of this robot.
-pub fn gripper_in(field: &str, name: &str) -> Result<ArmId, String> {
+pub(crate) fn gripper_in(field: &str, name: &str) -> Result<ArmId, String> {
     place_of_gripper(field, name, &gripper_names()).map(ArmId::new)
 }
 

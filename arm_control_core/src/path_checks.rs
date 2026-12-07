@@ -177,7 +177,7 @@ impl Judging {
 
 /// The verdict on a path or a move of the lift: whether the judgment lets it
 /// run, or its failure.
-pub type Verdict = Result<(), PathFailure>;
+pub(crate) type Verdict = Result<(), PathFailure>;
 
 /// The judgment of a move of the lift beside the loop: its stop, and the
 /// receiver of its verdict.
@@ -207,7 +207,13 @@ impl PathChecks {
     /// `spacing` apart, against `guard` on a blocking thread, and return at
     /// once: the verdict comes to a later tick ([`PathChecks::lift_verdict`]).
     /// A judgment of the lift still running stops.
-    pub fn judge_lift(&mut self, guard: GuardAt, from: f64, to: f64, spacing: PositiveFinite) {
+    pub(crate) fn judge_lift(
+        &mut self,
+        guard: GuardAt,
+        from: f64,
+        to: f64,
+        spacing: PositiveFinite,
+    ) {
         self.stop_lift();
         let stop = Arc::new(AtomicBool::new(false));
         let (answer, verdict) = oneshot::channel();
@@ -221,7 +227,7 @@ impl PathChecks {
 
     /// Stop the judgment of the lift, if one runs: it ends at its next
     /// measured probe, and its verdict is dropped.
-    pub fn stop_lift(&mut self) {
+    pub(crate) fn stop_lift(&mut self) {
         if let Some(judging) = self.lift.take() {
             judging.stop.store(true, Ordering::Release);
         }
@@ -232,7 +238,7 @@ impl PathChecks {
     /// the lift short, with `attempt_failed` where a probe's clearance could
     /// not be measured, and with `attempt_failed` when the checker failed.
     /// `None` while the judgment runs, and with none.
-    pub fn lift_verdict(&mut self) -> Option<Verdict> {
+    pub(crate) fn lift_verdict(&mut self) -> Option<Verdict> {
         let judging = self.lift.as_mut()?;
         let verdict = match judging.verdict.try_recv() {
             Ok(Ok(())) => Ok(()),
@@ -258,7 +264,7 @@ impl PathChecks {
     /// is judged against `guard`, the guard as the governor holds it this
     /// tick. A path still being judged, or judged to run while an arm of it
     /// has yet to be measured, waits on.
-    pub fn resume_judged(
+    pub(crate) fn resume_judged(
         &mut self,
         planners: &mut PerArm<Planner, ARMS>,
         measured: &PerArm<Measurement, ARMS>,

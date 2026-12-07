@@ -63,7 +63,7 @@ mod stream_smoothing;
 
 use stream_smoothing::StreamSmoothing;
 
-pub use path::{
+pub(crate) use path::{
     JointPath, PathGoal, PathGuard, PathJudgment, PathOrder, Resumed, ShareReply, ShareReport,
     chase_together, commit_both, judge_path, resume_judged_path, start_path,
 };
@@ -126,7 +126,7 @@ pub enum Unmeasured {
 }
 
 /// The joint state an arm measured, or why it has no fresh measurement of it.
-pub type Measurement = Result<ArmState, Unmeasured>;
+pub(crate) type Measurement = Result<ArmState, Unmeasured>;
 
 /// The note a cancelled move_arm or move_arm_joints goal adds to its reason
 /// when its result reports the joints commanded last, because the arm has
@@ -180,7 +180,7 @@ impl PlanCheck {
 /// the robots' endpoint calls usual for a joint move, by 2 s after the
 /// planned end. A share whose arm an object or the governor holds short of
 /// the posture fails with `timeout`, naming the joint and how far it stands.
-pub const POSTURE_SETTLE: Settle<JointVec> = Settle {
+pub(crate) const POSTURE_SETTLE: Settle<JointVec> = Settle {
     tolerance: [0.1; ARM_DOF],
     timeout: Duration::from_secs(2),
 };
@@ -280,7 +280,7 @@ pub trait MoveArmContext: Send + Sync {
 /// that carried it (boxed: a context the node implements) with
 /// the settle and the contact gap the goal asked for, or one arm's share of
 /// a posture goal (move_to_ready or move_to_home), which settles by
-/// [`POSTURE_SETTLE`] and carries no contact gap.
+/// `POSTURE_SETTLE` and carries no contact gap.
 pub enum JointReply {
     MoveArmJoints {
         ctx: Box<dyn MoveArmJointsContext>,
@@ -774,7 +774,7 @@ impl Planner {
     /// parked past a limit (e.g. the elbow a hair below its lower limit, the straight
     /// arm) seeds the setpoint at that limit, so the backbone's held setpoint and the
     /// arm's pose agree from the first tick. The seed ends a hold under way.
-    pub fn seed_from_measured(&mut self, measured: JointVec) {
+    pub(crate) fn seed_from_measured(&mut self, measured: JointVec) {
         self.setpoint = clamp_into(&self.cfg.limits, &measured);
         self.hold = None;
     }
@@ -871,7 +871,7 @@ impl Planner {
     /// The end effector's pose at `q` in the robot frame, the arm's base at
     /// `base`: a pose of the arm measured where its mount stood at another
     /// time than this tick's.
-    pub fn root_ee_pose_on(&self, base: &BaseFrame, q: &JointVec) -> Isometry3<f64> {
+    pub(crate) fn root_ee_pose_on(&self, base: &BaseFrame, q: &JointVec) -> Isometry3<f64> {
         self.model.root_ee_pose(base, q)
     }
 
@@ -895,7 +895,7 @@ impl Planner {
     /// control). This copy steps streamed poses; a streamed joint command is
     /// capped only by the governor's EE-speed limiter, retuned from the same
     /// control message.
-    pub fn set_max_stream_ee_velocity(&mut self, v: f64) {
+    pub(crate) fn set_max_stream_ee_velocity(&mut self, v: f64) {
         if let Ok(cap) = PositiveFinite::parse(v) {
             self.cfg.stream_ee_velocity_m_s = cap.get();
         }
@@ -1012,7 +1012,7 @@ impl Planner {
     /// result: for a follower gone stale, where the move can neither
     /// progress nor be verified. Ambient Follow mode is untouched; the move
     /// slot releases with the mode, before the failure is built.
-    pub async fn fail_active(&mut self, failure: Failure) {
+    pub(crate) async fn fail_active(&mut self, failure: Failure) {
         match std::mem::replace(&mut self.mode, Mode::Follow) {
             Mode::Follow => {}
             Mode::JointMove(JointMove { reply, claim, .. }) => {
@@ -1029,7 +1029,7 @@ impl Planner {
     /// and leave the arm where it stands at `stood`, the joints it measures
     /// (`Planner::hold_where_it_stands`), whether a move was in flight or
     /// a leader commanded it: for an arm the loop holds where it stands.
-    pub async fn hold_failing(&mut self, failure: Failure, stood: JointVec) {
+    pub(crate) async fn hold_failing(&mut self, failure: Failure, stood: JointVec) {
         self.fail_active(failure).await;
         self.hold_where_it_stands(stood);
     }
@@ -1053,7 +1053,7 @@ impl Planner {
     /// measurement, and of a share whose path had not started to play, stays
     /// where it was last governed. The move slot releases with the mode,
     /// before the end is built. Whether a move was in flight.
-    pub async fn end_active(
+    pub(crate) async fn end_active(
         &mut self,
         outcome: Outcome,
         measured: Measurement,
@@ -1090,7 +1090,10 @@ impl Planner {
     /// without moving: the time the move would take, or the words of its failure.
     /// Refused while a move executes, as a second goal is, with
     /// `precondition_failed`; the check claims no slot and changes no state.
-    pub fn check_cartesian(&mut self, request: &ArmMoveRequest) -> Result<PlanCheck, Failure> {
+    pub(crate) fn check_cartesian(
+        &mut self,
+        request: &ArmMoveRequest,
+    ) -> Result<PlanCheck, Failure> {
         if !matches!(self.mode, Mode::Follow) {
             return Err(Failure::new(FailureKind::PreconditionFailed, ARM_BUSY));
         }
@@ -1513,7 +1516,7 @@ impl<F> Outcome<F> {
     }
 
     /// The same outcome, its failure as `of` gives it.
-    pub fn map_failure<G>(self, of: impl FnOnce(F) -> G) -> Outcome<G> {
+    pub(crate) fn map_failure<G>(self, of: impl FnOnce(F) -> G) -> Outcome<G> {
         match self {
             Self::Complete => Outcome::Complete,
             Self::Contact { this_arm } => Outcome::Contact { this_arm },

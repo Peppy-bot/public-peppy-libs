@@ -19,7 +19,7 @@ const REST_WINDOW_NS: i64 = 200_000_000;
 /// The velocities along x and y and the turn rate (m/s, m/s, rad/s) of the
 /// base_states within [`REST_WINDOW_NS`] of the newest, by timestamp (ns).
 #[derive(Debug, Default)]
-pub struct RestWindow {
+pub(crate) struct RestWindow {
     velocities: VecDeque<(i64, [f64; 3])>,
 }
 
@@ -58,7 +58,7 @@ impl RestWindow {
 
 /// How the base stands at a step of the control loop.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Stillness {
+pub(crate) enum Stillness {
     /// base_state's rest does not hold, silent wheels included.
     Moving,
     /// base_state's rest holds while base_state's limiter has executed a

@@ -58,11 +58,11 @@ mod model;
 mod path_check;
 mod sense;
 
-pub use limiters::HandBasis;
+pub(crate) use limiters::HandBasis;
 use limiters::{DofSpeed, EeSpeed, Limiter, Limits, MeasuredTripwire};
 use model::ConfiguredModel;
 pub(crate) use path_check::LIFT_MOVE;
-pub use path_check::{GuardAt, PathBlocked, PathChecker};
+pub(crate) use path_check::{GuardAt, PathBlocked, PathChecker};
 use sense::Sensed;
 
 /// Why the governor refused to build.
@@ -316,7 +316,7 @@ impl Settings {
     }
 
     /// The controls the governor runs on until the first governor_control message.
-    pub fn launch_config(&self) -> GovernorConfig {
+    pub(crate) fn launch_config(&self) -> GovernorConfig {
         GovernorConfig {
             enabled: self.enabled,
             d_stop: self.d_stop,
@@ -432,7 +432,12 @@ impl Governor {
     /// stands within `footprint` on the floor at `state`, the mount at
     /// `mount`, as base_state's parts_within_footprint reads the robot's
     /// parts; false when the collision model cannot place them.
-    pub fn limbs_within(&mut self, footprint: &Footprint, state: &GovState, mount: &[f64]) -> bool {
+    pub(crate) fn limbs_within(
+        &mut self,
+        footprint: &Footprint,
+        state: &GovState,
+        mount: &[f64],
+    ) -> bool {
         self.model
             .limbs_within(&concat(state), mount, footprint)
             .unwrap_or(false)
@@ -454,7 +459,7 @@ impl Governor {
     /// Retune the band at runtime (the operator's stop/safe controls). Rejects an
     /// invalid band (`0 < d_stop < d_safe` required), keeping the current one, and
     /// is a no-op when unchanged so it can be called every tick.
-    pub fn set_band(&mut self, d_stop: f64, d_safe: f64) {
+    pub(crate) fn set_band(&mut self, d_stop: f64, d_safe: f64) {
         if d_stop == self.d_stop && d_safe == self.d_safe {
             return;
         }
@@ -470,7 +475,7 @@ impl Governor {
     /// Retune the end-effector speed cap at runtime (the operator's speed
     /// control). Rejects a non-positive or non-finite value, keeping the
     /// current cap, and is a no-op when unchanged so it can be called every tick.
-    pub fn set_stream_ee_cap(&mut self, max_stream_ee_velocity_m_s: f64) {
+    pub(crate) fn set_stream_ee_cap(&mut self, max_stream_ee_velocity_m_s: f64) {
         if max_stream_ee_velocity_m_s == self.max_stream_ee_velocity_m_s.get() {
             return;
         }
@@ -535,7 +540,7 @@ impl Governor {
         clippy::too_many_arguments,
         reason = "the step, what shapes it and the mount it stands on, each its own input"
     )]
-    pub fn govern_along(
+    pub(crate) fn govern_along(
         &mut self,
         prev: &GovState,
         cand: &GovState,
@@ -654,7 +659,7 @@ impl Governor {
     /// Retune the opening rate at runtime, mirroring [`set_ee_cap`]. Rejects a
     /// value the governor cannot scan against, keeping the current rate, and is
     /// a no-op when unchanged so it can be called every tick.
-    pub fn set_gripper_rate(&mut self, max_gripper_rate_frac_s: f64) {
+    pub(crate) fn set_gripper_rate(&mut self, max_gripper_rate_frac_s: f64) {
         if max_gripper_rate_frac_s == self.max_gripper_rate_frac_s {
             return;
         }

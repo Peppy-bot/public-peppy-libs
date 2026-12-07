@@ -8,7 +8,7 @@
 //! Each accepted goal runs on its own task. It hands the path to the
 //! coordinator and waits until the coordinator takes it: the coordinator
 //! starts it on every moved arm at once, or fails it before any arm moves
-//! ([`crate::planner::start_path`]), and the stop ends a path it has not
+//! (`crate::planner::start_path`), and the stop ends a path it has not
 //! started. The task then waits for each arm's share (`collect_ends`) and
 //! ends the goal from them: a goal that completes or ends cancelled gives
 //! each arm's joints as its share reports them and the time since the path

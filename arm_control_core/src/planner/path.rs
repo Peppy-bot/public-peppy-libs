@@ -98,7 +98,7 @@ pub trait PathGuard: Send {
 /// What the backbone reads of the arms a goal names besides their order: the
 /// arms the governor steps along the path as one, and a share's failure in
 /// the words of the goal.
-pub trait PathOrder {
+pub(crate) trait PathOrder {
     /// `failure` of the arm `arm` in a goal of these arms, as
     /// `share_failure` gives it.
     fn failure_of(&self, arm: ArmId, failure: Failure) -> Failure;
@@ -277,7 +277,7 @@ impl PathJudgment {
 
     /// Whether a share of the path still waits for this judgment: none does
     /// once its goal's cancel, the stop or a stale follower ended it.
-    pub fn is_awaited(&self, planners: &PerArm<Planner, ARMS>) -> bool {
+    pub(crate) fn is_awaited(&self, planners: &PerArm<Planner, ARMS>) -> bool {
         PerArm::<(), ARMS>::ids().any(|arm| planners[arm].awaits(self.id))
     }
 }
@@ -740,7 +740,7 @@ impl Planner {
 
     /// Fail the arm's share of a path with `failure`, if it holds one,
     /// handing the arm back to Follow; any other move runs on.
-    pub fn fail_path_share(&mut self, failure: Failure) {
+    pub(crate) fn fail_path_share(&mut self, failure: Failure) {
         match std::mem::replace(&mut self.mode, Mode::Follow) {
             Mode::PathShare(share) => share.fail(self, failure),
             other => self.mode = other,
@@ -749,7 +749,7 @@ impl Planner {
 
     /// Drop the arm's share of a path whose action is gone, handing the arm
     /// back to Follow where it holds its setpoint, and freeing its move slot.
-    pub fn drop_share(&mut self) {
+    pub(crate) fn drop_share(&mut self) {
         if matches!(self.mode, Mode::PathShare(_)) {
             self.mode = Mode::Follow;
         }
@@ -799,7 +799,7 @@ fn settle_outcome(
 /// is judged. The path's judgment is what this gives: [`judge_path`] judges
 /// it, and [`resume_judged_path`] starts the shares on the judgment, judges
 /// the path again from where the arms stand, or fails them.
-pub fn start_path(
+pub(crate) fn start_path(
     planners: &mut PerArm<Planner, ARMS>,
     goal: PathGoal,
     measured: &PerArm<Measurement, ARMS>,
@@ -898,7 +898,7 @@ pub fn start_path(
 /// raises `stop` once the path's goal ends: a judgment that finds `stop`
 /// raised when it begins times nothing, and the check ends at its next
 /// measured probe.
-pub fn judge_path(
+pub(crate) fn judge_path(
     plan: &PathPlan,
     arms: PathArms,
     guard: &GuardAt,
@@ -935,7 +935,7 @@ fn max_path_judgments(cycle_period: Duration) -> u32 {
 }
 
 /// Whether the shares of a judged path still wait for it.
-pub enum Resumed {
+pub(crate) enum Resumed {
     /// Each share that waited for the path started on it or ended.
     Done,
     /// An arm of the path has no measurement yet: the path waits for a later
@@ -968,7 +968,7 @@ pub enum Resumed {
 ///
 /// A share its goal's cancel, the stop or a stale follower already ended
 /// waits for nothing, so the verdict leaves it.
-pub fn resume_judged_path(
+pub(crate) fn resume_judged_path(
     planners: &mut PerArm<Planner, ARMS>,
     judgment: &PathJudgment,
     verdict: &Result<(), PathFailure>,
@@ -1145,7 +1145,7 @@ fn on_one_path(planners: &PerArm<Planner, ARMS>) -> bool {
 /// their proposed steps along the path: the smallest of the shares each arm's
 /// chase took, so the step through every arm's joints keeps its line whatever
 /// caps one arm's chase. Any other candidates as they are.
-pub fn chase_together(
+pub(crate) fn chase_together(
     planners: &PerArm<Planner, ARMS>,
     candidates: PerArm<JointVec, ARMS>,
 ) -> PerArm<JointVec, ARMS> {
@@ -1174,7 +1174,7 @@ fn slower(a: Pace, b: Pace) -> Pace {
 /// scales the step of a path of both arms as one, so the two shares agree.
 /// The two shares are judged on one reading of the contact of both arms, so
 /// the contact of one arm ends both on that tick.
-pub fn commit_both(planners: &mut PerArm<Planner, ARMS>, governed: &PerArm<JointVec, ARMS>) {
+pub(crate) fn commit_both(planners: &mut PerArm<Planner, ARMS>, governed: &PerArm<JointVec, ARMS>) {
     let shared = on_one_path(planners)
         .then(|| {
             PerArm::<_, ARMS>::from_fn(|arm| planners[arm].pace_of(&governed[arm])).transpose()

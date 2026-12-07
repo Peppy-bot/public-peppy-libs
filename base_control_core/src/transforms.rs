@@ -76,14 +76,14 @@ impl JointTransforms {
 /// on the floor at height 0 and its heading's unit quaternion, [x, y, z, w],
 /// as tf2's `setRPY(0, 0, yaw)` makes it, the quaternion diff_drive_controller
 /// publishes.
-pub fn position_and_orientation(pose: PlanarPose) -> ([f64; 3], [f64; 4]) {
+pub(crate) fn position_and_orientation(pose: PlanarPose) -> ([f64; 3], [f64; 4]) {
     ([pose.x(), pose.y(), 0.0], quaternion_of_yaw(pose.yaw()))
 }
 
 /// The message of the transform odom to base_footprint at `pose`, measured at
 /// `timestamp` and started at `odometry_start`: the pose on the floor, its
 /// heading a turn about +z ([`position_and_orientation`]).
-pub fn odometry_message(
+pub(crate) fn odometry_message(
     timestamp: SystemTime,
     pose: PlanarPose,
     odometry_start: SystemTime,

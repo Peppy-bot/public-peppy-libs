@@ -66,10 +66,10 @@ pub type TargetFailure = robot_tree::TargetFailure<FailureKind>;
 
 /// The refusal of a goal, or a plan check, that reaches an arm executing a
 /// move: the one message for both, whichever gate answers it.
-pub const ARM_BUSY: &str = "arm is already executing a motion";
+pub(crate) const ARM_BUSY: &str = "arm is already executing a motion";
 
 /// The refusal of a gripper goal that reaches a gripper executing a move.
-pub const GRIPPER_BUSY: &str = "gripper is already executing a move";
+pub(crate) const GRIPPER_BUSY: &str = "gripper is already executing a move";
 
 /// The name of the failure kind `unreachable` of a move along a path the
 /// backbone plans or judges: no path it planned or judged reaches the target.
@@ -114,7 +114,7 @@ impl PathFailure {
 
 /// The failure of a goal that reaches a limb whose follower stream has gone
 /// stale, and of a move whose follower goes stale while it runs.
-pub fn stale_failure() -> Failure {
+pub(crate) fn stale_failure() -> Failure {
     Failure::new(
         FailureKind::ResourceUnavailable,
         "the follower stopped reporting",

@@ -123,7 +123,7 @@ impl PostureClaims {
 /// grippers in each, so both postures refuse a robot whose arms cannot move
 /// in the same words:
 /// - a duration the robot does not take: `rejected`;
-/// - an arm that cannot take a move ([`check_limb_free`] over both arms,
+/// - an arm that cannot take a move (`check_limb_free` over both arms,
 ///   `arms_readiness` telling whether they can take it);
 /// - a leader that streams a gripper the goal closes: `leader_streaming`.
 ///   A gripper whose follower delivers no fresh state refuses nothing: the

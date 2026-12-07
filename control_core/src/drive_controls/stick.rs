@@ -10,7 +10,7 @@ pub const STICK_REST_BAND: f64 = 0.05;
 
 /// An axis of the stick that turns the base and steps the lift.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum StickAxis {
+enum StickAxis {
     /// Left and right: the base's turn.
     Turn,
     /// Up and down: the lift's steps.

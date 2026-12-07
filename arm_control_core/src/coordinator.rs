@@ -197,12 +197,12 @@ pub struct MeasuredGrasp {
 
 /// The [`MeasuredGrasp`] of one arm, or why it has no fresh measurement of
 /// its joints.
-pub type GraspMeasurement = Result<MeasuredGrasp, Unmeasured>;
+pub(crate) type GraspMeasurement = Result<MeasuredGrasp, Unmeasured>;
 
 /// The time of a report that holds every arm: the newest of their
 /// joint-state times, as MoveIt's CurrentStateMonitor stamps the robot state
 /// with its latest joint update.
-pub fn newest_of(times: PerArm<SystemTime, ARMS>) -> SystemTime {
+pub(crate) fn newest_of(times: PerArm<SystemTime, ARMS>) -> SystemTime {
     times
         .into_array()
         .into_iter()

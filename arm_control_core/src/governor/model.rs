@@ -110,7 +110,7 @@ impl ConfiguredModel {
     /// configuration, the mount at `mount`: each hull piece by the floor
     /// projection of its placed vertices, rounded by its radius
     /// ([`Footprint::holds`]). `None` when the placement or a piece fails.
-    pub fn limbs_within(
+    pub(crate) fn limbs_within(
         &mut self,
         q: &[f64; GOV_DOF],
         mount: &[f64],
@@ -149,7 +149,7 @@ impl ConfiguredModel {
     /// Upper bound (m) on how much the clearance can change over `step`, the
     /// change of every governed DOF. Placement-free by the library's
     /// construction (precomputed levers), so it takes only the step.
-    pub fn step_bound(&self, step: &GovState) -> f64 {
+    pub(super) fn step_bound(&self, step: &GovState) -> f64 {
         self.inner
             .clearance_step_bound(&step.arms.into_array(), &step.grippers.into_array())
     }

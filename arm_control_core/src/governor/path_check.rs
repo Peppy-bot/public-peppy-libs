@@ -51,7 +51,7 @@ impl Governor {
     /// The guard a move that starts with the limbs at `held` and the mount at
     /// `mount` is checked against: the governor's stop distance now, none
     /// while it is disabled.
-    pub fn guard_at(&self, held: GovState, mount: &[f64]) -> GuardAt {
+    pub(crate) fn guard_at(&self, held: GovState, mount: &[f64]) -> GuardAt {
         GuardAt {
             held,
             mount: mount.to_vec(),
@@ -61,7 +61,7 @@ impl Governor {
 
     /// The checker of joint paths on a copy of the governor's collision
     /// model.
-    pub fn path_checker(&self) -> PathChecker {
+    pub(crate) fn path_checker(&self) -> PathChecker {
         PathChecker {
             model: self.model.duplicate(),
         }
@@ -71,7 +71,7 @@ impl Governor {
 /// The check of joint paths against the robot's own body, on a copy of the
 /// governor's collision model: a check takes as long as its path is long,
 /// and the governor's model serves the control tick.
-pub struct PathChecker {
+pub(crate) struct PathChecker {
     model: ConfiguredModel,
 }
 
@@ -265,7 +265,7 @@ impl PathChecker {
     /// travel, so a clear probe vouches for the probes within its margin
     /// over the floor. A disabled guard lets every move through. Once `stop`
     /// is raised, the check ends at its next measured probe.
-    pub fn check_lift(
+    pub(crate) fn check_lift(
         &mut self,
         guard: &GuardAt,
         from: f64,

@@ -97,7 +97,7 @@ pub enum CadenceChange {
 /// declared rate the follower cannot keep is visible before it freezes a
 /// limb.
 #[derive(Debug)]
-pub struct Cadence {
+pub(crate) struct Cadence {
     /// Deliveries a window should bring: the declared rate over one window.
     declared: u32,
     window_start: Instant,
@@ -180,7 +180,7 @@ pub enum Readiness {
 impl Readiness {
     /// The readiness of limbs that take a move together, `each` theirs: stale
     /// when one is, else held for the lift's silence when one is, else fresh.
-    pub fn of_all(each: impl IntoIterator<Item = Readiness>) -> Readiness {
+    pub(crate) fn of_all(each: impl IntoIterator<Item = Readiness>) -> Readiness {
         each.into_iter()
             .fold(Readiness::Fresh, |all, one| match (all, one) {
                 (Readiness::Stale, _) | (_, Readiness::Stale) => Readiness::Stale,
@@ -213,7 +213,7 @@ impl SharedReadiness {
 
 /// What the backbone may do with a limb this tick.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Admission {
+pub(crate) enum Admission {
     /// Deliveries are current; command the limb normally.
     Live,
     /// First delivery after a gap. Re-anchor the held setpoint on the measured
@@ -227,7 +227,7 @@ pub enum Admission {
 
 /// Per-limb delivery watchdog.
 #[derive(Debug)]
-pub struct Liveness {
+pub(crate) struct Liveness {
     last_delivery: Instant,
     live: bool,
 }

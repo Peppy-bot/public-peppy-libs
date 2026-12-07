@@ -19,7 +19,7 @@ use allowance::Allowance;
 pub(in crate::governor) use allowance::Limits;
 pub(in crate::governor) use dof_speed::DofSpeed;
 pub(in crate::governor) use ee_speed::EeSpeed;
-pub use ee_speed::HandBasis;
+pub(crate) use ee_speed::HandBasis;
 pub(in crate::governor) use measured_tripwire::{MeasuredTripwire, Tripwire};
 
 use super::Step;

@@ -237,7 +237,7 @@ impl AxisSpec {
 /// each a magnitude: the node's min_turn_rate_rad_s, min_forward_speed_m_s
 /// and min_backward_speed_m_s.
 #[derive(Debug)]
-pub struct SlowestSpeeds {
+pub(crate) struct SlowestSpeeds {
     pub turn_rate: f64,
     pub forward: f64,
     pub backward: f64,
@@ -255,7 +255,10 @@ impl BaseAxes {
     /// base_state's limiter of the base, stepping at `frequency_hz`: each
     /// axis within its limits, and to rest once the leader sends nothing for
     /// [`drive_link::WINDOW_NS`].
-    pub fn limiter_settings(&self, frequency_hz: f64) -> Result<LimiterSettings, ConfigError> {
+    pub(crate) fn limiter_settings(
+        &self,
+        frequency_hz: f64,
+    ) -> Result<LimiterSettings, ConfigError> {
         let smoothing_frequency_hz =
             PositiveFinite::parse(frequency_hz).map_err(|source| ConfigError::NotPositive {
                 name: "smoothing_frequency_hz",
@@ -275,7 +278,7 @@ impl BaseAxes {
 
     /// The axes as move_base plans and steers along them under base_state's
     /// limiter stepping every `dt` (s), each way floored at `slowest`.
-    pub fn move_axes(&self, slowest: SlowestSpeeds, dt: f64) -> MoveAxes {
+    pub(crate) fn move_axes(&self, slowest: SlowestSpeeds, dt: f64) -> MoveAxes {
         MoveAxes::new(
             self.linear.profile(slowest.forward, slowest.backward),
             self.angular.profile(slowest.turn_rate, slowest.turn_rate),
@@ -528,7 +531,7 @@ impl BaseConfig {
     /// How far (rad) a moving wheel's measured angle may lie from its last
     /// setpoint for its next setpoint to start from that setpoint: the
     /// wheel's travel over one limiter step at the fastest wheel rate.
-    pub fn anchor_bound_rad(&self) -> f64 {
+    pub(crate) fn anchor_bound_rad(&self) -> f64 {
         self.fastest_wheel_rate * seconds(self.step_ns)
     }
 
@@ -536,7 +539,7 @@ impl BaseConfig {
     /// (s) apart: at the fastest wheel rate over that time, and over what it
     /// lags its setpoint at most, the anchor bound and one limiter step of
     /// travel.
-    pub fn wheel_reach_rad(&self, dt_s: f64) -> f64 {
+    pub(crate) fn wheel_reach_rad(&self, dt_s: f64) -> f64 {
         self.fastest_wheel_rate * dt_s + 2.0 * self.anchor_bound_rad()
     }
 

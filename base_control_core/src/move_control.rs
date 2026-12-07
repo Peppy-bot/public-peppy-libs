@@ -75,7 +75,7 @@ const ABOVE_DEADBAND: f64 = 1e-6;
 /// speed is `fastest`: `slowest`, the node's minimum that way, at least just
 /// above the axis's `deadband` and at most `fastest`, as Spin clamps its rate
 /// between min_rotational_vel and max_rotational_vel (spin.cpp:125).
-pub fn leg_floor(slowest: f64, deadband: f64, fastest: f64) -> f64 {
+pub(crate) fn leg_floor(slowest: f64, deadband: f64, fastest: f64) -> f64 {
     slowest.max(deadband * (1.0 + ABOVE_DEADBAND)).min(fastest)
 }
 
@@ -182,7 +182,7 @@ impl AxisProfile {
     /// at a floor f and the limiter's stop from it cover the speeds f, f - a,
     /// ... above 0 a step each, the distance from which the stopping speed
     /// stops the axis ([`AxisProfile::stopping_speed`]).
-    pub fn fastest_floor_within(&self, bound: f64, dt: f64) -> f64 {
+    pub(crate) fn fastest_floor_within(&self, bound: f64, dt: f64) -> f64 {
         self.stopping_speed(bound, dt)
     }
 
@@ -276,11 +276,11 @@ const SHOWN_DIGITS: i32 = 9;
 /// :91; nav2_bringup/params/nav2_params.yaml:122). A turn at its floor that
 /// passes its end by more than this can leave the heading outside Nav2's
 /// default goal.
-pub const NAV2_GOAL_YAW_TOLERANCE_RAD: f64 = 0.25;
+pub(crate) const NAV2_GOAL_YAW_TOLERANCE_RAD: f64 = 0.25;
 
 /// Whether `value` is finer than `finest`: below it by more than
 /// [`FINEST_SLACK`] of it.
-pub fn finer_than(value: f64, finest: f64) -> bool {
+pub(crate) fn finer_than(value: f64, finest: f64) -> bool {
     value < finest - finest * FINEST_SLACK
 }
 
@@ -295,7 +295,7 @@ fn lies_past(value: f64, bound: f64) -> bool {
 /// significant digits from half [`FINEST_SLACK`] below it, a value no finer
 /// than `finest` ([`finer_than`]), the other half of the slack covering the
 /// rounding of the scaling ([`shown_rounded`]).
-pub fn shown_finest(finest: f64) -> f64 {
+pub(crate) fn shown_finest(finest: f64) -> f64 {
     shown_rounded(finest, f64::ceil)
 }
 
@@ -303,7 +303,7 @@ pub fn shown_finest(finest: f64) -> f64 {
 /// significant digits from half [`FINEST_SLACK`] below it, a value below
 /// `largest` by more than the rounding of the sums that give it
 /// ([`shown_rounded`]).
-pub fn shown_largest(largest: f64) -> f64 {
+pub(crate) fn shown_largest(largest: f64) -> f64 {
     shown_rounded(largest, f64::floor)
 }
 
@@ -370,7 +370,7 @@ impl MoveAxes {
     /// The least aim of the drive (rad): twice the finest yaw. A turn toward
     /// the target comes to rest within the finest yaw of it, so the drive
     /// starts with at least the finest yaw of bearing to spare.
-    pub fn least_aim(&self) -> f64 {
+    pub(crate) fn least_aim(&self) -> f64 {
         2.0 * self.finest.yaw
     }
 
@@ -389,7 +389,11 @@ impl MoveAxes {
     /// `yaw_tolerance` (rad) and the node's `rotate_to_heading_min_angle`
     /// (rad): its aim ([`MoveAxes::aim`]), and its overshoot bound, the
     /// finest position tolerance.
-    pub fn steering(&self, yaw_tolerance: f64, rotate_to_heading_min_angle: f64) -> DriveSteering {
+    pub(crate) fn steering(
+        &self,
+        yaw_tolerance: f64,
+        rotate_to_heading_min_angle: f64,
+    ) -> DriveSteering {
         DriveSteering {
             aim: self.aim(yaw_tolerance, rotate_to_heading_min_angle),
             overshoot: self.finest.position,
@@ -398,13 +402,13 @@ impl MoveAxes {
 
     /// Whether a position tolerance of `position` (m) is finer than the
     /// finest ([`finer_than`]).
-    pub fn finer_position(&self, position: f64) -> bool {
+    pub(crate) fn finer_position(&self, position: f64) -> bool {
         finer_than(position, self.finest.position)
     }
 
     /// The finest position tolerance as a refusal shows it
     /// ([`shown_finest`]).
-    pub fn shown_finest_position(&self) -> f64 {
+    pub(crate) fn shown_finest_position(&self) -> f64 {
         shown_finest(self.finest.position)
     }
 
@@ -412,12 +416,12 @@ impl MoveAxes {
     /// below it by more than [`FINEST_SLACK`] of it, past the rounding of the
     /// overshoot bound ([`finer_than`]), or below [`TURN_END_RAD`] at all,
     /// within which no turn runs.
-    pub fn finer_yaw(&self, yaw: f64) -> bool {
+    pub(crate) fn finer_yaw(&self, yaw: f64) -> bool {
         finer_than(yaw, self.finest.yaw) || yaw < TURN_END_RAD
     }
 
     /// The finest yaw tolerance as a refusal shows it ([`shown_finest`]).
-    pub fn shown_finest_yaw(&self) -> f64 {
+    pub(crate) fn shown_finest_yaw(&self) -> f64 {
         shown_finest(self.finest.yaw)
     }
 
@@ -479,7 +483,7 @@ fn legs(target: PlanarPose, position_tolerance: f64) -> [f64; 3] {
 /// Plan the move to `target` under the base's linear and angular limits,
 /// each leg at the speed of the way it goes, taking `requested_s` (s),
 /// floored at the fastest the limits allow.
-pub fn plan_move(
+pub(crate) fn plan_move(
     target: PlanarPose,
     position_tolerance: f64,
     linear: AxisProfile,
@@ -574,7 +578,7 @@ impl Offset {
 
 /// The steering of one move, in the goal's frame.
 #[derive(Debug)]
-pub struct MoveController {
+pub(crate) struct MoveController {
     target: PlanarPose,
     plan: MovePlan,
     tolerances: Tolerances,
@@ -692,7 +696,7 @@ impl MoveController {
     }
 
     /// Whether `pose` stands within both tolerances of the target.
-    pub fn within_tolerances(&self, pose: PlanarPose) -> bool {
+    pub(crate) fn within_tolerances(&self, pose: PlanarPose) -> bool {
         let (distance, yaw) = self.remaining(pose);
         distance <= self.tolerances.position && yaw <= self.tolerances.yaw
     }

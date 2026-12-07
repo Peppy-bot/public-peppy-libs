@@ -61,7 +61,7 @@ impl BaseReport {
     }
 
     /// Whether the drive_states arrived within 0.5 s of `now_ns`.
-    pub fn reports_at(&self, now_ns: i64) -> bool {
+    pub(super) fn reports_at(&self, now_ns: i64) -> bool {
         REPORTS_WITHIN.streams(Some(self.arrived_ns), now_ns)
     }
 

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A mesh name that no one folder gives, or a file of a folder that no model names.
 #[derive(Debug, PartialEq, thiserror::Error)]
-pub enum MeshSourceError {
+pub(crate) enum MeshSourceError {
     #[error(
         "the URDF of {model} names the collision mesh {name:?}, and no models/*/meshes/ \
          folder holds a file of that name: put the file in models/{model}/meshes/"
@@ -41,7 +41,7 @@ fn files(name: &str, holders: &[String]) -> String {
 /// model's meshes, in the order of `models`, each by its name with the id of the model
 /// whose folder holds it, in the order of the names. A name that no folder holds or that
 /// two folders hold, and a file that no model names, are refused.
-pub fn mesh_sources<'a>(
+pub(crate) fn mesh_sources<'a>(
     models: &[(&'a str, BTreeSet<&'a str>)],
     folders: &[(&'a str, BTreeSet<&'a str>)],
 ) -> Result<Vec<Vec<(&'a str, &'a str)>>, MeshSourceError> {
