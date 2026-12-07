@@ -4,11 +4,11 @@
 //! processor of the instance the runtime bound the node to and the clock it
 //! binds the node to, the publisher of a topic, the producer of a received
 //! message, a held subscription, the node's stop, the request and the decision
-//! of an action's goal with the goals a handle serves, the cause of a goal's
-//! cancel, and how a goal ended. Each test
-//! names these at its root, where the macros reach them by the paths
-//! `::peppygen` and `::peppylib`, and holds the members of its node and the
-//! payload its publishers carry.
+//! of an action's goal with the goals a handle serves, a service's answers to
+//! the requests a test queues, the cause of a goal's cancel, and how a goal
+//! ended. Each test names these at its root, where the macros reach them by
+//! the paths `::peppygen` and `::peppylib`, and holds the members of its node
+//! and the payload its publishers carry.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -52,6 +52,23 @@ pub type Published<P> = Record<(&'static str, P)>;
 /// The values queued on `queue`, taken, which leaves it empty.
 pub fn take_queued<Q: Default>(queue: &Mutex<Q>) -> Q {
     std::mem::take(&mut *lock_ignoring_poison(queue))
+}
+
+/// A service of a test's node as its generated `handle_requests` serves it: answers each
+/// request queued on `requests`, which it takes, by `answer`, records each answer it gives
+/// in `answers`, in order, then stops the node by `stopped`.
+pub fn answer_queued<R, A>(
+    requests: &Mutex<Vec<R>>,
+    answers: &Mutex<Vec<A>>,
+    stopped: &CancellationToken,
+    answer: impl Fn(R) -> Option<A>,
+) {
+    let given: Vec<A> = take_queued(requests)
+        .into_iter()
+        .filter_map(answer)
+        .collect();
+    lock_ignoring_poison(answers).extend(given);
+    stopped.cancel();
 }
 
 /// The node's runner: the processor of the instance the runtime bound the node
@@ -329,4 +346,24 @@ pub enum Seen<R, K, F = Infallible> {
     Cancelled(String, R),
     Failed(K, String),
     Feedback(F),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A service answers each queued request in order, records each answer it gives and no
+    // other, takes the queue and stops the node.
+    #[test]
+    fn a_service_answers_each_queued_request_records_what_it_gives_and_stops_the_node() {
+        let requests = Mutex::new(vec![1, 2, 3]);
+        let answers = Mutex::new(Vec::new());
+        let stopped = CancellationToken::default();
+        answer_queued(&requests, &answers, &stopped, |request| {
+            (request != 2).then_some(request * 10)
+        });
+        assert_eq!(*lock_ignoring_poison(&answers), [10, 30]);
+        assert!(lock_ignoring_poison(&requests).is_empty());
+        assert!(*stopped.0.borrow());
+    }
 }

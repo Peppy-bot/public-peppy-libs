@@ -36,7 +36,7 @@ use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{RobotTree, measured_by};
 use frame_tree::arithmetic::IDENTITY;
 use frame_tree::{FrameName, LookupTime, MovingMessage};
-use node_test_support::generated::take_queued;
+use node_test_support::generated::answer_queued;
 use node_test_support::{
     Logged, NANOS_PER_MILLI, RUNTIME_NS, SharedRuntimeClock, ns, runtime_clock, within,
 };
@@ -659,7 +659,7 @@ awaits_cancel!(execute_joint_path, move_to_ready, move_to_home);
 /// answers each request the runner queues on `plan_checks`, recording each answer on
 /// `plan_check_answers`, then the node stops.
 pub mod check_arm_move {
-    use crate::node_macros_tests::{NodeRunner, Record, Result, take_queued};
+    use crate::node_macros_tests::{NodeRunner, Record, Result, answer_queued};
 
     failure_kinds!();
 
@@ -719,16 +719,12 @@ pub mod check_arm_move {
     where
         F: Fn(Request) -> std::result::Result<Response, Failure>,
     {
-        for data in take_queued(&runner.members.plan_checks) {
-            let answer = handler(Request { data });
-            runner
-                .members
-                .plan_check_answers
-                .lock()
-                .expect("an unpoisoned lock")
-                .push(answer);
-        }
-        runner.stopped.cancel();
+        answer_queued(
+            &runner.members.plan_checks,
+            &runner.members.plan_check_answers,
+            &runner.stopped,
+            |data| Some(handler(Request { data })),
+        );
         Ok(())
     }
 }
@@ -736,7 +732,7 @@ pub mod check_arm_move {
 /// limb_state's get_limb_names: its response; it answers each request the runner queues on
 /// `limb_name_asks`, recording each answer on `limb_name_answers`, then the node stops.
 pub mod get_limb_names {
-    use crate::node_macros_tests::{NodeRunner, Result, take_queued};
+    use crate::node_macros_tests::{NodeRunner, Result, answer_queued};
 
     pub struct Request;
 
@@ -767,17 +763,12 @@ pub mod get_limb_names {
     where
         F: Fn(Request) -> std::result::Result<Response, Failure>,
     {
-        for request in take_queued(&runner.members.limb_name_asks) {
-            if let Ok(answer) = handler(request) {
-                runner
-                    .members
-                    .limb_name_answers
-                    .lock()
-                    .expect("an unpoisoned lock")
-                    .push(answer);
-            }
-        }
-        runner.stopped.cancel();
+        answer_queued(
+            &runner.members.limb_name_asks,
+            &runner.members.limb_name_answers,
+            &runner.stopped,
+            |request| handler(request).ok(),
+        );
         Ok(())
     }
 }

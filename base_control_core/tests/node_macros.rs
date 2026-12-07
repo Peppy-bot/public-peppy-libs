@@ -501,18 +501,12 @@ mod describe_base {
     where
         F: Fn(Request) -> std::result::Result<Response, Failure>,
     {
-        for request in node_test_support::generated::take_queued(&runner.members.describe_requests)
-        {
-            if let Ok(answer) = handler(request) {
-                runner
-                    .members
-                    .descriptions
-                    .lock()
-                    .expect("an unpoisoned lock")
-                    .push(answer);
-            }
-        }
-        runner.stopped.cancel();
+        node_test_support::generated::answer_queued(
+            &runner.members.describe_requests,
+            &runner.members.descriptions,
+            &runner.stopped,
+            |request| handler(request).ok(),
+        );
         Ok(())
     }
 }
