@@ -8,9 +8,9 @@
 //! governor controls and the lift's measured state field for field; the contexts of
 //! arm_move_handlers!, gripper_move_handler!, joint_path_handler!, posture_handlers! and
 //! lift_move_handler! end a goal through the generated context, each field of its result and its
-//! failure kind mapped; and their handlers answer a goal on a limb with no fresh state, or on a
+//! failure kind mapped; their handlers answer a goal on a limb with no fresh state, or on a
 //! lift that does not report, in their action's failure kinds and hand an admitted goal on field
-//! for field. The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so
+//! for field; and the service of limb_names_handler! answers the limb tables. The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so
 //! in the unit tests' build the crate root stands in for both under those names and holds the
 //! items the macros name, from this module, which takes the stand-ins every such test shares
 //! from node_test_support. It takes this crate's test code (test_support's TestBase, arm_params,
@@ -187,6 +187,8 @@ pub struct Members {
     lift_ends: move_lift::Ends,
     plan_checks: Mutex<Vec<check_arm_move::RequestData>>,
     plan_check_answers: check_arm_move::Answers,
+    limb_name_asks: Mutex<Vec<get_limb_names::Request>>,
+    limb_name_answers: Record<get_limb_names::Response>,
 }
 
 pub type NodeRunner = node_test_support::generated::NodeRunner<Members, Payload>;
@@ -730,6 +732,55 @@ pub mod check_arm_move {
     }
 }
 
+/// limb_state's get_limb_names: its response; it answers each request the runner queues on
+/// `limb_name_asks`, recording each answer on `limb_name_answers`, then the node stops.
+pub mod get_limb_names {
+    use crate::node_macros_tests::{NodeRunner, Result, take_queued};
+
+    pub struct Request;
+
+    #[derive(Debug, PartialEq)]
+    pub struct Response {
+        pub arm_names: Vec<String>,
+        pub joints_per_arm: Vec<u32>,
+        pub gripper_names: Vec<String>,
+    }
+
+    impl Response {
+        pub fn new(
+            arm_names: Vec<String>,
+            joints_per_arm: Vec<u32>,
+            gripper_names: Vec<String>,
+        ) -> Self {
+            Self {
+                arm_names,
+                joints_per_arm,
+                gripper_names,
+            }
+        }
+    }
+
+    pub struct Failure;
+
+    pub async fn handle_requests<F>(runner: &NodeRunner, handler: F) -> Result<()>
+    where
+        F: Fn(Request) -> std::result::Result<Response, Failure>,
+    {
+        for request in take_queued(&runner.members.limb_name_asks) {
+            if let Ok(answer) = handler(request) {
+                runner
+                    .members
+                    .limb_name_answers
+                    .lock()
+                    .expect("an unpoisoned lock")
+                    .push(answer);
+            }
+        }
+        runner.stopped.cancel();
+        Ok(())
+    }
+}
+
 pub mod runtime {
     pub use super::CancellationToken;
 }
@@ -867,6 +918,40 @@ mod actions {
         clock: node_test_support::runtime_clock,
         move_lift: move_lift,
     }
+}
+
+mod services {
+    use super::get_limb_names;
+
+    crate::limb_names_handler! {
+        get_limb_names: get_limb_names,
+    }
+}
+
+// get_limb_names answers the arms' names, the joints of each arm and the grippers' names, in
+// place order.
+#[tokio::test]
+async fn get_limb_names_answers_the_limb_tables_in_place_order() {
+    let runner = Arc::new(NodeRunner::default());
+    runner
+        .members
+        .limb_name_asks
+        .lock()
+        .expect("an unpoisoned lock")
+        .push(get_limb_names::Request);
+    services::serve_limb_names(Arc::clone(&runner)).await;
+    assert_eq!(
+        *runner
+            .members
+            .limb_name_answers
+            .lock()
+            .expect("an unpoisoned lock"),
+        [get_limb_names::Response {
+            arm_names: vec!["left_arm".to_owned(), "right_arm".to_owned()],
+            joints_per_arm: vec![7, 7],
+            gripper_names: vec!["left_gripper".to_owned(), "right_gripper".to_owned()],
+        }]
+    );
 }
 
 /// The robot frame of the handlers' tests: the robot frame of [`placer_on_a_moving_mount`]'s

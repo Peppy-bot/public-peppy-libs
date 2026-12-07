@@ -1501,6 +1501,57 @@ mod tests {
         );
     }
 
+    // A queued move_gripper goal that reaches a stale follower fails with the
+    // failure of a stale limb and starts no move, and frees its gripper: the
+    // next goal is admitted, and its move starts once the follower reports.
+    #[tokio::test]
+    async fn a_queued_goal_failed_on_a_stale_follower_frees_the_gripper_for_the_next_goal() {
+        let (move_slot, claim) = claimed_move_slot();
+        let (queue, mut goals) = mpsc::channel(1);
+        let (goal, stale) = witnessed_gripper_goal(MOVE_TARGET, &move_slot, claim, None);
+        queue.try_send(goal).expect("queue the goal");
+        let mut mv = None;
+        let idle = CommandedOpening::idle(1.0);
+        let now = Instant::now();
+
+        service_gripper_move(
+            &mut mv,
+            &mut goals,
+            &move_slot,
+            idle,
+            fresh(1.0),
+            Readiness::Stale,
+            StepBack::default(),
+            now,
+        )
+        .await;
+        assert_eq!(
+            seen(&stale),
+            [(WitnessedEnd::Failed(stale_failure().into()), false)]
+        );
+        assert!(mv.is_none(), "no move starts");
+        assert!(
+            !move_slot.is_claimed(),
+            "the failure frees the claim of its admission"
+        );
+
+        let claim = Admitted::claim(&move_slot).expect("the next goal is admitted");
+        let (goal, _next) = witnessed_gripper_goal(MOVE_TARGET, &move_slot, claim, None);
+        queue.try_send(goal).expect("queue the next goal");
+        tick_close(
+            &mut mv,
+            &mut goals,
+            &move_slot,
+            idle,
+            fresh(1.0),
+            now + ms(10),
+        )
+        .await;
+        assert!(mv.is_some(), "the next goal's move starts");
+        drop(mv);
+        assert!(!move_slot.is_claimed(), "the move frees its claim");
+    }
+
     /// A move_gripper goal to `opening`, ended through a [`Witness`] of
     /// `slot`, whose caller cancels it for `cancel`, holding `claim`; and
     /// what the witness sees.

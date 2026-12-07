@@ -4,8 +4,9 @@
 //! the text logged while a test runs ([`Logged`]), a runtime clock a test sets
 //! ([`runtime_clock`]), one every thread of a test reads
 //! ([`shared_runtime_clock`]) and one before its first tick ([`unticked`]);
-//! and the stand-ins of a node's generated crate that the tests of the macros
-//! a node expands share ([`generated`]).
+//! the stand-ins of a node's generated crate that the tests of the macros a
+//! node expands share ([`generated`]); and the answers of the robot's
+//! initializer a node's test rig declares by [`initializer_answers!`].
 
 use std::cell::Cell;
 use std::fmt::Display;
@@ -135,6 +136,101 @@ impl Logged {
             .filter(|line| line.contains(text))
             .count()
     }
+}
+
+/// Declares, in a node's test rig, the answers of the robot's initializer to the node: its
+/// readiness on robot_init, and the robot's model and its description on robot_identity.
+///
+/// Input: none, as in `node_test_support::initializer_answers!();`.
+///
+/// Emits:
+/// - `pub fn answer_readiness(service: is_ready::Service, ready: Arc<AtomicBool>)`, which
+///   answers each `is_ready` poll of the node with the value of `ready` at the poll, until the
+///   mock's session closes or [`ANSWER_BUDGET`] passes with no poll;
+/// - `pub async fn name_model(identity: &robot_identity::Mock, model: &str) ->
+///   peppygen::Result<()>`, which answers the node's ask of `get_identity` with `model`;
+/// - `pub async fn serve_description(identity: &robot_identity::Mock, model: &str, digest:
+///   Option<&str>) -> peppygen::Result<()>`, which answers the node's ask of `get_description`
+///   with the description of `model` as robot_description bundles it, its digest `digest` when
+///   given and the bundled one otherwise.
+///
+/// Each answer waits [`ANSWER_BUDGET`] at most for the node's ask.
+///
+/// Needs: the generated mocks `mock::deps::robot_init` with `is_ready`, and
+/// `mock::deps::robot_identity` with `get_identity` and `get_description`, each a service whose
+/// `next_request` gives the responder of the node's ask; the node's dependencies `peppygen`,
+/// with its `testing` feature, and `robot_description` under those names, as the paths
+/// `::peppygen` and `::robot_description` name them where the macro expands.
+#[macro_export]
+macro_rules! initializer_answers {
+    () => {
+        /// Answers each robot_init `is_ready` poll of the node with the value of `ready` at the
+        /// poll, as the robot's initializer does, until the mock's session closes or
+        /// node_test_support's `ANSWER_BUDGET` passes with no poll.
+        pub fn answer_readiness(
+            service: ::peppygen::mock::deps::robot_init::is_ready::Service,
+            ready: ::std::sync::Arc<::std::sync::atomic::AtomicBool>,
+        ) {
+            use ::peppygen::mock::deps::robot_init::is_ready::ResponseData;
+            $crate::__private::tokio::spawn(async move {
+                while let Ok(responder) = service.next_request($crate::ANSWER_BUDGET).await {
+                    let ready = ready.load(::std::sync::atomic::Ordering::SeqCst);
+                    if responder.respond(ResponseData { ready }).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        /// Answers the node's ask of robot_identity's `get_identity` as the initializer of a
+        /// robot of `model` does.
+        pub async fn name_model(
+            identity: &::peppygen::mock::deps::robot_identity::Mock,
+            model: &str,
+        ) -> ::peppygen::Result<()> {
+            use ::peppygen::mock::deps::robot_identity::get_identity::ResponseData;
+            identity
+                .get_identity
+                .next_request($crate::ANSWER_BUDGET)
+                .await?
+                .respond(ResponseData {
+                    robot: "robot".to_owned(),
+                    model: model.to_owned(),
+                    core_node: "core".to_owned(),
+                })
+                .await
+        }
+
+        /// Answers the node's ask of robot_identity's `get_description` with the description
+        /// of `model` as robot_description bundles it, its digest `digest` when given and the
+        /// bundled one otherwise.
+        pub async fn serve_description(
+            identity: &::peppygen::mock::deps::robot_identity::Mock,
+            model: &str,
+            digest: Option<&str>,
+        ) -> ::peppygen::Result<()> {
+            use ::peppygen::mock::deps::robot_identity::get_description::ResponseData;
+            let bundled = ::robot_description::model(model).expect("a bundled model");
+            identity
+                .get_description
+                .next_request($crate::ANSWER_BUDGET)
+                .await?
+                .respond(ResponseData {
+                    urdf: bundled.urdf().to_owned(),
+                    srdf: bundled.srdf().to_owned(),
+                    meshes: Vec::new(),
+                    digest: digest.unwrap_or(bundled.digest()).to_owned(),
+                })
+                .await
+        }
+    };
+}
+
+/// The crates the macros' bodies name, reached through this crate from the
+/// test rig that expands them.
+#[doc(hidden)]
+pub mod __private {
+    pub use tokio;
 }
 
 #[cfg(test)]

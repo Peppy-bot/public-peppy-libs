@@ -1,5 +1,7 @@
-//! Shared primitives for the bimanual backbone: the limb tables and every
-//! arm's joints in one vector.
+//! Shared primitives for the bimanual backbone: the limb tables, with the
+//! handler of limb_state's get_limb_names a node declares by
+//! [`limb_names_handler!`](crate::limb_names_handler), and every arm's joints
+//! in one vector.
 
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec};
@@ -35,6 +37,49 @@ pub fn limb_names() -> LimbNames {
         joints_per_arm: vec![ARM_DOF as u32; ARMS],
         gripper_names: gripper_names().map(str::to_owned).to_vec(),
     }
+}
+
+/// Declares a node's handler of limb_state's `get_limb_names` service.
+///
+/// Input: the generated module of the service, as the node has `use`d it:
+///
+/// ```text
+/// arm_control_core::limb_names_handler! {
+///     get_limb_names: get_limb_names,
+/// }
+/// ```
+///
+/// Emits `pub(crate) async fn serve_limb_names(runner: Arc<NodeRunner>)`, which serves
+/// get_limb_names until the node stops: the limb tables ([`limb_names`]), the arms' names, the
+/// joints of each arm and the grippers' names, in place order. The node's arms fix them, so the
+/// node serves them from its start, ahead of the robot's identity and the readiness gate.
+///
+/// Needs: in the service's module, the generated `handle_requests` and `Response`; peppygen's
+/// `NodeRunner`, whose `cancellation_token()` stops the node; the node's dependency `peppygen`
+/// under that name, as the path `::peppygen` names it where the macro expands.
+#[macro_export]
+macro_rules! limb_names_handler {
+    (get_limb_names: $names:ident $(,)?) => {
+        /// Serve get_limb_names until the node stops: the limb tables, in place order.
+        pub(crate) async fn serve_limb_names(runner: ::std::sync::Arc<::peppygen::NodeRunner>) {
+            let token = runner.cancellation_token().clone();
+            $crate::__private::control_core::serving::serve(
+                "get_limb_names",
+                token.cancelled(),
+                || {
+                    $names::handle_requests(&runner, |_request| {
+                        let names = $crate::types::limb_names();
+                        Ok($names::Response::new(
+                            names.arm_names,
+                            names.joints_per_arm,
+                            names.gripper_names,
+                        ))
+                    })
+                },
+            )
+            .await;
+        }
+    };
 }
 
 #[cfg(test)]

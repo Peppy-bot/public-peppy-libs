@@ -75,6 +75,8 @@
 //! - [`lift_listener!`]: the node's listener of the lift's measured state.
 //! - [`lift_move_handler!`]: the node's handler of `move_lift`, with its
 //!   context.
+//! - [`limb_names_handler!`]: the node's handler of `get_limb_names`, which
+//!   answers the limb tables.
 
 #![forbid(unsafe_code)]
 
