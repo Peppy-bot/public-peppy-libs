@@ -1,11 +1,12 @@
 //! The rules of a workflow that need no contract: the roles and their lanes,
 //! one namespace for the global names, unique step ids and local names per
 //! role, the names each argument and expression may read, a bound on each
-//! call, and signals that some other lane emits with no blocking cycle.
+//! call, and signals that some other lane of the stage emits with no blocking
+//! cycle. A stage reads no result and takes no signal of another stage.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Arg, ObservationSource, Step, StepKind, Workflow};
+use super::{Arg, ObservationSource, Stage, Step, StepKind, Workflow};
 use crate::expression::Expression;
 use crate::names::{MemberRef, Name, StepId};
 use crate::refusal::{At, Refusal};
@@ -21,60 +22,85 @@ pub(super) fn check(workflow: &Workflow) -> Vec<Refusal> {
     locations(workflow, &mut refusals);
     let globals = Globals::of(workflow);
     expressions_of_the_workflow(workflow, &globals, &mut refusals);
-    let mut lanes_of_signals = SignalUse::default();
-    for (role, lane) in &workflow.lanes {
+    for role in roles_with_steps(workflow) {
         let mut walker = Walker::new(role, &globals, &mut refusals);
-        walker.walk_trees(workflow.initialization.get(role), &lane.tree);
-        lanes_of_signals.add_lane(role, &lane.tree);
-        for call in &lane.safe_state {
+        if let Some(tree) = workflow.initialization.get(role) {
+            walker.walk_initialization(tree);
+        }
+        for tree in workflow.lane_trees_of(role) {
+            walker.walk_lane(tree);
+        }
+        for call in workflow.safe_state_of(role) {
             walker.id(&call.id);
             walker.args(&call.args, &BTreeSet::new(), &At::step(role, &call.id));
         }
     }
-    lanes_of_signals.check(&mut refusals);
+    for (index, stage) in workflow.stages.iter().enumerate() {
+        SignalUse::of(stage).check(index, &mut refusals);
+    }
     refusals
 }
 
-/// The names that each call of `role` may read as a result or a loop element,
-/// by the id of its step (see [`Workflow::names_before_calls`]).
-pub(super) fn names_before_calls(
-    workflow: &Workflow,
-    role: &Name,
-) -> BTreeMap<StepId, BTreeSet<Name>> {
-    let Some(lane) = workflow.lanes.get(role) else {
-        return BTreeMap::new();
-    };
-    let globals = Globals::of(workflow);
-    let mut refusals = Vec::new();
-    let mut walker = Walker::new(role, &globals, &mut refusals);
-    walker.names_before_calls = Some(BTreeMap::new());
-    walker.walk_trees(workflow.initialization.get(role), &lane.tree);
-    walker.names_before_calls.unwrap_or_default()
+/// Each role that has steps: an initialization, a lane of a stage or a
+/// `safe_state`.
+fn roles_with_steps(workflow: &Workflow) -> BTreeSet<&Name> {
+    let of_stages = workflow.stages.iter().flat_map(|stage| stage.lanes.keys());
+    workflow
+        .initialization
+        .keys()
+        .chain(of_stages)
+        .chain(workflow.safe_state.keys())
+        .collect()
+}
+
+/// Each lane of each stage: the index of its stage, its role and its tree.
+fn lane_trees(workflow: &Workflow) -> impl Iterator<Item = (usize, &Name, &Step)> {
+    workflow
+        .stages
+        .iter()
+        .enumerate()
+        .flat_map(|(index, stage)| {
+            stage
+                .lanes
+                .iter()
+                .map(move |(role, lane)| (index, role, &lane.tree))
+        })
 }
 
 fn roles_and_lanes(workflow: &Workflow, refusals: &mut Vec<Refusal>) {
-    for role in workflow.lanes.keys() {
+    for (index, role, _) in lane_trees(workflow) {
         if !workflow.roles.contains_key(role) {
             refusals.push(Refusal::new(
-                At::field(format!("actions.{role}")),
+                At::field(format!("stages[{index}].actions.{role}")),
                 format!("`{role}` is no role of `roles`; a lane is keyed by its role, a lane group names `roles`"),
             ));
         }
     }
     for role in workflow.roles.keys() {
-        if !workflow.lanes.contains_key(role) {
+        if workflow.lane_trees_of(role).next().is_none() {
             refusals.push(Refusal::new(
-                At::field("actions"),
-                format!("the role `{role}` has no lane; give it one, or remove the role"),
+                At::field("stages"),
+                format!(
+                    "the role `{role}` has no lane in any stage; give it one, or remove the role"
+                ),
             ));
         }
     }
-    for role in workflow.initialization.keys() {
-        if !workflow.roles.contains_key(role) {
-            refusals.push(Refusal::new(
-                At::field(format!("initialization.{role}")),
-                format!("`{role}` is no role of `roles`"),
-            ));
+    let keyed_by_role = [
+        (
+            "initialization",
+            workflow.initialization.keys().collect::<Vec<_>>(),
+        ),
+        ("safe_state", workflow.safe_state.keys().collect()),
+    ];
+    for (field, roles) in keyed_by_role {
+        for role in roles {
+            if !workflow.roles.contains_key(role) {
+                refusals.push(Refusal::new(
+                    At::field(format!("{field}.{role}")),
+                    format!("`{role}` is no role of `roles`"),
+                ));
+            }
         }
     }
     for (name, observation) in &workflow.observations {
@@ -102,7 +128,7 @@ fn named_members(workflow: &Workflow) -> Vec<(At, &MemberRef)> {
     let trees = workflow
         .initialization
         .iter()
-        .chain(workflow.lanes.iter().map(|(role, lane)| (role, &lane.tree)));
+        .chain(lane_trees(workflow).map(|(_, role, tree)| (role, tree)));
     for (role, tree) in trees {
         tree.visit(&mut |step| {
             if let StepKind::Call(call) = &step.kind {
@@ -110,8 +136,8 @@ fn named_members(workflow: &Workflow) -> Vec<(At, &MemberRef)> {
             }
         });
     }
-    for (role, lane) in &workflow.lanes {
-        for call in &lane.safe_state {
+    for (role, calls) in &workflow.safe_state {
+        for call in calls {
             found.push((At::step(role, &call.id), &call.member));
         }
     }
@@ -132,11 +158,11 @@ fn aliases(workflow: &Workflow, refusals: &mut Vec<Refusal>) {
     }
 }
 
-/// Each signal that a `signal` or a `wait_for` step names.
+/// Each signal that a `signal` or a `wait_for` step of a stage names.
 fn signal_names(workflow: &Workflow) -> BTreeSet<Name> {
     let mut signals = BTreeSet::new();
-    for lane in workflow.lanes.values() {
-        lane.tree.visit(&mut |step| match &step.kind {
+    for (_, _, tree) in lane_trees(workflow) {
+        tree.visit(&mut |step| match &step.kind {
             StepKind::Signal(signal) => {
                 signals.insert(signal.clone());
             }
@@ -187,7 +213,11 @@ fn locations(workflow: &Workflow, refusals: &mut Vec<Refusal>) {
             ));
         }
     };
-    for (role, tree) in &workflow.initialization {
+    let trees = workflow
+        .initialization
+        .iter()
+        .chain(lane_trees(workflow).map(|(_, role, tree)| (role, tree)));
+    for (role, tree) in trees {
         tree.visit(&mut |step| {
             if let StepKind::Call(call) = &step.kind {
                 for location in arg_locations(&call.args) {
@@ -196,15 +226,8 @@ fn locations(workflow: &Workflow, refusals: &mut Vec<Refusal>) {
             }
         });
     }
-    for (role, lane) in &workflow.lanes {
-        lane.tree.visit(&mut |step| {
-            if let StepKind::Call(call) = &step.kind {
-                for location in arg_locations(&call.args) {
-                    declared(&location, At::step(role, &step.id), refusals);
-                }
-            }
-        });
-        for call in &lane.safe_state {
+    for (role, calls) in &workflow.safe_state {
+        for call in calls {
             for location in arg_locations(&call.args) {
                 declared(&location, At::step(role, &call.id), refusals);
             }
@@ -416,8 +439,9 @@ fn arg_tables(args: &BTreeMap<String, Arg>) -> Vec<Name> {
     found
 }
 
-/// Walks the trees of one role: unique ids and local names, the names each
-/// read may see, and a bound on each call.
+/// Walks the trees of one role, its initialization and its lane of each
+/// stage: unique ids and local names over them all, the names each read may
+/// see, and a bound on each call.
 struct Walker<'a> {
     role: &'a Name,
     globals: &'a Globals,
@@ -425,9 +449,6 @@ struct Walker<'a> {
     ids: BTreeSet<StepId>,
     locals: BTreeSet<Name>,
     in_initialization: bool,
-    /// The names defined before each call on every path, by its step id,
-    /// when the walk records them ([`names_before_calls`]).
-    names_before_calls: Option<BTreeMap<StepId, BTreeSet<Name>>>,
 }
 
 impl<'a> Walker<'a> {
@@ -439,23 +460,22 @@ impl<'a> Walker<'a> {
             ids: BTreeSet::new(),
             locals: BTreeSet::new(),
             in_initialization: false,
-            names_before_calls: None,
         }
     }
 
-    /// Walks the initialization of the role, when it has one, then its lane
-    /// with the names that the initialization defines on every path.
-    fn walk_trees(&mut self, initialization: Option<&Step>, lane: &Step) {
-        let defined = match initialization {
-            Some(tree) => {
-                self.in_initialization = true;
-                let defined = self.walk(tree, BTreeSet::new(), false);
-                self.in_initialization = false;
-                defined
-            }
-            None => BTreeSet::new(),
-        };
-        self.walk(lane, defined, false);
+    /// Walks the initialization of the role, which emits and awaits no
+    /// signal.
+    fn walk_initialization(&mut self, tree: &Step) {
+        self.in_initialization = true;
+        self.walk(tree, BTreeSet::new(), false);
+        self.in_initialization = false;
+    }
+
+    /// Walks the lane of the role in one stage. No result is named at its
+    /// start: a stage reads no result of the initialization or of another
+    /// stage.
+    fn walk_lane(&mut self, tree: &Step) {
+        self.walk(tree, BTreeSet::new(), false);
     }
 
     fn at(&self, id: &StepId) -> At {
@@ -561,9 +581,6 @@ impl<'a> Walker<'a> {
                     ));
                 }
                 self.args(&call.args, &defined, &at);
-                if let Some(names) = &mut self.names_before_calls {
-                    names.insert(step.id.clone(), defined.clone());
-                }
                 let mut after = defined.clone();
                 if let Some(result) = &call.result {
                     self.local(result, &at);
@@ -674,14 +691,14 @@ impl<'a> Walker<'a> {
         if self.in_initialization {
             self.refusals.push(Refusal::new(
                 at.clone(),
-                "signals pass between the lanes of `actions`, not in an initialization",
+                "signals pass between the lanes of a stage, not in an initialization",
             ));
         }
     }
 }
 
-/// The signals of the lanes: the emits and the waits of each lane, each at
-/// its place in the tree of its lane, in tree order.
+/// The signals of the lanes of one stage: the emits and the waits of each
+/// lane, each at its place in the tree of its lane, in tree order.
 #[derive(Default)]
 struct SignalUse {
     emits: BTreeMap<Name, Vec<Emit>>,
@@ -749,8 +766,12 @@ impl Place {
 }
 
 impl SignalUse {
-    fn add_lane(&mut self, lane: &Name, tree: &Step) {
-        self.walk(lane, tree, &Place::root());
+    fn of(stage: &Stage) -> SignalUse {
+        let mut signals = SignalUse::default();
+        for (role, lane) in &stage.lanes {
+            signals.walk(role, &lane.tree, &Place::root());
+        }
+        signals
     }
 
     fn walk(&mut self, lane: &Name, step: &Step, place: &Place) {
@@ -814,10 +835,11 @@ impl SignalUse {
         emitters
     }
 
-    /// Refuses a signal that no other lane emits and the waits that no
-    /// signal can end.
-    fn check(&self, refusals: &mut Vec<Refusal>) {
+    /// Refuses a signal that no other lane of the stage emits and the waits
+    /// that no signal can end; `stage` is the index of the stage.
+    fn check(&self, stage: usize, refusals: &mut Vec<Refusal>) {
         let emitters = self.emitters();
+        let mut unanswered: BTreeSet<(&Name, &StepId)> = BTreeSet::new();
         for (lane, waits) in &self.waits {
             for wait in waits {
                 for signal in &wait.signals {
@@ -825,22 +847,23 @@ impl SignalUse {
                         .get(signal)
                         .is_some_and(|lanes| lanes.iter().any(|emitter| *emitter != lane));
                     if !others {
+                        unanswered.insert((lane, &wait.id));
                         refusals.push(Refusal::new(
                             At::step(lane, &wait.id),
-                            format!("no other lane has a `signal` step for `{signal}`"),
+                            format!("no other lane of its stage has a `signal` step for `{signal}`; no signal passes from one stage to another"),
                         ));
                     }
                 }
             }
         }
-        let blocking = self.blocking_waits();
+        let blocking = self.blocking_waits(&unanswered);
         if !blocking.is_empty() {
             let names: Vec<String> = blocking
                 .iter()
                 .map(|(lane, wait)| format!("`{lane}.{}`", wait.id))
                 .collect();
             refusals.push(Refusal::new(
-                At::field("actions"),
+                At::field(format!("stages[{stage}].actions")),
                 format!(
                     "the waits {} each wait for signals that their lanes emit only after one of these waits: none of them can end; emit each signal before the wait that holds it back, or wait for it in a `parallel` beside the step that emits it",
                     names.join(", ")
@@ -851,8 +874,9 @@ impl SignalUse {
 
     /// The waits that no signal can end: the largest set of waits, each
     /// one its lane reaches on every path, whose every signal comes only from
-    /// a `signal` step that runs after a wait of the set in its lane.
-    fn blocking_waits(&self) -> Vec<(&Name, &Wait)> {
+    /// a `signal` step that runs after a wait of the set in its lane. A wait
+    /// of `unanswered`, which has a refusal of its own, is not one of them.
+    fn blocking_waits(&self, unanswered: &BTreeSet<(&Name, &StepId)>) -> Vec<(&Name, &Wait)> {
         let mut blocking: Vec<(&Name, &Wait)> = self
             .waits
             .iter()
@@ -862,6 +886,7 @@ impl SignalUse {
                     .filter(|wait| wait.place.every_path)
                     .map(move |wait| (lane, wait))
             })
+            .filter(|(lane, wait)| !unanswered.contains(&(*lane, &wait.id)))
             .collect();
         loop {
             let can_come = |signal: &Name| {

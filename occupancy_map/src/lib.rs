@@ -16,8 +16,8 @@
 //!   (`insert_clearing`),
 //!   the occupied voxels inside a box, `clear`, `clear_intersecting`,
 //!   which clears the voxels a collision object's shape intersects or
-//!   touches, `occupy_intersecting`, which marks the same voxels
-//!   occupied, the map seen from above as [`Columns`], with
+//!   comes within [`TOUCH_M`] of, `occupy_intersecting`, which marks the
+//!   same voxels occupied, the map seen from above as [`Columns`], with
 //!   `clear_columns`, which clears every voxel of a column, and the map
 //!   `recentered` over other bounds, keeping the voxels both hold.
 //! - [`depth_points`]: the points a z16 depth frame reads, from its stream's
@@ -48,6 +48,6 @@ pub use depth::{DepthError, depth_points};
 pub use distance::{DistanceField, DistanceGradient, NotANumber};
 pub use key::Key;
 pub use map::{
-    Bounds, Columns, Cutout, InsertError, MapError, Reading, RobotCutout, Scan, ShapeCutout, Voxel,
-    VoxelBox, VoxelMap,
+    Bounds, Columns, Cutout, InsertError, MapError, Reading, RobotCutout, Scan, ShapeCutout,
+    TOUCH_M, Voxel, VoxelBox, VoxelMap,
 };

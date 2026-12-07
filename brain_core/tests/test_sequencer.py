@@ -38,6 +38,21 @@ async def test_a_closed_sequencer_refuses_every_sequence_and_lets_the_running_on
         sequencer.start(MANIPULATION, "grab_item", now_ns=2)
 
 
+async def test_a_job_that_leaves_its_lane_frees_it_and_is_ending_until_it_finishes():
+    sequencer = Sequencer()
+    job = sequencer.start(MANIPULATION, "grab_item", now_ns=0)
+    sequencer.leave(job)
+    assert sequencer.running(MANIPULATION) is None and not job.done.is_set()
+    following = sequencer.start(MANIPULATION, "drop_item", now_ns=1)
+    ended = asyncio.create_task(sequencer.ended())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not ended.done()
+    sequencer.finish(job)
+    await asyncio.wait_for(ended, 1.0)
+    assert job.done.is_set() and sequencer.running(MANIPULATION) is following
+
+
 async def test_stopping_an_idle_lane_reports_nothing():
     assert await Sequencer().stop(MANIPULATION, "aborted") is None
 

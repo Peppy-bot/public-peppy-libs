@@ -7,6 +7,18 @@ use crate::names::Name;
 
 /// A workflow that holds every rule: one arm clears a table into a crate.
 fn clear_table() -> Value {
+    let tree = json!({ "id": "clear", "timeout_s": 900, "repeat_until": "crate.item_id == ''", "max_iterations": 3, "body": {
+        "id": "pass", "sequence": [
+            { "id": "scan", "call": { "member": "perception.scan_items", "args": { "timeout_s": 0 }, "as": "found" } },
+            { "id": "each", "for_each": { "list": "found.item_ids", "as": "item" }, "max_items": 20, "body": {
+                "id": "grab", "retry": 1, "call": {
+                    "member": "manipulation.grab_item",
+                    "args": { "item_id": { "$ref": "item" }, "position": { "$ref": "crate.position" }, "speed": { "$table": "speed", "key": { "$ref": "found.mode" } } },
+                    "as": "grab", "done_when": "grab.success",
+                },
+            } },
+        ],
+    } });
     json!({
         "workflow_schema": "workflow/v1",
         "manifest": { "name": "clear_table", "revision": 1 },
@@ -32,24 +44,25 @@ fn clear_table() -> Value {
         "initialization": {
             "clearer": { "id": "ready", "timeout_s": 30, "call": { "member": "postures.move_to_ready", "args": { "duration_s": 3 } } },
         },
-        "actions": {
-            "clearer": {
-                "safe_state": [{ "id": "home", "timeout_s": 10, "call": { "member": "postures.move_to_home", "args": { "duration_s": 3 } } }],
-                "tree": { "id": "clear", "timeout_s": 900, "repeat_until": "crate.item_id == ''", "max_iterations": 3, "body": {
-                    "id": "pass", "sequence": [
-                        { "id": "scan", "call": { "member": "perception.scan_items", "args": { "timeout_s": 0 }, "as": "found" } },
-                        { "id": "each", "for_each": { "list": "found.item_ids", "as": "item" }, "max_items": 20, "body": {
-                            "id": "grab", "retry": 1, "call": {
-                                "member": "manipulation.grab_item",
-                                "args": { "item_id": { "$ref": "item" }, "position": { "$ref": "crate.position" }, "speed": { "$table": "speed", "key": { "$ref": "found.mode" } } },
-                                "as": "grab", "done_when": "grab.success",
-                            },
-                        } },
-                    ],
-                } },
-            },
+        "safe_state": {
+            "clearer": [{ "id": "home", "timeout_s": 10, "call": { "member": "postures.move_to_home", "args": { "duration_s": 3 } } }],
         },
+        "stages": [{
+            "id": "clear",
+            "label": "Put each block in the crate",
+            "actions": { "clearer": { "tree": tree } },
+        }],
     })
+}
+
+/// A second stage for [`clear_table`], in which the clearer runs `tree`.
+fn with_second_stage(mut workflow: Value, tree: Value) -> Value {
+    workflow["stages"].as_array_mut().unwrap().push(json!({
+        "id": "tidy",
+        "label": "Tidy the table",
+        "actions": { "clearer": { "tree": tree } },
+    }));
+    workflow
 }
 
 fn parse(value: &Value) -> Result<Workflow, Refusals> {
@@ -94,11 +107,20 @@ fn with(pointer: &str, value: Value) -> Value {
 }
 
 #[test]
-fn a_workflow_that_holds_every_rule_parses_into_its_lanes() {
+fn a_workflow_that_holds_every_rule_parses_into_its_stages() {
     let workflow = parse(&clear_table()).unwrap();
-    let lane = &workflow.lanes[&name("clearer")];
+    let [stage] = &workflow.stages[..] else {
+        panic!("{:?}", workflow.stages)
+    };
+    assert_eq!(stage.id, name("clear"));
+    assert_eq!(stage.label.as_str(), "Put each block in the crate");
+    let lane = &stage.lanes[&name("clearer")];
     assert_eq!(lane.origin, LaneOrigin::Role);
-    assert_eq!(lane.safe_state[0].id.as_str(), "home");
+    assert_eq!(
+        workflow.safe_state_of(&name("clearer"))[0].id.as_str(),
+        "home"
+    );
+    assert!(workflow.safe_state_of(&name("nobody")).is_empty());
     assert!(workflow.assumptions[&name("crate_reachable")].reach);
     assert!(workflow.assumptions[&name("table_clear")].check.is_none());
     let StepKind::RepeatUntil { max_iterations, .. } = &lane.tree.kind else {
@@ -111,16 +133,22 @@ fn a_workflow_that_holds_every_rule_parses_into_its_lanes() {
 #[test]
 fn a_step_has_one_kind_and_only_its_fields() {
     refuses(
-        &with("/actions/clearer/tree/body/sequence/0/sequence", json!([])),
+        &with(
+            "/stages/0/actions/clearer/tree/body/sequence/0/sequence",
+            json!([]),
+        ),
         "one kind key",
     );
     refuses(
-        &with("/actions/clearer/tree/body/sequence/0/colour", json!("red")),
+        &with(
+            "/stages/0/actions/clearer/tree/body/sequence/0/colour",
+            json!("red"),
+        ),
         "unknown field `colour`",
     );
     refuses(
         &with(
-            "/actions/clearer/tree/body/sequence/0/call/as",
+            "/stages/0/actions/clearer/tree/body/sequence/0/call/as",
             json!("Found"),
         ),
         "clearer.scan",
@@ -142,7 +170,7 @@ fn a_field_of_the_step_inside_an_object_of_the_step_is_refused_with_where_it_goe
         ]
     );
     let inside_for_each = with(
-        "/actions/clearer/tree/body/sequence/1/for_each/retry",
+        "/stages/0/actions/clearer/tree/body/sequence/1/for_each/retry",
         json!(1),
     );
     assert_eq!(
@@ -158,7 +186,8 @@ fn a_field_of_the_step_inside_an_object_of_the_step_is_refused_with_where_it_goe
 #[test]
 fn a_field_of_a_loop_step_inside_its_object_is_refused_with_where_it_goes() {
     let mut max_items_inside = clear_table();
-    let each = &mut max_items_inside["actions"]["clearer"]["tree"]["body"]["sequence"][1];
+    let each =
+        &mut max_items_inside["stages"][0]["actions"]["clearer"]["tree"]["body"]["sequence"][1];
     each.as_object_mut().unwrap().remove("max_items");
     each["for_each"]["max_items"] = json!(20);
     assert!(
@@ -170,7 +199,7 @@ fn a_field_of_a_loop_step_inside_its_object_is_refused_with_where_it_goes() {
         reasons(&max_items_inside)
     );
     let mut max_iterations_inside = clear_table();
-    let clear = &mut max_iterations_inside["actions"]["clearer"]["tree"];
+    let clear = &mut max_iterations_inside["stages"][0]["actions"]["clearer"]["tree"];
     clear["breaker"] = json!({ "max_failures": 2, "max_iterations": 3 });
     assert_eq!(
         reasons(&max_iterations_inside),
@@ -184,19 +213,22 @@ fn a_field_of_a_loop_step_inside_its_object_is_refused_with_where_it_goes() {
 /// refused with the object that holds it alone.
 #[test]
 fn an_unknown_field_of_an_object_of_a_step_names_the_object() {
-    let in_call = with("/actions/clearer/tree/body/sequence/0/call/speed", json!(2));
+    let in_call = with(
+        "/stages/0/actions/clearer/tree/body/sequence/0/call/speed",
+        json!(2),
+    );
     assert_eq!(
         reasons(&in_call),
         ["clearer.scan: `call` has an unknown field `speed`"]
     );
     let in_reference = with(
-        "/actions/clearer/tree/body/sequence/1/body/call/args/item_id",
+        "/stages/0/actions/clearer/tree/body/sequence/1/body/call/args/item_id",
         json!({ "$ref": "item", "default": "" }),
     );
     assert_eq!(
         reasons(&in_reference),
         [
-            "clearer.grab: `actions.clearer.tree.body.sequence[1].body.call.args.item_id` has an unknown field `default`"
+            "clearer.grab: `stages[0].actions.clearer.tree.body.sequence[1].body.call.args.item_id` has an unknown field `default`"
         ]
     );
 }
@@ -208,14 +240,14 @@ fn a_safe_state_call_says_where_its_timeout_goes_and_takes_no_retry() {
     let timeout_inside =
         json!([{ "id": "home", "call": { "member": "postures.move_to_home", "timeout_s": 10 } }]);
     assert_eq!(
-        reasons(&with("/actions/clearer/safe_state", timeout_inside)),
+        reasons(&with("/safe_state/clearer", timeout_inside)),
         [
             "clearer.home: a call of a `safe_state` has its own `timeout_s`, a field of the step, beside `call`"
         ]
     );
     let retry_inside = json!([{ "id": "home", "timeout_s": 10, "call": { "member": "postures.move_to_home", "retry": 1 } }]);
     assert_eq!(
-        reasons(&with("/actions/clearer/safe_state", retry_inside)),
+        reasons(&with("/safe_state/clearer", retry_inside)),
         ["clearer.home: `call` has an unknown field `retry`"]
     );
 }
@@ -223,32 +255,26 @@ fn a_safe_state_call_says_where_its_timeout_goes_and_takes_no_retry() {
 #[test]
 fn each_call_has_a_bound_and_each_wait_its_own() {
     let mut workflow = clear_table();
-    workflow["actions"]["clearer"]["tree"]
+    workflow["stages"][0]["actions"]["clearer"]["tree"]
         .as_object_mut()
         .unwrap()
         .remove("timeout_s");
     refuses(&workflow, "clearer.scan: a call has its own `timeout_s`");
     let wait = json!({ "id": "wait", "wait_until": "crate.item_id != ''" });
     refuses(
-        &with("/actions/clearer/tree/body/sequence/0", wait),
+        &with("/stages/0/actions/clearer/tree/body/sequence/0", wait),
         "clearer.wait: a wait has its own `timeout_s`",
     );
     let safe = json!([{ "id": "home", "call": { "member": "postures.move_to_home" } }]);
     refuses(
-        &with("/actions/clearer/safe_state", safe),
+        &with("/safe_state/clearer", safe),
         "a call of a `safe_state` has its own `timeout_s`",
     );
     let instant =
         json!([{ "id": "home", "timeout_s": 0, "call": { "member": "postures.move_to_home" } }]);
-    refuses(
-        &with("/actions/clearer/safe_state", instant),
-        "0 s is no bound",
-    );
+    refuses(&with("/safe_state/clearer", instant), "0 s is no bound");
     let no_call = json!([{ "id": "home", "timeout_s": 5 }]);
-    refuses(
-        &with("/actions/clearer/safe_state", no_call),
-        "has no field `call`",
-    );
+    refuses(&with("/safe_state/clearer", no_call), "has no field `call`");
 }
 
 #[test]
@@ -256,7 +282,7 @@ fn a_ref_reads_only_names_defined_before_it_on_every_path() {
     let early = json!({ "item_id": { "$ref": "grab.item_id" } });
     refuses(
         &with(
-            "/actions/clearer/tree/body/sequence/1/body/call/args",
+            "/stages/0/actions/clearer/tree/body/sequence/1/body/call/args",
             early,
         ),
         "`$ref` reads `grab`",
@@ -266,50 +292,9 @@ fn a_ref_reads_only_names_defined_before_it_on_every_path() {
         { "id": "each", "for_each": { "list": "found.item_ids", "as": "item" }, "max_items": 2, "body": { "id": "home2", "call": { "member": "postures.move_to_home" } } },
     ]);
     refuses(
-        &with("/actions/clearer/tree/body/sequence", branch),
+        &with("/stages/0/actions/clearer/tree/body/sequence", branch),
         "`for_each.list` reads `found`",
     );
-}
-
-/// The names before a call are the results that the steps before it name on
-/// every path, in the initialization and in the lane, and the loop elements
-/// around it: not a result of one branch of an `if`, and not a result of a
-/// sibling in a parallel.
-#[test]
-fn the_names_before_a_call_are_the_results_named_before_it_on_every_path() {
-    let mut value = with("/initialization/clearer/call/as", json!("ready"));
-    value["actions"]["clearer"]["tree"]["body"]["sequence"] = json!([
-        { "id": "scan", "call": { "member": "perception.scan_items", "as": "found" } },
-        { "id": "maybe", "if": "found.mode == 'slow'", "then": { "id": "check", "call": { "member": "space.check_positions", "as": "near" } } },
-        { "id": "both", "policy": "all", "parallel": [
-            { "id": "left", "call": { "member": "postures.move_to_ready", "as": "left_done" } },
-            { "id": "right", "call": { "member": "postures.move_to_ready" } },
-        ] },
-        { "id": "each", "for_each": { "list": "found.item_ids", "as": "item" }, "max_items": 2, "body": {
-            "id": "grab", "call": { "member": "manipulation.grab_item", "args": { "item_id": { "$ref": "item" } } },
-        } },
-    ]);
-    let workflow = parse(&value).unwrap();
-
-    let names = workflow.names_before_calls(&name("clearer"));
-
-    let before = |id: &str| -> BTreeSet<&str> {
-        names[&StepId::parse(id).unwrap()]
-            .iter()
-            .map(Name::as_str)
-            .collect()
-    };
-    assert_eq!(before("ready"), BTreeSet::new());
-    assert_eq!(before("scan"), BTreeSet::from(["ready"]));
-    assert_eq!(before("check"), BTreeSet::from(["ready", "found"]));
-    assert_eq!(before("left"), BTreeSet::from(["ready", "found"]));
-    assert_eq!(before("right"), BTreeSet::from(["ready", "found"]));
-    assert_eq!(
-        before("grab"),
-        BTreeSet::from(["ready", "found", "left_done", "item"])
-    );
-    assert_eq!(names.len(), 6);
-    assert!(workflow.names_before_calls(&name("nobody")).is_empty());
 }
 
 /// The trees of a role are its initialization then its lane, and the step of
@@ -349,18 +334,22 @@ fn a_step_of_a_role_is_found_in_its_initialization_or_its_lane() {
 #[test]
 fn ids_and_local_names_are_unique_per_role_and_apart_from_global_names() {
     refuses(
-        &with("/actions/clearer/tree/body/sequence/0/id", json!("ready")),
+        &with(
+            "/stages/0/actions/clearer/tree/body/sequence/0/id",
+            json!("ready"),
+        ),
         "two steps with the id `ready`",
     );
     refuses(
         &with(
-            "/actions/clearer/tree/body/sequence/0/call/as",
+            "/stages/0/actions/clearer/tree/body/sequence/0/call/as",
             json!("crate"),
         ),
         "`crate` names a local value",
     );
     let mut located = with("/locations", json!(["bin"]));
-    located["actions"]["clearer"]["tree"]["body"]["sequence"][0]["call"]["as"] = json!("bin");
+    located["stages"][0]["actions"]["clearer"]["tree"]["body"]["sequence"][0]["call"]["as"] =
+        json!("bin");
     refuses(
         &located,
         "`bin` names a local value and an alias, observation, table, location or signal",
@@ -369,8 +358,8 @@ fn ids_and_local_names_are_unique_per_role_and_apart_from_global_names() {
     workflow["tables"]["crate"] = json!({ "a": 1 });
     refuses(&workflow, "`crate` names an observation and a table");
     let mut literal_key = clear_table();
-    literal_key["actions"]["clearer"]["tree"]["body"]["sequence"][1]["body"]["call"]["args"]["speed"]
-        ["key"] = json!("slow");
+    literal_key["stages"][0]["actions"]["clearer"]["tree"]["body"]["sequence"][1]["body"]["call"]
+        ["args"]["speed"]["key"] = json!("slow");
     refuses(
         &literal_key,
         "the key of the table `speed` is a `$ref` or a `$param`",
@@ -393,7 +382,7 @@ fn every_role_has_one_lane_and_every_alias_its_contract() {
         "`arm.move` names the alias `arm`",
     );
     let mut stray = clear_table();
-    stray["actions"]["visitor"] = stray["actions"]["clearer"].clone();
+    stray["stages"][0]["actions"]["visitor"] = stray["stages"][0]["actions"]["clearer"].clone();
     refuses(&stray, "`visitor` is no role of `roles`");
 }
 
@@ -405,7 +394,7 @@ fn whole_run_expressions_read_only_observations_and_tables() {
     );
     refuses(
         &with(
-            "/actions/clearer/tree/invariant",
+            "/stages/0/actions/clearer/tree/invariant",
             json!("crate.item_id != ''"),
         ),
         "it reads only topic observations",
@@ -436,33 +425,37 @@ fn two_arms() -> Value {
             "state_b": { "member": "packing.station_state", "role": "arm_b" },
         },
         "success": "state_a.full && state_b.full",
-        "actions": {
-            "pickers": {
-                "roles": ["arm_a", "arm_b"],
-                "params": {
-                    "arm_a": { "state": { "$observation": "state_a" }, "full": { "$signal": "full_a" }, "count": 6 },
-                    "arm_b": { "state": { "$observation": "state_b" }, "full": { "$signal": "full_b" }, "count": 4 },
+        "stages": [{
+            "id": "fill",
+            "label": "Fill the two boxes and close each one",
+            "actions": {
+                "pickers": {
+                    "roles": ["arm_a", "arm_b"],
+                    "params": {
+                        "arm_a": { "state": { "$observation": "state_a" }, "full": { "$signal": "full_a" }, "count": 6 },
+                        "arm_b": { "state": { "$observation": "state_b" }, "full": { "$signal": "full_b" }, "count": 4 },
+                    },
+                    "tree": { "id": "fill", "timeout_s": 600, "sequence": [
+                        { "id": "loop", "repeat_until": "state.tapes >= count", "max_iterations": 12, "body": {
+                            "id": "pick", "call": { "member": "packing.pick", "args": { "station": { "$ref": "state.station" } } },
+                        } },
+                        { "id": "done", "signal": { "$param": "full" } },
+                    ] },
                 },
-                "tree": { "id": "fill", "timeout_s": 600, "sequence": [
-                    { "id": "loop", "repeat_until": "state.tapes >= count", "max_iterations": 12, "body": {
-                        "id": "pick", "call": { "member": "packing.pick", "args": { "station": { "$ref": "state.station" } } },
-                    } },
-                    { "id": "done", "signal": { "$param": "full" } },
-                ] },
+                "courier": { "tree": { "id": "serve", "timeout_s": 600, "sequence": [
+                    { "id": "next", "wait_for": ["full_a", "full_b"], "as": "which", "timeout_s": 300 },
+                    { "id": "close", "call": { "member": "packing.close", "args": { "station": { "$ref": "which.signal" } } } },
+                ] } },
             },
-            "courier": { "tree": { "id": "serve", "timeout_s": 600, "sequence": [
-                { "id": "next", "wait_for": ["full_a", "full_b"], "as": "which", "timeout_s": 300 },
-                { "id": "close", "call": { "member": "packing.close", "args": { "station": { "$ref": "which.signal" } } } },
-            ] } },
-        },
+        }],
     })
 }
 
 #[test]
 fn a_lane_group_gives_each_role_its_own_lane_with_its_parameters() {
     let workflow = parse(&two_arms()).unwrap();
-    let a = &workflow.lanes[&name("arm_a")];
-    let b = &workflow.lanes[&name("arm_b")];
+    let a = &workflow.stages[0].lanes[&name("arm_a")];
+    let b = &workflow.stages[0].lanes[&name("arm_b")];
     assert_eq!(a.origin, LaneOrigin::Group(name("pickers")));
     let StepKind::Sequence(steps) = &b.tree.kind else {
         panic!()
@@ -488,39 +481,40 @@ fn a_lane_group_gives_each_role_its_own_lane_with_its_parameters() {
 #[test]
 fn a_parameter_exists_for_every_role_and_a_signal_goes_only_to_signal_steps() {
     let mut workflow = two_arms();
-    workflow["actions"]["pickers"]["params"]["arm_b"]
+    workflow["stages"][0]["actions"]["pickers"]["params"]["arm_b"]
         .as_object_mut()
         .unwrap()
         .remove("count");
     refuses(&workflow, "gives other parameters");
     let mut signal_in_args = two_arms();
-    signal_in_args["actions"]["pickers"]["tree"]["sequence"][0]["body"]["call"]["args"]["station"] =
-        json!({ "$param": "full" });
+    signal_in_args["stages"][0]["actions"]["pickers"]["tree"]["sequence"][0]["body"]["call"]["args"]
+        ["station"] = json!({ "$param": "full" });
     refuses(&signal_in_args, "holds a signal");
     let mut outside = clear_table();
-    outside["actions"]["clearer"]["tree"]["body"]["sequence"][0]["call"]["args"]["x"] =
+    outside["stages"][0]["actions"]["clearer"]["tree"]["body"]["sequence"][0]["call"]["args"]["x"] =
         json!({ "$param": "p" });
     refuses(&outside, "only in the tree of a lane group");
     let mut hidden = two_arms();
-    hidden["actions"]["pickers"]["tree"]["sequence"][0]["body"]["call"]["as"] = json!("count");
+    hidden["stages"][0]["actions"]["pickers"]["tree"]["sequence"][0]["body"]["call"]["as"] =
+        json!("count");
     refuses(&hidden, "`count` is a parameter of the lane group");
 }
 
 #[test]
 fn an_observation_parameter_names_an_observation_of_its_own_role() {
     let mut other_role = two_arms();
-    other_role["actions"]["pickers"]["params"]["arm_a"]["state"] =
+    other_role["stages"][0]["actions"]["pickers"]["params"]["arm_a"]["state"] =
         json!({ "$observation": "state_b" });
     refuses(
         &other_role,
-        "actions.pickers.params.arm_a.state: `state_b` is an observation of the role `arm_b`",
+        "stages[0].actions.pickers.params.arm_a.state: `state_b` is an observation of the role `arm_b`",
     );
     let mut unknown = two_arms();
-    unknown["actions"]["pickers"]["params"]["arm_b"]["state"] =
+    unknown["stages"][0]["actions"]["pickers"]["params"]["arm_b"]["state"] =
         json!({ "$observation": "state_c" });
     refuses(
         &unknown,
-        "actions.pickers.params.arm_b.state: `state_c` is no observation of the workflow",
+        "stages[0].actions.pickers.params.arm_b.state: `state_c` is no observation of the workflow",
     );
 }
 
@@ -529,16 +523,21 @@ fn an_observation_parameter_names_an_observation_of_its_own_role() {
 fn a_malformed_parameter_is_refused_at_its_role_and_name() {
     for kind in ["$observation", "$location", "$signal"] {
         let mut workflow = two_arms();
-        workflow["actions"]["pickers"]["params"]["arm_a"]["state"] = json!({ kind: "Not a name" });
-        refuses(&workflow, "actions.pickers.params.arm_a.state");
+        workflow["stages"][0]["actions"]["pickers"]["params"]["arm_a"]["state"] =
+            json!({ kind: "Not a name" });
+        refuses(&workflow, "stages[0].actions.pickers.params.arm_a.state");
     }
 }
 
 #[test]
 fn a_signal_has_an_emitter_in_another_lane_and_no_lanes_block_each_other() {
     let mut workflow = two_arms();
-    workflow["actions"]["courier"]["tree"]["sequence"][0]["wait_for"] = json!(["full_c"]);
-    refuses(&workflow, "no other lane has a `signal` step for `full_c`");
+    workflow["stages"][0]["actions"]["courier"]["tree"]["sequence"][0]["wait_for"] =
+        json!(["full_c"]);
+    refuses(
+        &workflow,
+        "no other lane of its stage has a `signal` step for `full_c`",
+    );
     let deadlock = json!({
         "workflow_schema": "workflow/v1",
         "manifest": { "name": "deadlock", "revision": 1 },
@@ -546,18 +545,25 @@ fn a_signal_has_an_emitter_in_another_lane_and_no_lanes_block_each_other() {
         "contracts": { "postures": "postures:v1" },
         "roles": { "a": {}, "b": {} },
         "success": "true",
-        "actions": {
-            "a": { "tree": { "id": "a1", "sequence": [
-                { "id": "wait", "wait_for": ["from_b"], "timeout_s": 5 },
-                { "id": "tell", "signal": "from_a" },
-            ] } },
-            "b": { "tree": { "id": "b1", "sequence": [
-                { "id": "wait", "wait_for": ["from_a"], "timeout_s": 5 },
-                { "id": "tell", "signal": "from_b" },
-            ] } },
-        },
+        "stages": [{
+            "id": "wait",
+            "label": "Wait for each other",
+            "actions": {
+                "a": { "tree": { "id": "a1", "sequence": [
+                    { "id": "wait", "wait_for": ["from_b"], "timeout_s": 5 },
+                    { "id": "tell", "signal": "from_a" },
+                ] } },
+                "b": { "tree": { "id": "b1", "sequence": [
+                    { "id": "wait", "wait_for": ["from_a"], "timeout_s": 5 },
+                    { "id": "tell", "signal": "from_b" },
+                ] } },
+            },
+        }],
     });
-    refuses(&deadlock, "the waits `a.wait`, `b.wait` each wait");
+    refuses(
+        &deadlock,
+        "stages[0].actions: the waits `a.wait`, `b.wait` each wait",
+    );
     refuses(&deadlock, "none of them can end");
 }
 
@@ -571,14 +577,18 @@ fn two_lanes(a: Value, b: Value) -> Value {
         "contracts": { "postures": "postures:v1" },
         "roles": { "a": {}, "b": {}, "c": {} },
         "success": "true",
-        "actions": {
-            "a": { "tree": { "id": "a1", "sequence": a } },
-            "b": { "tree": { "id": "b1", "sequence": b } },
-            "c": { "tree": { "id": "c1", "sequence": [
-                { "id": "hear", "wait_for": ["other"], "timeout_s": 5 },
-                { "id": "back", "signal": "from_c" },
-            ] } },
-        },
+        "stages": [{
+            "id": "relay",
+            "label": "Pass the signals",
+            "actions": {
+                "a": { "tree": { "id": "a1", "sequence": a } },
+                "b": { "tree": { "id": "b1", "sequence": b } },
+                "c": { "tree": { "id": "c1", "sequence": [
+                    { "id": "hear", "wait_for": ["other"], "timeout_s": 5 },
+                    { "id": "back", "signal": "from_c" },
+                ] } },
+            },
+        }],
     })
 }
 
@@ -677,24 +687,24 @@ fn a_draft_takes_its_revision_from_the_chat() {
 #[test]
 fn another_kind_is_refused_before_the_fields() {
     let mut workflow = clear_table();
-    workflow["workflow_schema"] = json!("run/v1");
+    workflow["workflow_schema"] = json!("workflow_bundle/v1");
     refuses(&workflow, "this parser reads \"workflow/v1\"");
 }
 
 #[test]
-fn a_signal_passes_between_the_lanes_of_the_actions_alone() {
+fn a_signal_passes_between_the_lanes_of_a_stage_alone() {
     let mut early = clear_table();
     early["initialization"]["clearer"] = json!({ "id": "ready", "signal": "ready" });
     refuses(
         &early,
-        "signals pass between the lanes of `actions`, not in an initialization",
+        "signals pass between the lanes of a stage, not in an initialization",
     );
 }
 
 #[test]
 fn a_wait_for_names_at_least_one_signal() {
     let mut empty = clear_table();
-    empty["actions"]["clearer"]["tree"]["body"]["sequence"][0] =
+    empty["stages"][0]["actions"]["clearer"]["tree"]["body"]["sequence"][0] =
         json!({ "id": "hear", "wait_for": [], "timeout_s": 5 });
     refuses(&empty, "`wait_for` names at least one signal");
 }
@@ -702,29 +712,31 @@ fn a_wait_for_names_at_least_one_signal() {
 #[test]
 fn each_role_has_one_lane_keyed_by_a_role_of_the_workflow() {
     let mut twice = two_arms();
-    twice["actions"]["arm_a"] = json!({ "tree": { "id": "rest", "signal": "full_a" } });
+    twice["stages"][0]["actions"]["arm_a"] =
+        json!({ "tree": { "id": "rest", "signal": "full_a" } });
     refuses(
         &twice,
-        "the role `arm_a` has two lanes; give each role one lane",
+        "stages[0].actions: the role `arm_a` has two lanes in the stage; give each role one lane",
     );
     let mut spare = clear_table();
     spare["roles"]["spare"] = json!({});
     refuses(
         &spare,
-        "the role `spare` has no lane; give it one, or remove the role",
+        "stages: the role `spare` has no lane in any stage; give it one, or remove the role",
     );
     let mut ghost = clear_table();
-    ghost["actions"]["ghost"] = json!({ "tree": { "id": "rest", "signal": "nobody" } });
+    ghost["stages"][0]["actions"]["ghost"] =
+        json!({ "tree": { "id": "rest", "signal": "nobody" } });
     refuses(
         &ghost,
-        "`ghost` is no role of `roles`; a lane is keyed by its role",
+        "stages[0].actions.ghost: `ghost` is no role of `roles`; a lane is keyed by its role",
     );
 }
 
 #[test]
 fn a_lane_group_gives_parameters_to_its_own_roles_alone() {
     let mut stranger = two_arms();
-    stranger["actions"]["pickers"]["params"]["courier"] = json!({ "state": { "$observation": "state_a" }, "full": { "$signal": "full_a" }, "count": 1 });
+    stranger["stages"][0]["actions"]["pickers"]["params"]["courier"] = json!({ "state": { "$observation": "state_a" }, "full": { "$signal": "full_a" }, "count": 1 });
     refuses(
         &stranger,
         "gives parameters to `courier`, which is no role of the group",
@@ -734,8 +746,8 @@ fn a_lane_group_gives_parameters_to_its_own_roles_alone() {
 #[test]
 fn a_table_argument_names_a_table_of_the_workflow() {
     let mut missing = clear_table();
-    missing["actions"]["clearer"]["tree"]["body"]["sequence"][1]["body"]["call"]["args"]["speed"]
-        ["$table"] = json!("pace");
+    missing["stages"][0]["actions"]["clearer"]["tree"]["body"]["sequence"][1]["body"]["call"]["args"]
+        ["speed"]["$table"] = json!("pace");
     refuses(
         &missing,
         "`$table` names `pace`, which `tables` does not give",
@@ -765,14 +777,14 @@ fn a_name_is_defined_after_a_parallel_or_a_match_only_where_every_path_defines_i
     };
     let parallel = |policy: &str| {
         with(
-            "/actions/clearer/tree/body/sequence",
+            "/stages/0/actions/clearer/tree/body/sequence",
             json!([{ "id": "both", "policy": policy, "parallel": [scan.clone(), rest.clone()] }, each.clone()]),
         )
     };
     assert!(!reads_found(&parallel("all")));
     assert!(reads_found(&parallel("any")));
     let matched = with(
-        "/actions/clearer/tree/body/sequence",
+        "/stages/0/actions/clearer/tree/body/sequence",
         json!([
             { "id": "look", "call": { "member": "perception.scan_items", "args": { "timeout_s": 0 }, "as": "seen" } },
             { "id": "which", "match": "seen.mode", "cases": { "slow": scan.clone() }, "otherwise": rest.clone() },
@@ -786,7 +798,7 @@ fn a_name_is_defined_after_a_parallel_or_a_match_only_where_every_path_defines_i
 fn a_local_name_names_one_value_in_the_trees_of_its_role() {
     refuses(
         &with(
-            "/actions/clearer/tree/body/sequence/1/body/call/as",
+            "/stages/0/actions/clearer/tree/body/sequence/1/body/call/as",
             json!("found"),
         ),
         "`found` names two values in the trees of the role `clearer`",
@@ -796,7 +808,7 @@ fn a_local_name_names_one_value_in_the_trees_of_its_role() {
 #[test]
 fn a_param_names_a_parameter_that_each_role_of_the_group_gives() {
     let mut unknown = two_arms();
-    unknown["actions"]["pickers"]["tree"]["sequence"][0]["body"]["call"]["args"]["speed"] =
+    unknown["stages"][0]["actions"]["pickers"]["tree"]["sequence"][0]["body"]["call"]["args"]["speed"] =
         json!({ "$param": "speed" });
     refuses(&unknown, "the role `arm_a` gives no parameter `speed`");
 }
@@ -815,12 +827,12 @@ fn an_initialization_is_keyed_by_a_role_of_the_workflow() {
 fn a_call_of_a_safe_state_takes_its_member_its_instance_and_its_args_alone() {
     let named = json!([{ "id": "home", "timeout_s": 10, "call": { "member": "postures.move_to_home", "as": "homed" } }]);
     refuses(
-        &with("/actions/clearer/safe_state", named),
+        &with("/safe_state/clearer", named),
         "a call of a `safe_state` takes `member`, `instance` and `args` only",
     );
     let retried = json!([{ "id": "home", "timeout_s": 10, "retry": 1, "call": { "member": "postures.move_to_home" } }]);
     refuses(
-        &with("/actions/clearer/safe_state", retried),
+        &with("/safe_state/clearer", retried),
         "has an unknown field `retry`",
     );
 }
@@ -836,7 +848,8 @@ fn a_signal_that_only_the_waiting_lane_emits_is_refused() {
     assert!(
         refusal_texts(&alone)
             .iter()
-            .any(|reason| reason.contains("no other lane has a `signal` step for `own`")),
+            .any(|reason| reason
+                .contains("no other lane of its stage has a `signal` step for `own`")),
         "{:?}",
         refusal_texts(&alone)
     );
@@ -847,8 +860,8 @@ fn a_signal_that_only_the_waiting_lane_emits_is_refused() {
 #[test]
 fn a_location_is_declared_once_and_goes_to_an_argument_by_its_name() {
     let mut workflow = with("/locations", json!(["bin"]));
-    workflow["actions"]["clearer"]["tree"]["body"]["sequence"][1]["body"]["call"]["args"]["target"] =
-        json!({ "$location": "bin" });
+    workflow["stages"][0]["actions"]["clearer"]["tree"]["body"]["sequence"][1]["body"]["call"]["args"]
+        ["target"] = json!({ "$location": "bin" });
     let parsed = parse(&workflow).unwrap();
     assert_eq!(parsed.locations, BTreeSet::from([name("bin")]));
     let mut undeclared = workflow.clone();
@@ -887,11 +900,243 @@ fn a_table_row_and_a_lane_group_parameter_hold_a_location() {
     refuses(&workflow, "tables.place_for.toy: `$location` names `box`");
     let mut group = two_arms();
     group["locations"] = json!(["station_a", "station_b"]);
-    group["actions"]["pickers"]["params"]["arm_a"]["place"] = json!({ "$location": "station_a" });
-    group["actions"]["pickers"]["params"]["arm_b"]["place"] = json!({ "$location": "station_b" });
-    group["actions"]["pickers"]["tree"]["sequence"][0]["body"]["call"]["args"]["station"] =
+    group["stages"][0]["actions"]["pickers"]["params"]["arm_a"]["place"] =
+        json!({ "$location": "station_a" });
+    group["stages"][0]["actions"]["pickers"]["params"]["arm_b"]["place"] =
+        json!({ "$location": "station_b" });
+    group["stages"][0]["actions"]["pickers"]["tree"]["sequence"][0]["body"]["call"]["args"]["station"] =
         json!({ "$param": "place" });
     assert!(parse(&group).is_ok(), "{:?}", reasons(&group));
     group["locations"] = json!(["station_a"]);
     refuses(&group, "arm_b.pick: `$location` names `station_b`");
+}
+
+/// A workflow of two stages over the lanes `a` and `b`: `first` and `second`
+/// are the sequences of `a` in each stage, and `b` waits in each stage for
+/// the signal that `a` emits there.
+fn two_stages(first: Value, second: Value) -> Value {
+    json!({
+        "workflow_schema": "workflow/v1",
+        "manifest": { "name": "two_stages", "revision": 1 },
+        "task": { "objective": "Two stages that pass signals" },
+        "contracts": { "postures": "postures:v1" },
+        "roles": { "a": {}, "b": {} },
+        "success": "true",
+        "stages": [
+            { "id": "one", "label": "The first stage", "actions": {
+                "a": { "tree": { "id": "a1", "timeout_s": 30, "sequence": first } },
+                "b": { "tree": { "id": "b1", "sequence": [wait("hear1", "go")] } },
+            } },
+            { "id": "two", "label": "The second stage", "actions": {
+                "a": { "tree": { "id": "a2", "timeout_s": 30, "sequence": second } },
+                "b": { "tree": { "id": "b2", "sequence": [wait("hear2", "go")] } },
+            } },
+        ],
+    })
+}
+
+fn home(id: &str, result: &str) -> Value {
+    json!({ "id": id, "call": { "member": "postures.move_to_home", "as": result } })
+}
+
+fn home_at(id: &str, reference: &str) -> Value {
+    json!({ "id": id, "call": { "member": "postures.move_to_home", "args": { "from": { "$ref": reference } } } })
+}
+
+#[test]
+fn a_workflow_runs_its_stages_in_their_order_and_a_role_takes_part_where_it_has_a_lane() {
+    let mut workflow = two_stages(
+        json!([home("home1", "homed1"), emit("tell1", "go")]),
+        json!([home("home2", "homed2"), emit("tell2", "go")]),
+    );
+    workflow["roles"]["c"] = json!({});
+    workflow["stages"][1]["actions"]["c"] =
+        json!({ "tree": { "id": "c2", "timeout_s": 30, "sequence": [home("rest", "rested")] } });
+    let workflow = parse(&workflow).unwrap();
+    let ids: Vec<&str> = workflow
+        .stages
+        .iter()
+        .map(|stage| stage.id.as_str())
+        .collect();
+    assert_eq!(ids, ["one", "two"]);
+    assert!(!workflow.stages[0].lanes.contains_key(&name("c")));
+    let roots = |role: &str| -> Vec<&str> {
+        workflow
+            .lane_trees_of(&name(role))
+            .map(|tree| tree.id.as_str())
+            .collect()
+    };
+    assert_eq!(roots("a"), ["a1", "a2"]);
+    assert_eq!(roots("c"), ["c2"]);
+    let step_id = |id: &str| StepId::parse(id).unwrap();
+    assert!(workflow.has_step(&name("a"), &step_id("home2")));
+    assert!(!workflow.has_step(&name("c"), &step_id("home2")));
+}
+
+/// A stage starts with no result named: it reads no result of a stage before
+/// it and none of the initialization.
+#[test]
+fn a_ref_reads_no_result_of_another_stage_or_of_the_initialization() {
+    let across = two_stages(
+        json!([home("home1", "homed1"), emit("tell1", "go")]),
+        json!([home_at("back", "homed1.position"), emit("tell2", "go")]),
+    );
+    assert_eq!(
+        reasons(&across),
+        [
+            "a.back: `$ref` reads `homed1`, which is no observation, loop element or result named before it on every path"
+        ]
+    );
+    let mut from_initialization = two_stages(
+        json!([home_at("back", "prepared.position"), emit("tell1", "go")]),
+        json!([emit("tell2", "go")]),
+    );
+    from_initialization["initialization"] = json!({ "a": { "id": "prepare", "timeout_s": 30, "call": { "member": "postures.move_to_home", "as": "prepared" } } });
+    assert_eq!(
+        reasons(&from_initialization),
+        [
+            "a.back: `$ref` reads `prepared`, which is no observation, loop element or result named before it on every path"
+        ]
+    );
+    let expression = with_second_stage(
+        clear_table(),
+        json!({ "id": "again", "timeout_s": 30, "if": "found.mode == 'slow'", "then": { "id": "rest", "call": { "member": "postures.move_to_home" } } }),
+    );
+    refuses(&expression, "clearer.again: `if` reads `found`");
+}
+
+/// Each stage has its own signals: a wait takes a signal of its own stage
+/// alone, and two stages can use one signal name.
+#[test]
+fn a_signal_passes_no_stage_boundary() {
+    let each_its_own = two_stages(json!([emit("tell1", "go")]), json!([emit("tell2", "go")]));
+    assert!(parse(&each_its_own).is_ok(), "{:?}", reasons(&each_its_own));
+    let from_the_first = two_stages(
+        json!([emit("tell1", "go"), emit("early", "later")]),
+        json!([emit("tell2", "go"), home("home2", "homed2")]),
+    );
+    let mut across = from_the_first;
+    across["stages"][1]["actions"]["b"]["tree"]["sequence"] = json!([wait("hear2", "later")]);
+    assert_eq!(
+        reasons(&across),
+        [
+            "b.hear2: no other lane of its stage has a `signal` step for `later`; no signal passes from one stage to another"
+        ]
+    );
+    let mut deadlock = two_stages(json!([emit("tell1", "go")]), json!([emit("tell2", "go")]));
+    deadlock["stages"][1]["actions"]["a"]["tree"]["sequence"] =
+        json!([wait("hold", "back"), emit("tell2", "go")]);
+    deadlock["stages"][1]["actions"]["b"]["tree"]["sequence"] =
+        json!([wait("hear2", "go"), emit("answer", "back")]);
+    refuses(
+        &deadlock,
+        "stages[1].actions: the waits `a.hold`, `b.hear2` each wait",
+    );
+}
+
+/// The step ids and the local names of a role are its own over every stage,
+/// so `<role>.<id>` names one step of a run.
+#[test]
+fn ids_and_local_names_of_a_role_are_unique_over_every_stage() {
+    let same_id = two_stages(
+        json!([home("home1", "homed1"), emit("tell1", "go")]),
+        json!([home("home1", "homed2"), emit("tell2", "go")]),
+    );
+    assert_eq!(
+        reasons(&same_id),
+        ["a.home1: the role `a` has two steps with the id `home1`"]
+    );
+    let same_name = two_stages(
+        json!([home("home1", "homed"), emit("tell1", "go")]),
+        json!([home("home2", "homed"), emit("tell2", "go")]),
+    );
+    assert_eq!(
+        reasons(&same_name),
+        ["a.home2: `homed` names two values in the trees of the role `a`"]
+    );
+}
+
+#[test]
+fn a_workflow_has_at_least_one_stage_and_each_stage_its_own_id_a_label_and_a_lane() {
+    assert_eq!(
+        reasons(&with("/stages", json!([]))),
+        ["stages: holds at least one stage"]
+    );
+    let twice = with_second_stage(
+        clear_table(),
+        json!({ "id": "again", "timeout_s": 30, "call": { "member": "postures.move_to_home" } }),
+    );
+    let mut same_id = twice.clone();
+    same_id["stages"][1]["id"] = json!("clear");
+    assert_eq!(
+        reasons(&same_id),
+        ["stages[1].id: `clear` is the id of a stage before it too; give each stage its own id"]
+    );
+    for (label, reason) in [
+        (
+            json!(""),
+            "stages[1].label: is blank; a label says in plain words what the stage does",
+        ),
+        (
+            json!("x".repeat(121)),
+            "stages[1].label: has 121 characters; a label has at most 120",
+        ),
+        (
+            json!("Tidy\nthe table"),
+            "stages[1].label: holds a control character; a label is one line of text",
+        ),
+    ] {
+        let mut workflow = twice.clone();
+        workflow["stages"][1]["label"] = label;
+        assert_eq!(reasons(&workflow), [reason]);
+    }
+    let mut unlabelled = twice.clone();
+    unlabelled["stages"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("label");
+    assert_eq!(reasons(&unlabelled), ["stages[1]: has no field `label`"]);
+    let mut no_lane = twice.clone();
+    no_lane["stages"][1]["actions"] = json!({});
+    assert_eq!(
+        reasons(&no_lane),
+        ["stages[1].actions: gives no lane; a stage holds the lane of at least one role"]
+    );
+    let mut unknown = twice;
+    unknown["stages"][1]["safe_state"] = json!([]);
+    assert_eq!(
+        reasons(&unknown),
+        ["stages[1]: has an unknown field `safe_state`"]
+    );
+}
+
+/// The workflow holds no lane outside its stages: `actions` at its top is no
+/// field of a workflow.
+#[test]
+fn a_workflow_has_no_actions_outside_its_stages() {
+    let mut workflow = clear_table();
+    workflow["actions"] = workflow["stages"][0]["actions"].clone();
+    refuses(&workflow, "unknown field `actions`");
+    workflow.as_object_mut().unwrap().remove("stages");
+    assert!(parse(&workflow).is_err());
+}
+
+/// The `safe_state` of a role stands at the top of the workflow, once for
+/// every stage, keyed by a role of the workflow, and takes no parameter of a
+/// lane group.
+#[test]
+fn a_safe_state_is_keyed_by_a_role_of_the_workflow_and_holds_for_every_stage() {
+    let mut ghost = clear_table();
+    ghost["safe_state"]["ghost"] = ghost["safe_state"]["clearer"].clone();
+    refuses(&ghost, "safe_state.ghost: `ghost` is no role of `roles`");
+    let same_id = with("/safe_state/clearer/0/id", json!("scan"));
+    refuses(&same_id, "two steps with the id `scan`");
+    let mut group = two_arms();
+    group["safe_state"] = json!({ "arm_a": [{ "id": "stop", "timeout_s": 5, "call": { "member": "postures.move_to_home", "args": { "count": { "$param": "count" } } } }] });
+    refuses(
+        &group,
+        "`$param: count` is used only in the tree of a lane group",
+    );
+    let not_a_list = with("/safe_state/clearer", json!({}));
+    refuses(&not_a_list, "safe_state.clearer: is a list of calls");
 }

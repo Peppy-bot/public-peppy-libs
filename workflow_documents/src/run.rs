@@ -1,7 +1,10 @@
-//! `run/v1`: one run of a workflow revision, with each role bound to a robot
-//! or to `"auto"`.
+//! The settings of one run of a workflow revision: each role bound to a robot
+//! or to `"auto"`, who attends the run, what the run does on incidents and
+//! on a difference from the lock of its bundle, and the stage it starts at. A caller gives them to
+//! the workflow director as the arguments of its `run`, and the director
+//! gives them back as a plain record, which is no versioned document.
 
-use documents_core::{Document, Kind, Revision};
+use documents_core::Revision;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,9 +12,6 @@ use crate::names::{Name, NameTag, RobotName};
 use crate::refusal::{At, Refusal, Refusals};
 use crate::work_cell::{RoleValues, WatchParameter, WorkCell, watch_refusals};
 use crate::workflow::Workflow;
-
-/// The kind of a run document.
-pub const RUN: Kind = Kind::new("workflow_schema", "run", 1);
 
 /// The workflow revision a run runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,10 +53,11 @@ impl<'de> Deserialize<'de> for RoleBinding {
 }
 
 /// Who decides on incidents: a person, or only the fallbacks of the
-/// workflow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// workflow. A run whose caller does not say is attended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Attendance {
+    #[default]
     Attended,
     Unattended,
 }
@@ -143,7 +144,8 @@ impl Incidents {
     }
 }
 
-/// What a run does on a difference from the lock of its bundle.
+/// What a run does on a difference from the lock of its bundle. A run whose
+/// caller does not say refuses each difference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VersionPolicy {
@@ -152,10 +154,10 @@ pub enum VersionPolicy {
     Warn,
 }
 
-/// The fields of a run document.
+/// The settings of a run, as the record that the director gives and keeps.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RunDocument {
+pub struct RunConfig {
     pub workflow: WorkflowRef,
     pub roles: BTreeMap<Name, RoleBinding>,
     pub attendance: Attendance,
@@ -174,24 +176,37 @@ pub struct RunDocument {
     /// the initialization, with those of the bundle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub watch: BTreeMap<Name, WatchParameter>,
+    /// The stage that the run starts at, after a reset of its robots; none
+    /// for a run that starts at the first stage with no reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_stage: Option<Name>,
 }
 
-impl RunDocument {
-    pub fn parse(text: &str) -> Result<RunDocument, Refusals> {
-        Ok(Document::parse(text, RUN)?.read()?)
+impl RunConfig {
+    /// The settings of a run in the JSON5 text of their record.
+    pub fn parse(text: &str) -> Result<RunConfig, Refusals> {
+        let tree = documents_core::parse(text)?;
+        serde_path_to_error::deserialize(tree)
+            .map_err(|error| Refusals::one(Refusal::new(At::Document, error.to_string())))
     }
 
-    pub fn document(&self) -> Document {
-        Document::of(RUN, self).expect("a run document serializes to a document")
+    /// The record of the settings as JSON5 text, which [`RunConfig::parse`]
+    /// reads back.
+    pub fn to_json5(&self) -> String {
+        let tree =
+            documents_core::tree_of(self).expect("the settings of a run serialize to a value tree");
+        json5::to_string(&tree).expect("a value tree serializes to JSON5")
     }
 
-    /// The attended run of `workflow` that binds the roles given, leaves
-    /// every other role to `"auto"` and gives the work cell block given.
+    /// The settings of a run of `workflow` that binds the roles given and
+    /// leaves every other role to `"auto"`, each other setting as a caller
+    /// that does not say leaves it: attended, with no confirmation, no
+    /// monitor, no work cell value and no watch parameter, refused on a
+    /// difference from a lock, and started at the first stage.
     pub fn of_roles(
         workflow: &Workflow,
-        roles: BTreeMap<Name, RobotName>,
-        work_cell: WorkCell,
-    ) -> Result<RunDocument, Refusals> {
+        roles: BTreeMap<Name, RoleBinding>,
+    ) -> Result<RunConfig, Refusals> {
         let unknown: Vec<Refusal> = roles
             .keys()
             .filter(|role| !workflow.roles.contains_key(*role))
@@ -207,54 +222,53 @@ impl RunDocument {
             .roles
             .keys()
             .map(|role| {
-                let binding = roles
-                    .get(role)
-                    .cloned()
-                    .map_or(RoleBinding::Auto, RoleBinding::Robot);
+                let binding = roles.get(role).cloned().unwrap_or(RoleBinding::Auto);
                 (role.clone(), binding)
             })
             .collect();
-        Ok(RunDocument {
+        Ok(RunConfig {
             workflow: WorkflowRef {
                 name: workflow.manifest.name.clone(),
                 revision: workflow.manifest.revision,
             },
             roles,
-            attendance: Attendance::Attended,
+            attendance: Attendance::default(),
             confirmed: BTreeSet::new(),
             incidents: Incidents::None,
-            versions: VersionPolicy::Refuse,
-            work_cell,
+            versions: VersionPolicy::default(),
+            work_cell: WorkCell::new(),
             watch: BTreeMap::new(),
+            start_stage: None,
         })
     }
 }
 
-/// A run document that fits its workflow: the same name and revision, every
-/// role bound and no other, no robot named for two roles, `confirmed`
+/// The settings of a run that fit its workflow: the same name and revision,
+/// every role bound and no other, no robot named for two roles, `confirmed`
 /// naming only assumptions without a check, a value per role of the work
-/// cell only for roles of the workflow, and each watch parameter reading
-/// observations of the workflow.
+/// cell only for roles of the workflow, each watch parameter reading
+/// observations of the workflow, and `start_stage` naming a stage of the
+/// workflow.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
-    pub document: RunDocument,
+    pub config: RunConfig,
 }
 
 impl Run {
-    pub fn new(workflow: &Workflow, document: RunDocument) -> Result<Run, Refusals> {
+    pub fn new(workflow: &Workflow, config: RunConfig) -> Result<Run, Refusals> {
         let mut refusals = binding_refusals(
             workflow,
-            &document.workflow,
-            &document.roles,
+            &config.workflow,
+            &config.roles,
             "name one, or `\"auto\"`",
         );
-        refusals.extend(robots_named_twice(document.roles.iter().filter_map(
+        refusals.extend(robots_named_twice(config.roles.iter().filter_map(
             |(role, binding)| match binding {
                 RoleBinding::Robot(robot) => Some((role, robot)),
                 RoleBinding::Auto => None,
             },
         )));
-        for name in &document.confirmed {
+        for name in &config.confirmed {
             let fits = workflow
                 .assumptions
                 .get(name)
@@ -269,24 +283,39 @@ impl Run {
         refusals.extend(work_cell_role_refusals(
             workflow,
             "work_cell",
-            &document.work_cell,
+            &config.work_cell,
         ));
         refusals.extend(watch_refusals(
             workflow,
             "watch",
-            document
+            config
                 .watch
                 .iter()
                 .map(|(name, watch)| (name, &watch.observation)),
         ));
-        Refusals::or_ok(refusals, Run { document })
+        if let Some(stage) = &config.start_stage
+            && workflow.stage_index(stage.as_str()).is_none()
+        {
+            let ids: Vec<String> = workflow
+                .stages
+                .iter()
+                .map(|stage| format!("`{}`", stage.id))
+                .collect();
+            refusals.push(Refusal::new(
+                At::field("start_stage"),
+                format!(
+                    "names `{stage}`, which is no stage of the workflow; name one of {}",
+                    ids.join(", ")
+                ),
+            ));
+        }
+        Refusals::or_ok(refusals, Run { config })
     }
 }
 
-/// The refusals of a document that names the revision `named` of `workflow`
-/// and binds `roles`: another name or revision, a role of the workflow that
-/// `roles` leaves out (with `hint` to bind it), and a role that is not of
-/// the workflow.
+/// The refusals of settings that name the revision `named` of `workflow`
+/// and bind `roles`: another name or revision, then the refusals of the
+/// roles ([`role_refusals`]).
 pub fn binding_refusals<T>(
     workflow: &Workflow,
     named: &WorkflowRef,
@@ -303,6 +332,19 @@ pub fn binding_refusals<T>(
             ),
         ));
     }
+    refusals.extend(role_refusals(workflow, roles, hint));
+    refusals
+}
+
+/// The refusals of `roles`, which bind the roles of `workflow`: a role of
+/// the workflow that they leave out (with `hint` to bind it), and a role
+/// that is not of the workflow.
+pub(crate) fn role_refusals<T>(
+    workflow: &Workflow,
+    roles: &BTreeMap<Name, T>,
+    hint: &str,
+) -> Vec<Refusal> {
+    let mut refusals = Vec::new();
     for role in workflow.roles.keys() {
         if !roles.contains_key(role) {
             refusals.push(Refusal::new(
@@ -396,6 +438,7 @@ mod tests {
     use serde_json::json;
 
     fn workflow() -> Workflow {
+        let home = |id: &str| json!({ "tree": { "id": id, "timeout_s": 30, "call": { "member": "postures.move_to_home" } } });
         let text = json!({
             "workflow_schema": "workflow/v1",
             "manifest": { "name": "home", "revision": 1 },
@@ -407,19 +450,34 @@ mod tests {
                 "near": { "says": "The table is near", "check": "true" },
             },
             "success": "true",
-            "actions": {
-                "arm": { "tree": { "id": "home", "timeout_s": 30, "call": { "member": "postures.move_to_home" } } },
-                "helper": { "tree": { "id": "home", "timeout_s": 30, "call": { "member": "postures.move_to_home" } } },
-            },
+            "stages": [{
+                "id": "home",
+                "label": "Move each robot to its home posture",
+                "actions": { "arm": home("home"), "helper": home("home") },
+            }],
         });
         Workflow::parse(&text.to_string()).unwrap()
     }
 
+    fn name(text: &str) -> Name {
+        Name::parse(text).unwrap()
+    }
+
+    fn robot(text: &str) -> RoleBinding {
+        RoleBinding::Robot(RobotName::parse(text).unwrap())
+    }
+
+    /// The settings of `text`, the JSON5 text of their record without the
+    /// workflow, of the revision 1 of `home`.
+    fn config(text: &str) -> Result<RunConfig, Refusals> {
+        RunConfig::parse(&format!(
+            "{{ workflow: {{ name: \"home\", revision: 1 }}, {text} }}"
+        ))
+    }
+
     #[test]
     fn each_role_that_names_a_robot_of_an_earlier_role_is_refused() {
-        let pair = |role: &str, robot: &str| {
-            (Name::parse(role).unwrap(), RobotName::parse(robot).unwrap())
-        };
+        let pair = |role: &str, robot: &str| (name(role), RobotName::parse(robot).unwrap());
         let roles = BTreeMap::from([
             pair("left", "alpha"),
             pair("right", "alpha"),
@@ -455,50 +513,64 @@ mod tests {
     }
 
     #[test]
-    fn roles_given_bind_and_the_others_take_auto() {
+    fn roles_given_bind_and_the_others_take_auto_with_each_default() {
         let workflow = workflow();
-        let roles = BTreeMap::from([(
-            Name::parse("arm").unwrap(),
-            RobotName::parse("alpha").unwrap(),
-        )]);
-        let document = RunDocument::of_roles(&workflow, roles, WorkCell::new()).unwrap();
-        assert_eq!(
-            document.roles[&Name::parse("helper").unwrap()],
-            RoleBinding::Auto
-        );
-        assert_eq!(document.attendance, Attendance::Attended);
-        let text = document.document().to_json5();
+        let roles = BTreeMap::from([(name("arm"), robot("alpha"))]);
+        let config = RunConfig::of_roles(&workflow, roles).unwrap();
+        assert_eq!(config.roles[&name("arm")], robot("alpha"));
+        assert_eq!(config.roles[&name("helper")], RoleBinding::Auto);
+        assert_eq!(config.attendance, Attendance::Attended);
+        assert_eq!(config.versions, VersionPolicy::Refuse);
+        let text = config.to_json5();
         assert!(text.contains("helper: \"auto\""), "{text}");
-        assert!(Run::new(&workflow, RunDocument::parse(&text).unwrap()).is_ok());
+        assert!(!text.contains("workflow_schema"), "{text}");
+        assert_eq!(RunConfig::parse(&text).unwrap(), config);
+        assert!(Run::new(&workflow, config).is_ok());
+        let stranger = BTreeMap::from([(name("visitor"), RoleBinding::Auto)]);
+        assert_eq!(
+            RunConfig::of_roles(&workflow, stranger)
+                .unwrap_err()
+                .to_string(),
+            "roles.visitor: is no role of the workflow"
+        );
     }
 
     #[test]
-    fn a_run_that_does_not_fit_its_workflow_is_refused_by_each_rule() {
+    fn the_record_of_the_settings_is_no_versioned_document() {
+        let refused =
+            config(r#"workflow_schema: "workflow/v1", roles: {}, attendance: "attended""#)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            refused.contains("unknown field `workflow_schema`"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn settings_that_do_not_fit_their_workflow_are_refused_by_each_rule() {
         let workflow = workflow();
-        let text = r#"{ workflow_schema: "run/v1", workflow: { name: "home", revision: 2 },
+        let text = r#"{ workflow: { name: "home", revision: 2 },
             roles: { arm: "alpha", visitor: "beta" }, attendance: "attended", confirmed: ["near"] }"#;
-        let refused = Run::new(&workflow, RunDocument::parse(text).unwrap())
+        let refused = Run::new(&workflow, RunConfig::parse(text).unwrap())
             .unwrap_err()
             .to_string();
         for part in ["revision 2", "the role `helper`", "roles.visitor", "`near`"] {
             assert!(refused.contains(part), "{part}: {refused}");
         }
-        let twice = r#"{ workflow_schema: "run/v1", workflow: { name: "home", revision: 1 },
-            roles: { arm: "alpha", helper: "alpha" }, attendance: "attended" }"#;
-        let refused = Run::new(&workflow, RunDocument::parse(twice).unwrap())
-            .unwrap_err()
-            .to_string();
+        let twice = config(r#"roles: { arm: "alpha", helper: "alpha" }, attendance: "attended""#);
+        let refused = Run::new(&workflow, twice.unwrap()).unwrap_err().to_string();
         assert!(
             refused.contains("roles.helper: `alpha` is the robot of the role `arm` too: name another robot for each role"),
             "{refused}"
         );
-        let both_auto = r#"{ workflow_schema: "run/v1", workflow: { name: "home", revision: 1 },
-            roles: { arm: "auto", helper: "auto" }, attendance: "attended" }"#;
-        assert!(Run::new(&workflow, RunDocument::parse(both_auto).unwrap()).is_ok());
-        let monitorless = r#"{ workflow_schema: "run/v1", workflow: { name: "home", revision: 1 },
-            roles: { arm: "auto", helper: "auto" }, attendance: "unattended", incidents: { continue_on_severity: ["low"] } }"#;
+        let both_auto = config(r#"roles: { arm: "auto", helper: "auto" }, attendance: "attended""#);
+        assert!(Run::new(&workflow, both_auto.unwrap()).is_ok());
+        let monitorless = config(
+            r#"roles: { arm: "auto", helper: "auto" }, attendance: "unattended", incidents: { continue_on_severity: ["low"] }"#,
+        );
         assert!(
-            RunDocument::parse(monitorless)
+            monitorless
                 .unwrap_err()
                 .to_string()
                 .contains("needs a `monitor`")
@@ -506,26 +578,25 @@ mod tests {
     }
 
     #[test]
-    fn a_run_gives_its_work_cell_and_watch_and_writes_them_back() {
+    fn settings_give_their_work_cell_and_watch_and_write_them_back() {
         let workflow = workflow();
-        let text = r#"{ workflow_schema: "run/v1", workflow: { name: "home", revision: 1 },
-            roles: { arm: "alpha", helper: "beta" }, attendance: "unattended",
-            work_cell: { belt_speed_mps: 0.2, belt_top_above_base_m: { arm: 0.18, helper: 0.21 } } }"#;
-        let document = RunDocument::parse(text).unwrap();
-        let top = &document.work_cell[&Name::parse("belt_top_above_base_m").unwrap()];
+        let given = config(
+            r#"roles: { arm: "alpha", helper: "beta" }, attendance: "unattended",
+            work_cell: { belt_speed_mps: 0.2, belt_top_above_base_m: { arm: 0.18, helper: 0.21 } }"#,
+        )
+        .unwrap();
+        let top = &given.work_cell[&name("belt_top_above_base_m")];
         assert_eq!(
             *top,
             RoleValues::PerRole(BTreeMap::from([
-                (Name::parse("arm").unwrap(), 0.18),
-                (Name::parse("helper").unwrap(), 0.21),
+                (name("arm"), 0.18),
+                (name("helper"), 0.21)
             ]))
         );
-        let written = document.document().to_json5();
-        assert_eq!(RunDocument::parse(&written).unwrap(), document);
-        assert!(Run::new(&workflow, document).is_ok());
-        let plain = r#"{ workflow_schema: "run/v1", workflow: { name: "home", revision: 1 },
-            roles: { arm: "alpha", helper: "beta" }, attendance: "attended" }"#;
-        let written = RunDocument::parse(plain).unwrap().document().to_json5();
+        assert_eq!(RunConfig::parse(&given.to_json5()).unwrap(), given);
+        assert!(Run::new(&workflow, given).is_ok());
+        let plain = config(r#"roles: { arm: "alpha", helper: "beta" }, attendance: "attended""#);
+        let written = plain.unwrap().to_json5();
         assert!(
             !written.contains("work_cell") && !written.contains("watch"),
             "{written}"
@@ -535,11 +606,12 @@ mod tests {
     #[test]
     fn a_work_cell_value_of_another_role_or_a_watch_of_another_observation_is_refused() {
         let workflow = workflow();
-        let text = r#"{ workflow_schema: "run/v1", workflow: { name: "home", revision: 1 },
-            roles: { arm: "alpha", helper: "beta" }, attendance: "attended",
+        let given = config(
+            r#"roles: { arm: "alpha", helper: "beta" }, attendance: "attended",
             work_cell: { belt_top_above_base_m: { arm: 0.18, courier: 0.2 } },
-            watch: { loose_items_at_start: { unit: "items", observation: "loose.count" } } }"#;
-        let refused: Vec<String> = Run::new(&workflow, RunDocument::parse(text).unwrap())
+            watch: { loose_items_at_start: { unit: "items", observation: "loose.count" } }"#,
+        );
+        let refused: Vec<String> = Run::new(&workflow, given.unwrap())
             .unwrap_err()
             .iter()
             .map(Refusal::to_string)
@@ -551,14 +623,40 @@ mod tests {
                 "watch.loose_items_at_start: reads `loose`, which is no observation of the workflow",
             ]
         );
-        let blank_unit = r#"{ workflow_schema: "run/v1", workflow: { name: "home", revision: 1 },
-            roles: { arm: "alpha", helper: "beta" }, attendance: "attended",
-            watch: { loose: { unit: "", observation: "loose.count" } } }"#;
+        let blank_unit = config(
+            r#"roles: { arm: "alpha", helper: "beta" }, attendance: "attended",
+            watch: { loose: { unit: "", observation: "loose.count" } }"#,
+        );
         assert!(
-            RunDocument::parse(blank_unit)
+            blank_unit
                 .unwrap_err()
                 .to_string()
                 .contains("the unit is blank"),
+        );
+    }
+
+    #[test]
+    fn a_start_stage_of_the_workflow_reads_and_writes_back_and_another_is_refused() {
+        let workflow = workflow();
+        let given = config(
+            r#"roles: { arm: "alpha", helper: "beta" }, attendance: "unattended", start_stage: "home""#,
+        )
+        .unwrap();
+        assert_eq!(given.start_stage, Some(name("home")));
+        assert_eq!(RunConfig::parse(&given.to_json5()).unwrap(), given);
+        assert!(Run::new(&workflow, given).is_ok());
+        let plain =
+            config(r#"roles: { arm: "alpha", helper: "beta" }, attendance: "attended""#).unwrap();
+        assert_eq!(plain.start_stage, None);
+        assert!(!plain.to_json5().contains("start_stage"));
+        let elsewhere = config(
+            r#"roles: { arm: "alpha", helper: "beta" }, attendance: "attended", start_stage: "away""#,
+        );
+        assert_eq!(
+            Run::new(&workflow, elsewhere.unwrap())
+                .unwrap_err()
+                .to_string(),
+            "start_stage: names `away`, which is no stage of the workflow; name one of `home`"
         );
     }
 }
