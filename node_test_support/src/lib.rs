@@ -7,7 +7,9 @@
 //! the stand-ins of a node's generated crate that the tests of the macros a
 //! node expands share ([`generated`]); the launch parameters the tests run a
 //! backbone with ([`parameters`]); and the answers of the robot's initializer
-//! a node's test rig declares by [`initializer_answers!`].
+//! a node's test rig declares by [`initializer_answers!`], or each answer by
+//! its own macro ([`is_ready_answer!`], [`get_identity_answer!`],
+//! [`get_description_answer!`]).
 
 use std::cell::Cell;
 use std::fmt::Display;
@@ -140,31 +142,20 @@ impl Logged {
     }
 }
 
-/// Declares, in a node's test rig, the answers of the robot's initializer to the node: its
-/// readiness on robot_init, and the robot's model and its description on robot_identity.
+/// Declares, in a node's test rig, the answer of the robot's initializer to the node's polls of
+/// robot_init's `is_ready`.
 ///
-/// Input: none, as in `node_test_support::initializer_answers!();`.
+/// Input: none, as in `node_test_support::is_ready_answer!();`.
 ///
-/// Emits:
-/// - `pub fn answer_readiness(service: is_ready::Service, ready: Arc<AtomicBool>)`, which
-///   answers each `is_ready` poll of the node with the value of `ready` at the poll, until the
-///   mock's session closes or [`ANSWER_BUDGET`] passes with no poll;
-/// - `pub async fn name_model(identity: &robot_identity::Mock, model: &str) ->
-///   peppygen::Result<()>`, which answers the node's ask of `get_identity` with `model`;
-/// - `pub async fn serve_description(identity: &robot_identity::Mock, model: &str, digest:
-///   Option<&str>) -> peppygen::Result<()>`, which answers the node's ask of `get_description`
-///   with the description of `model` as robot_description bundles it, its digest `digest` when
-///   given and the bundled one otherwise.
+/// Emits `pub fn answer_readiness(service: is_ready::Service, ready: Arc<AtomicBool>)`, which
+/// answers each `is_ready` poll of the node with the value of `ready` at the poll, until the
+/// mock's session closes or [`ANSWER_BUDGET`] passes with no poll.
 ///
-/// Each answer waits [`ANSWER_BUDGET`] at most for the node's ask.
-///
-/// Needs: the generated mocks `mock::deps::robot_init` with `is_ready`, and
-/// `mock::deps::robot_identity` with `get_identity` and `get_description`, each a service whose
-/// `next_request` gives the responder of the node's ask; the node's dependencies `peppygen`,
-/// with its `testing` feature, and `robot_description` under those names, as the paths
-/// `::peppygen` and `::robot_description` name them where the macro expands.
+/// Needs: the generated mock `mock::deps::robot_init::is_ready`, a service whose `next_request`
+/// gives the responder of the node's poll; the node's dependency `peppygen`, with its `testing`
+/// feature, under that name, as the path `::peppygen` names it where the macro expands.
 #[macro_export]
-macro_rules! initializer_answers {
+macro_rules! is_ready_answer {
     () => {
         /// Answers each robot_init `is_ready` poll of the node with the value of `ready` at the
         /// poll, as the robot's initializer does, until the mock's session closes or
@@ -183,7 +174,25 @@ macro_rules! initializer_answers {
                 }
             });
         }
+    };
+}
 
+/// Declares, in a node's test rig, the answer of the robot's initializer to the node's ask of
+/// robot_identity's `get_identity`.
+///
+/// Input: none, as in `node_test_support::get_identity_answer!();`.
+///
+/// Emits `pub async fn name_model(identity: &robot_identity::Mock, model: &str) ->
+/// peppygen::Result<()>`, which answers the node's ask with `model`, waiting [`ANSWER_BUDGET`] at
+/// most for it.
+///
+/// Needs: the generated mock `mock::deps::robot_identity` with `get_identity`, a service whose
+/// `next_request` gives the responder of the node's ask; the node's dependency `peppygen`, with
+/// its `testing` feature, under that name, as the path `::peppygen` names it where the macro
+/// expands.
+#[macro_export]
+macro_rules! get_identity_answer {
+    () => {
         /// Answers the node's ask of robot_identity's `get_identity` as the initializer of a
         /// robot of `model` does.
         pub async fn name_model(
@@ -202,7 +211,26 @@ macro_rules! initializer_answers {
                 })
                 .await
         }
+    };
+}
 
+/// Declares, in a node's test rig, the answer of the robot's initializer to the node's ask of
+/// robot_identity's `get_description`.
+///
+/// Input: none, as in `node_test_support::get_description_answer!();`.
+///
+/// Emits `pub async fn serve_description(identity: &robot_identity::Mock, model: &str, digest:
+/// Option<&str>) -> peppygen::Result<()>`, which answers the node's ask with the description of
+/// `model` as robot_description bundles it, its digest `digest` when given and the bundled one
+/// otherwise, waiting [`ANSWER_BUDGET`] at most for it.
+///
+/// Needs: the generated mock `mock::deps::robot_identity` with `get_description`, a service whose
+/// `next_request` gives the responder of the node's ask; the node's dependencies `peppygen`, with
+/// its `testing` feature, and `robot_description` under those names, as the paths `::peppygen`
+/// and `::robot_description` name them where the macro expands.
+#[macro_export]
+macro_rules! get_description_answer {
+    () => {
         /// Answers the node's ask of robot_identity's `get_description` with the description
         /// of `model` as robot_description bundles it, its digest `digest` when given and the
         /// bundled one otherwise.
@@ -225,6 +253,24 @@ macro_rules! initializer_answers {
                 })
                 .await
         }
+    };
+}
+
+/// Declares, in a node's test rig, every answer of the robot's initializer to the node: its
+/// readiness on robot_init ([`is_ready_answer!`]), and the robot's model
+/// ([`get_identity_answer!`]) and its description ([`get_description_answer!`]) on
+/// robot_identity.
+///
+/// Input: none, as in `node_test_support::initializer_answers!();`.
+///
+/// Emits `answer_readiness`, `name_model` and `serve_description`, and needs what each of the
+/// three macros needs.
+#[macro_export]
+macro_rules! initializer_answers {
+    () => {
+        $crate::is_ready_answer!();
+        $crate::get_identity_answer!();
+        $crate::get_description_answer!();
     };
 }
 

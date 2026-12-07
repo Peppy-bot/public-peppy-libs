@@ -25,7 +25,8 @@ node_test_support = { git = "https://github.com/Peppy-bot/public-peppy-libs", pa
 | `unticked` | a runtime clock before its domain's first tick |
 | `generated` | the stand-ins of a node's generated crate that the tests of the macros a node expands hold at their root, where the macros reach them as `::peppygen` and `::peppylib` |
 | `parameters` | the launch parameters the tests run a backbone with: the base's (`base`), the arms' (`arms`), and `CACHE_WINDOW_S` and `LOOKUP_TIMEOUT_S`, which both take |
-| `initializer_answers!` | the answers of the robot's initializer a node's test rig declares over its generated mocks: `answer_readiness` on robot_init, `name_model` and `serve_description` on robot_identity |
+| `is_ready_answer!`, `get_identity_answer!`, `get_description_answer!` | each answer of the robot's initializer a node's test rig declares over its generated mocks: `answer_readiness` on robot_init, `name_model` and `serve_description` on robot_identity |
+| `initializer_answers!` | the three answers at once, for a rig whose node binds both links |
 
 A helper that only one crate's own unit tests use, such as `control_core`'s
 scripted loops, lives in that crate under `#[cfg(test)]`.
