@@ -26,6 +26,7 @@ use control_core::path_timing::RoundedPath;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, RobotTree};
 use frame_tree::{FrameName, MovingMessage, Publisher, StaticMessage, TransformRecord};
+use node_test_support::parameters::{CACHE_WINDOW_S, LOOKUP_TIMEOUT_S, arms};
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec, Limit};
 use tokio::sync::{mpsc, watch};
@@ -55,28 +56,25 @@ const A_MAX: JointVec = [5.0; ARM_DOF];
 /// The control period of the test planners.
 const TEST_PERIOD: Duration = Duration::from_millis(10);
 
-/// The arms' parameters of the tests: openarm_backbone's test launch, a
-/// 50 Hz loop and followers, the joint velocity caps of its manifest, and
-/// the governor's band of 5 mm to 20 mm.
+/// The arms' parameters of the tests: node_test_support's arms' parameters,
+/// which the test rigs of the arms' backbones run too.
 pub(crate) fn arm_params() -> ArmParams {
     ArmParams {
-        control_rate_hz: 50,
-        follower_state_rate_hz: 50,
-        max_joint_velocity_rad_s: [
-            16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
-        ],
-        max_joint_acceleration_rad_s2: [5.0; ARM_DOF],
-        max_stream_ee_velocity_m_s: 2.0,
-        start_tolerance_rad: 0.01,
-        stop_answer_timeout_s: 5.0,
-        velocity_filter_cutoff_hz: 15.0,
-        upstream_mode: "joints".to_string(),
-        d_stop_m: 0.005,
-        d_safe_m: 0.02,
-        max_gripper_rate_frac_s: 6.0,
-        collision_governor_enabled: true,
-        cache_window_s: 10.0,
-        lookup_timeout_s: 1.0,
+        control_rate_hz: arms::CONTROL_RATE_HZ,
+        follower_state_rate_hz: arms::FOLLOWER_STATE_RATE_HZ,
+        max_joint_velocity_rad_s: arms::MAX_JOINT_VELOCITY_RAD_S,
+        max_joint_acceleration_rad_s2: arms::MAX_JOINT_ACCELERATION_RAD_S2,
+        max_stream_ee_velocity_m_s: arms::MAX_STREAM_EE_VELOCITY_M_S,
+        start_tolerance_rad: arms::START_TOLERANCE_RAD,
+        stop_answer_timeout_s: arms::STOP_ANSWER_TIMEOUT_S,
+        velocity_filter_cutoff_hz: arms::VELOCITY_FILTER_CUTOFF_HZ,
+        upstream_mode: arms::UPSTREAM_MODE.to_string(),
+        d_stop_m: arms::D_STOP_M,
+        d_safe_m: arms::D_SAFE_M,
+        max_gripper_rate_frac_s: arms::MAX_GRIPPER_RATE_FRAC_S,
+        collision_governor_enabled: arms::COLLISION_GOVERNOR_ENABLED,
+        cache_window_s: CACHE_WINDOW_S,
+        lookup_timeout_s: LOOKUP_TIMEOUT_S,
     }
 }
 

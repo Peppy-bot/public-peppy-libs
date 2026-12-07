@@ -5,8 +5,9 @@
 //! ([`runtime_clock`]), one every thread of a test reads
 //! ([`shared_runtime_clock`]) and one before its first tick ([`unticked`]);
 //! the stand-ins of a node's generated crate that the tests of the macros a
-//! node expands share ([`generated`]); and the answers of the robot's
-//! initializer a node's test rig declares by [`initializer_answers!`].
+//! node expands share ([`generated`]); the launch parameters the tests run a
+//! backbone with ([`parameters`]); and the answers of the robot's initializer
+//! a node's test rig declares by [`initializer_answers!`].
 
 use std::cell::Cell;
 use std::fmt::Display;
@@ -19,6 +20,7 @@ use control_core::node_clock::ns_from_wire;
 use control_core::sync::lock_ignoring_poison;
 
 pub mod generated;
+pub mod parameters;
 
 thread_local! {
     /// The runtime clock of a test (ns), which each test sets on its own thread.
