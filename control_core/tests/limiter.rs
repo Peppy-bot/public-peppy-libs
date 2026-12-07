@@ -412,7 +412,16 @@ fn limits_that_cannot_bound_a_velocity_are_refused_naming_the_limit() {
 // the axis's range, which a range that does not hold 0 shows.
 #[test]
 fn a_limit_below_0_or_not_finite_is_refused_naming_it() {
-    for name in ["max_acceleration", "max_deceleration", "deadband"] {
+    /// The acceleration and deceleration and the deadband of an axis whose one limit takes the
+    /// value, every other limit a valid one.
+    type Spoiled = fn(f64) -> ([f64; 2], f64);
+    /// Each limit by its name, with the axis that gives it the value.
+    const SPOILED: [(&str, Spoiled); 3] = [
+        ("max_acceleration", |value| ([value, 1.0], 0.0)),
+        ("max_deceleration", |value| ([1.0, value], 0.0)),
+        ("deadband", |value| ([1.0, 1.0], value)),
+    ];
+    for (name, spoiled) in SPOILED {
         for value in [
             -1.0,
             -f64::MIN_POSITIVE,
@@ -420,15 +429,10 @@ fn a_limit_below_0_or_not_finite_is_refused_naming_it() {
             f64::INFINITY,
             f64::NEG_INFINITY,
         ] {
-            let [mut acceleration, mut deceleration, mut deadband] = [1.0, 1.0, 0.0];
-            match name {
-                "max_acceleration" => acceleration = value,
-                "max_deceleration" => deceleration = value,
-                _ => deadband = value,
-            }
+            let (rates, deadband) = spoiled(value);
             for range in [[-1.0, 1.0], [0.2, 0.5]] {
-                let refused = axis_limits(range, [acceleration, deceleration], deadband)
-                    .expect_err("a limit below 0 or not finite");
+                let refused =
+                    axis_limits(range, rates, deadband).expect_err("a limit below 0 or not finite");
                 assert!(
                     matches!(refused, LimiterError::NotNonNegative { name: named, .. } if named == name),
                     "{name} = {value} on {range:?}: {refused:?}"
