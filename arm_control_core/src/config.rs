@@ -272,7 +272,7 @@ mod tests {
     fn a_launch_parses_into_the_period_the_window_and_the_mode() {
         let launch = ArmLaunch::parse(&params()).expect("the test launch");
         assert_eq!(launch.cycle_period, Duration::from_millis(20));
-        assert_eq!(launch.stale_limit, Duration::from_millis(80));
+        assert_eq!(launch.stale_limit, Duration::from_millis(40));
         assert_eq!(launch.upstream_mode, UpstreamMode::Joints);
         assert_eq!(launch.stop_answer_timeout, Duration::from_secs(5));
     }

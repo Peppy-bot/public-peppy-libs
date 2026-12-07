@@ -15,9 +15,13 @@ pub const LOOKUP_TIMEOUT_S: f64 = 1.0;
 /// The base's parameters: limits with their accelerations apart from their decelerations, and a
 /// rest velocity apart from every limit along x.
 pub mod base {
-    /// linear_limits' max_velocity, and its min_velocity backward (m/s).
+    /// linear_limits' max_velocity, and its min_velocity backward (m/s): above
+    /// botshare_openarm_sim's 0.2, as the tests drive at speeds up to it and refuse a drive past
+    /// it.
     pub const MAX_LINEAR_SPEED_M_S: f64 = 0.5;
-    /// angular_limits' max_rate, and its min_rate the other way (rad/s).
+    /// angular_limits' max_rate, and its min_rate the other way (rad/s): above
+    /// botshare_openarm_sim's 0.5, as the tests turn at rates up to it, a turn floor of 1.5 rad/s
+    /// among them.
     pub const MAX_ANGULAR_SPEED_RAD_S: f64 = 1.5;
     /// The base's acceleration and deceleration limits, each pair apart, so a ramp up tells
     /// itself from a ramp down: per 50 ms step, 0.05 m/s up and 0.1 m/s down, 0.15 rad/s up and
@@ -26,6 +30,9 @@ pub mod base {
     pub const LINEAR_DECELERATION_M_S2: f64 = 2.0;
     pub const ANGULAR_ACCELERATION_RAD_S2: f64 = 3.0;
     pub const ANGULAR_DECELERATION_RAD_S2: f64 = 4.0;
+    /// The deadbands of linear_limits (m/s) and of angular_limits (rad/s): above
+    /// botshare_openarm_sim's 0, as the tests refuse a way whose fastest speed lies within its
+    /// axis's deadband, where base_state's limiter executes a command as 0.
     pub const LINEAR_DEADBAND_M_S: f64 = 0.005;
     pub const ANGULAR_DEADBAND_RAD_S: f64 = 0.01;
     /// The rest velocity: botshare_openarm_sim's, botshare's measured odometry noise floor
@@ -54,11 +61,12 @@ pub mod base {
 /// joint velocity caps, and a permissive end-effector cap so streamed chases converge fast.
 pub mod arms {
     /// The rate of the arms' and the lift's loop: a 20 ms cycle, its Nyquist 25 Hz above the
-    /// 15 Hz cutoff of the velocity filter.
+    /// 15 Hz cutoff of the velocity filter. Below the launchers' 100 Hz, as the tests of the loop
+    /// count its ticks, the stamps of its readouts and the steps of its moves in 20 ms cycles.
     pub const CONTROL_RATE_HZ: u32 = 50;
-    /// The declared rate of the arms' and grippers' followers: four of its periods make the
-    /// 80 ms stale limit.
-    pub const FOLLOWER_STATE_RATE_HZ: u32 = 50;
+    /// The declared rate of the arms' and grippers' followers, the launchers' value: four of its
+    /// periods make the 40 ms stale limit.
+    pub const FOLLOWER_STATE_RATE_HZ: u32 = 100;
     /// The joints of each arm: an OpenArm's seven.
     pub const JOINTS: usize = 7;
     /// Each joint's velocity cap (rad/s), in joint order: the manifests' defaults.
@@ -73,8 +81,8 @@ pub mod arms {
     /// The fastest a gripper's opening moves (fraction of its travel per s): the manifests'
     /// default.
     pub const MAX_GRIPPER_RATE_FRAC_S: f64 = 6.0;
-    /// How far a joint may stand from a joint path's start (rad).
-    pub const START_TOLERANCE_RAD: f64 = 0.01;
+    /// How far a joint may stand from a joint path's start (rad), the launchers' value.
+    pub const START_TOLERANCE_RAD: f64 = 0.05;
     /// How long a stop waits for the coordination loop (s): a hang guard, which loops ticking at
     /// their rates never run out.
     pub const STOP_ANSWER_TIMEOUT_S: f64 = 5.0;
