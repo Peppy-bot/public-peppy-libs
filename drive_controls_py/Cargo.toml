@@ -2,7 +2,7 @@
 name = "drive_controls_py"
 version = "0.1.0"
 edition = "2024"
-description = "Python bindings of control_core's drive controls for a leader of drive_link in Python: a person's steps of a robot's lift as lift_motion's goals, from what its describe_lift gives, its measured position and drive_link's window of the leader's own stream, with the line of the steps and the stick that turns the base or steps the lift one axis at a time."
+description = "Python bindings of control_core's drive controls for a leader of drive_link in Python: a person's steps of a robot's lift as lift_motion's goals, from what its describe_lift gives, its measured position and drive_link's window of the leader's own stream, with the line of the steps, and the stick that turns the base or steps the lift one axis at a time, with how far a stick lies from its center while it rests."
 publish = false
 
 # A workspace root of its own, so cargo's search for one ends at this manifest

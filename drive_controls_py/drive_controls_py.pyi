@@ -18,6 +18,8 @@ class LiftStep:
     @staticmethod
     def of(lift: float) -> LiftStep | None: ...
 
+STICK_REST_BAND: Final[float]
+
 @final
 class OneAxisStick:
     def __new__(cls) -> OneAxisStick: ...

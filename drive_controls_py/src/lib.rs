@@ -5,22 +5,25 @@ mod warnings;
 
 use control_core::drive_controls::{
     self, Deflection, DescriptionRead, LiftDeflection, LiftDescription, LiftLimits, LiftLine,
-    LiftOrder, LiftReport, LiftStep, LiftSteps, LiftView, OneAxisStick, StepEnd, StepGoal,
+    LiftOrder, LiftReport, LiftStep, LiftSteps, LiftView, OneAxisStick, STICK_REST_BAND, StepEnd,
+    StepGoal,
 };
 use control_core::drive_link::WINDOW_NS;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 /// The Python bindings of control_core's drive controls, for a leader of drive_link in
-/// Python: drive_link's window (`WINDOW_NS`), its end for the leader's own stream, the stick
-/// that turns the base or steps the lift one axis at a time, and a person's steps of a
-/// robot's lift as lift_motion's move_lift goals, from what its describe_lift gives, its
-/// newest measured position and that window, with the line of the steps.
+/// Python: drive_link's window (`WINDOW_NS`), its end for the leader's own stream, how far a
+/// stick lies from its center while it rests (`STICK_REST_BAND`), the stick that turns the
+/// base or steps the lift one axis at a time, and a person's steps of a robot's lift as
+/// lift_motion's move_lift goals, from what its describe_lift gives, its newest measured
+/// position and that window, with the line of the steps.
 #[pymodule]
 fn drive_controls_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("WINDOW_NS", WINDOW_NS)?;
     module.add_function(wrap_pyfunction!(window_ends_ns, module)?)?;
     module.add_class::<PyLiftStep>()?;
+    module.add("STICK_REST_BAND", STICK_REST_BAND)?;
     module.add_class::<PyOneAxisStick>()?;
     module.add_class::<PyLiftLimits>()?;
     module.add_class::<PyLiftDescription>()?;

@@ -5,7 +5,7 @@ use super::{Deflection, LiftDeflection, LiftStep};
 
 /// How far a stick lies from its center while it rests, as a fraction of its travel: joy's
 /// `deadzone` of 0.05, the default of ROS's joy_node. A page applies it before it reports,
-/// so a deflection within it reports 0; control_core_py holds its Python copy.
+/// so a deflection within it reports 0. drive_controls_py gives it to Python.
 pub const STICK_REST_BAND: f64 = 0.05;
 
 /// An axis of the stick that turns the base and steps the lift.
