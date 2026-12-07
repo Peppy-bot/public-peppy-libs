@@ -114,6 +114,8 @@ impl PyOneAxisStick {
     /// otherwise. Raises ValueError for a deflection that is not a finite number from -1 to
     /// 1, and the stick stays as it was.
     fn register(&mut self, turn: f64, lift: f64) -> PyResult<(f64, Option<PyLiftStep>)> {
+        // The stick's two axes are the turn and the lift: x and y, which it does not carry,
+        // go in at rest.
         let deflection = Deflection::parse(0.0, 0.0, turn).map_err(refusal)?;
         let lift = LiftDeflection::parse(lift).map_err(refusal)?;
         let (registered, step) = self.0.register(deflection, lift);
