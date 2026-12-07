@@ -94,10 +94,16 @@ pub enum LiftModelError {
     OtherName { group: String, slot: &'static str },
 
     #[error(
-        "the lift names fewer than two states, and this backbone takes no step of its own: give \
-         its group two named states in the SRDF"
+        "the lift's group {group} names {}, and a backbone steps the lift by the least spacing of \
+         two named states or more: give the group {group} {} in the SRDF",
+        .state.as_deref().map_or_else(|| "no state".to_owned(), |state| format!("one state, {state}")),
+        if .state.is_some() { "a second named state" } else { "two named states" }
     )]
-    FewerThanTwoStates,
+    FewerThanTwoStates {
+        group: String,
+        /// The one state the group names, if it names one.
+        state: Option<String>,
+    },
 }
 
 /// The robot's lift as a backbone runs it on its lift's pairing slot: its
@@ -121,7 +127,14 @@ impl LiftModel {
         }
         let step_length = lift
             .step_length()
-            .ok_or(LiftModelError::FewerThanTwoStates)?;
+            .ok_or_else(|| LiftModelError::FewerThanTwoStates {
+                group: lift.name.clone(),
+                state: lift
+                    .named_states
+                    .as_slice()
+                    .first()
+                    .map(|state| state.name.clone()),
+            })?;
         Ok(Self {
             lift: Arc::new(lift),
             step_length,
@@ -724,15 +737,35 @@ mod tests {
         format!("{}{}", &srdf[..start], &srdf[end..])
     }
 
-    // A lift of fewer than two named states is refused: a backbone takes no
-    // step of its own.
+    // A lift of fewer than two named states is refused at start, naming the
+    // lift's group and the states it names: a backbone steps a lift by the
+    // least spacing of its named states.
     #[test]
-    fn a_lift_of_fewer_than_two_named_states_is_refused() {
-        let lift = lift_of(|srdf| without_state(&without_state(srdf, "L1175"), "L1350"));
-        assert_eq!(lift.named_states.as_slice().len(), 1, "{lift:?}");
+    fn a_lift_of_fewer_than_two_named_states_is_refused_naming_its_group_and_states() {
+        let one = lift_of(|srdf| without_state(&without_state(srdf, "L1175"), "L1350"));
+        assert_eq!(one.named_states.as_slice().len(), 1, "{one:?}");
         assert_eq!(
-            LiftModel::of(lift, SLOT).expect_err("a lift of one state"),
-            LiftModelError::FewerThanTwoStates
+            LiftModel::of(one, SLOT)
+                .expect_err("a lift of one state")
+                .to_string(),
+            "the lift's group lift names one state, L1000, and a backbone steps the lift by the \
+             least spacing of two named states or more: give the group lift a second named state \
+             in the SRDF"
+        );
+        let none = lift_of(|srdf| {
+            without_state(
+                &without_state(&without_state(srdf, "L1000"), "L1175"),
+                "L1350",
+            )
+        });
+        assert!(none.named_states.as_slice().is_empty(), "{none:?}");
+        assert_eq!(
+            LiftModel::of(none, SLOT)
+                .expect_err("a lift of no state")
+                .to_string(),
+            "the lift's group lift names no state, and a backbone steps the lift by the least \
+             spacing of two named states or more: give the group lift two named states in the \
+             SRDF"
         );
     }
 }
