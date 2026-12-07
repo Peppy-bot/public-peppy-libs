@@ -28,8 +28,7 @@ use control_core::time::{SecondsParameterError, duration_parameter, seconds, wai
 
 use crate::model::{BaseModel, BundledBase, ModelError};
 use crate::move_control::{
-    AxisProfile, MoveAxes, NAV2_GOAL_YAW_TOLERANCE_RAD, Way, finer_than, leg_floor, shown_finest,
-    shown_largest,
+    AxisProfile, MoveAxes, NAV2_GOAL_YAW_TOLERANCE_RAD, finer_than, shown_finest, shown_largest,
 };
 use crate::transforms::JointTransforms;
 
@@ -163,60 +162,21 @@ impl WayLimit {
     }
 }
 
-/// The limits of one axis of the base's motion, as describe_base answers them
-/// (m/s and m/s^2 along x or y, rad/s and rad/s^2 for the turn): its range, its
-/// acceleration, deceleration and deadband.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AxisSpec {
-    pub min_velocity: f64,
-    pub max_velocity: f64,
-    pub max_acceleration: f64,
-    pub max_deceleration: f64,
-    pub deadband: f64,
-}
+/// The axis a differential base does not move along, y: its range,
+/// acceleration, deceleration and deadband are 0.
+const STILL: AxisLimitsParams = AxisLimitsParams {
+    min_velocity: 0.0,
+    max_velocity: 0.0,
+    max_acceleration: 0.0,
+    max_deceleration: 0.0,
+    deadband: 0.0,
+};
 
-impl AxisSpec {
-    /// The axis a differential base does not move along, y: its range,
-    /// acceleration, deceleration and deadband are 0.
-    const STILL: AxisSpec = AxisSpec {
-        min_velocity: 0.0,
-        max_velocity: 0.0,
-        max_acceleration: 0.0,
-        max_deceleration: 0.0,
-        deadband: 0.0,
-    };
-
-    /// The axis `name` as base_state's limiter takes it: control_core's
-    /// limiter checks the acceleration, the deceleration and the deadband,
-    /// then the range.
-    fn limits(&self, name: &'static str) -> Result<AxisLimits, ConfigError> {
-        AxisLimits::parse(AxisLimitsParams {
-            min_velocity: self.min_velocity,
-            max_velocity: self.max_velocity,
-            max_acceleration: self.max_acceleration,
-            max_deceleration: self.max_deceleration,
-            deadband: self.deadband,
-        })
-        .map_err(|source| ConfigError::Axis { name, source })
-    }
-
-    /// The fastest the axis moves each way, with its acceleration and
-    /// deceleration, and the floor of each way from the node's slowest speed
-    /// toward the axis's positive direction, `slowest_positive`, and toward
-    /// its negative one, `slowest_negative`, and from the deadband: the
-    /// profile move_base plans and steers a leg along it with.
-    pub fn profile(&self, slowest_positive: f64, slowest_negative: f64) -> AxisProfile {
-        let way = |speed: f64, slowest: f64| Way {
-            speed,
-            floor: leg_floor(slowest, self.deadband, speed),
-        };
-        AxisProfile {
-            positive: way(self.max_velocity, slowest_positive),
-            negative: way(-self.min_velocity, slowest_negative),
-            acceleration: self.max_acceleration,
-            deceleration: self.max_deceleration,
-        }
-    }
+/// The axis `name`, `axis`, as base_state's limiter takes it: control_core's
+/// limiter checks the acceleration, the deceleration and the deadband, then
+/// the range.
+fn axis_limits(name: &'static str, axis: AxisLimitsParams) -> Result<AxisLimits, ConfigError> {
+    AxisLimits::parse(axis).map_err(|source| ConfigError::Axis { name, source })
 }
 
 /// The slowest turn rate (rad/s) and drive speeds (m/s) move_base commands,
@@ -229,12 +189,13 @@ pub(crate) struct SlowestSpeeds {
     pub backward: f64,
 }
 
-/// The axes a differential base moves along: ahead along x (`linear`) and
-/// its turn about +z (`angular`). It stands still along y, every limit 0.
+/// The axes a differential base moves along, as describe_base answers them:
+/// ahead along x (`linear`, m/s and m/s^2) and its turn about +z (`angular`,
+/// rad/s and rad/s^2). It stands still along y, every limit 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BaseAxes {
-    pub linear: AxisSpec,
-    pub angular: AxisSpec,
+    pub linear: AxisLimitsParams,
+    pub angular: AxisLimitsParams,
 }
 
 impl BaseAxes {
@@ -253,9 +214,9 @@ impl BaseAxes {
         let velocity_timeout_s = NonNegativeFinite::parse(seconds(drive_link::WINDOW_NS))
             .expect("drive_link's stream gap is a finite time of at least 0");
         LimiterSettings::parse(LimiterParams {
-            linear_x: self.linear.limits("linear_limits")?,
+            linear_x: axis_limits("linear_limits", self.linear)?,
             linear_y: AxisLimits::STILL,
-            angular_z: self.angular.limits("angular_limits")?,
+            angular_z: axis_limits("angular_limits", self.angular)?,
             smoothing_frequency_hz,
             velocity_timeout_s,
         })
@@ -266,8 +227,8 @@ impl BaseAxes {
     /// limiter stepping every `dt` (s), each way floored at `slowest`.
     pub(crate) fn move_axes(&self, slowest: SlowestSpeeds, dt: f64) -> MoveAxes {
         MoveAxes::new(
-            self.linear.profile(slowest.forward, slowest.backward),
-            self.angular.profile(slowest.turn_rate, slowest.turn_rate),
+            AxisProfile::of(&self.linear, slowest.forward, slowest.backward),
+            AxisProfile::of(&self.angular, slowest.turn_rate, slowest.turn_rate),
             dt,
         )
     }
@@ -387,10 +348,13 @@ impl LimiterSettings {
 /// min_rate and max_rate the range of the turn, as describe_base answers them.
 #[derive(Debug)]
 pub struct BaseParams {
-    pub linear: AxisSpec,
+    /// linear_limits along x (m/s and m/s^2).
+    pub linear: AxisLimitsParams,
     /// linear_limits' rest_velocity (m/s).
     pub rest_velocity: f64,
-    pub angular: AxisSpec,
+    /// angular_limits (rad/s and rad/s^2), its min_rate and max_rate the
+    /// range.
+    pub angular: AxisLimitsParams,
     pub smoothing_frequency_hz: f64,
     pub velocity_rolling_window_size: u32,
     pub rotate_to_heading_min_angle_rad: f64,
@@ -428,7 +392,7 @@ macro_rules! base_params {
         pub(crate) fn base_params(params: &::peppygen::Parameters) -> $crate::config::BaseParams {
             let (linear, angular) = (&params.linear_limits, &params.angular_limits);
             $crate::config::BaseParams {
-                linear: $crate::config::AxisSpec {
+                linear: $crate::__private::control_core::limiter::AxisLimitsParams {
                     min_velocity: linear.min_velocity,
                     max_velocity: linear.max_velocity,
                     max_acceleration: linear.max_acceleration,
@@ -436,7 +400,7 @@ macro_rules! base_params {
                     deadband: linear.deadband,
                 },
                 rest_velocity: linear.rest_velocity,
-                angular: $crate::config::AxisSpec {
+                angular: $crate::__private::control_core::limiter::AxisLimitsParams {
                     min_velocity: angular.min_rate,
                     max_velocity: angular.max_rate,
                     max_acceleration: angular.max_acceleration,
@@ -532,7 +496,7 @@ impl BaseConfig {
     /// The base's limits along x, along y, every limit 0, and of its turn,
     /// each with its rest bound ([`RestBounds::bounds`]).
     pub fn motion_limits(&self) -> MotionLimits {
-        let (x, y, turn) = (self.axes.linear, AxisSpec::STILL, self.axes.angular);
+        let (x, y, turn) = (self.axes.linear, STILL, self.axes.angular);
         let [rest_x, rest_y, rest_rate] = self.rest.bounds();
         MotionLimits {
             linear: LinearLimits {
@@ -751,7 +715,7 @@ impl BaseParameters {
             base,
         } = BaseModel::of(model)?;
         let odometry = Odometry::new(base.wheels, self.odometry_window);
-        let fastest = |axis: AxisSpec| axis.max_velocity.max(-axis.min_velocity);
+        let fastest = |axis: AxisLimitsParams| axis.max_velocity.max(-axis.min_velocity);
         let fastest_wheel_rate = base
             .wheels
             .fastest_wheel_rate(fastest(self.axes.linear), fastest(self.axes.angular));

@@ -24,7 +24,7 @@ use std::f64::consts::FRAC_PI_2;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base_control_core::config::{AxisSpec, BaseConfig, BaseParameters, BaseParams, MotionLimits};
+use base_control_core::config::{BaseConfig, BaseParameters, BaseParams, MotionLimits};
 use base_control_core::control::{self, AcceptedGoal, Base, Event, Output, WheelState};
 use base_control_core::failure::{Failure, FailureKind as BaseFailureKind};
 use base_control_core::goal::{DriveGoal, GoalTarget, GoalVelocity, MoveGoal};
@@ -32,6 +32,7 @@ use base_control_core::port::{FinalPose, GoalContext as _, MoveFeedback as _};
 use base_control_core::status::BaseStatus;
 use control_core::drive_link::FollowState;
 use control_core::footprint::PartsWithinFootprint;
+use control_core::limiter::AxisLimitsParams;
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::robot_tree::{
@@ -621,7 +622,7 @@ const SHARED_NS: i64 = 1_000 * NANOS_PER_MILLI;
 /// message that carried one limit in another's field shows it.
 fn params() -> BaseParams {
     BaseParams {
-        linear: AxisSpec {
+        linear: AxisLimitsParams {
             min_velocity: -0.5,
             max_velocity: 0.6,
             max_acceleration: 1.0,
@@ -629,7 +630,7 @@ fn params() -> BaseParams {
             deadband: 0.005,
         },
         rest_velocity: 0.02,
-        angular: AxisSpec {
+        angular: AxisLimitsParams {
             min_velocity: -1.5,
             max_velocity: 1.4,
             max_acceleration: 3.0,
@@ -750,7 +751,7 @@ fn each_generated_parameter_lands_in_the_field_of_its_name() {
     } = config::base_params(&given);
     assert_eq!(
         linear,
-        AxisSpec {
+        AxisLimitsParams {
             min_velocity: 1.0,
             max_velocity: 2.0,
             max_acceleration: 3.0,
@@ -760,7 +761,7 @@ fn each_generated_parameter_lands_in_the_field_of_its_name() {
     );
     assert_eq!(
         angular,
-        AxisSpec {
+        AxisLimitsParams {
             min_velocity: 7.0,
             max_velocity: 8.0,
             max_acceleration: 9.0,

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use control_core::limiter::AxisLimitsParams;
 use control_core::node_clock::NodeClock;
 use control_core::odometry::WheelSetpoint;
 use control_core::port::PortError;
@@ -14,7 +15,7 @@ use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
 pub use node_test_support::parameters::base::*;
 use node_test_support::parameters::{CACHE_WINDOW_S, LOOKUP_TIMEOUT_S};
 
-use crate::config::{AxisSpec, BaseAxes, BaseParams, SlowestSpeeds};
+use crate::config::{BaseAxes, BaseParams, SlowestSpeeds};
 use crate::failure::Failure;
 use crate::move_control::MoveAxes;
 use crate::port::{BasePort, BaseState, DriveState, FinalPose, GoalContext, MoveFeedback};
@@ -23,14 +24,14 @@ use crate::port::{BasePort, BaseState, DriveState, FinalPose, GoalContext, MoveF
 pub const HOLDER: &str = "a goal of another part holds the base: wait for it to end";
 
 pub const AXES: BaseAxes = BaseAxes {
-    linear: AxisSpec {
+    linear: AxisLimitsParams {
         min_velocity: -MAX_LINEAR_SPEED_M_S,
         max_velocity: MAX_LINEAR_SPEED_M_S,
         max_acceleration: LINEAR_ACCELERATION_M_S2,
         max_deceleration: LINEAR_DECELERATION_M_S2,
         deadband: LINEAR_DEADBAND_M_S,
     },
-    angular: AxisSpec {
+    angular: AxisLimitsParams {
         min_velocity: -MAX_ANGULAR_SPEED_RAD_S,
         max_velocity: MAX_ANGULAR_SPEED_RAD_S,
         max_acceleration: ANGULAR_ACCELERATION_RAD_S2,
@@ -53,14 +54,14 @@ pub fn move_axes(axes: &BaseAxes) -> MoveAxes {
 /// botshare_openarm_sim's limits (launchers-hub botshare/fragments/botshare_openarm_sim.json5),
 /// whose floors lie above one step of the deceleration.
 pub const PLATFORM_AXES: BaseAxes = BaseAxes {
-    linear: AxisSpec {
+    linear: AxisLimitsParams {
         min_velocity: -0.2,
         max_velocity: 0.2,
         max_acceleration: 1.0,
         max_deceleration: 2.5,
         deadband: 0.0,
     },
-    angular: AxisSpec {
+    angular: AxisLimitsParams {
         min_velocity: -0.5,
         max_velocity: 0.5,
         max_acceleration: 3.0,

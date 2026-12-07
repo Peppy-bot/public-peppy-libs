@@ -55,6 +55,7 @@
 use std::f64::consts::PI;
 
 use control_core::chase::rate_limited;
+use control_core::limiter::AxisLimitsParams;
 use control_core::planar_pose::PlanarPose;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::normalize_angle;
@@ -101,6 +102,28 @@ pub struct AxisProfile {
 }
 
 impl AxisProfile {
+    /// The profile of `axis` that move_base plans and steers a leg along: the
+    /// fastest it moves each way, with its acceleration and deceleration, and
+    /// the floor of each way from the node's slowest speed toward the axis's
+    /// positive direction, `slowest_positive`, and toward its negative one,
+    /// `slowest_negative`, and from the deadband.
+    pub(crate) fn of(
+        axis: &AxisLimitsParams,
+        slowest_positive: f64,
+        slowest_negative: f64,
+    ) -> Self {
+        let way = |speed: f64, slowest: f64| Way {
+            speed,
+            floor: leg_floor(slowest, axis.deadband, speed),
+        };
+        Self {
+            positive: way(axis.max_velocity, slowest_positive),
+            negative: way(-axis.min_velocity, slowest_negative),
+            acceleration: axis.max_acceleration,
+            deceleration: axis.max_deceleration,
+        }
+    }
+
     /// The way toward the axis's positive direction when `positive`, and
     /// toward its negative one otherwise.
     fn way(&self, positive: bool) -> Way {
@@ -857,7 +880,7 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators as gs;
 
-    use crate::config::{AxisSpec, BaseAxes, BaseParameters, BaseParams, SlowestSpeeds};
+    use crate::config::{BaseAxes, BaseParameters, BaseParams, SlowestSpeeds};
     use crate::test_support::{
         AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, MIN_TURN_RATE_RAD_S, PLATFORM_AXES,
         ROTATE_TO_HEADING_MIN_ANGLE_RAD, move_axes, params, params_with, platform_move_axes,
@@ -949,11 +972,14 @@ mod tests {
         assert_eq!(leg_floor(0.001, 0.01, 1.5), 0.01 * (1.0 + ABOVE_DEADBAND));
         assert_eq!(leg_floor(0.6, 0.0, 0.5), 0.5);
         assert_eq!(leg_floor(0.1, 0.0, 0.0), 0.0);
-        let slow_back = AxisSpec {
-            min_velocity: -0.05,
-            ..PLATFORM_AXES.linear
-        }
-        .profile(0.1, 0.1);
+        let slow_back = AxisProfile::of(
+            &AxisLimitsParams {
+                min_velocity: -0.05,
+                ..PLATFORM_AXES.linear
+            },
+            0.1,
+            0.1,
+        );
         assert_eq!(
             (slow_back.positive.floor, slow_back.negative.floor),
             (0.1, 0.05)
@@ -1576,7 +1602,7 @@ mod tests {
     /// legs: the ramp of each axis from rest up to its deadband, the tail of each
     /// stop below it, and the steps a leg ends and the next starts on.
     fn idle_steps(axes: &BaseAxes) -> u32 {
-        let below_deadband = |spec: AxisSpec| {
+        let below_deadband = |spec: AxisLimitsParams| {
             let steps = |rate: f64| (spec.deadband / (rate * DT)).ceil() as u32;
             steps(spec.max_acceleration) + steps(spec.max_deceleration)
         };
@@ -1732,11 +1758,11 @@ mod tests {
         match tc.draw(gs::booleans()) {
             true => AXES,
             false => BaseAxes {
-                linear: AxisSpec {
+                linear: AxisLimitsParams {
                     deadband: 0.0,
                     ..AXES.linear
                 },
-                angular: AxisSpec {
+                angular: AxisLimitsParams {
                     deadband: 0.0,
                     ..AXES.angular
                 },
@@ -1785,7 +1811,7 @@ mod tests {
     /// A deadband of `spec`: a whole number of steps of its acceleration or
     /// deceleration up to four, on which the limiter's ramp lands, or any up to
     /// four steps of its acceleration.
-    fn drawn_deadband(tc: &TestCase, spec: AxisSpec) -> f64 {
+    fn drawn_deadband(tc: &TestCase, spec: AxisLimitsParams) -> f64 {
         if tc.draw(gs::booleans()) {
             let steps: u32 = tc.draw(gs::integers().min_value(0).max_value(4));
             let rate = match tc.draw(gs::booleans()) {
@@ -1877,7 +1903,7 @@ mod tests {
     /// deadband of 0.2 rad/s: the limiter's ramp from rest executes from its
     /// fourth step, at 0.2 rad/s.
     const DEADBAND_OF_FOUR_STEPS: BaseAxes = BaseAxes {
-        angular: AxisSpec {
+        angular: AxisLimitsParams {
             min_velocity: -1.0,
             max_velocity: 1.0,
             max_acceleration: 1.0,
@@ -1912,7 +1938,7 @@ mod tests {
     /// 0.16999999999999998 rad/s on its second step, a unit in the last place
     /// below the deadband, and executes 0 there.
     const DEADBAND_ON_THE_STEP_LATTICE: BaseAxes = BaseAxes {
-        angular: AxisSpec {
+        angular: AxisLimitsParams {
             max_acceleration: 1.7,
             max_deceleration: 0.85,
             deadband: 0.17,
@@ -1964,11 +1990,11 @@ mod tests {
     #[test]
     fn a_drive_aimed_within_twice_the_finest_yaw_holds_its_bearing() {
         let axes = BaseAxes {
-            linear: AxisSpec {
+            linear: AxisLimitsParams {
                 deadband: 0.0,
                 ..AXES.linear
             },
-            angular: AxisSpec {
+            angular: AxisLimitsParams {
                 deadband: 0.0,
                 ..AXES.angular
             },
@@ -2018,7 +2044,7 @@ mod tests {
             .move_axes;
         assert_eq!(axes.finest.yaw, TURN_END_RAD);
         let without_deadband = BaseAxes {
-            angular: AxisSpec {
+            angular: AxisLimitsParams {
                 deadband: 0.0,
                 ..AXES.angular
             },
@@ -2055,11 +2081,11 @@ mod tests {
     #[hegel::test(test_cases = 500)]
     fn a_base_outside_its_tolerances_moves_again_and_rests_within_them(tc: TestCase) {
         let axes = BaseAxes {
-            linear: AxisSpec {
+            linear: AxisLimitsParams {
                 deadband: drawn_deadband(&tc, AXES.linear),
                 ..AXES.linear
             },
-            angular: AxisSpec {
+            angular: AxisLimitsParams {
                 deadband: drawn_deadband(&tc, AXES.angular),
                 ..AXES.angular
             },
@@ -2105,20 +2131,20 @@ mod tests {
     fn a_leg_comes_to_rest_past_its_end_within_its_finest_tolerance(tc: TestCase) {
         let axis = |fastest: f64| {
             let speed = tc.draw(gs::floats().min_value(fastest / 10.0).max_value(fastest));
-            let spec = AxisSpec {
+            let spec = AxisLimitsParams {
                 min_velocity: -speed,
                 max_velocity: speed,
                 max_acceleration: tc.draw(gs::floats().min_value(0.5).max_value(5.0)),
                 max_deceleration: tc.draw(gs::floats().min_value(0.5).max_value(5.0)),
                 deadband: 0.0,
             };
-            AxisSpec {
+            AxisLimitsParams {
                 deadband: drawn_deadband(&tc, spec),
                 ..spec
             }
         };
         let (linear, angular) = (axis(1.0), axis(3.0));
-        let floor = |spec: AxisSpec| {
+        let floor = |spec: AxisLimitsParams| {
             tc.draw(
                 gs::floats()
                     .min_value(spec.max_velocity / 100.0)

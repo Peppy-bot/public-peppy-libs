@@ -15,6 +15,7 @@ use std::time::SystemTime;
 use control_core::geometry::{
     GeometryError, PLANAR_TOLERANCE, Pose, Stamped, Twist, target_off_the_floor,
 };
+use control_core::limiter::AxisLimitsParams;
 use control_core::move_seconds::{MAX_MOVE_DURATION_S, MoveSeconds};
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::RuntimeClock;
@@ -26,7 +27,7 @@ use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::normalize_angle;
 
-use crate::config::{AxisSpec, BaseAxes, BaseConfig};
+use crate::config::{BaseAxes, BaseConfig};
 use crate::control::{AcceptedGoal, Event, EventSender};
 use crate::failure::{Failure, FailureKind, TargetFailure};
 use crate::move_control::{DriveSteering, MoveAxes, MovePlan, Tolerances, plan_move};
@@ -129,7 +130,12 @@ pub struct MoveRequest {
 
 /// The velocity `value` of `field`, placed in the robot frame, within `range`
 /// of describe_base's `limits`.
-fn within_range(field: &str, value: f64, limits: &str, range: &AxisSpec) -> Result<f64, String> {
+fn within_range(
+    field: &str,
+    value: f64,
+    limits: &str,
+    range: &AxisLimitsParams,
+) -> Result<f64, String> {
     if (range.min_velocity..=range.max_velocity).contains(&value) {
         return Ok(value);
     }
@@ -937,7 +943,7 @@ mod tests {
     #[test]
     fn a_move_refuses_a_yaw_tolerance_below_spins_end() {
         let axes = BaseAxes {
-            angular: AxisSpec {
+            angular: AxisLimitsParams {
                 deadband: 0.0,
                 ..AXES.angular
             },
@@ -1002,7 +1008,7 @@ mod tests {
     fn a_move_whose_plan_takes_longer_than_sixty_seconds_is_refused_naming_its_time() {
         // At 0.05 m/s the 5 m drive alone takes 100 s past its ramps.
         let slow = BaseAxes {
-            linear: AxisSpec {
+            linear: AxisLimitsParams {
                 min_velocity: -0.05,
                 max_velocity: 0.05,
                 deadband: 0.001,
