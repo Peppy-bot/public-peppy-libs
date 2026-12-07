@@ -166,6 +166,18 @@ pub struct AxisLimitsParams {
     pub deadband: f64,
 }
 
+impl AxisLimitsParams {
+    /// An axis the base does not move along: a range of 0 to 0 and each limit 0, which
+    /// [`AxisLimits::parse`] takes as [`AxisLimits::STILL`].
+    pub const STILL: AxisLimitsParams = AxisLimitsParams {
+        min_velocity: 0.0,
+        max_velocity: 0.0,
+        max_acceleration: 0.0,
+        max_deceleration: 0.0,
+        deadband: 0.0,
+    };
+}
+
 /// The limits of one axis, of either shape.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AxisLimits {

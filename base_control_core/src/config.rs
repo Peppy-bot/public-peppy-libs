@@ -162,16 +162,6 @@ impl WayLimit {
     }
 }
 
-/// The axis a differential base does not move along, y: its range,
-/// acceleration, deceleration and deadband are 0.
-const STILL: AxisLimitsParams = AxisLimitsParams {
-    min_velocity: 0.0,
-    max_velocity: 0.0,
-    max_acceleration: 0.0,
-    max_deceleration: 0.0,
-    deadband: 0.0,
-};
-
 /// The axis `name`, `axis`, as base_state's limiter takes it: control_core's
 /// limiter checks the acceleration, the deceleration and the deadband, then
 /// the range.
@@ -496,7 +486,7 @@ impl BaseConfig {
     /// The base's limits along x, along y, every limit 0, and of its turn,
     /// each with its rest bound ([`RestBounds::bounds`]).
     pub fn motion_limits(&self) -> MotionLimits {
-        let (x, y, turn) = (self.axes.linear, STILL, self.axes.angular);
+        let (x, y, turn) = (self.axes.linear, AxisLimitsParams::STILL, self.axes.angular);
         let [rest_x, rest_y, rest_rate] = self.rest.bounds();
         MotionLimits {
             linear: LinearLimits {

@@ -492,11 +492,15 @@ fn the_limiter_takes_exactly_the_frequencies_of_a_period_of_whole_milliseconds()
     }
 }
 
-// An axis of range 0 to 0 and no limit is the still axis.
+// An axis of range 0 to 0 and no limit, AxisLimitsParams::STILL, is the still axis.
 #[test]
 fn an_axis_of_no_range_and_no_limit_is_the_still_axis() {
     assert_eq!(
-        axis_limits([0.0, 0.0], [0.0, 0.0], 0.0).expect("an axis that does not move"),
+        AxisLimitsParams::STILL,
+        axis_params([0.0, 0.0], [0.0, 0.0], 0.0)
+    );
+    assert_eq!(
+        AxisLimits::parse(AxisLimitsParams::STILL).expect("an axis that does not move"),
         AxisLimits::STILL
     );
 }
