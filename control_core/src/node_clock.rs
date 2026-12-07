@@ -275,13 +275,13 @@ pub fn clock_closed(fault: &Fault, waiting: &'static str, stop: impl FnOnce()) {
 /// at the end of its simulation clock's ticks, as in
 /// `control_core::node_clock!("no wait of a lookup ends");`.
 ///
-/// Emits `pub(crate) const WAITS_ON_THE_CLOCK: &str`, the clause, and `pub(crate) async fn
-/// node_clock(runner:
-/// &Arc<NodeRunner>, fault: Fault) -> peppygen::Result<NodeClock>`: the wall clock for a
-/// node bound to no simulated domain; else a [`NodeClock::simulation`] that [`follow_ticks`]
-/// feeds, on a task of its own, the ticks of the node's subscription to its domain's clock,
-/// which keeps the newest. The end of the ticks ends the node by [`clock_closed`] with
-/// `WAITS_ON_THE_CLOCK`. A subscription that fails is the node's startup error.
+/// Emits `pub(crate) const WAITS_ON_THE_CLOCK: &str`, the clause, and
+/// `pub(crate) async fn node_clock(runner: &Arc<NodeRunner>, fault: Fault) ->
+/// peppygen::Result<NodeClock>`: the wall clock for a node bound to no simulated domain; else
+/// a [`NodeClock::simulation`] that [`follow_ticks`] feeds, on a task of its own, the ticks of
+/// the node's subscription to its domain's clock, which keeps the newest. The end of the ticks
+/// ends the node by [`clock_closed`] with `WAITS_ON_THE_CLOCK`. A subscription that fails is
+/// the node's startup error.
 ///
 /// Needs: peppygen's `NodeRunner`, whose `processor().clock().domain()` names the node's
 /// simulated domain and whose `cancellation_token()` stops the node, and its `Result`;

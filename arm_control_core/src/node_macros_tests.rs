@@ -10,11 +10,12 @@
 //! lift_move_handler! end a goal through the generated context, each field of its result and its
 //! failure kind mapped; their handlers answer a goal on a limb with no fresh state, or on a
 //! lift that does not report, in their action's failure kinds and hand an admitted goal on field
-//! for field; and the service of limb_names_handler! answers the limb tables. The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so
-//! in the unit tests' build the crate root stands in for both under those names and holds the
-//! items the macros name, from this module, which takes the stand-ins every such test shares
-//! from node_test_support. It takes this crate's test code (test_support's TestBase, arm_params,
-//! plan_config, limbs, lift_status and placer_on_a_moving_mount), so it is a unit test.
+//! for field; and the service of limb_names_handler! answers the limb tables. The macros name
+//! the node's crates by the paths `::peppygen` and `::peppylib`, so in the unit tests' build
+//! the crate root stands in for both under those names and holds the items the macros name,
+//! from this module, which takes the stand-ins every such test shares from node_test_support.
+//! It takes this crate's test code (test_support's TestBase, arm_params, plan_config, limbs,
+//! lift_status and placer_on_a_moving_mount), so it is a unit test.
 
 use node_test_support::generated::{BOUND_CORE_NODE, BOUND_INSTANCE_ID, Decisions};
 pub use node_test_support::generated::{
