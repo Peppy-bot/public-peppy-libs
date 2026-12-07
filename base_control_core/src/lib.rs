@@ -49,6 +49,8 @@
 //!   ([`goal::start_drive`], [`goal::start_move`]).
 //! - [`base_listeners!`]: the node's listeners of the wheels' measured angles and the leader's
 //!   setpoints ([`streams::follow_wheels`], [`streams::follow_drive_setpoints`]).
+//! - [`describe_base_handler!`]: the node's handler of describe_base, which answers the base's
+//!   name, its limits ([`config::BaseConfig::motion_limits`]) and its outline.
 
 #![forbid(unsafe_code)]
 

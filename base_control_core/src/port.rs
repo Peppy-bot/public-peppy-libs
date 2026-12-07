@@ -411,27 +411,14 @@ macro_rules! base_port {
                     Output::DriveStates.name(),
                     $drive_states::declare_publisher(runner),
                     (|drive: DriveStatesWire| {
-                        let (state, linear, angular) =
-                            (drive.state, drive.limits.linear, drive.limits.angular);
-                        $crate::base_port!(@base_state $drive_states, state,
-                            $drive_states::MessageLinearLimits {
-                                min_velocity: linear.min_velocity,
-                                max_velocity: linear.max_velocity,
-                                max_acceleration: linear.max_acceleration,
-                                max_deceleration: linear.max_deceleration,
-                                deadband: linear.deadband,
-                                rest_velocity: linear.rest_velocity,
-                            },
-                            $drive_states::MessageAngularLimits {
-                                min_rate: angular.min_rate,
-                                max_rate: angular.max_rate,
-                                max_acceleration: angular.max_acceleration,
-                                max_deceleration: angular.max_deceleration,
-                                deadband: angular.deadband,
-                                rest_rate: angular.rest_rate,
-                            },
-                            drive.follow_state
-                        )
+                        let DriveStatesWire { state, limits, follow_state } = drive;
+                        let (linear, angular) = $crate::__motion_limits!(
+                            limits =>
+                                $drive_states::MessageLinearLimits,
+                                $drive_states::MessageAngularLimits
+                        );
+                        $crate::base_port!(@base_state $drive_states, state, linear, angular,
+                            follow_state)
                     }) as DriveStatesBuild<$messaging>,
                 )
                 .await?,

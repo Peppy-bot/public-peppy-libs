@@ -343,6 +343,35 @@ pub struct AngularLimits {
     pub rest_rate: f64,
 }
 
+/// `$limits`, a [`MotionLimits`](crate::config::MotionLimits), as the pair of the items
+/// `$linear` and `$angular`, field for field: describe_base's response and drive_states'
+/// message each generate items of their own.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __motion_limits {
+    ($limits:expr => $($linear:ident)::+, $($angular:ident)::+) => {{
+        let $crate::config::MotionLimits { linear, angular } = $limits;
+        (
+            $($linear)::+ {
+                min_velocity: linear.min_velocity,
+                max_velocity: linear.max_velocity,
+                max_acceleration: linear.max_acceleration,
+                max_deceleration: linear.max_deceleration,
+                deadband: linear.deadband,
+                rest_velocity: linear.rest_velocity,
+            },
+            $($angular)::+ {
+                min_rate: angular.min_rate,
+                max_rate: angular.max_rate,
+                max_acceleration: angular.max_acceleration,
+                max_deceleration: angular.max_deceleration,
+                deadband: angular.deadband,
+                rest_rate: angular.rest_rate,
+            },
+        )
+    }};
+}
+
 /// base_state's limiter of the base as the node's parameters set it, which
 /// control_core's [`Limiter::parse`] took at setup, and the period of its
 /// steps on the node's clock (ns).
@@ -535,6 +564,78 @@ impl BaseConfig {
             },
         }
     }
+}
+
+/// Declares a node's handler of base_state's `describe_base` service.
+///
+/// Input: the generated module of the service, as the node has `use`d it, and the base's part
+/// name, which describe_base answers:
+///
+/// ```text
+/// base_control_core::describe_base_handler! {
+///     describe_base: describe_base,
+///     name: BASE_NAME,
+/// }
+/// ```
+///
+/// Emits `pub(crate) async fn serve_describe_base(runner: Arc<NodeRunner>, config:
+/// Arc<BaseConfig>)`, which serves describe_base until the node stops: the base's name, its
+/// measured odometry, its limits ([`BaseConfig::motion_limits`]) and its outline in the robot
+/// frame, which holds at every time, each in its field.
+///
+/// Needs: in the service's module, the generated `handle_requests`, `Response`,
+/// `ResponseLinearLimits`, `ResponseAngularLimits`, `ResponseFootprint` and
+/// `ResponseFootprintPointsItem`; peppygen's `NodeRunner`, whose `cancellation_token()` stops
+/// the node; the node's dependency `peppygen` under that name, as the path `::peppygen` names
+/// it where the macro expands.
+#[macro_export]
+macro_rules! describe_base_handler {
+    (
+        describe_base: $describe:ident,
+        name: $name:expr $(,)?
+    ) => {
+        /// Serve describe_base until the node stops: the base's name, its measured odometry, its
+        /// limits and its outline in the robot frame, which holds at every time.
+        pub(crate) async fn serve_describe_base(
+            runner: ::std::sync::Arc<::peppygen::NodeRunner>,
+            config: ::std::sync::Arc<$crate::config::BaseConfig>,
+        ) {
+            let token = runner.cancellation_token().clone();
+            $crate::__private::control_core::serving::serve(
+                "describe_base",
+                token.cancelled(),
+                || {
+                    $describe::handle_requests(&runner, |_request| {
+                        let (linear_limits, angular_limits) = $crate::__motion_limits!(
+                            config.motion_limits() =>
+                                $describe::ResponseLinearLimits,
+                                $describe::ResponseAngularLimits
+                        );
+                        Ok($describe::Response::new(
+                            $name.to_string(),
+                            "measured".to_string(),
+                            linear_limits,
+                            angular_limits,
+                            $describe::ResponseFootprint {
+                                frame: $crate::__private::control_core::robot_tree::MOBILE_ROBOT_FRAME
+                                    .to_owned(),
+                                timestamp: None,
+                                points: config
+                                    .footprint
+                                    .points()
+                                    .iter()
+                                    .map(|&[x, y]| $describe::ResponseFootprintPointsItem {
+                                        position: [x, y, 0.0],
+                                    })
+                                    .collect(),
+                            },
+                        ))
+                    })
+                },
+            )
+            .await;
+        }
+    };
 }
 
 fn positive(name: &'static str, value: f64) -> Result<f64, ConfigError> {

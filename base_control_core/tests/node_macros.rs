@@ -3,13 +3,14 @@
 //! field of its name; the port of base_port! sends each message of the base's control
 //! loop on its own topic, field for field, and its contexts end a goal and give its feedback
 //! through the generated context, its final pose and its failure kind mapped, the handlers of
-//! base_motion_handlers! answer a refused goal in its action's failure kinds, and the listeners
-//! of base_listeners! hand the control loop each wheel measurement and each leader setpoint
-//! field for field and end with their streams; and the port names each topic in the log of its
-//! refused declare. The macros name the node's crates by the paths `::peppygen`
-//! and `::peppylib`, so this crate stands in for both under those names, its root holding the
-//! items of each, those every such test shares from node_test_support. It needs nothing of this
-//! crate's test code, so it builds against the crate as a user does.
+//! base_motion_handlers! answer a refused goal in its action's failure kinds, the service of
+//! describe_base_handler! answers the base field for field, and the listeners of base_listeners!
+//! hand the control loop each wheel measurement and each leader setpoint field for field and end
+//! with their streams; and the port names each topic in the log of its refused declare. The
+//! macros name the node's crates by the paths `::peppygen` and `::peppylib`, so this crate stands
+//! in for both under those names, its root holding the items of each, those every such test
+//! shares from node_test_support. It needs nothing of this crate's test code, so it builds
+//! against the crate as a user does.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
@@ -23,7 +24,7 @@ use std::f64::consts::FRAC_PI_2;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base_control_core::config::{AxisSpec, BaseConfig, BaseParameters, BaseParams};
+use base_control_core::config::{AxisSpec, BaseConfig, BaseParameters, BaseParams, MotionLimits};
 use base_control_core::control::{self, AcceptedGoal, Base, Event, Output, WheelState};
 use base_control_core::failure::{Failure, FailureKind as BaseFailureKind};
 use base_control_core::goal::{DriveGoal, GoalTarget, GoalVelocity, MoveGoal};
@@ -129,6 +130,8 @@ pub struct Members {
     move_goals: Mutex<Vec<move_base::GoalRequestData>>,
     drive_decisions: Decisions<drive_base::FailureKind>,
     move_decisions: Decisions<move_base::FailureKind>,
+    describe_requests: Mutex<Vec<describe_base::Request>>,
+    descriptions: Record<describe_base::Response>,
 }
 
 type NodeRunner = node_test_support::generated::NodeRunner<Members, Payload>;
@@ -440,6 +443,79 @@ action!(
     }
 );
 
+/// base_state's describe_base: its response, field for field, the limits' items those of
+/// drive_states; the runner queues its requests on `describe_requests`, and each answer goes to
+/// `descriptions`.
+mod describe_base {
+    pub use crate::{
+        MessageAngularLimits as ResponseAngularLimits, MessageLinearLimits as ResponseLinearLimits,
+    };
+    use crate::{NodeRunner, Result};
+
+    pub struct Request;
+
+    #[derive(Debug, PartialEq)]
+    pub struct ResponseFootprintPointsItem {
+        pub position: [f64; 3],
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub struct ResponseFootprint {
+        pub frame: String,
+        pub timestamp: Option<std::time::SystemTime>,
+        pub points: Vec<ResponseFootprintPointsItem>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub struct Response {
+        pub base_name: String,
+        pub odometry_source: String,
+        pub linear_limits: ResponseLinearLimits,
+        pub angular_limits: ResponseAngularLimits,
+        pub footprint: ResponseFootprint,
+    }
+
+    impl Response {
+        pub fn new(
+            base_name: String,
+            odometry_source: String,
+            linear_limits: ResponseLinearLimits,
+            angular_limits: ResponseAngularLimits,
+            footprint: ResponseFootprint,
+        ) -> Self {
+            Self {
+                base_name,
+                odometry_source,
+                linear_limits,
+                angular_limits,
+                footprint,
+            }
+        }
+    }
+
+    pub struct Failure;
+
+    /// Answers each request queued on the runner, then stops the node.
+    pub async fn handle_requests<F>(runner: &NodeRunner, handler: F) -> Result<()>
+    where
+        F: Fn(Request) -> std::result::Result<Response, Failure>,
+    {
+        for request in node_test_support::generated::take_queued(&runner.members.describe_requests)
+        {
+            if let Ok(answer) = handler(request) {
+                runner
+                    .members
+                    .descriptions
+                    .lock()
+                    .expect("an unpoisoned lock")
+                    .push(answer);
+            }
+        }
+        runner.stopped.cancel();
+        Ok(())
+    }
+}
+
 /// A node's generated parameters: the fields base_params! reads.
 struct Parameters {
     pub linear_limits: LinearLimits,
@@ -515,6 +591,15 @@ mod actions {
     }
 }
 
+mod services {
+    use peppygen::describe_base;
+
+    base_control_core::describe_base_handler! {
+        describe_base: describe_base,
+        name: "base",
+    }
+}
+
 mod streams {
     use peppygen::{drive_setpoints, joint_states};
 
@@ -569,6 +654,30 @@ fn config() -> BaseConfig {
         .expect("the tests' parameters")
         .configure("botshare_base", UNIX_EPOCH)
         .expect("the bundled base")
+}
+
+/// The limits of `config`'s base as describe_base answers them and drive_states carries them,
+/// each in the field of its name.
+fn limits_of(config: &BaseConfig) -> (MessageLinearLimits, MessageAngularLimits) {
+    let MotionLimits { linear, angular } = config.motion_limits();
+    (
+        MessageLinearLimits {
+            min_velocity: linear.min_velocity,
+            max_velocity: linear.max_velocity,
+            max_acceleration: linear.max_acceleration,
+            max_deceleration: linear.max_deceleration,
+            deadband: linear.deadband,
+            rest_velocity: linear.rest_velocity,
+        },
+        MessageAngularLimits {
+            min_rate: angular.min_rate,
+            max_rate: angular.max_rate,
+            max_acceleration: angular.max_acceleration,
+            max_deceleration: angular.max_deceleration,
+            deadband: angular.deadband,
+            rest_rate: angular.rest_rate,
+        },
+    )
 }
 
 /// A placer on a tree that holds `transforms` fixed.
@@ -726,6 +835,7 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
     stop.send(()).expect("the control loop runs");
     control_loop.await.expect("the control loop ends");
 
+    let limits = limits_of(&config);
     let published = runner.published.lock().expect("an unpoisoned lock");
     let on = |topic: &'static str| {
         published
@@ -770,34 +880,55 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
         panic!("a drive_states on its topic");
     };
     assert_eq!(drive_state, state);
-    let limits = config.motion_limits();
-    assert_eq!(
-        *linear,
-        MessageLinearLimits {
-            min_velocity: limits.linear.min_velocity,
-            max_velocity: limits.linear.max_velocity,
-            max_acceleration: limits.linear.max_acceleration,
-            max_deceleration: limits.linear.max_deceleration,
-            deadband: limits.linear.deadband,
-            rest_velocity: limits.linear.rest_velocity,
-        }
-    );
-    assert_eq!(
-        *angular,
-        MessageAngularLimits {
-            min_rate: limits.angular.min_rate,
-            max_rate: limits.angular.max_rate,
-            max_acceleration: limits.angular.max_acceleration,
-            max_deceleration: limits.angular.max_deceleration,
-            deadband: limits.angular.deadband,
-            rest_rate: limits.angular.rest_rate,
-        }
-    );
+    assert_eq!((linear, angular), (&limits.0, &limits.1));
     assert_eq!(follow_state, FollowState::Following.as_str());
     assert!(matches!(
         on(transforms::TOPIC).next(),
         Some(Payload::Transforms(_))
     ));
+}
+
+// describe_base answers the base's name, its measured odometry, each of its limits in the field
+// of its name and the corners of its outline on the floor of the robot frame, at no time.
+#[tokio::test]
+async fn describe_base_answers_the_base_field_for_field() {
+    let runner = Arc::new(NodeRunner::default());
+    runner
+        .members
+        .describe_requests
+        .lock()
+        .expect("an unpoisoned lock")
+        .push(describe_base::Request);
+    let config = Arc::new(config());
+    services::serve_describe_base(Arc::clone(&runner), Arc::clone(&config)).await;
+
+    let (linear_limits, angular_limits) = limits_of(&config);
+    let points = config
+        .footprint
+        .points()
+        .iter()
+        .map(|&[x, y]| describe_base::ResponseFootprintPointsItem {
+            position: [x, y, 0.0],
+        })
+        .collect();
+    assert_eq!(
+        *runner
+            .members
+            .descriptions
+            .lock()
+            .expect("an unpoisoned lock"),
+        [describe_base::Response {
+            base_name: "base".to_owned(),
+            odometry_source: "measured".to_owned(),
+            linear_limits,
+            angular_limits,
+            footprint: describe_base::ResponseFootprint {
+                frame: MOBILE_ROBOT_FRAME.to_owned(),
+                timestamp: None,
+                points,
+            },
+        }]
+    );
 }
 
 // The port declares each topic's publisher under its own output's name: a port whose declare of
