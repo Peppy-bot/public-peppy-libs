@@ -890,7 +890,7 @@ async fn the_port_sends_each_message_of_the_control_loop_field_for_field() {
 }
 
 // describe_base answers the base's name, its measured odometry, each of its limits in the field
-// of its name and the corners of its outline on the floor of the robot frame, at no time.
+// of its name and the corners of its outline on the floor of the robot frame, with no timestamp.
 #[tokio::test]
 async fn describe_base_answers_the_base_field_for_field() {
     let runner = Arc::new(NodeRunner::default());
