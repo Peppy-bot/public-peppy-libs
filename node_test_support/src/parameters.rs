@@ -59,13 +59,15 @@ pub mod arms {
     /// The declared rate of the arms' and grippers' followers: four of its periods make the
     /// 80 ms stale limit.
     pub const FOLLOWER_STATE_RATE_HZ: u32 = 50;
+    /// The joints of each arm: an OpenArm's seven.
+    pub const JOINTS: usize = 7;
     /// Each joint's velocity cap (rad/s), in joint order: the manifests' defaults.
-    pub const MAX_JOINT_VELOCITY_RAD_S: [f64; 7] = [
+    pub const MAX_JOINT_VELOCITY_RAD_S: [f64; JOINTS] = [
         16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
     ];
     /// Each joint's acceleration cap (rad/s^2), in joint order: above the manifests' default,
     /// so a move a test plays takes few ticks.
-    pub const MAX_JOINT_ACCELERATION_RAD_S2: [f64; 7] = [5.0; 7];
+    pub const MAX_JOINT_ACCELERATION_RAD_S2: [f64; JOINTS] = [5.0; JOINTS];
     /// The startup end-effector speed cap of a streamed chase (m/s).
     pub const MAX_STREAM_EE_VELOCITY_M_S: f64 = 2.0;
     /// The fastest a gripper's opening moves (fraction of its travel per s): the manifests'
