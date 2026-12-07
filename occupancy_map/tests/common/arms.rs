@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use chain_kinematics::{BaseFrame, ChainSpec, JointSelection};
+use chain_kinematics::{ChainSpec, JointSelection};
 use collision_geometry::chain::ChainGeometry;
 use robot_description::{ArmId, PerArm, RobotDescription};
 
@@ -65,13 +65,6 @@ pub static OPENARM_V2_ARMS: LazyLock<PerArm<ChainGeometry<JOINTS>, ARMS>> = Lazy
         .expect("the arm fits")
     })
 });
-
-/// The frame of `arm`'s base: each arm's chain starts at the URDF root.
-pub fn fixed_base(arm: &ChainGeometry<JOINTS>) -> BaseFrame {
-    arm.chain()
-        .base_frame_at(&[])
-        .expect("an arm's chain starts at the URDF root")
-}
 
 /// Each arm's posture `name`, as OpenArm v2's description gives it.
 pub fn posture(name: &str) -> PerArm<[f64; JOINTS], ARMS> {

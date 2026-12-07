@@ -699,9 +699,10 @@ mod tests {
 
     use super::*;
     use crate::arm::Arm;
-    use crate::goal::tests::{LEFT, fixed_base, left_arm, openarm_v2};
+    use crate::goal::tests::{LEFT, left_arm, openarm_v2};
     use crate::plan::tests::world;
     use crate::scene::Objects;
+    use kinematics_properties::fixed_base;
 
     /// The voxel of the maps, and the clearance of the checked paths, in meters.
     const VOXEL_M: f64 = 0.02;
@@ -931,9 +932,7 @@ mod tests {
             .expect("an SRS arm")
             .with_tool_link(&left.grasp_link)
             .expect("its grasp point");
-        let closed_form_base = closed_form
-            .base_frame_at(&[])
-            .expect("OpenArm v2's arms stand on fixed joints");
+        let closed_form_base = fixed_base(closed_form.chain());
         let chain = left_arm();
         let base = fixed_base(&chain);
         let limits = chain.limits();

@@ -140,13 +140,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// The frame of `fk`'s base, which fixed joints alone carry in the fixture.
-    pub(crate) fn fixed_base(fk: &ForwardKinematics) -> crate::BaseFrame {
-        fk.chain()
-            .base_frame_at(&[])
-            .expect("the fixture's arms stand on fixed joints")
-    }
-
     pub(crate) fn v1_model(side: &str) -> ArmModel {
         ArmModel::from_fk(v1_fk(side)).expect("load fixture model")
     }

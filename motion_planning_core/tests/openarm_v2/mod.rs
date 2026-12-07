@@ -7,8 +7,9 @@
 
 use std::sync::LazyLock;
 
-use chain_kinematics::{BaseFrame, Chain, ChainSpec, JointSelection, Tree};
+use chain_kinematics::{ChainSpec, JointSelection, Tree};
 use collision_geometry::chain::{BodyGeometry, ChainGeometry, Padding, Rider};
+use kinematics_properties::fixed_base;
 use motion_planning_core::{PosedChain, RobotMask};
 use robot_description::{Arm, ArmId, Model, PerArm, RobotDescription};
 use self_collision_model::SelfCollisionModel;
@@ -23,14 +24,6 @@ pub const RIGHT: ArmId = ArmId::new(1);
 
 /// OpenArm v2's self model: both arms, left then right.
 pub type SelfModel = SelfCollisionModel<JOINTS, ARMS>;
-
-/// The frame of `chain`'s base, which fixed joints alone carry: OpenArm v2's arms, and every
-/// chain the tests build, take no mount positions.
-pub fn fixed_base<const N: usize>(chain: &Chain<N>) -> BaseFrame {
-    chain
-        .base_frame_at(&[])
-        .expect("the tests' chains stand on fixed joints")
-}
 
 /// OpenArm v2's model in robot_description.
 pub fn model() -> &'static Model {

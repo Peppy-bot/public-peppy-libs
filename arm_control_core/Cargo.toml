@@ -20,6 +20,7 @@ tracing = "0.1"
 [dev-dependencies]
 arm_fixtures = { path = "../arm_fixtures" }
 hegeltest = { version = "0.51", features = ["static-engine"] }
+kinematics_properties = { path = "../kinematics_properties" }
 node_test_support = { path = "../node_test_support" }
 tokio = { version = "1", features = ["test-util"] }
 

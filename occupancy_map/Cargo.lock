@@ -341,6 +341,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "kinematics_properties"
+version = "0.1.0"
+dependencies = [
+ "chain_kinematics",
+ "hegeltest",
+ "urdf-rs",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -519,6 +528,7 @@ dependencies = [
  "control_core",
  "frame_tree",
  "hegeltest",
+ "kinematics_properties",
  "nalgebra",
  "robot_description",
  "ros_reference",

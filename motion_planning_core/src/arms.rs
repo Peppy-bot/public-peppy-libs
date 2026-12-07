@@ -146,7 +146,7 @@ mod tests {
     use hegel::generators as gs;
 
     use super::*;
-    use crate::goal::tests::fixed_base;
+    use kinematics_properties::fixed_base;
 
     /// An arm of two revolute joints, about z and then about y 30 cm out, at `y` meters
     /// along y, whose links hold a box and a ball, its names prefixed by `prefix`.

@@ -4,12 +4,12 @@
 //! and does not trip on the finger branch, and that the reoriented v2 frames still satisfy
 //! the SRS concurrency checks so gravity/Coriolis feedforward evaluates.
 
+use kinematics_properties::fixed_base;
 use robot_description::RobotDescription;
 use srs_model::nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
 use srs_model::{ARM_DOF, Arm, ArmAnglePolicy, ELBOW};
 
 mod common;
-use common::fixed_base;
 
 /// The description robot_description bundles as `id`.
 fn description(id: &str) -> RobotDescription {
@@ -41,7 +41,7 @@ fn builds_v2_srs_chain_for_both_arms() {
 
         // The feedforward path the real arm runs each control tick: gravity + Coriolis
         // from the posed chain must evaluate to finite torques for the v2 model.
-        let posed = arm.at(&fixed_base(&arm), &[0.0; ARM_DOF]);
+        let posed = arm.at(&fixed_base(arm.chain()), &[0.0; ARM_DOF]);
         let gravity = posed.gravity_torques();
         let coriolis = posed.coriolis_torques(&[0.1; ARM_DOF]);
         assert!(
@@ -61,7 +61,7 @@ fn v1_still_builds() {
 #[test]
 fn a_pose_the_arm_takes_falls_short_by_nothing_and_a_far_one_by_its_distance_past_the_reach() {
     let arm = v2_arm_with_its_tool();
-    let base = fixed_base(&arm);
+    let base = fixed_base(arm.chain());
     for q in [
         [0.0, 0.0, 0.0, 0.05, 0.0, 0.0, 0.0],
         [0.15, 0.4, -0.48, 0.95, 0.0, 0.0, 0.0],
@@ -145,7 +145,7 @@ fn a_pose_just_beyond_the_reach_is_solved_on_the_reach_within_the_tolerance() {
     // The elbow 0.06 rad off the straight arm, so the arm stands short of the
     // shell's outer edge.
     let arm = v2_arm_with_its_tool();
-    let base = fixed_base(&arm);
+    let base = fixed_base(arm.chain());
     // A pose of the nearly straight arm, pushed out along the arm's reach
     // until its wrist center stands `beyond` outside the shell.
     let seed = [0.0, 0.0, 0.0, 0.06, 0.0, 0.0, 0.0];
@@ -195,7 +195,7 @@ fn a_pose_just_beyond_the_reach_is_solved_on_the_reach_within_the_tolerance() {
 #[test]
 fn a_pose_just_past_the_elbows_fold_is_solved_within_the_tolerance() {
     let arm = v2_arm_with_its_tool();
-    let base = fixed_base(&arm);
+    let base = fixed_base(arm.chain());
     let elbow = arm.limits()[ELBOW];
     // The pose the arm takes with its elbow folded `past` beyond its limit,
     // which the forward kinematics computes and no solution reaches.
@@ -240,7 +240,7 @@ fn a_pose_just_past_the_elbows_fold_is_solved_within_the_tolerance() {
 fn the_reach_is_the_elbows_and_a_target_that_is_not_finite_falls_short_by_nan() {
     let v2 = description("openarm_v2");
     let arm = Arm::from_urdf(v2.urdf(), &v2.arms()[0].base_link).expect("v2's first arm");
-    let base = fixed_base(&arm);
+    let base = fixed_base(arm.chain());
     let (inner, outer) = arm.wrist_reach();
     let elbow = arm.limits()[ELBOW];
     // The poses of the elbow at its two limits stand on the reach's edges: the lower

@@ -35,8 +35,9 @@ mod ball;
 mod meshes;
 #[path = "common/slab.rs"]
 mod slab;
-use arms::{LEFT, OPENARM_V2_ARMS, RIGHT, fixed_base};
+use arms::{LEFT, OPENARM_V2_ARMS, RIGHT};
 use ball::Ball;
+use kinematics_properties::fixed_base;
 use slab::box_entry;
 
 const VOXEL_M: f64 = 0.05;
@@ -722,7 +723,7 @@ fn the_padded_robot_is_cut_out_where_it_stands(tc: TestCase) {
     .expect("a valid padding");
     // A tenth of a millimeter past a drawn vertex of a drawn piece, straight
     // out from the piece's center: outside the bare piece.
-    let base = fixed_base(arm);
+    let base = fixed_base(arm.chain());
     let placed = arm.place(&base, &q);
     let pieces: Vec<Vec<Point3<f64>>> = placed
         .pieces()

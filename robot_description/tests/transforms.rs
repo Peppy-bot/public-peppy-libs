@@ -7,7 +7,7 @@ use chain_kinematics::nalgebra::Isometry3;
 use chain_kinematics::{Chain, ChainSpec, JointSelection};
 use hegel::TestCase;
 use hegel::generators as gs;
-use kinematics_properties::configs;
+use kinematics_properties::{configs, fixed_base};
 use robot_description::states::{CLOSED, OPEN};
 use robot_description::{Gripper, LinkTransform, RobotDescription, model};
 use urdf_rs::JointType;
@@ -61,9 +61,7 @@ fn arms_compose_as_chains<const N: usize>(tc: &TestCase, id: &str) {
         let q = tc.draw(configs(chain.limits()));
         let positions: HashMap<&str, f64> = joints.iter().copied().zip(q).collect();
         let transforms = every_transform(&description, &positions);
-        let base = chain
-            .base_frame_at(&[])
-            .expect("an arm's chain from the URDF root has no mount");
+        let base = fixed_base(&chain);
         let miss = composed(&transforms, &arm.grasp_link).inverse() * chain.root_ee_pose(&base, &q);
         assert!(
             miss.translation.vector.norm() <= TOLERANCE && miss.rotation.angle() <= TOLERANCE,

@@ -8,9 +8,9 @@
 //! expected; the allow keeps clippy's -D warnings gate meaningful for the rest.
 #![allow(dead_code)]
 
-use kinematics_properties::TOLERANCE;
+use kinematics_properties::{TOLERANCE, fixed_base};
 use properties::STRAIGHT_ELBOW_BAND;
-use srs_model::{Arm, ArmAnglePolicy, BaseFrame, ELBOW, JointVec};
+use srs_model::{Arm, ArmAnglePolicy, ELBOW, JointVec};
 use std::sync::LazyLock;
 
 pub mod openarm_v1;
@@ -30,13 +30,6 @@ pub fn arm(side: &str) -> &'static Arm {
     }
 }
 
-/// The frame of `arm`'s base, which fixed joints alone carry on every arm the suites
-/// build: the fixture's and OpenArm v2's.
-pub fn fixed_base(arm: &Arm) -> BaseFrame {
-    arm.base_frame_at(&[])
-        .expect("the suites' arms stand on fixed joints")
-}
-
 /// Asserts `solution` is inside the arm's limits and reaches the pose FK
 /// reports at `q`.
 pub fn assert_reaches(arm: &Arm, q: &JointVec, solution: &JointVec) {
@@ -48,7 +41,7 @@ pub fn assert_reaches(arm: &Arm, q: &JointVec, solution: &JointVec) {
             limit.hi
         );
     }
-    let base = fixed_base(arm);
+    let base = fixed_base(arm.chain());
     let (target, reached) = (
         arm.at(&base, q).ee_pose(),
         arm.at(&base, solution).ee_pose(),
@@ -66,7 +59,7 @@ pub fn assert_reaches(arm: &Arm, q: &JointVec, solution: &JointVec) {
 /// Asserts it reaches that pose within limits, and that it exists whenever
 /// `q`'s elbow is bent past [`STRAIGHT_ELBOW_BAND`].
 pub fn round_trip(arm: &Arm, q: &JointVec, seed: &JointVec) -> Option<JointVec> {
-    let target = arm.at(&fixed_base(arm), q).ee_pose();
+    let target = arm.at(&fixed_base(arm.chain()), q).ee_pose();
     let Some(solution) = arm.solve_ik(&target, ArmAnglePolicy::FromSeed, seed) else {
         assert!(
             q[ELBOW] < STRAIGHT_ELBOW_BAND,

@@ -803,11 +803,11 @@ mod tests {
     use crate::robot::postures_of;
     use crate::test_support::{FIXED_MOUNT, NO_PATHS, NO_STOP, standing_at};
     use arm_fixtures::{
-        LEFT, PLATFORM, RIGHT, V1, V2, bundled_arm, description, driven, fixed_base, meshes,
-        platform_lift,
+        LEFT, PLATFORM, RIGHT, V1, V2, bundled_arm, description, driven, meshes, platform_lift,
     };
     use control_core::chase::{chase_step, rate_limited};
     use control_core::path_timing::RoundedPath;
+    use kinematics_properties::fixed_base;
     use robot_description::states;
 
     const D_STOP: f64 = 0.005;
@@ -2371,7 +2371,7 @@ max={} us | over budget {over}/{}",
         // whole-loop picture: the Jacobian a streamed tick hands out.
         {
             let arm = bundled_arm(V2, LEFT);
-            let base = fixed_base(&arm);
+            let base = fixed_base(arm.chain());
             let q = [0.1, -0.2, 0.3, 0.5, 0.1, -0.1, 0.2];
             time_us(
                 "planner: jacobian at measured",
@@ -3918,7 +3918,7 @@ max={} us | over budget {over}/{}",
             16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
         ];
         let model = bundled_arm(V2, LEFT);
-        let base = fixed_base(&model);
+        let base = fixed_base(model.chain());
         let limits = model.limits();
         let cfg = PlanConfig {
             max_joint_velocity_rad_s: VELOCITY_RAD_S,
@@ -4021,7 +4021,7 @@ max={} us | over budget {over}/{}",
         let start = ready();
         for streams_pose in [false, true] {
             let model = bundled_arm(V2, RIGHT);
-            let base = fixed_base(&model);
+            let base = fixed_base(model.chain());
             let cfg = PlanConfig {
                 max_joint_velocity_rad_s: VELOCITY_RAD_S,
                 stream_ee_velocity_m_s: TEST_EE_CAP_M_S,

@@ -849,7 +849,7 @@ mod tests {
     use crate::properties::{STRAIGHT_ELBOW_BAND, sides};
     use crate::test_support::{v1_fk, v1_limits, v1_model};
     use hegel::generators as gs;
-    use kinematics_properties::{TOLERANCE, angles, configs, rotations, unit_vectors};
+    use kinematics_properties::{TOLERANCE, angles, configs, fixed_base, rotations, unit_vectors};
     use nalgebra::{Isometry3, UnitQuaternion};
 
     /// Full PoE forward rotation: `exp(w1 q1)...exp(w7 q7) * R_home`, the
@@ -864,7 +864,7 @@ mod tests {
 
     /// EE pose at `q` (thin wrapper; `ee_pose` already poses the chain).
     fn pose(fk: &ForwardKinematics, q: &JointVec) -> Isometry3<f64> {
-        fk.at(&crate::test_support::fixed_base(fk), q).ee_pose()
+        fk.at(&fixed_base(fk.chain()), q).ee_pose()
     }
 
     /// Assemble an EE target pose from a rotation + position (for the tests that

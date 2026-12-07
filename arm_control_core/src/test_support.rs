@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use arm_fixtures::{V1, bundled_arm, description, fixed_base, measured_at};
+use arm_fixtures::{V1, bundled_arm, description, measured_at};
 use control_core::loop_time::{Instants, LoopTime};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::node_clock::NodeClock;
@@ -26,6 +26,7 @@ use control_core::path_timing::RoundedPath;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{Placer, RobotTree};
 use frame_tree::{FrameName, MovingMessage, Publisher, StaticMessage, TransformRecord};
+use kinematics_properties::fixed_base;
 use node_test_support::parameters::{CACHE_WINDOW_S, LOOKUP_TIMEOUT_S, arms};
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec, Limit};
@@ -107,7 +108,7 @@ pub(crate) fn plan_config() -> PlanConfig {
 /// holding `held`.
 pub(crate) fn planner_holding(arm: ArmId, held: JointVec) -> Planner {
     let model = bundled_arm(V1, arm);
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let cfg = PlanConfig {
         limits: model.limits(),
         ..plan_config()

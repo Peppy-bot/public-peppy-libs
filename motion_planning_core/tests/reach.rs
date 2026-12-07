@@ -14,7 +14,7 @@ use control_core::path_timing::RoundedPath;
 use hegel::TestCase;
 use hegel::generators as gs;
 use kinematics_properties::{
-    ChainProperty, TIP, configs, link_name, on_a_drawn_robot, placements, unit_vectors,
+    ChainProperty, TIP, configs, fixed_base, link_name, on_a_drawn_robot, placements, unit_vectors,
 };
 use motion_planning_core::{Arm, Body, RiderOffTheArm};
 use nalgebra::{Isometry3, Point3, Vector3};
@@ -23,7 +23,7 @@ use urdf_rs::{
 };
 
 use common::{LEFT_ARM, LEFT_BASE, left_fingers, plan_arm};
-use openarm_v2::{JOINTS, LEFT, fixed_base};
+use openarm_v2::{JOINTS, LEFT};
 
 /// The points of `body` in its own frame that move farthest under a rigid motion, with
 /// the pose that places them: a piece's vertices, each pushed out by the hull's inflation

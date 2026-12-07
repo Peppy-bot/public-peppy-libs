@@ -15,14 +15,14 @@ use chain_kinematics::{
 use hegel::TestCase;
 use hegel::generators as gs;
 use kinematics_properties::{
-    ChainProperty, TIP, TOLERANCE, angles, configs, joint_name, link_name, on_a_drawn_robot, poses,
-    unit_vectors,
+    ChainProperty, TIP, TOLERANCE, angles, configs, fixed_base, joint_name, link_name,
+    on_a_drawn_robot, poses, unit_vectors,
 };
 use urdf_rs::Robot;
 
 mod common;
 use common::properties::{chain_ending_at, chain_of, named_chain_of, permutations};
-use common::{SO101, fixed_base, openarm, so101};
+use common::{SO101, openarm, so101};
 
 #[test]
 fn loads_arms_of_different_joint_counts() {

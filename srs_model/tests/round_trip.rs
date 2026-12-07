@@ -7,7 +7,7 @@
 mod common;
 
 use common::properties::sides;
-use kinematics_properties::configs;
+use kinematics_properties::{configs, fixed_base};
 use srs_model::{ARM_DOF, ArmAnglePolicy, ELBOW, Limit};
 
 /// The explicit cases hold joint 7 on a limit at a posture where it touches
@@ -35,7 +35,7 @@ fn ik_refuses_every_straight_arm_pose(tc: hegel::TestCase) {
     let side = tc.draw(sides());
     let arm = common::arm(side);
     let q = tc.draw(configs(straight_elbow(arm.limits())));
-    let target = arm.at(&common::fixed_base(arm), &q).ee_pose();
+    let target = arm.at(&fixed_base(arm.chain()), &q).ee_pose();
     assert!(
         arm.solve_ik(&target, ArmAnglePolicy::FromSeed, &q)
             .is_none(),

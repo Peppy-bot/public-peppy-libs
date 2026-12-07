@@ -6,9 +6,10 @@
 //! self-consistency check would not catch.
 
 mod common;
-use common::{OPENARM, fixed_base, openarm, so101};
+use common::{OPENARM, openarm, so101};
 
 use chain_kinematics::{Chain, ChainSpec, JointSelection, Payload, Tree, segments_carrying};
+use kinematics_properties::fixed_base;
 
 /// Every gram below the chain's base rides on exactly one segment, so the
 /// segment masses have to add up to the robot. The invariant a dynamics layer

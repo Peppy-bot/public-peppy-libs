@@ -785,10 +785,10 @@ mod tests {
     use super::*;
     use crate::arm::tests::turn;
     use crate::arm::{Arm, SelfModel};
-    use crate::goal::tests::fixed_base;
     use crate::scene::{
         AttachRequest, ObjectRequest, PlanningScene, RobotLinks, RobotPart, ShapeFields,
     };
+    use kinematics_properties::fixed_base;
 
     /// An arm of one revolute joint whose link is a 10 cm box.
     const ONE_BOX: &str = r#"<robot name="one_box">

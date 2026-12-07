@@ -565,7 +565,8 @@ mod tests {
     use super::*;
     use crate::arm::tests::turn;
     use crate::goal::Axis;
-    use crate::goal::tests::{fixed_base, left_arm};
+    use crate::goal::tests::left_arm;
+    use kinematics_properties::fixed_base;
 
     const JOINTS: usize = 7;
     /// The step of the central differences of an error, in radians.

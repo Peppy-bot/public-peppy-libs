@@ -6,7 +6,7 @@ use chain_kinematics::nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector
 use chain_kinematics::{Chain, ChainSpec, JointSelection, Limit};
 use hegel::TestCase;
 use hegel::generators as gs;
-use kinematics_properties::{TIP, joint_name, rotations, unit_vectors};
+use kinematics_properties::{TIP, fixed_base, joint_name, rotations, unit_vectors};
 use urdf_rs::Robot;
 
 /// How far past a chain's reach bound an unreachable pose stands at least, in meters: a
@@ -68,7 +68,7 @@ pub fn named_chain_of<const N: usize>(robot: &Robot, order: &[usize]) -> Chain<N
 /// fixed; a prismatic joint stretches it by at most its travel. The spacing at
 /// the zero configuration plus every prismatic travel bounds the reach.
 pub fn reach_bound<const N: usize>(chain: &Chain<N>) -> f64 {
-    let posed = chain.at(&super::fixed_base(chain), &[0.0; N]);
+    let posed = chain.at(&fixed_base(chain), &[0.0; N]);
     let points: Vec<Vector3<f64>> = std::iter::once(Vector3::zeros())
         .chain((0..N).map(|joint| posed.origin_base(joint)))
         .chain(std::iter::once(posed.ee_pose().translation.vector))
@@ -102,7 +102,7 @@ pub fn unreachable_poses<const N: usize>(tc: &TestCase, chain: &Chain<N>) -> Iso
     let distance: f64 = tc.draw(gs::floats().min_value(nearest).max_value(nearest + reach));
     let position = tc.draw(unit_vectors()) * distance;
     let rotation = UnitQuaternion::from_rotation_matrix(&tc.draw(rotations()));
-    super::fixed_base(chain).root_pose(&Isometry3::from_parts(
+    fixed_base(chain).root_pose(&Isometry3::from_parts(
         Translation3::from(position),
         rotation,
     ))

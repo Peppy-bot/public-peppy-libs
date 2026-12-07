@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use chain_kinematics::{BaseFrame, ChainSpec, Draws, JointSelection};
 use collision_geometry::chain::ChainGeometry;
 use control_core::positive_finite::PositiveFinite;
+use kinematics_properties::fixed_base;
 use motion_planning_core::{
     Arm, Arms, Axis, CartesianRequest, Collisions, FollowedFrame, Frame, Goal, GoalSampler,
     IkGoalSampler, MIN_DEPARTURE_STEP_M, OrientationTarget, PositionTarget, Reference,
@@ -94,11 +95,7 @@ static ARM: LazyLock<ChainGeometry<JOINTS>> = LazyLock::new(|| {
 });
 
 /// Where the base of `ARM` stands, on fixed joints.
-static BASE: LazyLock<BaseFrame> = LazyLock::new(|| {
-    ARM.chain()
-        .base_frame_at(&[])
-        .expect("SO-101's arm stands on fixed joints")
-});
+static BASE: LazyLock<BaseFrame> = LazyLock::new(|| fixed_base(ARM.chain()));
 
 fn positive(value: f64) -> PositiveFinite {
     PositiveFinite::parse(value).expect("a positive value")

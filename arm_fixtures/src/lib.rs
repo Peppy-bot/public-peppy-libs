@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use robot_description::{ArmId, Body, Driven, NodeArms, PerArm, RobotDescription, TWO_ARM_LIMBS};
-use srs_model::{ARM_DOF, Arm, BaseFrame, JointVec};
+use srs_model::{ARM_DOF, Arm, JointVec};
 
 /// The arms of each model the tests drive.
 const ARMS: usize = 2;
@@ -94,14 +94,6 @@ pub fn bundled_arm(model: &str, arm: ArmId) -> Arm {
     let description = description(model);
     Arm::from_description(description, &description.arms()[arm.place()])
         .expect("build the arm from the bundled URDF")
-}
-
-/// Where an OpenArm arm's base stands: fixed joints alone carry it, so its frame takes
-/// no mount positions.
-pub fn fixed_base(model: &Arm) -> BaseFrame {
-    model
-        .base_frame_at(&[])
-        .expect("an OpenArm's arms stand on fixed joints")
 }
 
 /// An in-limit pose of v1's left arm, its elbow bent.

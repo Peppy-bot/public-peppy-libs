@@ -4,12 +4,12 @@
 use chain_kinematics::{Jacobian, damped_pseudo_inverse};
 use hegel::TestCase;
 use hegel::generators as gs;
-use kinematics_properties::{ChainProperty, TOLERANCE, configs, on_a_drawn_robot};
+use kinematics_properties::{ChainProperty, TOLERANCE, configs, fixed_base, on_a_drawn_robot};
 use urdf_rs::Robot;
 
 mod common;
 use common::properties::chain_of;
-use common::{fixed_base, singular_values};
+use common::singular_values;
 
 /// The Jacobian of a drawn robot at a drawn configuration inside its limits.
 fn drawn_jacobian<const N: usize>(tc: &TestCase, robot: &Robot) -> Jacobian<N> {

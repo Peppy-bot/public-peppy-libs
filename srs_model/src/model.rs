@@ -203,7 +203,8 @@ fn closest_point_on_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{fixed_base, v1_fk, v1_model};
+    use crate::test_support::{v1_fk, v1_model};
+    use kinematics_properties::fixed_base;
 
     fn model() -> ArmModel {
         v1_model("left")
@@ -218,7 +219,7 @@ mod tests {
     fn fixture_shoulder_and_wrist_axes_orthonormal_at_home() {
         for side in ["left", "right"] {
             let fk = v1_fk(side);
-            let posed = fk.at(&fixed_base(fk), &[0.0; ARM_DOF]);
+            let posed = fk.at(&fixed_base(fk.chain()), &[0.0; ARM_DOF]);
             let axes: [Vector3<f64>; ARM_DOF] = std::array::from_fn(|i| posed.axis_base(i));
             for (label, [i, j, k]) in [("shoulder", SHOULDER), ("wrist", WRIST)] {
                 for idx in [i, j, k] {
@@ -313,7 +314,7 @@ mod tests {
     #[test]
     fn root_base_transform_matches_mount_and_round_trips() {
         use nalgebra::{Point3, Translation3, UnitQuaternion};
-        let base = fixed_base(v1_fk("left"));
+        let base = fixed_base(v1_fk("left").chain());
         // The arm base (link0) origin sits at the body->link0 mount in the root frame:
         // (0, 0.031, 0.698). root->base must map that point to the origin.
         let base_origin = Point3::new(0.0, 0.031, 0.698);

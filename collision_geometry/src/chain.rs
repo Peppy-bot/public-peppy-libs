@@ -1048,6 +1048,8 @@ fn walk_up<'a>(
 mod tests {
     use super::*;
 
+    use kinematics_properties::fixed_base;
+
     /// A chain of two revolute joints about z, the second 30 cm out, whose first link
     /// holds no collision element and carries a camera on a fixed joint and a finger on a
     /// revolute joint off the chain's path.
@@ -1108,10 +1110,7 @@ mod tests {
         assert_eq!((rider.name, rider.segment), ("finger", 0));
         assert_eq!(rider.offset, Isometry3::translation(0.1, 0.05, 0.0));
         let q = [0.7, -0.3];
-        let base = geometry
-            .chain()
-            .base_frame_at(&[])
-            .expect("the chain stands on the root");
+        let base = fixed_base(geometry.chain());
         let placed = geometry.chain().at(&base, &q).link_pose_root(rider.segment) * rider.offset;
         let turned =
             Isometry3::rotation(Vector3::z() * 0.7) * Isometry3::translation(0.1, 0.05, 0.0);

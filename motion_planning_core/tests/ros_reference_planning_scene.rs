@@ -48,7 +48,8 @@ use ros_reference::planning_scene::{
 
 use arm_scenes::{default_openings, object_request};
 use common::{held_from_its_arm, map, occupied_at};
-use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, RIGHT, Robot, fixed_base};
+use kinematics_properties::fixed_base;
+use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, RIGHT, Robot};
 
 /// The difference allowed between this crate's poses and MoveIt's: the rounding of the
 /// same compositions of transforms.

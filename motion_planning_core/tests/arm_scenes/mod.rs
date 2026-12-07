@@ -21,6 +21,7 @@ use control_core::positive_finite::PositiveFinite;
 use frame_tree::FrameName;
 use frame_tree::Transform;
 use frame_tree::UnitQuaternion;
+use kinematics_properties::fixed_base;
 use motion_planning_core::{
     Arm, ArmGoal, Arms, AttachRequest, Axis, Goal, Holder, IkGoalSampler, JointTarget, Moving,
     ObjectRequest, OrientationTarget, PathOrientation, PlanFailure, PlanRequest, PlanningScene,
@@ -87,10 +88,7 @@ pub fn on_the_arms<const N: usize, const K: usize, R>(
         .zip(&geometries)
         .zip(&riders)
         .map(|((arm, geometry), riders)| {
-            let base = geometry
-                .chain()
-                .base_frame_at(&[])
-                .expect("a scenario's arm stands on fixed joints");
+            let base = fixed_base(geometry.chain());
             Arm::new(&arm.name, geometry, &base)
                 .riding(riders)
                 .expect("the parts ride the arm's links")
@@ -254,9 +252,7 @@ impl<const N: usize, const K: usize> Standing<N, K> {
         )
         .expect("the chain to the grasp link");
         let chain = to_the_link.chain();
-        let root = chain
-            .base_frame_at(&[])
-            .expect("the chain from the root stands on the root");
+        let root = fixed_base(chain);
         chain.root_ee_pose(&root, &[0.0; N])
     }
 

@@ -34,7 +34,8 @@ use common::{
     LEFT_ARM, LEFT_BASE, RIGHT_ARM, RIGHT_BASE, an_hour_from_now, left_alone, map, plan_arm,
     positive,
 };
-use openarm_v2::{JOINTS, LEFT, RIGHT, fixed_base};
+use kinematics_properties::fixed_base;
+use openarm_v2::{JOINTS, LEFT, RIGHT};
 
 /// The clearance the plans keep between the arms (m).
 const MIN_CLEARANCE_M: f64 = 0.02;

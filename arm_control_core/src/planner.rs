@@ -1559,9 +1559,8 @@ mod tests {
         Witness, Witnessed, WitnessedEnd, claimed_move_slot, frees_before_it_reports, plan_config,
         planner_holding, seen, standing_at,
     };
-    use arm_fixtures::{
-        LEFT, PLATFORM, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, driven, fixed_base,
-    };
+    use arm_fixtures::{LEFT, PLATFORM, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, driven};
+    use kinematics_properties::fixed_base;
 
     /// The slack the stream test reads its arrival against.
     const ARRIVED: PoseTolerance = PoseTolerance {
@@ -1587,7 +1586,7 @@ mod tests {
     /// A planner over the bundled V1 left arm, with permissive test limits.
     fn test_planner(held: JointVec) -> Planner {
         let model = bundled_arm(V1, LEFT);
-        let base = fixed_base(&model);
+        let base = fixed_base(model.chain());
         let mut planner = Planner::new(LEFT, model, &base, plan_config());
         planner.commit(held);
         planner
@@ -1975,7 +1974,7 @@ mod tests {
     {
         let held = [0.0; ARM_DOF];
         let model = bundled_arm(V1, LEFT);
-        let base = fixed_base(&model);
+        let base = fixed_base(model.chain());
         let mut planner = Planner::new(
             LEFT,
             model,
@@ -2648,7 +2647,7 @@ mod tests {
             );
             for arm in PerArm::<(), ARMS>::ids() {
                 let model = bundled_arm(model_id, arm);
-                let base = fixed_base(&model);
+                let base = fixed_base(model.chain());
                 let planner = Planner::new(arm, model, &base, plan_config());
                 let r = planner.root_ee_pose(&ready[arm]);
                 let h = planner.root_ee_pose(&home[arm]);
@@ -2701,7 +2700,7 @@ mod tests {
                 (mirror(right_ready), mirror(right_home))
             };
             let model = bundled_arm(V2, arm);
-            let base = fixed_base(&model);
+            let base = fixed_base(model.chain());
             let planner = Planner::new(arm, model, &base, plan_config());
             let r = planner.root_ee_pose(&ready[arm]);
             let h = planner.root_ee_pose(&home[arm]);
@@ -2879,7 +2878,7 @@ mod tests {
         // straight arm. A power-up pose with the elbow below it must seed at the limit,
         // not off it.
         let model = bundled_arm(V1, LEFT);
-        let base = fixed_base(&model);
+        let base = fixed_base(model.chain());
         let limits = model.limits();
         let cfg = PlanConfig {
             limits,
@@ -3174,7 +3173,7 @@ mod tests {
     async fn a_pose_stream_crosses_the_wrist_where_no_line_tracks() {
         let arm = RIGHT;
         let model = bundled_arm(V2, arm);
-        let base = fixed_base(&model);
+        let base = fixed_base(model.chain());
         let max_joint_velocity_rad_s = [
             16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
         ];
@@ -3232,7 +3231,7 @@ mod tests {
     fn a_streamed_pose_arriving_every_second_tick_is_followed_smoothly() {
         let arm = RIGHT;
         let model = bundled_arm(V2, arm);
-        let base = fixed_base(&model);
+        let base = fixed_base(model.chain());
         let cfg = PlanConfig {
             max_joint_velocity_rad_s: [
                 16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
@@ -3286,7 +3285,7 @@ mod tests {
     /// A planner of the v2 arm `arm` at the launcher's limits, holding `held`.
     fn launcher_planner(arm: ArmId, held: JointVec) -> Planner {
         let model = bundled_arm(V2, arm);
-        let base = fixed_base(&model);
+        let base = fixed_base(model.chain());
         let cfg = PlanConfig {
             max_joint_velocity_rad_s: LAUNCHER_VELOCITY_RAD_S,
             max_joint_acceleration_rad_s2: LAUNCHER_ACCELERATION_RAD_S2,

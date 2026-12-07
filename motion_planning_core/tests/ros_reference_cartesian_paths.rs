@@ -29,7 +29,8 @@ use cartesian_scenes::corners;
 #[cfg(target_arch = "x86_64")]
 use cartesian_scenes::path_answer;
 use common::on_line;
-use openarm_v2::{ARMS, JOINTS, LEFT, fixed_base};
+use kinematics_properties::fixed_base;
+use openarm_v2::{ARMS, JOINTS, LEFT};
 
 /// The difference allowed between two fractions of the same steps: their rounding.
 const FRACTION_TOLERANCE: f64 = 1e-12;

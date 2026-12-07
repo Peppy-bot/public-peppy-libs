@@ -11,7 +11,8 @@
 
 mod common;
 
-use common::{arm, fixed_base};
+use common::arm;
+use kinematics_properties::fixed_base;
 use srs_model::{ARM_DOF, JointVec};
 use std::f64::consts::FRAC_PI_2;
 
@@ -26,7 +27,7 @@ const GRAVITY_POSTURES: [JointVec; 4] = [
 
 fn assert_gravity_matches_kdl(side: &str, expected: [JointVec; 4]) {
     let arm = arm(side);
-    let base = fixed_base(arm);
+    let base = fixed_base(arm.chain());
     for (q, exp) in GRAVITY_POSTURES.iter().zip(&expected) {
         let tau = arm.at(&base, q).gravity_torques();
         for i in 0..ARM_DOF {
@@ -70,7 +71,7 @@ fn gravity_right_matches_kdl() {
 fn gravity_matches_potential_energy_gradient_both_sides() {
     for side in ["left", "right"] {
         let arm = arm(side);
-        let base = fixed_base(arm);
+        let base = fixed_base(arm.chain());
         for q in [
             [0.0; ARM_DOF],
             [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7],
@@ -114,7 +115,7 @@ const CORIOLIS_CASES: [(JointVec, JointVec); 4] = [
 
 fn assert_coriolis_matches_kdl(side: &str, expected: [JointVec; 4]) {
     let arm = arm(side);
-    let base = fixed_base(arm);
+    let base = fixed_base(arm.chain());
     for ((q, qdot), exp) in CORIOLIS_CASES.iter().zip(&expected) {
         let tau = arm.at(&base, q).coriolis_torques(qdot);
         for i in 0..ARM_DOF {
@@ -132,7 +133,7 @@ fn assert_coriolis_matches_kdl(side: &str, expected: [JointVec; 4]) {
 fn coriolis_zero_velocity_gives_zero_torque() {
     let arm = arm("left");
     let tau = arm
-        .at(&fixed_base(arm), &[0.0; ARM_DOF])
+        .at(&fixed_base(arm.chain()), &[0.0; ARM_DOF])
         .coriolis_torques(&[0.0; ARM_DOF]);
     assert_eq!(tau, [0.0; ARM_DOF]);
 }

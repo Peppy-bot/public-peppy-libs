@@ -2232,9 +2232,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::arm::{Arm, Body, SelfModel};
-    use crate::goal::tests::fixed_base;
     use crate::goal::{Frame, JointTarget, OrientationTarget, PositionTarget, Reference};
     use crate::scene::{ObjectRequest, PlanningScene, RobotLinks, ShapeFields};
+    use kinematics_properties::fixed_base;
 
     // Waypoints inside a straight stretch go, the first and the last and each corner stay, and a
     // turn back on the same line stays: the path rests there.

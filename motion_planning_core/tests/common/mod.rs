@@ -25,7 +25,8 @@ use nalgebra::{Isometry3, Point3};
 use occupancy_map::{Bounds, Scan, VoxelBox, VoxelMap};
 use robot_description::ArmId;
 
-use crate::openarm_v2::{self, JOINTS, LEFT, RIGHT, fixed_base};
+use crate::openarm_v2::{self, JOINTS, LEFT, RIGHT};
+use kinematics_properties::fixed_base;
 
 /// The samples of a line `on_line` compares a pose with: the pose's nearest sample lies at
 /// most half a sample from its nearest point of the line, which `on_line` allows.

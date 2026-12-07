@@ -5,6 +5,7 @@
 
 use chain_kinematics::nalgebra::{Isometry3, Vector3};
 use chain_kinematics::{BaseFrame, Chain, ChainError, ChainSpec, JointSelection, MountError};
+use kinematics_properties::fixed_base;
 
 const LIFTED: &str = r#"<?xml version="1.0"?><robot name="lifted">
   <link name="base"/><link name="column"/><link name="carriage"/><link name="arm_base"/>
@@ -134,9 +135,7 @@ fn a_joint_above_the_base_is_no_joint_of_the_chain() {
 fn forward_kinematics_through_the_mount_is_the_urdfs_chain() {
     let (arm, whole) = (arm(), whole());
     let base_at_zero = arm.base_frame_at(&[0.0]).expect("one lift position");
-    let root = whole
-        .base_frame_at(&[])
-        .expect("the root's chain stands on the root");
+    let root = fixed_base(&whole);
     for lift in LIFT_POSITIONS {
         let base = arm.base_frame_at(&[lift]).expect("one lift position");
         let raised =

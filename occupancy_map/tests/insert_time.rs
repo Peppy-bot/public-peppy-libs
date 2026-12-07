@@ -23,7 +23,8 @@ use robot_description::states;
 mod arms;
 #[path = "common/slab.rs"]
 mod slab;
-use arms::{OPENARM_V2, OPENARM_V2_ARMS, fixed_base, posture};
+use arms::{OPENARM_V2, OPENARM_V2_ARMS, posture};
+use kinematics_properties::fixed_base;
 use slab::box_entry;
 
 /// The frames the test times, each into a map of its own.
@@ -166,7 +167,7 @@ fn time_one_640x360_frame() {
     let placed: Vec<_> = arms
         .iter()
         .zip(&ready)
-        .map(|(arm, q)| arm.place(&fixed_base(arm), q))
+        .map(|(arm, q)| arm.place(&fixed_base(arm.chain()), q))
         .collect();
     let scene = Scene {
         boxes: vec![
@@ -178,7 +179,7 @@ fn time_one_640x360_frame() {
             .iter()
             .zip(&ready)
             .map(|(arm, q)| {
-                let ee = arm.chain().at(&fixed_base(arm), q).ee_pose();
+                let ee = arm.chain().at(&fixed_base(arm.chain()), q).ee_pose();
                 (ee.translation.vector.into(), 0.035)
             })
             .collect(),
@@ -191,7 +192,7 @@ fn time_one_640x360_frame() {
     let frame = render(&camera, &camera_in_root, &scene);
     let padding = Padding::new(1.0, 0.03).expect("a valid padding");
     let masks: Vec<_> = arms.iter().map(|arm| arm.mask(padding)).collect();
-    let bases: Vec<_> = arms.iter().map(fixed_base).collect();
+    let bases: Vec<_> = arms.iter().map(|arm| fixed_base(arm.chain())).collect();
     let empty_map = || {
         VoxelMap::new(
             root.clone(),

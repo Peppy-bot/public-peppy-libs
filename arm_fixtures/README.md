@@ -22,7 +22,6 @@ arm_fixtures = { git = "https://github.com/Peppy-bot/public-peppy-libs", package
 | `driven(model)` | the model held to a backbone's two arms, on a fixed body or on the platform's lift |
 | `description(model)` | the model's bundled description |
 | `bundled_arm(model, arm)` | an arm of the model, built from its bundled description |
-| `fixed_base(arm)` | where an OpenArm arm's base stands, on fixed joints alone |
 | `meshes(model)` | the model's meshes folder (`robot_description::Model::meshes_folder`) |
 | `platform_lift()` | the platform's lift |
 | `POSE_TEST_Q`, `BOTH_HELD` | an in-limit pose of v1's left arm, and where both arms stand in the path tests |

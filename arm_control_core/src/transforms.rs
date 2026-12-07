@@ -122,7 +122,8 @@ mod tests {
 
     use super::*;
     use crate::robot::arm_name;
-    use arm_fixtures::{PLATFORM, V1, V2, bundled_arm, description, fixed_base, platform_lift};
+    use arm_fixtures::{PLATFORM, V1, V2, bundled_arm, description, platform_lift};
+    use kinematics_properties::fixed_base;
 
     /// When the transforms of the tests start: a time of its own, apart from
     /// [`MEASURED`].
@@ -193,7 +194,7 @@ mod tests {
             .expect("the transforms of a measurement within the joints' limits");
         for arm in PerArm::<(), ARMS>::ids() {
             let built = bundled_arm(model, arm);
-            let base = fixed_base(&built);
+            let base = fixed_base(built.chain());
             let reported = base.root_pose(&built.at(&base, &joints[arm]).ee_pose());
             let grasp_link = &description.arms()[arm.place()].grasp_link;
             let composed = place_of(grasp_link, &message, description);

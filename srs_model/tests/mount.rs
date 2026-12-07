@@ -2,6 +2,7 @@
 //! with a wheel on a continuous joint off the root. The arm loads with its seven joints,
 //! and every root-frame read places the base where the lift stands.
 
+use kinematics_properties::fixed_base;
 use srs_model::chain_kinematics::{Chain, ChainSpec, JointSelection, PRECISION_M};
 use srs_model::nalgebra::{Isometry3, Translation3};
 use srs_model::{Arm, JointVec, plan_line};
@@ -133,9 +134,7 @@ fn a_lifted_arm_loads_with_its_seven_joints() {
 #[test]
 fn root_frame_forms_take_the_base_where_the_lift_stands() {
     let (arm, whole) = (arm(), whole());
-    let root = whole
-        .base_frame_at(&[])
-        .expect("the root's chain stands on the root");
+    let root = fixed_base(&whole);
     for lift in LIFT_POSITIONS {
         let base = arm.base_frame_at(&[lift]).expect("one lift position");
         for q in ARM_CONFIGURATIONS {

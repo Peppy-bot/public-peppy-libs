@@ -140,10 +140,8 @@ mod tests {
     use super::*;
     use crate::properties::sides;
     use hegel::generators as gs;
-    use kinematics_properties::{TOLERANCE, configs};
+    use kinematics_properties::{TOLERANCE, configs, fixed_base};
     use nalgebra::{Point3, Vector3};
-
-    use crate::test_support::fixed_base;
 
     fn fk() -> &'static ForwardKinematics {
         crate::test_support::v1_fk("left")
@@ -152,7 +150,7 @@ mod tests {
     #[test]
     fn loads_seven_revolute_chain() {
         let fk = fk();
-        let posed = fk.at(&fixed_base(fk), &[0.0; ARM_DOF]);
+        let posed = fk.at(&fixed_base(fk.chain()), &[0.0; ARM_DOF]);
         for i in 0..ARM_DOF {
             let n = posed.axis_base(i).norm();
             assert!((n - 1.0).abs() < 1e-9, "joint {i} axis not unit: {n}");
@@ -163,7 +161,7 @@ mod tests {
     fn point_root_jacobian_matches_finite_difference(tc: hegel::TestCase) {
         let h = 1e-6;
         let fk = crate::test_support::v1_fk(tc.draw(sides()));
-        let base = fixed_base(fk);
+        let base = fixed_base(fk.chain());
         let q = tc.draw(configs(fk.limits()));
         let segment = tc.draw(gs::integers::<usize>().max_value(ARM_DOF - 1));
         // A fixed offset in the segment's frame, so the same material point is
@@ -192,7 +190,7 @@ mod tests {
     #[test]
     fn home_ee_is_above_shoulder() {
         let fk = fk();
-        let ee = fk.at(&fixed_base(fk), &[0.0; ARM_DOF]).ee_pose();
+        let ee = fk.at(&fixed_base(fk.chain()), &[0.0; ARM_DOF]).ee_pose();
         // At home the wrist center sits at ~(0, 0.436, 0.1225) in base frame.
         // Mainly a smoke check that the base transform applied.
         let w = ee.translation.vector;
@@ -218,7 +216,7 @@ mod tests {
         // fixed mount transform.
         let fk = fk();
         let q = [0.3, -0.4, 0.5, 0.6, -0.2, 0.1, 0.7];
-        let posed = fk.at(&fixed_base(fk), &q);
+        let posed = fk.at(&fixed_base(fk.chain()), &q);
         let via_mount = posed.base_from_root() * posed.link_pose_root(ARM_DOF - 1);
         let ee = posed.ee_pose();
         assert!((via_mount.translation.vector - ee.translation.vector).norm() < 1e-12);
@@ -232,12 +230,12 @@ mod tests {
         let left = crate::test_support::v1_fk("left");
         let right = crate::test_support::v1_fk("right");
         let l = left
-            .at(&fixed_base(left), &[0.0; ARM_DOF])
+            .at(&fixed_base(left.chain()), &[0.0; ARM_DOF])
             .link_pose_root(0)
             .translation
             .vector;
         let r = right
-            .at(&fixed_base(right), &[0.0; ARM_DOF])
+            .at(&fixed_base(right.chain()), &[0.0; ARM_DOF])
             .link_pose_root(0)
             .translation
             .vector;

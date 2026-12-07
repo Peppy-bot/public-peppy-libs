@@ -791,6 +791,7 @@ impl<const N: usize> GoalSampler<N> for IkGoalSampler<N> {
 #[cfg(test)]
 pub(crate) mod tests {
     use chain_kinematics::{ChainSpec, JointSelection};
+    use kinematics_properties::fixed_base;
     use robot_description::{ArmId, RobotDescription};
 
     use super::*;
@@ -831,14 +832,6 @@ pub(crate) mod tests {
             },
         )
         .unwrap_or_else(|error| panic!("{}: {error}", arm.name))
-    }
-
-    /// The frame of `chain`'s base, which fixed joints alone carry on the robots these
-    /// tests build.
-    pub(crate) fn fixed_base<const N: usize>(chain: &Chain<N>) -> BaseFrame {
-        chain
-            .base_frame_at(&[])
-            .expect("the tests' chains stand on fixed joints")
     }
 
     /// OpenArm v2's left arm from its base to its grasp point.

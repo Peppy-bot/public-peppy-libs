@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use hegel::TestCase;
 use hegel::generators as gs;
-use kinematics_properties::{configs, unit_vectors};
+use kinematics_properties::{configs, fixed_base, unit_vectors};
 use srs_model::chain_kinematics::{PRECISION_M, PRECISION_RAD, interpolate, pose_miss};
 use srs_model::nalgebra::{Isometry3, Translation3, Unit, UnitQuaternion};
 use srs_model::{ELBOW, JointVec, plan_line};
 
 mod common;
+use common::arm;
 use common::properties::sides;
-use common::{arm, fixed_base};
 
 /// The joint whose zero is the wrist's singular surface.
 const WRIST_BEND: usize = 5;
@@ -33,7 +33,7 @@ const STRAY_RAD: f64 = 2.0 * PRECISION_RAD;
 #[hegel::test(test_cases = 200, seed = Some(69))]
 fn a_planned_line_walks_the_line_and_plays_on_it(tc: TestCase) {
     let arm = arm(tc.draw(sides()));
-    let base = fixed_base(arm);
+    let base = fixed_base(arm.chain());
     let joint_limits = arm.limits();
     let mut seed: JointVec = tc.draw(configs(joint_limits));
     match tc.draw(gs::integers::<u8>().max_value(2)) {
@@ -118,7 +118,7 @@ fn a_planned_line_walks_the_line_and_plays_on_it(tc: TestCase) {
 #[test]
 fn a_goal_out_of_reach_has_no_line() {
     let arm = arm("left");
-    let base = fixed_base(arm);
+    let base = fixed_base(arm.chain());
     let seed: JointVec = std::array::from_fn(|i| arm.limits()[i].midpoint());
     let start = arm.root_ee_pose(&base, &seed);
     let far = Isometry3::from_parts(
@@ -133,7 +133,7 @@ fn a_goal_out_of_reach_has_no_line() {
 #[test]
 fn a_goal_ten_meters_out_has_no_line() {
     let arm = arm("left");
-    let base = fixed_base(arm);
+    let base = fixed_base(arm.chain());
     let seed: JointVec = [0.0, 0.3, 0.0, 0.8, 0.0, 0.5, 0.0];
     let start = arm.root_ee_pose(&base, &seed);
     let far = Isometry3::from_parts(

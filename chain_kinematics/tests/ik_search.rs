@@ -11,10 +11,12 @@ use std::cell::Cell;
 use chain_kinematics::nalgebra::{Isometry3, UnitQuaternion, Vector3};
 use chain_kinematics::{Aims, Chain, ChainFrame, Draws, Ends, IkSolver, Limit, SEARCH_ITERATIONS};
 use common::properties::{chain_of, named_chain_of, permutations, unreachable_poses};
-use common::{fixed_base, openarm, so101};
+use common::{openarm, so101};
 use hegel::TestCase;
 use hegel::generators as gs;
-use kinematics_properties::{ChainProperty, TOLERANCE, configs, on_a_drawn_robot, poses};
+use kinematics_properties::{
+    ChainProperty, TOLERANCE, configs, fixed_base, on_a_drawn_robot, poses,
+};
 use urdf_rs::Robot;
 
 /// The error at which a descent converges, in meters and radians.

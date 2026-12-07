@@ -2,7 +2,7 @@
 name = "kinematics_properties"
 version = "0.1.0"
 edition = "2024"
-description = "The Hegel generators that the property tests of chain_kinematics, srs_model and collision_geometry share: robots of any serial shape, angles, unit vectors, rotations, configurations inside a chain's limits, and the tolerance the properties compare at. A dev-dependency of those crates."
+description = "What the tests over chains share: the Hegel generators of their properties (robots of any serial shape, angles, unit vectors, rotations, configurations inside a chain's limits), the tolerance the properties compare at, and the frame of a chain's base that fixed joints alone carry. A dev-dependency of chain_kinematics, srs_model, collision_geometry, motion_planning_core, occupancy_map, robot_description and arm_control_core."
 
 [workspace]
 

@@ -28,7 +28,8 @@ use common::{
     LEFT_ARM, LEFT_BASE, PLAN_SPARE_M, RIGHT_ARM, RIGHT_BASE, an_hour_from_now, distance_to_map,
     map, occupied_at, placed, plan_arm, positive,
 };
-use openarm_v2::{JOINTS, LEFT, RIGHT, fixed_base};
+use kinematics_properties::fixed_base;
+use openarm_v2::{JOINTS, LEFT, RIGHT};
 
 const VOXEL_M: f64 = 0.04;
 /// The half side of the map, in meters: past the arms' reach.

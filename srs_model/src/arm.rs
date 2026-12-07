@@ -317,10 +317,9 @@ impl Arm {
 mod tests {
     use super::*;
     use crate::properties::STRAIGHT_ELBOW_BAND;
-    use kinematics_properties::{TOLERANCE, configs};
+    use kinematics_properties::{TOLERANCE, configs, fixed_base};
 
     use crate::openarm_v1::{base, urdf_path};
-    use crate::test_support::fixed_base;
 
     #[test]
     fn from_urdf_file_loads_and_reports_limits() {
@@ -360,12 +359,12 @@ mod tests {
     }
 
     fn ee_in_root(arm: &Arm, q: &JointVec) -> Isometry3<f64> {
-        let base = fixed_base(&arm.fk);
+        let base = fixed_base(arm.fk.chain());
         base.root_pose(&arm.at(&base, q).ee_pose())
     }
 
     fn tip_in_root(arm: &Arm, q: &JointVec) -> Isometry3<f64> {
-        let base = fixed_base(&arm.fk);
+        let base = fixed_base(arm.fk.chain());
         base.root_pose(&arm.at(&base, q).tip_pose())
     }
 
@@ -375,7 +374,7 @@ mod tests {
         let before = ee_in_root(&arm, &RATE_Q);
         let dp = Vector3::new(3e-3, 0.0, 0.0);
         let q = arm.rate_step(
-            &fixed_base(&arm.fk),
+            &fixed_base(arm.fk.chain()),
             &RATE_Q,
             dp,
             Vector3::zeros(),
@@ -401,7 +400,7 @@ mod tests {
         // An absurd demand: the scaling must keep every joint inside its budget.
         let dp = Vector3::new(1.0, -1.0, 0.5);
         let q = arm.rate_step(
-            &fixed_base(&arm.fk),
+            &fixed_base(arm.fk.chain()),
             &RATE_Q,
             dp,
             Vector3::zeros(),
@@ -421,7 +420,7 @@ mod tests {
     fn rate_step_holds_still_on_a_zero_task() {
         let arm = rate_arm();
         let q = arm.rate_step(
-            &fixed_base(&arm.fk),
+            &fixed_base(arm.fk.chain()),
             &RATE_Q,
             Vector3::zeros(),
             Vector3::zeros(),
@@ -449,7 +448,7 @@ mod tests {
     #[test]
     fn a_mounted_tool_moves_the_ee_frame_and_leaves_the_tip_where_it_was() {
         let bare = rate_arm();
-        let base = fixed_base(&bare.fk);
+        let base = fixed_base(bare.fk.chain());
         let bare_tip = bare.at(&base, &RATE_Q).tip_pose();
         let bare_ee = bare.at(&base, &RATE_Q).ee_pose();
         assert_eq!(bare_tip, bare_ee, "with no tool the EE frame is the tip");
@@ -479,7 +478,7 @@ mod tests {
         // The whole point of the seam: a target expressed at the tool is reached at
         // the tool. A composition inverted anywhere lands a tool-length away.
         let arm = tooled_arm();
-        let base = fixed_base(&arm.fk);
+        let base = fixed_base(arm.fk.chain());
         let q = tc.draw(configs(arm.limits()));
         let seed = tc.draw(configs(arm.limits()));
         let target = arm.at(&base, &q).ee_pose();
@@ -514,7 +513,7 @@ mod tests {
         let ee_before = ee_in_root(arm, &RATE_Q);
         let dw = Vector3::new(0.0, 0.0, 1e-2);
         let q = arm.rate_step(
-            &fixed_base(&arm.fk),
+            &fixed_base(arm.fk.chain()),
             &RATE_Q,
             Vector3::zeros(),
             dw,

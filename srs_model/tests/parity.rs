@@ -22,10 +22,9 @@ mod common;
 
 use std::fmt::Write as _;
 
+use kinematics_properties::fixed_base;
 use srs_model::nalgebra::{Isometry3, Vector3};
 use srs_model::{ARM_DOF, ArmAnglePolicy, JointVec, Limit};
-
-use common::fixed_base;
 
 /// Deterministic in-limit sweep. A fixed lattice rather than an RNG so the
 /// fixture does not depend on any `rand` version.
@@ -121,7 +120,7 @@ impl Parity {
 /// Every quantity the OpenArm nodes read, for one side.
 fn record(side: &str) -> Parity {
     let arm = common::arm(side);
-    let base = fixed_base(arm);
+    let base = fixed_base(arm.chain());
     let limits = arm.limits();
     let mut g = Parity::default();
 

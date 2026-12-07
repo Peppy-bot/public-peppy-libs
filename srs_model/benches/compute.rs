@@ -17,6 +17,7 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 
+use kinematics_properties::fixed_base;
 use srs_model::{Arm, ArmAnglePolicy, JointVec};
 
 #[path = "../tests/common/openarm_v1.rs"]
@@ -25,9 +26,7 @@ mod openarm_v1;
 fn benchmarks(c: &mut Criterion) {
     let arm =
         Arm::from_urdf(openarm_v1::urdf(), openarm_v1::base("left")).expect("load fixture arm");
-    let base = arm
-        .base_frame_at(&[])
-        .expect("the fixture's arms stand on fixed joints");
+    let base = fixed_base(arm.chain());
     // A non-singular configuration and a non-trivial velocity.
     let q: JointVec = [0.3, -0.4, 0.2, 0.8, -0.5, 0.3, 0.6];
     let qd: JointVec = [0.4, -0.3, 0.5, -0.2, 0.6, -0.1, 0.3];

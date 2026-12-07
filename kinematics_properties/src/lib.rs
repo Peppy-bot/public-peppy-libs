@@ -1,11 +1,12 @@
 //! Hegel generators for property tests over chains: robots of any serial shape and
 //! mass, configurations inside a chain's limits, points, directions, rotations and
-//! poses in space, and the tolerance the properties share.
+//! poses in space, and the tolerance the properties share; and the frame of a chain's
+//! base that fixed joints alone carry, which the tests over chains pose at.
 
-use chain_kinematics::Limit;
 use chain_kinematics::nalgebra::{
     Isometry3, Rotation3, Translation3, Unit, UnitQuaternion, Vector3,
 };
+use chain_kinematics::{BaseFrame, Chain, Limit};
 use hegel::TestCase;
 use hegel::generators as gs;
 use std::f64::consts::PI;
@@ -55,6 +56,15 @@ pub fn poses(tc: &TestCase) -> Isometry3<f64> {
         Translation3::from(tc.draw(points())),
         UnitQuaternion::from_rotation_matrix(&tc.draw(rotations())),
     )
+}
+
+/// The frame of `chain`'s base, which fixed joints alone carry:
+/// [`Chain::base_frame_at`] with no mount positions. Panics, naming the mount's joints,
+/// on a chain whose mount has a joint that moves.
+pub fn fixed_base<const N: usize>(chain: &Chain<N>) -> BaseFrame {
+    chain
+        .base_frame_at(&[])
+        .expect("the chain's base stands on fixed joints")
 }
 
 /// The link every drawn robot ends in.

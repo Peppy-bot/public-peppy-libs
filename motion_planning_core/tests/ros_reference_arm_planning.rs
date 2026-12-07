@@ -47,7 +47,8 @@ use nalgebra::{Point3, Vector3};
 use robot_description::{OnShape, on_shape};
 use self_collision_model::SelfCollisionModel;
 
-use openarm_v2::{ARMS, JOINTS, fixed_base};
+use kinematics_properties::fixed_base;
+use openarm_v2::{ARMS, JOINTS};
 
 /// MoveIt's error codes of a refusal: a start outside a joint limit, a start in
 /// collision, and a goal state that is not valid; and of a planned path that MoveIt's

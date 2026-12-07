@@ -13,7 +13,8 @@ use chain_kinematics::nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector
 use chain_kinematics::{Chain, EeCaps, StepLimits, rate_step_toward};
 
 mod common;
-use common::{fixed_base, openarm, so101};
+use common::{openarm, so101};
+use kinematics_properties::fixed_base;
 
 const DT: f64 = 0.01;
 

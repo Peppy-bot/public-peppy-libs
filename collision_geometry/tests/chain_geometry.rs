@@ -5,7 +5,7 @@
 //! the chain's base: which links it holds, where it stands, and which points it holds, by
 //! the chain's rule.
 
-use chain_kinematics::{BaseFrame, Chain, ChainSpec, JointSelection, MountError};
+use chain_kinematics::{Chain, ChainSpec, JointSelection, MountError};
 use collision_geometry::GeometryError;
 use collision_geometry::chain::{
     BodyGeometry, BodyMask, ChainGeometry, LinkGeometry, Padding, Piece, PlacedMask,
@@ -21,8 +21,8 @@ use collision_geometry::urdf_collision::{CollisionGeometry, UrdfCollisions};
 use hegel::TestCase;
 use hegel::generators as gs;
 use kinematics_properties::{
-    ChainProperty, TIP, TOLERANCE, angles, configs, joint_name, link_name, on_a_drawn_robot,
-    placements, unit_vectors,
+    ChainProperty, TIP, TOLERANCE, angles, configs, fixed_base, joint_name, link_name,
+    on_a_drawn_robot, placements, unit_vectors,
 };
 use urdf_rs::{Axis, Joint, JointLimit, JointType, Link, LinkName, Robot, Vec3};
 
@@ -62,14 +62,6 @@ fn geometry_of<const N: usize>(urdf: &str) -> ChainGeometry<N> {
 }
 
 /// The index of a drawn item of `items`.
-/// The frame of `geometry`'s base: every chain here stands on the root or on fixed joints.
-fn fixed_base<const N: usize>(geometry: &ChainGeometry<N>) -> BaseFrame {
-    geometry
-        .chain()
-        .base_frame_at(&[])
-        .expect("the chain stands on fixed joints")
-}
-
 fn drawn_index<T>(tc: &TestCase, items: &[T]) -> usize {
     tc.draw(
         gs::integers::<usize>()
@@ -254,7 +246,7 @@ fn the_chain_carries_the_links_its_joints_move(tc: TestCase) {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let urdf = dressed_urdf::<N>(tc, robot);
             let geometry = geometry_of::<N>(&urdf);
-            let base = fixed_base(&geometry);
+            let base = fixed_base(geometry.chain());
             let mut carried: Vec<&str> = geometry.links().iter().map(LinkGeometry::name).collect();
             carried.sort_unstable();
             let mut moved: Vec<String> = (1..=N)
@@ -282,12 +274,7 @@ fn the_chain_carries_the_links_its_joints_move(tc: TestCase) {
                 &spec(&joints),
             )
             .expect("a drawn robot is a valid chain");
-            let tip = chain.root_ee_pose(
-                &chain
-                    .base_frame_at(&[])
-                    .expect("the chain stands on the root"),
-                &q,
-            );
+            let tip = chain.root_ee_pose(&fixed_base(&chain), &q);
             let placed = geometry.place(&base, &q);
             let (_, tip_pose) = placed
                 .links()
@@ -345,7 +332,7 @@ fn each_bounding_sphere_holds_its_piece(tc: TestCase) {
     impl ChainProperty for SphereHoldsPiece {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
-            let base = fixed_base(&geometry);
+            let base = fixed_base(geometry.chain());
             let q = tc.draw(configs(geometry.chain().limits()));
             for (link, piece) in geometry.place(&base, &q).pieces() {
                 let (center, radius) = piece.bounding_sphere();
@@ -373,7 +360,7 @@ fn a_point_within_the_offset_of_a_scaled_element_is_inside_its_link(tc: TestCase
     impl ChainProperty for WithinTheOffsetIsInside {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
-            let base = fixed_base(&geometry);
+            let base = fixed_base(geometry.chain());
             let q = tc.draw(configs(geometry.chain().limits()));
             let padding = tc.draw(paddings());
             let placed = geometry.place(&base, &q);
@@ -418,7 +405,7 @@ fn a_point_beyond_the_offset_of_every_scaled_element_of_a_link_is_outside_it(tc:
     impl ChainProperty for BeyondTheOffsetIsOutside {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
-            let base = fixed_base(&geometry);
+            let base = fixed_base(geometry.chain());
             let q = tc.draw(configs(geometry.chain().limits()));
             let padding = tc.draw(paddings());
             let placed = geometry.place(&base, &q);
@@ -461,7 +448,7 @@ fn the_grown_chain_answers_as_its_links_one_by_one(tc: TestCase) {
     impl ChainProperty for AnswersAsItsLinks {
         fn check<const N: usize>(tc: &TestCase, robot: &Robot) {
             let geometry = geometry_of::<N>(&dressed_urdf::<N>(tc, robot));
-            let base = fixed_base(&geometry);
+            let base = fixed_base(geometry.chain());
             let q = tc.draw(configs(geometry.chain().limits()));
             let padding = tc.draw(paddings());
             let placed = geometry.place(&base, &q);
@@ -550,7 +537,7 @@ fn one_link_holds(grown: &PlacedMask, point: &Point3<f64>) -> bool {
 fn a_point_past_the_rim_or_the_side_of_a_scaled_cylinder_is_inside_it_to_the_offset() {
     let padding = one_link_padding();
     let geometry = one_link(r#"<cylinder radius="0.05" length="0.2"/>"#);
-    let base = fixed_base(&geometry);
+    let base = fixed_base(geometry.chain());
     let mask = geometry.mask(padding);
     let grown = mask.at(&base, &[0.0]);
     let (radius, half_length) = (0.05 * padding.scale(), 0.1 * padding.scale());
@@ -583,7 +570,7 @@ fn a_point_past_the_rim_or_the_side_of_a_scaled_cylinder_is_inside_it_to_the_off
 fn a_point_past_the_corner_or_a_face_of_a_scaled_box_is_inside_it_to_the_offset() {
     let padding = one_link_padding();
     let geometry = one_link(r#"<box size="0.1 0.2 0.3"/>"#);
-    let base = fixed_base(&geometry);
+    let base = fixed_base(geometry.chain());
     let mask = geometry.mask(padding);
     let grown = mask.at(&base, &[0.0]);
     let corner = Vector3::new(0.05, 0.1, 0.15) * padding.scale();
@@ -621,7 +608,7 @@ fn a_point_past_a_vertex_or_a_face_of_a_scaled_mesh_is_inside_it_to_the_offset()
     let geometry = one_link(&format!(
         r#"<mesh filename="package://drawn/meshes/{CUBE}" scale="0.1 0.2 0.3"/>"#
     ));
-    let base = fixed_base(&geometry);
+    let base = fixed_base(geometry.chain());
     let hull = geometry.links()[0].pieces()[0].hull();
     let center = hull.center();
     let mask = geometry.mask(padding);
@@ -746,7 +733,7 @@ fn the_body_answers_for_a_point_as_a_chain_carrying_its_link(tc: TestCase) {
                 },
             )
             .expect("a dressed mount on a joint fits");
-            let base = fixed_base(&carrier);
+            let base = fixed_base(carrier.chain());
             let at = [mounted.unwrap_or(0.0)];
             let placed = carrier.place(&base, &at);
             let [(link, pose)] = <[_; 1]>::try_from(placed.links().collect::<Vec<_>>())

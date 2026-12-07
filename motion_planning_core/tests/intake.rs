@@ -26,7 +26,8 @@ use occupancy_map::{Bounds, Scan, VoxelMap};
 use robot_description::{ArmId, PerArm, states};
 
 use common::{MESHES, root_frame};
-use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, Robot, fixed_base, posture};
+use kinematics_properties::fixed_base;
+use openarm_v2::{ARMS, DESCRIPTION, JOINTS, LEFT, Robot, posture};
 
 /// The joints of both arms.
 const BOTH: usize = ARMS * JOINTS;
