@@ -879,11 +879,14 @@ mod tests {
     use control_core::time::nanoseconds;
     use hegel::TestCase;
     use hegel::generators as gs;
+    use node_test_support::parameters::base::{
+        MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, MIN_TURN_RATE_RAD_S,
+        ROTATE_TO_HEADING_MIN_ANGLE_RAD,
+    };
 
     use crate::config::{BaseAxes, BaseParameters, BaseParams, SlowestSpeeds};
     use crate::test_support::{
-        AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, MIN_TURN_RATE_RAD_S, PLATFORM_AXES,
-        ROTATE_TO_HEADING_MIN_ANGLE_RAD, move_axes, params, params_with, platform_move_axes,
+        AXES, PLATFORM_AXES, move_axes, params, params_with, platform_move_axes,
     };
 
     /// The profiles of the rig's axes, floored at the rig's slowest speeds.

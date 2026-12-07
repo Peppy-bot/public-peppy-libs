@@ -611,13 +611,16 @@ mod tests {
     use frame_tree::TransformRecord;
     use frame_tree::arithmetic::{IDENTITY, quaternion_of_yaw, rotate};
     use node_test_support::Logged;
+    use node_test_support::parameters::base::{
+        MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, ROTATE_TO_HEADING_MIN_ANGLE_RAD,
+        SMOOTHING_FREQUENCY_HZ,
+    };
     use tokio::sync::mpsc;
 
     use crate::config::{BaseParameters, SlowestSpeeds};
     use crate::test_support::{
-        AXES, MIN_BACKWARD_SPEED_M_S, MIN_FORWARD_SPEED_M_S, Named,
-        ROTATE_TO_HEADING_MIN_ANGLE_RAD, SMOOTHING_FREQUENCY_HZ, Unsent, at_one_second, move_axes,
-        params, placer, placer_holding, platform_move_axes,
+        AXES, Named, Unsent, at_one_second, move_axes, params, placer, placer_holding,
+        platform_move_axes,
     };
 
     fn drive_goal(

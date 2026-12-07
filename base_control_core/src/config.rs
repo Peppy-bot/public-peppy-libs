@@ -744,11 +744,11 @@ mod tests {
     use std::f64::consts::PI;
 
     use control_core::odometry::WheelGeometry;
-
-    use crate::test_support::{
-        ANGULAR_DEADBAND_RAD_S, LINEAR_DEADBAND_M_S, PLATFORM_AXES, PLATFORM_SLOWEST,
-        REST_LINEAR_M_S, SMOOTHING_FREQUENCY_HZ, params as parameters, params_with,
+    use node_test_support::parameters::base::{
+        ANGULAR_DEADBAND_RAD_S, LINEAR_DEADBAND_M_S, REST_LINEAR_M_S, SMOOTHING_FREQUENCY_HZ,
     };
+
+    use crate::test_support::{PLATFORM_AXES, PLATFORM_SLOWEST, params as parameters, params_with};
 
     /// What spoils one parameter of a base the node takes.
     type Spoil = fn(&mut BaseParams);

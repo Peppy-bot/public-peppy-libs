@@ -12,7 +12,7 @@ use control_core::odometry::WheelSetpoint;
 use control_core::port::PortError;
 use control_core::robot_tree::{Placer, RobotTree, mobile_robot_frame};
 use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
-pub use node_test_support::parameters::base::*;
+use node_test_support::parameters::base::*;
 use node_test_support::parameters::{CACHE_WINDOW_S, LOOKUP_TIMEOUT_S};
 
 use crate::config::{BaseAxes, BaseParams, SlowestSpeeds};
