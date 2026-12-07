@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use control_core::asking::READY_ASK_TIMEOUT;
 use control_core::fault::Fault;
-use control_core::node_clock::{NodeClock, clock_closed};
+use control_core::node_clock::NodeClock;
 use control_core::port::Messaging;
 use control_core::robot_tree::RobotTree;
 use frame_tree::arithmetic::IDENTITY;
@@ -420,11 +420,12 @@ async fn the_simulation_clock_reads_its_domains_ticks_and_their_end_ends_the_nod
         .await
         .expect("the end of the ticks stops the node");
     assert_eq!(clock.now_ns(), 9);
-    let closed = Fault::default();
-    clock_closed(&closed, "no wait of a lookup ends", || ());
     assert_eq!(
-        fault.take().map(|reason| reason.to_string()),
-        closed.take().map(|reason| reason.to_string())
+        fault.take().map(|reason| reason.to_string()).as_deref(),
+        Some(
+            "the simulation clock of the node closed: no wait of a lookup ends past its last \
+             tick, so the node exits for its restart policy to subscribe again"
+        )
     );
 }
 
