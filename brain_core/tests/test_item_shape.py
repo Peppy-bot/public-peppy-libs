@@ -283,3 +283,50 @@ def test_an_item_keeps_the_points_of_the_look_that_last_saw_it_and_a_place_clear
     state.clear_held_placed(gripper, item.item_id, (0.4, 0.1, 0.5), None)
     assert item.points is None
     assert state.mint_from_pose((0.5, 0.1, 0.7), None, 3).points is None
+
+
+BOWL_BOX = ItemShape((0.30, -0.20, 0.47), (0.16, 0.16, 0.06), 0.0)
+LIME_IN_THE_BOWL_BOX = ItemShape((0.30, -0.20, 0.48), (0.06, 0.06, 0.08), 0.0)
+LARGER_BOX = ItemShape((0.31, -0.20, 0.47), (0.20, 0.18, 0.06), 0.0)
+
+
+def remembered_bowl(state: State, points: np.ndarray):
+    [bowl] = state.remember([Detection("bowl", (0.30, -0.20, 0.47), 0.9, shape=BOWL_BOX, points=points)], 1, coverage=Coverage(every_label=True))
+    return bowl
+
+
+def test_a_look_that_leaves_the_known_box_of_an_item_leaves_its_known_points():
+    state = State(parse_limbs("left_arm:left_gripper"), "t0")
+    bowl_points = np.array([[0.30, -0.20, 0.47]], dtype=np.float32)
+    lime_points = np.array([[0.30, -0.20, 0.50]], dtype=np.float32)
+    bowl = remembered_bowl(state, bowl_points)
+    # The depth step now fits the box of the lime in the bowl to the bowl.
+    state.remember([Detection("bowl", (0.30, -0.20, 0.48), 0.9, shape=LIME_IN_THE_BOWL_BOX, points=lime_points)], 2, coverage=Coverage(every_label=True))
+    assert bowl.shape.sides[:2] == BOWL_BOX.sides[:2] and bowl.points is bowl_points
+
+
+def test_a_look_with_another_box_gives_the_item_the_points_of_that_look():
+    state = State(parse_limbs("left_arm:left_gripper"), "t0")
+    bowl = remembered_bowl(state, np.array([[0.30, -0.20, 0.47]], dtype=np.float32))
+    seen = np.array([[0.31, -0.20, 0.47]], dtype=np.float32)
+    state.remember([Detection("bowl", (0.31, -0.20, 0.47), 0.9, shape=LARGER_BOX, points=seen)], 2, coverage=Coverage(every_label=True))
+    assert bowl.shape == LARGER_BOX and bowl.points is seen
+
+
+def test_a_look_with_no_points_clears_the_points_of_a_known_item():
+    state = State(parse_limbs("left_arm:left_gripper"), "t0")
+    bowl = remembered_bowl(state, np.array([[0.30, -0.20, 0.47]], dtype=np.float32))
+    state.remember([Detection("bowl", (0.30, -0.20, 0.47), 0.9)], 2, coverage=Coverage(every_label=True))
+    assert bowl.shape is None and bowl.points is None
+
+
+async def test_a_scan_of_a_box_with_no_depth_points_gives_no_points_and_no_shape():
+    scene = sd.render([])
+    frames = FrameStore()
+    frames.add_color(rgb_frame(sd.WIDTH, sd.HEIGHT, capture_index=3))
+    frames.add_depth(z16(scene.depth_m))
+    frames.depth_unit = 0.001
+    perceiver = Perceiver(frames, CameraModel(intrinsics=sd.CHEST.intrinsics), FixedPlacer(sd.CHEST.pose))
+    look = await perceiver.scan(FakeDetector([Box("table", 0.9, 150, 100, 170, 120)]), ["table"], CancelToken(), timeout_s=0.0)
+    [table] = look.detections
+    assert table.points is None and table.shape is None

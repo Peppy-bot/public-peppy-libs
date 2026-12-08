@@ -256,7 +256,7 @@ class Detection:
     # The item's depth points in the robot frame, (N, 3) float32, as
     # `item_points` found them; none when the box gave no points above the
     # surface.
-    points: Optional["np.ndarray"] = field(default=None, compare=False, repr=False)
+    points: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -308,7 +308,7 @@ class Item:
     shape: Optional[ItemShape] = None
     # The depth points of the look that last saw the item, robot frame,
     # (N, 3) float32; none like `shape`.
-    points: Optional["np.ndarray"] = field(default=None, compare=False, repr=False)
+    points: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
