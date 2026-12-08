@@ -358,8 +358,8 @@ fn shown_rounded(value: f64, round: fn(f64) -> f64) -> f64 {
 /// rest, or from the end of another leg, passes its end by at most its axis's
 /// bound, a turn also ending less than [`TURN_END_RAD`] short of it. A leg
 /// the limiter starts faster, as on a move admitted the moment a leader's
-/// stream ends while the base still rolls, passes it farther: the README's
-/// move_base section names that start. A base at rest outside its
+/// stream ends while the base still rolls, passes it farther, and the leg
+/// after it starts from where the base stands. A base at rest outside its
 /// tolerances always has a leg that runs. Within the position tolerance, a
 /// heading outside the yaw tolerance leaves more than [`TURN_END_RAD`] of its
 /// turn. Outside it, the drive runs toward

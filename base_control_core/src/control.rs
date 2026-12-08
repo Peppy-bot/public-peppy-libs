@@ -8,9 +8,13 @@
 //! Events run in arrival order: a wheel measurement, the leader's setpoint, an
 //! accepted goal, a robot stop. After each event, and at each wall-time poll,
 //! the loop runs every step that is due on the node's clock. The rules each
-//! step, measurement and goal follow are those of botshare_backbone's README
-//! ("The step", "The follower", "The robot stop", "The odometry and the
-//! reports", "Goals"):
+//! step, measurement and goal follow are this module's and those of the
+//! modules it runs: the follower's holds (`follower`), the reports that wait
+//! for a publish (`reports`), base_state's rest (`rest`), the checks and the
+//! admission of each goal ([`goal`](crate::goal)) and move_base's plan and
+//! steering (`move_control`). In this module, each step runs in order: the
+//! wheels judged at its time, the setpoint of the goal in flight, the
+//! limiter, the wheel setpoint, the reports and the end of the goal; and
 //! each wheel setpoint is control_core's [`WheelSetpoint::next`] within
 //! `BaseConfig::anchor_bound_rad`, an odometry epoch ends on
 //! `BaseConfig::wheel_reach_rad`, the wheels fall silent after
