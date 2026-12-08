@@ -23,10 +23,10 @@ class _Holding(Generic[Leader]):
 
 
 class LeaderHold(Generic[Leader]):
-    """The leader that holds a follower's leader slots, on one clock in
-    seconds (the node passes `time.monotonic()` readings). A leader is any
-    hashable key; a node keys each setpoint by its producer. No leader holds
-    at first."""
+    """The leader that holds a follower's leader slots, on one clock whose
+    readings share the window's unit (a node passes `time.monotonic()`
+    seconds). A leader is any hashable key; a node keys each setpoint by its
+    producer. No leader holds at first."""
 
     def __init__(self, window_s: float) -> None:
         self._window_s = require_positive("window_s", window_s)
