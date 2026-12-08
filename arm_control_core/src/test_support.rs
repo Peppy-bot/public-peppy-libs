@@ -4,8 +4,10 @@
 //! arm_fixtures' time, each arm measured where its planner holds it, how far a
 //! point stands from a segment, a placer over a tree of one fixed frame and a
 //! pose setpoint it places, a placer over a tree whose frame rises between two
-//! times, the limbs of one kind with the queues of their goals, move slots
-//! claimed as at a goal's admission, the one goal context of every goal, which
+//! times, the limbs of one kind with the queues of their goals, both arms ready
+//! to move as an admission reads them and the refusal of an admission that
+//! refuses, move slots claimed as at a goal's admission, the one goal context of
+//! every goal, which
 //! sees whether its slot is free when each end is built and reads and waits for
 //! a cancel its test raises, a goal of the lift, a measurement of it and the
 //! base it stands on, the goals of joint paths and where their shares report, a
@@ -41,14 +43,14 @@ use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::governor::{GovState, GuardAt, NearestPair, PathArms, PathBlocked};
 use crate::gripper_move::MoveGripperContext;
 use crate::lift::{LiftBase, LiftContext, LiftGoal, LiftRequest, LiftState, LiftStatus};
-use crate::liveness::{Readiness, SharedReadiness};
+use crate::liveness::{ArmReadiness, Readiness, SharedReadiness};
 use crate::planner::{
     Admitted, FinalPose, GoalEnd, JointPath, Measurement, MoveArmContext, MoveArmJointsContext,
     PathGoal, PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
 };
 use crate::robot::ARMS;
 use crate::settle::{ContactGap, Settle};
-use crate::streams::{ArmState, LeaderActivity, PoseSetpoint};
+use crate::streams::{Activity, ArmState, LeaderActivity, PoseSetpoint};
 
 /// The per-joint acceleration limits of the test planners: above the node's
 /// default (peppy.json5), so a move a test plays takes few ticks.
@@ -794,6 +796,37 @@ pub(crate) fn shared(readiness: Readiness) -> SharedReadiness {
     let shared = SharedReadiness::default();
     shared.set(readiness);
     shared
+}
+
+/// The followers of both arms, each delivering fresh state.
+pub(crate) fn fresh_arms() -> ArmReadiness {
+    PerArm::from_fn(|_| shared(Readiness::Fresh))
+}
+
+/// Both arms ready to move, as an action's admission reads them: fresh, no
+/// leader streaming, their move slots free.
+pub(crate) struct ReadyArms {
+    pub(crate) readiness: ArmReadiness,
+    pub(crate) activity: Activity,
+    pub(crate) move_slots: MoveSlots,
+}
+
+impl ReadyArms {
+    pub(crate) fn new() -> Self {
+        Self {
+            readiness: fresh_arms(),
+            activity: PerArm::from_fn(|_| LeaderActivity::on(Instants::Host)),
+            move_slots: PerArm::from_fn(|_| MoveSlot::default()),
+        }
+    }
+}
+
+/// The refusal of an admission that refuses.
+pub(crate) fn refusal<T, E>(admitted: Result<T, E>) -> E {
+    match admitted {
+        Ok(_) => panic!("the admission refuses the goal"),
+        Err(refused) => refused,
+    }
 }
 
 /// The lift's status as the loop shares it, written `reports`.

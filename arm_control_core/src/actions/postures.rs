@@ -667,13 +667,8 @@ mod tests {
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::robot::gripper_name;
     use crate::robot::postures_of;
-    use crate::test_support::{Witness, WitnessedEnd, limbs, seen, shared};
+    use crate::test_support::{Witness, WitnessedEnd, fresh_arms, limbs, seen};
     use arm_fixtures::{LEFT, RIGHT, V2, driven};
-
-    /// The followers of both arms, each delivering fresh state.
-    fn fresh_arms() -> ArmReadiness {
-        PerArm::from_fn(|_| shared(Readiness::Fresh))
-    }
 
     /// [`admit_posture`] on a robot whose arms deliver fresh state.
     fn admit(

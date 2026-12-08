@@ -670,6 +670,7 @@ mod tests {
 
     use crate::robot::arm_name;
     use crate::robot::postures_of;
+    use crate::test_support::{ReadyArms, refusal};
     use arm_fixtures::{LEFT, RIGHT, V2, driven};
 
     use hegel::TestCase;
@@ -820,36 +821,6 @@ mod tests {
         );
     }
 
-    /// The refusal of an admission that refuses.
-    fn refusal<T, E>(admitted: std::result::Result<T, E>) -> E {
-        match admitted {
-            Ok(_) => panic!("the admission refuses the goal"),
-            Err(refused) => refused,
-        }
-    }
-
-    /// Both arms ready to move: fresh, no leader streaming, their move slots
-    /// free.
-    struct Admission {
-        readiness: ArmReadiness,
-        activity: Activity,
-        move_slots: MoveSlots,
-    }
-
-    impl Admission {
-        fn ready() -> Self {
-            Self {
-                readiness: PerArm::from_fn(|_| {
-                    crate::test_support::shared(crate::liveness::Readiness::Fresh)
-                }),
-                activity: PerArm::from_fn(|_| {
-                    crate::streams::LeaderActivity::on(control_core::loop_time::Instants::Host)
-                }),
-                move_slots: PerArm::from_fn(|_| MoveSlot::default()),
-            }
-        }
-    }
-
     fn limits() -> JointLimits {
         PerArm::from_fn(|arm| arm_fixtures::bundled_arm(V2, arm).limits())
     }
@@ -870,9 +841,9 @@ mod tests {
     // when the move slot is taken; an admitted move claims its arm's slot.
     #[test]
     fn a_joint_move_is_admitted_on_a_free_arm_and_refused_otherwise() {
-        let admission = Admission::ready();
+        let admission = ReadyArms::new();
         let limits = limits();
-        let admit = |fields: &JointMoveFields<'_>, admission: &Admission| {
+        let admit = |fields: &JointMoveFields<'_>, admission: &ReadyArms| {
             admit_joint_move(
                 fields,
                 &limits,
@@ -913,7 +884,7 @@ mod tests {
     // coordinator takes continues it.
     #[tokio::test]
     async fn a_start_breaks_the_handlers_loop_once_the_coordinator_is_gone() {
-        let admission = Admission::ready();
+        let admission = ReadyArms::new();
         let limits = limits();
         let admitted = || {
             admit_joint_move(
@@ -943,7 +914,7 @@ mod tests {
     // that is gone gives `attempt_failed`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_plan_check_answers_what_the_coordinator_answers() {
-        let admission = Admission::ready();
+        let admission = ReadyArms::new();
         let placer = crate::test_support::placer_waiting(Duration::ZERO);
         let target = || TargetFields {
             frame: "base_link",

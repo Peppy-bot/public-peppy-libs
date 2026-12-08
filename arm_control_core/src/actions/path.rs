@@ -566,7 +566,7 @@ mod tests {
     use super::*;
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::liveness::Readiness;
-    use crate::test_support::shared;
+    use crate::test_support::{ReadyArms, refusal, shared};
     use arm_fixtures::{LEFT, RIGHT};
     use control_core::loop_time::Instants;
     use control_core::move_slot::MoveSlot;
@@ -791,9 +791,11 @@ mod tests {
     fn a_goal_on_an_arm_that_is_not_free_is_refused_naming_the_arm() {
         let both = ArmOrder::parse(&["left_arm", "right_arm"]).expect("both arms");
         let right = ArmOrder::parse(&["right_arm"]).expect("the right arm");
-        let move_slots = PerArm::from_fn(|_| MoveSlot::default());
-        let fresh = PerArm::from_fn(|_| shared(Readiness::Fresh));
-        let idle = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
+        let ReadyArms {
+            readiness: fresh,
+            activity: idle,
+            move_slots,
+        } = ReadyArms::new();
 
         let right_stale = PerArm::new([shared(Readiness::Fresh), shared(Readiness::Stale)]);
         let stale = Failure::new(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state);
@@ -1012,14 +1014,6 @@ mod tests {
         );
     }
 
-    /// The refusal of an admission that refuses.
-    fn refusal<T, E>(admitted: std::result::Result<T, E>) -> E {
-        match admitted {
-            Ok(_) => panic!("the admission refuses the goal"),
-            Err(refused) => refused,
-        }
-    }
-
     /// A coordinator that answers the start of the path with `started` and
     /// then has the shares report as `reports` gives.
     async fn coordinate(
@@ -1047,9 +1041,11 @@ mod tests {
     // A goal is refused with `rejected` for a value it does not take.
     #[test]
     fn a_goal_of_a_value_the_backbone_does_not_take_is_refused_before_any_claim() {
-        let readiness = PerArm::from_fn(|_| shared(Readiness::Fresh));
-        let activity = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
-        let move_slots = PerArm::from_fn(|_| MoveSlot::default());
+        let ReadyArms {
+            readiness,
+            activity,
+            move_slots,
+        } = ReadyArms::new();
         let refused = refusal(admit_joint_path(
             &goal(&["no_arm"], &[joints(0.10, 0.12)], None),
             &limits(),

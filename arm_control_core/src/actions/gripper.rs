@@ -239,24 +239,12 @@ macro_rules! gripper_move_handler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use control_core::loop_time::Instants;
-    use control_core::move_slot::MoveSlot;
     use robot_description::PerArm;
     use tokio::sync::mpsc;
 
-    use crate::liveness::Readiness;
     use crate::robot::gripper_name;
-    use crate::streams::LeaderActivity;
-    use crate::test_support::{Witness, shared};
+    use crate::test_support::{ReadyArms, Witness, refusal};
     use arm_fixtures::{LEFT, RIGHT};
-
-    /// The refusal of an admission that refuses.
-    fn refusal<T, E>(admitted: std::result::Result<T, E>) -> E {
-        match admitted {
-            Ok(_) => panic!("the admission refuses the goal"),
-            Err(refused) => refused,
-        }
-    }
 
     fn fields(gripper_name: &str, opening: f64) -> GripperGoalFields<'_> {
         GripperGoalFields {
@@ -273,9 +261,11 @@ mod tests {
     // handler's loop.
     #[tokio::test]
     async fn a_gripper_move_is_admitted_and_started_on_its_arm() {
-        let readiness = PerArm::from_fn(|_| shared(Readiness::Fresh));
-        let activity = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
-        let move_slots = PerArm::from_fn(|_| MoveSlot::default());
+        let ReadyArms {
+            readiness,
+            activity,
+            move_slots,
+        } = ReadyArms::new();
         let refused = refusal(admit_gripper_move(
             &fields(gripper_name(LEFT), f64::NAN),
             &readiness,
