@@ -277,6 +277,27 @@ mod tests {
         assert_eq!(tick.now, runtime.epoch);
     }
 
+    /// A reading of the runtime clock 5 s before the Unix epoch (ns).
+    const BEFORE_THE_UNIX_EPOCH_NS: i64 = -5_000_000_000;
+
+    fn clock_before_the_unix_epoch() -> Result<i64, String> {
+        Ok(BEFORE_THE_UNIX_EPOCH_NS)
+    }
+
+    // A runtime clock that reads before the Unix epoch gives the tick that reading, and the
+    // loop's instants lie at the epoch, as for a clock that reads no time.
+    #[test]
+    fn a_reading_before_the_unix_epoch_lies_at_the_epoch() {
+        let time = LoopTime::node(clock_before_the_unix_epoch, NodeClock::simulation().0);
+        let Instants::Clock(runtime) = time.instants() else {
+            panic!("the node's clock gives the runtime clock's instants");
+        };
+        let tick = time.tick_time();
+        assert_eq!(tick.now_ns, Some(BEFORE_THE_UNIX_EPOCH_NS));
+        assert_eq!(tick.now, runtime.epoch);
+        assert_eq!(time.instants().now(), runtime.epoch);
+    }
+
     // A reading before the last tick is a step back of the clock, which forgets the tick; a
     // reading at or after it is none, and with no tick there is nothing to go back from.
     #[test]
