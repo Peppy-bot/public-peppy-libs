@@ -272,7 +272,7 @@ fn an_empty_plan_to_take_is_refused() {
 }
 
 // The progress check runs on across the plans a follow takes, as the controller server resets
-// its progress checker at a goal alone: a base that stands still past the progress time fails
+// its progress checker when a follow starts (controller_server.cpp:536-538): a base that stands still past the progress time fails
 // the follow at the first cycle after it, a new plan taken between.
 #[test]
 fn the_progress_check_runs_on_across_the_plans() {

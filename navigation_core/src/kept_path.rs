@@ -1,8 +1,8 @@
-//! Whether a navigation keeps the path it has, as the branch
-//! CheckIfNewPathNeeded of Nav2 1.5.2's default trees decides it
+//! Whether a navigation keeps the path it has, as the last three steps of the
+//! branch CheckIfNewPathNeeded of Nav2 1.5.2's default trees decide it
 //! (nav2_bt_navigator behavior_trees
-//! navigate_to_pose_w_replanning_and_recovery.xml:19-26 and
-//! navigate_through_poses_w_replanning_and_recovery.xml:18-25): IsGoalNearby
+//! navigate_to_pose_w_replanning_and_recovery.xml:23-25 and
+//! navigate_through_poses_w_replanning_and_recovery.xml:22-24): IsGoalNearby
 //! on the path's length from the pose nearest the base, searched forward
 //! within a distance along the path from the pose its tick before found
 //! ([`GoalNearby`]); then TruncatePathLocal, which cuts the path to start at

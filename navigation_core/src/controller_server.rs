@@ -11,9 +11,10 @@
 //! gives no command that keeps the footprint off the obstacles
 //! ([`ControlError::NoValidControl`]). With a `failure_tolerance` of 0 the
 //! first cycle with no such command fails the follow. With a tolerance above
-//! 0 a cycle with none has no command, and the base gets zero velocity, until
-//! none has been valid for longer than the tolerance since the follow
-//! started or since its newest valid command; the follow then fails. A plan
+//! 0 a cycle with none gives [`Followed::NoCommand`], for which the caller
+//! sends zero velocity as the server publishes it, until none has been valid
+//! for longer than the tolerance since the follow started or since its newest
+//! valid command; the follow then fails. A plan
 //! the path handler cannot prune, and a base or a plan the controller cannot
 //! follow, end the follow for another cause.
 //!
@@ -59,13 +60,15 @@ pub enum Followed {
     Reached,
     /// The command for the base.
     Command(PlanarTwist),
-    /// No valid command within the failure tolerance: the base gets zero
-    /// velocity.
+    /// No valid command within the failure tolerance, for which the caller
+    /// sends zero velocity as the server publishes it
+    /// (controller_server.cpp:775-782).
     NoCommand,
 }
 
-/// Why a follow ends, one for each error of Nav2's FollowPath that a cycle
-/// gives (nav2_msgs action/FollowPath.action).
+/// Why a follow ends, by the error of Nav2's FollowPath that a cycle gives
+/// (nav2_msgs action/FollowPath.action): TF_ERROR is the error of two of them,
+/// [`FollowError::Prune`] and [`FollowError::Controller`].
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 pub enum FollowError {
     /// FAILED_TO_MAKE_PROGRESS (controller_server.cpp:746-750).

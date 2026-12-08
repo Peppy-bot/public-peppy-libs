@@ -14,7 +14,7 @@ use ros_reference::smac_2d::{PlannerParameters, SmootherParameters};
 use super::clouds::geometry_of;
 use super::finite::{multiplier, non_negative};
 
-/// How far a smoothed pose may lie from Smac's, in meters: the ticket's bound.
+/// How far a smoothed pose may lie from Smac's, in meters.
 pub const SMOOTHED_M: f64 = 1e-9;
 
 /// How far a pose's heading may lie from Smac's, in radians: Smac carries a heading as
