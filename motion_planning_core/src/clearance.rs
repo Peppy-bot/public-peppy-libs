@@ -789,6 +789,7 @@ fn short_if_nan(distance: f64) -> f64 {
 mod tests {
     use chain_kinematics::{ChainSpec, JointSelection};
     use collision_geometry::chain::ChainGeometry;
+    use collision_geometry::gjk::EPA_TOL;
     use control_core::positive_finite::PositiveFinite;
     use frame_tree::FrameName;
     use hegel::TestCase;
@@ -799,6 +800,7 @@ mod tests {
     use super::*;
     use crate::arm::tests::turn;
     use crate::arm::{Arm, SelfModel};
+    use crate::plan::tests::box_at;
     use crate::scene::{
         AttachRequest, ObjectRequest, PlanningScene, RobotLinks, RobotPart, ShapeFields,
     };
@@ -1586,36 +1588,11 @@ mod tests {
         );
     }
 
-    /// The tolerance of the checker's depth of an overlap: EPA's, far above the rounding
-    /// of the voxels' and the shapes' corners.
-    const DEPTH_RESOLUTION_M: f64 = 1e-9;
-
     /// Whether `overlap` names `pair` at `depth` within the checker's resolution.
     fn overlaps(overlap: &Option<Overlap>, pair: &Contact, depth: f64) -> bool {
-        overlap.as_ref().is_some_and(|overlap| {
-            overlap.pair == *pair && (overlap.depth - depth).abs() < DEPTH_RESOLUTION_M
-        })
-    }
-
-    /// A box `size` meters a side, at its object's origin, as motion_planning writes it.
-    fn cube(size: f64) -> ShapeFields {
-        ShapeFields {
-            kind: "box".to_string(),
-            dimensions: vec![size; 3],
-            mesh_vertices: Vec::new(),
-            mesh_triangles: Vec::new(),
-            position: [0.0; 3],
-            orientation: [0.0, 0.0, 0.0, 1.0],
-        }
-    }
-
-    /// An object `id` of the shape `shape` whose origin stands at `position`.
-    fn object_at(id: &str, position: [f64; 3], shape: ShapeFields) -> ObjectRequest {
-        ObjectRequest::Add {
-            id: id.to_string(),
-            pose: nalgebra::Isometry3::translation(position[0], position[1], position[2]),
-            shapes: vec![shape],
-        }
+        overlap
+            .as_ref()
+            .is_some_and(|overlap| overlap.pair == *pair && (overlap.depth - depth).abs() < EPA_TOL)
     }
 
     // `ONE_BOX` at 0 spans 5 cm each way from the origin, and the map's 2 cm voxels lie
@@ -1660,8 +1637,8 @@ mod tests {
         scene
             .apply_collision_objects(
                 &[
-                    object_at("cup", [0.0, 0.06, 0.0], cube(0.04)),
-                    object_at("shelf", [0.08, 0.0, 0.0], cube(0.1)),
+                    box_at("cup", [0.0, 0.06, 0.0], 0.04),
+                    box_at("shelf", [0.08, 0.0, 0.0], 0.1),
                 ],
                 &mut map,
             )
@@ -1737,7 +1714,7 @@ mod tests {
             ["link_2".to_string()],
         ));
         scene
-            .apply_collision_objects(&[object_at("item", [0.3, 0.0, 0.04], cube(0.04))], &mut map)
+            .apply_collision_objects(&[box_at("item", [0.3, 0.0, 0.04], 0.04)], &mut map)
             .expect("the item applies");
         scene
             .apply_attached_collision_object(
