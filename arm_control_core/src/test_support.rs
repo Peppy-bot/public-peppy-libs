@@ -53,13 +53,6 @@ use crate::robot::ARMS;
 use crate::settle::{ContactGap, Settle};
 use crate::streams::{Activity, ArmState, LeaderActivity, PoseSetpoint};
 
-/// The per-joint acceleration limits of the test planners: above the node's
-/// default (peppy.json5), so a move a test plays takes few ticks.
-const A_MAX: JointVec = [5.0; ARM_DOF];
-
-/// The control period of the test planners.
-const TEST_PERIOD: Duration = Duration::from_millis(10);
-
 /// The arms' parameters of the tests: node_test_support's arms' parameters,
 /// which the test rigs of the arms' backbones run too.
 pub(crate) fn arm_params() -> ArmParams {
@@ -94,21 +87,21 @@ pub(crate) fn gripper_step() -> f64 {
     params.max_gripper_rate_frac_s / f64::from(params.control_rate_hz)
 }
 
-/// The planner config of the tests: a 10 ms period, 10 rad/s on every
-/// joint, [`A_MAX`], a 1 m/s stream cap, joint limits of +-10 rad, a start
-/// tolerance of 0.01 rad, and the host's time with a runtime clock that
-/// gives no time, as the tests bind none.
+/// The planner config of the tests: [`arm_launch`]'s period, node_test_support's arms'
+/// joint velocity and acceleration caps and start tolerance, botshare_openarm_sim's stream
+/// cap, joint limits of +-10 rad, and the host's time with a runtime clock that gives no time,
+/// as the tests bind none.
 pub(crate) fn plan_config() -> PlanConfig {
     PlanConfig {
-        cycle_period: TEST_PERIOD,
-        max_joint_velocity_rad_s: [10.0; ARM_DOF],
-        max_joint_acceleration_rad_s2: A_MAX,
-        stream_ee_velocity_m_s: 1.0,
+        cycle_period: arm_launch().cycle_period,
+        max_joint_velocity_rad_s: arms::MAX_JOINT_VELOCITY_RAD_S,
+        max_joint_acceleration_rad_s2: arms::MAX_JOINT_ACCELERATION_RAD_S2,
+        stream_ee_velocity_m_s: 0.5,
         limits: [Limit {
             lo: -10.0,
             hi: 10.0,
         }; ARM_DOF],
-        start_tolerance_rad: 0.01,
+        start_tolerance_rad: arms::START_TOLERANCE_RAD,
         robot_frame: description(V1).root_link(),
         time: LoopTime::host(|| Err("clock not ready: the tests bind no clock".to_string())),
     }

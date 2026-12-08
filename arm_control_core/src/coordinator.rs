@@ -2057,6 +2057,7 @@ mod tests {
     use control_core::node_clock::{NodeClock, TickFeed};
     use control_core::port::PortError;
     use control_core::stream_window::SILENT_AFTER_NS;
+    use node_test_support::parameters::arms;
     use node_test_support::{Logged, RUNTIME_NS, runtime_clock};
     use robot_description::states;
     use srs_model::JointVec;
@@ -2092,8 +2093,8 @@ mod tests {
 
     /// Neither arm held for the lift's silence.
     const NOT_HELD: PerArm<Option<bool>, ARMS> = PerArm::new([None, None]);
-    // The node default; well below the 50 Hz Nyquist so it actually attenuates.
-    const CUTOFF_HZ: f64 = 15.0;
+    // The launchers' cutoff, below the loop's 50 Hz Nyquist, so the filter attenuates.
+    const CUTOFF_HZ: f64 = arms::VELOCITY_FILTER_CUTOFF_HZ;
 
     fn dq_filters() -> [LowPassFilter; ARM_DOF] {
         std::array::from_fn(|_| LowPassFilter::from_cutoff(CUTOFF_HZ, DT).unwrap())

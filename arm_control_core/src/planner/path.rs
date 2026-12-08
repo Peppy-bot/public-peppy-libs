@@ -1617,7 +1617,7 @@ mod tests {
         let (mut planners, judgment, verdict, mut done_rx) =
             left_path_measured_at(BOTH_HELD[LEFT], &[BOTH_TO], Duration::from_secs(1));
         let mut moved = BOTH_HELD[LEFT];
-        moved[1] += 0.02;
+        moved[1] += 0.1;
         let resumed = resume_judged_path(
             &mut planners,
             &judgment,
@@ -1631,8 +1631,8 @@ mod tests {
             outcome(done_rx.try_recv()),
             Some(Outcome::Failed(PathFailure::Failed(Failure::new(
                 FailureKind::PreconditionFailed,
-                "left_arm stands 0.020 rad at joint 2 from where it stood when the path was \
-                 taken, past the 0.010 rad start tolerance; send the path again"
+                "left_arm stands 0.100 rad at joint 2 from where it stood when the path was \
+                 taken, past the 0.050 rad start tolerance; send the path again"
             ))))
         );
     }
@@ -1642,8 +1642,8 @@ mod tests {
     /// judged to a run start within the tolerance of where it was taken but
     /// farther than it from the expected start, ends the path with
     /// `precondition_failed` in the words of an expected start, before the
-    /// path plays: the expected start lies 0.006 rad past where the arm was
-    /// taken at joint 2, and the run start 0.006 rad short of it.
+    /// path plays: the expected start lies 0.03 rad past where the arm was
+    /// taken at joint 2, and the run start 0.03 rad short of it.
     #[tokio::test]
     async fn a_run_start_off_the_expected_start_fails_the_path_in_its_words() {
         let mut planners = planners_holding(BOTH_HELD);
@@ -1651,7 +1651,7 @@ mod tests {
         let (_, claims) = claimed(&arms);
         let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
         let mut expected = BOTH_HELD[LEFT];
-        expected[1] += 0.006;
+        expected[1] += 0.03;
         let goal = PathGoal {
             expected_starts: vec![Some(expected)],
             ..path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims)
@@ -1673,7 +1673,7 @@ mod tests {
             &NO_STOP,
         );
         let mut moved = BOTH_HELD[LEFT];
-        moved[1] -= 0.006;
+        moved[1] -= 0.03;
         let resumed = resume_judged_path(
             &mut planners,
             &judgment,
@@ -1692,8 +1692,8 @@ mod tests {
             outcome(done_rx.try_recv()),
             Some(Outcome::Failed(PathFailure::Failed(Failure::new(
                 FailureKind::PreconditionFailed,
-                "left_arm stands 0.012 rad from expected_start_joint_positions at joint 2, past \
-                 the 0.010 rad start tolerance; plan the path from where the arm stands"
+                "left_arm stands 0.060 rad from expected_start_joint_positions at joint 2, past \
+                 the 0.050 rad start tolerance; plan the path from where the arm stands"
             ))))
         );
     }
@@ -1959,13 +1959,13 @@ mod tests {
     /// A path starts at the measured joints clamped into the joint limits:
     /// an elbow measuring just under its lower limit starts the path at the
     /// limit, where its command moves, and the path's first leg moves the arm.
-    /// So does an elbow 0.03 rad under its lower limit, past the 0.01 rad start
+    /// So does an elbow 0.1 rad under its lower limit, past the 0.05 rad start
     /// tolerance: once the path is planned, the arm's measured joints,
     /// clamped as the start was, stand at the start.
     #[tokio::test]
     async fn a_path_starts_at_the_measured_joints_clamped_into_the_limits() {
         let lower = planners_holding(BOTH_HELD)[LEFT].cfg.limits[3].lo;
-        for below in [0.004, 0.03] {
+        for below in [0.004, 0.1] {
             let mut under = BOTH_HELD[LEFT];
             under[3] = lower - below;
             let mut clamped = under;
@@ -2173,7 +2173,7 @@ mod tests {
             Err(Failure::new(
                 FailureKind::PreconditionFailed,
                 "right_arm stands 0.100 rad from expected_start_joint_positions at joint 3, past \
-                 the 0.010 rad start tolerance; plan the path from where the arm stands"
+                 the 0.050 rad start tolerance; plan the path from where the arm stands"
             ))
         );
         assert_eq!(moving, PerArm::new([false, false]), "no arm moves");

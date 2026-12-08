@@ -2386,8 +2386,16 @@ mod tests {
             }
             proposals += 1;
         }
-        // 0.4 rad at 0.1 rad a tick: four steps, and one.
-        assert_eq!(proposals, 5, "the hold proposes its steps and ends");
+        // 0.4 rad at the slowest joint's cap a tick: its steps, and one.
+        let slowest_step = arms::MAX_JOINT_VELOCITY_RAD_S
+            .into_iter()
+            .fold(f64::INFINITY, f64::min)
+            * cycle.as_secs_f64();
+        assert_eq!(
+            proposals,
+            (0.4 / slowest_step).ceil() as u32 + 1,
+            "the hold proposes its steps and ends"
+        );
         let free = tick_measuring(&mut planner, stood, &move_slot, at + cycle * 60).await;
         assert_eq!(free, held_at, "the ended hold moves no command");
     }
