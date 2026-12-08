@@ -31,15 +31,15 @@ fn no_goal_is_refused() {
 // gives its error.
 #[test]
 fn a_step_maps_the_goals_in_their_order() {
-    let named = Goals::new(vec!["first", "second", "third"]).expect("three goals");
+    let named = Goals::new(vec!["one", "three", "second"]).expect("three goals");
     let lengths = named.clone().map(str::len);
-    assert_eq!(lengths.clone().into_poses(), vec![5, 6, 5]);
+    assert_eq!(lengths.clone().into_poses(), vec![3, 5, 6]);
     assert_eq!(lengths.clone().try_map(Ok::<usize, ()>), Ok(lengths));
     let refused = named.try_map(|name| match name {
-        "first" => Ok(name),
+        "one" => Ok(name),
         other => Err(other),
     });
-    assert_eq!(refused, Err("second"));
+    assert_eq!(refused, Err("three"));
 }
 
 #[test]
