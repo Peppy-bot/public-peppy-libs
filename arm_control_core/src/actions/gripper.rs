@@ -262,7 +262,7 @@ mod tests {
     // gripper's goal channel, and a start whose coordinator is gone breaks the
     // handler's loop.
     #[tokio::test]
-    async fn a_gripper_move_is_admitted_and_started_on_its_arm() {
+    async fn a_gripper_move_is_admitted_and_started_on_its_gripper() {
         let ReadyArms {
             readiness,
             activity,
