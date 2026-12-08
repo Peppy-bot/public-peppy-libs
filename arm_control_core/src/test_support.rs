@@ -223,14 +223,24 @@ pub(crate) fn placer_on_a_moving_mount() -> Placer {
     )
 }
 
+/// Each arm's leader activity with no leader streaming.
+pub(crate) fn idle_activity() -> Activity {
+    PerArm::from_fn(|_| LeaderActivity::on(Instants::Host))
+}
+
+/// A free move slot for each arm.
+pub(crate) fn free_slots() -> MoveSlots {
+    PerArm::from_fn(|_| MoveSlot::default())
+}
+
 /// The limbs of one kind, each with no leader and a free move slot, and the
 /// queues that take their goals.
 pub(crate) fn limbs<G>() -> (Limbs<G>, PerArm<mpsc::Receiver<G>, ARMS>) {
     let (goal_txs, queues) = PerArm::from_fn(|_| mpsc::channel(1)).unzip();
     let limbs = Limbs {
         goal_txs,
-        move_slots: PerArm::from_fn(|_| MoveSlot::default()),
-        activity: PerArm::from_fn(|_| LeaderActivity::on(Instants::Host)),
+        move_slots: free_slots(),
+        activity: idle_activity(),
     };
     (limbs, queues)
 }
@@ -263,7 +273,7 @@ pub(crate) fn claimed_move_slot() -> (MoveSlot, Admitted) {
 /// admission claims them, and the claims in the order of
 /// `arms`.
 pub(crate) fn claimed(arms: &ArmOrder) -> (MoveSlots, Vec<Admitted>) {
-    let move_slots = PerArm::from_fn(|_| MoveSlot::default());
+    let move_slots = free_slots();
     let claims = arms
         .ids()
         .iter()
@@ -839,8 +849,8 @@ impl ReadyArms {
     pub(crate) fn new() -> Self {
         Self {
             readiness: fresh_arms(),
-            activity: PerArm::from_fn(|_| LeaderActivity::on(Instants::Host)),
-            move_slots: PerArm::from_fn(|_| MoveSlot::default()),
+            activity: idle_activity(),
+            move_slots: free_slots(),
         }
     }
 }

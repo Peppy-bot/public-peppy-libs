@@ -972,7 +972,7 @@ mod tests {
 
     use std::collections::VecDeque;
 
-    use crate::test_support::{placer_waiting, pose_setpoint};
+    use crate::test_support::{idle_activity, placer_waiting, pose_setpoint};
     use arm_fixtures::{LEFT, RIGHT, measured_at};
 
     /// The time on the runtime's paused clock a test grants a follower to
@@ -1001,10 +1001,6 @@ mod tests {
 
     fn latest<T>() -> Latest<T> {
         PerArm::from_fn(|_| watch::Sender::new(None))
-    }
-
-    fn activity() -> Activity {
-        PerArm::from_fn(|_| LeaderActivity::on(Instants::Host))
     }
 
     /// A placer whose tree holds the frame `mount` fixed 1 m above the robot
@@ -1405,7 +1401,7 @@ mod tests {
     // leader streaming; a malformed command before it is dropped.
     #[tokio::test(start_paused = true)]
     async fn each_slots_joint_command_reaches_its_arm_and_marks_its_leader() {
-        let (latest, activity) = (latest(), activity());
+        let (latest, activity) = (latest(), idle_activity());
         settle(follow_joint_commands(
             std::future::pending(),
             slot(vec![vec![0.0; ARM_DOF - 1], vec![0.1; ARM_DOF]]),
@@ -1430,7 +1426,7 @@ mod tests {
     // the other slot's command reaches its arm.
     #[tokio::test(start_paused = true)]
     async fn a_malformed_gripper_command_drives_no_arm_and_marks_no_leader() {
-        let (latest, activity) = (latest(), activity());
+        let (latest, activity) = (latest(), idle_activity());
         settle(follow_gripper_commands(
             std::future::pending(),
             slot(vec![(0.5, 30.0)]),
@@ -1563,7 +1559,7 @@ mod tests {
             next_right,
             placer,
             latest.clone(),
-            activity(),
+            idle_activity(),
         );
         tokio::select! {
             () = following => panic!("the setpoints stopped being followed"),

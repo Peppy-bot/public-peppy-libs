@@ -313,7 +313,7 @@ mod tests {
 
     use std::time::{Duration, SystemTime};
 
-    use crate::test_support::{TestBase, lift_status};
+    use crate::test_support::{TestBase, free_slots, lift_status};
     use arm_fixtures::platform_lift;
 
     /// The time the tests read on the runtime clock (ns).
@@ -339,8 +339,8 @@ mod tests {
             measured: watch::channel(state).1,
             lift_status: lift_status(lift_reports),
             lift_slot: MoveSlot::default(),
-            arm_slots: PerArm::from_fn(|_| MoveSlot::default()),
-            gripper_slots: PerArm::from_fn(|_| MoveSlot::default()),
+            arm_slots: free_slots(),
+            gripper_slots: free_slots(),
             base,
         }
     }

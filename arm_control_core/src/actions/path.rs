@@ -566,9 +566,8 @@ mod tests {
     use super::*;
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::liveness::Readiness;
-    use crate::test_support::{ReadyArms, refusal, shared};
+    use crate::test_support::{ReadyArms, free_slots, idle_activity, refusal, shared};
     use arm_fixtures::{LEFT, RIGHT};
-    use control_core::loop_time::Instants;
     use control_core::move_slot::MoveSlot;
 
     use control_core::positive_finite::PositiveFinite;
@@ -578,7 +577,6 @@ mod tests {
     use srs_model::TARGET_SLACK;
 
     use crate::robot::{ARMS, arm_in};
-    use crate::streams::LeaderActivity;
     use crate::test_support::{Witness, WitnessedEnd, seen, standing_at};
     use arm_fixtures::{V1, bundled_arm};
     use robot_description::PerArm;
@@ -808,7 +806,7 @@ mod tests {
             Some(stale)
         );
 
-        let left_streamed = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
+        let left_streamed = idle_activity();
         left_streamed[LEFT].note();
         assert_eq!(
             admit_arms(&both, &fresh, &left_streamed, &move_slots).err(),
@@ -822,7 +820,7 @@ mod tests {
             "a refused goal claims no arm"
         );
 
-        let right_busy = PerArm::from_fn(|_| MoveSlot::default());
+        let right_busy = free_slots();
         let _other = right_busy[RIGHT]
             .claim()
             .expect("another move holds the right arm");
@@ -845,7 +843,7 @@ mod tests {
             ))
         );
 
-        let left_held = PerArm::from_fn(|_| MoveSlot::default());
+        let left_held = free_slots();
         let _held = left_held[LEFT].hold(LIFT_GOAL_RUNS).expect("a free arm");
         assert_eq!(
             admit_arms(&both, &fresh, &idle, &left_held).err(),

@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arm_fixtures::{BOTH_HELD, LEFT, RIGHT, V2, driven, measured_at, platform_lift};
 use control_core::geometry::pose_arrays;
-use control_core::loop_time::{Instants, LoopTime};
+use control_core::loop_time::LoopTime;
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::{NodeClock, wire_from_ns};
 use control_core::positive_finite::PositiveFinite;
@@ -64,11 +64,10 @@ use crate::planner::{
 };
 use crate::robot::{ARMS, JointLimits, arm_name, gripper_name};
 use crate::settle::{ContactGap, PoseTolerance, Settle};
-use crate::streams::{
-    ArmState, GovernorConfig, GripperCommand, GripperState, Latest, LeaderActivity,
-};
+use crate::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, Latest};
 use crate::test_support::{
-    TestBase, arm_params, gripper_step, lift_status, limbs, placer_on_a_moving_mount, plan_config,
+    TestBase, arm_params, free_slots, gripper_step, idle_activity, lift_status, limbs,
+    placer_on_a_moving_mount, plan_config,
 };
 use crate::transforms::JointTransforms;
 use crate::upstream::Upstream;
@@ -1492,7 +1491,7 @@ async fn the_listeners_hand_each_stream_to_the_loop_field_for_field() {
     let (joint_commands, pose_commands, gripper_commands, joint_states, gripper_states) =
         (latest(), latest(), latest(), latest(), latest());
     let lift_state = watch::channel(None).0;
-    let activity = PerArm::from_fn(|_| LeaderActivity::on(Instants::Host));
+    let activity = idle_activity();
     let (governor, _) = watch::channel(GovernorConfig {
         enabled: true,
         d_stop: 0.0,
@@ -2417,8 +2416,8 @@ fn lift_admission(lift_reports: bool) -> LiftAdmission<TestBase> {
         .1,
         lift_status: lift_status(lift_reports),
         lift_slot: MoveSlot::default(),
-        arm_slots: PerArm::from_fn(|_| MoveSlot::default()),
-        gripper_slots: PerArm::from_fn(|_| MoveSlot::default()),
+        arm_slots: free_slots(),
+        gripper_slots: free_slots(),
         base: TestBase::resting(),
     }
 }

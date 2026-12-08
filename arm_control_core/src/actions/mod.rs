@@ -191,6 +191,7 @@ async fn collect_ends<T>(
 mod tests {
     use super::*;
     use crate::lift::LIFT_GOAL_RUNS;
+    use crate::test_support::free_slots;
     use arm_fixtures::{LEFT, RIGHT};
     use control_core::loop_time::Instants;
 
@@ -264,7 +265,7 @@ mod tests {
     /// limbs claimed before it.
     #[test]
     fn claiming_the_slots_of_a_goal_frees_them_all_on_a_busy_one() {
-        let move_slots = PerArm::<MoveSlot, ARMS>::from_fn(|_| MoveSlot::default());
+        let move_slots = free_slots();
         let both = claim_slots(&[LEFT, RIGHT], &move_slots, &ARM_WORDS).expect("free slots");
         assert_eq!(both.len(), 2);
         assert!(move_slots.iter().all(MoveSlot::is_claimed));
