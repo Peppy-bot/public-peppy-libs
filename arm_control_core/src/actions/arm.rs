@@ -605,13 +605,15 @@ macro_rules! arm_move_handlers {
 
         /// Expose `check_arm_move`: validate its fields as `move_arm` does,
         /// give an error reply where `move_arm` refuses (a value it does not
-        /// take, no fresh follower state, a streaming leader, the arm busy
-        /// with a move or, on a robot with a lift, held by a goal of
-        /// lift_motion), then ask the coordinator, which asks the arm's
-        /// planner for a plan from the held setpoint and moves nothing. The
-        /// answer is whether a plan exists: the time the move would take, or
-        /// the words of the `move_arm` failure. A coordinator that does not
-        /// answer gives `attempt_failed`. Serves until the node stops.
+        /// take, a target the robot's tree cannot place, in the kind of the
+        /// placement, no fresh follower state, the lift's position sensing
+        /// silent, a streaming leader, the arm busy with a move or, on a robot
+        /// with a lift, held by a goal of lift_motion), then ask the
+        /// coordinator, which asks the arm's planner for a plan from the held
+        /// setpoint and moves nothing. The answer is whether a plan exists:
+        /// the time the move would take, or the words of the `move_arm`
+        /// failure. A coordinator that does not answer gives `attempt_failed`.
+        /// Serves until the node stops.
         pub(crate) async fn run_check_arm_move(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
