@@ -167,12 +167,16 @@ async def test_next_message_prefers_cancellation_over_a_ready_message():
     assert await runtime._next_message(subscription, token) is None
 
 
-async def run_gated(messages, handle, **kwargs):
+# The time (s) the clock of the gate reads in the tests that set it.
+NOW_S = 100.0
+
+
+async def run_gated(messages, handle, now_s=time.time, **kwargs):
     token = FakeToken()
     subscription = FakeSubscription(messages)
     task = asyncio.create_task(
         runtime.consume_gated(
-            subscription, token, "test", time.time, 0.25, handle, **kwargs
+            subscription, token, "test", now_s, 0.25, handle, **kwargs
         )
     )
     await asyncio.wait_for(subscription.drained(), 2.0)
@@ -216,13 +220,44 @@ async def test_consume_gated_passes_a_message_with_no_timestamp():
 async def test_consume_gated_hands_each_message_its_peer():
     handled = []
     await run_gated(
-        [
-            Message(time.time(), "first", peer="alpha"),
-            Message(time.time(), "second", peer="bravo"),
-        ],
+        [Message(NOW_S, "first", peer="alpha"), Message(NOW_S, "second", peer="bravo")],
         lambda peer, m: handled.append((peer, m.value)),
+        now_s=lambda: NOW_S,
     )
     assert handled == [("alpha", "first"), ("bravo", "second")]
+
+
+async def test_consume_gated_logs_a_peers_run_once_whatever_another_peer_sends(capsys):
+    # Alpha's stale run and its rejected run each log once while bravo's
+    # messages pass between them; alpha's own message that passes ends both
+    # runs, and its next runs log again.
+    handled = []
+
+    def handle(peer, m):
+        if m.value == "bad":
+            raise SetpointError("bad value")
+        handled.append((peer, m.value))
+
+    old = NOW_S - 60.0
+    await run_gated(
+        [
+            Message(old, "old", peer="alpha"),
+            Message(NOW_S, "good", peer="bravo"),
+            Message(old, "old", peer="alpha"),
+            Message(NOW_S, "bad", peer="alpha"),
+            Message(NOW_S, "good", peer="bravo"),
+            Message(NOW_S, "bad", peer="alpha"),
+            Message(NOW_S, "good", peer="alpha"),
+            Message(old, "old", peer="alpha"),
+            Message(NOW_S, "bad", peer="alpha"),
+        ],
+        handle,
+        now_s=lambda: NOW_S,
+    )
+    out = capsys.readouterr().out
+    assert out.count("stale, future-stamped, or unstampable") == 2
+    assert out.count("rejected: bad value") == 2
+    assert handled == [("bravo", "good"), ("bravo", "good"), ("alpha", "good")]
 
 
 async def test_consume_gated_awaits_an_awaitable_handler_in_order():

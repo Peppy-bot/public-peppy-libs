@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import math
 import time
+from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Protocol, TypeVar
 
@@ -176,32 +177,34 @@ async def consume_gated(
     A SetpointError rejects the message (on_reject may raise an alert; a
     later conforming message calls on_conform); any other handler surprise,
     e.g. a sim clock before its first tick, logs and continues, never
-    killing the stream task.
+    killing the stream task. Stale and rejected messages log once a run of
+    them per peer, so one peer's run is logged once whatever the other peers
+    of the stream send meanwhile.
     """
     # A NaN timeout would make the age comparison vacuous and disarm the gate.
     require_positive("stale_timeout_s", stale_timeout_s)
-    rejected = Latch()
-    stale = Latch()
+    rejected = defaultdict(Latch)
+    stale = defaultdict(Latch)
     async for peer, message in messages(subscription, token, label):
         try:
             if message.timestamp is not None:
                 age_s = now_s() - message.timestamp
                 if not math.isfinite(age_s) or abs(age_s) > stale_timeout_s:
-                    stale.trip(f"{label} stale, future-stamped, or unstampable on arrival; dropping")
+                    stale[peer].trip(f"{label} stale, future-stamped, or unstampable on arrival; dropping")
                     continue
-            stale.clear()
+            stale[peer].clear()
             handled = handle(peer, message)
             if inspect.isawaitable(handled):
                 await handled
         except SetpointError as e:
-            rejected.trip(f"{label} rejected: {e}")
+            rejected[peer].trip(f"{label} rejected: {e}")
             if on_reject is not None:
                 await on_reject(str(e))
             continue
         except Exception as e:
-            rejected.trip(f"{label} handling failed: {e!r}")
+            rejected[peer].trip(f"{label} handling failed: {e!r}")
             continue
-        rejected.clear()
+        rejected[peer].clear()
         if on_conform is not None:
             await on_conform()
 
