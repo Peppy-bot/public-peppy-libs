@@ -128,7 +128,7 @@ use ompl_bridge::{
 use crate::arm::{ArmSet, Moving};
 use crate::arms::Arms;
 use crate::chomp;
-use crate::clearance::{Contact, Reading, Surroundings, TERMS, term_clearances};
+use crate::clearance::{Overlap, Reading, Surroundings, TERMS, term_clearances};
 use crate::goal::{Goal, GoalSampler, PlacedGoal, frame_pose_at};
 use crate::path_orientation::{Holder, PathOrientation, PathOrientations, Turned};
 use crate::scene::Objects;
@@ -299,8 +299,9 @@ pub enum StartFault {
         high: f64,
         tolerance: f64,
     },
+    /// The pair the start touches and how deep it overlaps.
     #[error("the start is in contact: {0}")]
-    InCollision(Contact),
+    InCollision(Overlap),
     /// The nearest pair of a body and the map or an object, out of contact, nearer than
     /// `min_clearance_m` at the start, and that clearance (m).
     #[error("the start keeps {reading}, inside the clearance {clearance:.4} m")]
@@ -763,8 +764,8 @@ pub(crate) fn start_clear<const N: usize, const D: usize>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let start = Arms::<N, D>::join(&inside);
-    if let Some(contact) = scene.surroundings([0.0; TERMS]).contact(arms, &start) {
-        return Err(StartFault::InCollision(contact));
+    if let Some(overlap) = scene.surroundings([0.0; TERMS]).contact(arms, &start) {
+        return Err(StartFault::InCollision(overlap));
     }
     let nearest = scene
         .surroundings(term_clearances(min_clearance_m))
@@ -2215,6 +2216,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::arm::{Arm, Body, SelfModel};
+    use crate::clearance::Contact;
     use crate::goal::{Frame, JointTarget, OrientationTarget, PositionTarget, Reference};
     use crate::scene::{ObjectRequest, PlanningScene, RobotLinks, ShapeFields};
 

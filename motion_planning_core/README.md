@@ -244,7 +244,9 @@ A joint that starts outside its limits by no more than its start tolerance moves
 the limit; one farther out refuses the plan, naming the joint by its URDF name
 (`StartFault::OutsideLimits`), and a caller asks `start_inside_limits` before it takes
 a request. A start in contact with an obstacle or with its own body refuses it too, and
-the refusal names the pair (`StartFault::InCollision`, `Contact`). So does a start nearer
+the refusal names the pair and how deep it overlaps (`StartFault::InCollision`, `Overlap`):
+the deepest of the pair's overlaps, as MoveIt's signed distance takes the deepest contact of
+a pair, a body against the map as deep as its deepest occupied voxel. So does a start nearer
 than `min_clearance_m` to the map or to an object no arm holds, as MoveIt's collision
 check, padded by the clearance, refuses a start in collision (START_STATE_IN_COLLISION):
 the refusal names the nearest such pair and how far apart it stands
