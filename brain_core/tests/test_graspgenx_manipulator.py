@@ -11,21 +11,22 @@ import pytest
 from conftest import QUIET_GRAB, Reports, records_of
 from fake_peppygen import limb_states_message
 from test_planned_transit import AT_PRE, GRIPPER_LINKS, LEFT, NOT_CLEAR_AT_PRE, STARTS_IN_COLLISION, FakePlannerRobot, no_plan, reached
-from test_scripted import FakeClock, FakeRobot, arrived, gripped, move_failed
+from test_scripted import FakeClock, FakeRobot, arrived, gripped, line_down_bars, move_failed
 from control_core_py.geometry import quaternion_of
 
 from brain_core.limb_state import LimbStateStore
 from brain_core.manipulators.graspgenx import GraspGenXManipulator
-from brain_core.manipulators.graspgenx.client import TIMEOUT_MS, WARM_TIMEOUT_MS, GraspGenXError, GraspReply
+from brain_core.manipulators.graspgenx.client import MIN_POINTS, TIMEOUT_MS, WARM_TIMEOUT_MS, GraspGenXError, GraspGenXNoReply, GraspReply
 from brain_core.manipulators.graspgenx import manipulator as graspgenx_manipulator
-from brain_core.manipulators.graspgenx.manipulator import WARM_UP_POINTS
+from brain_core.manipulators.graspgenx.manipulator import ENTRY_M, WARM_UP_POINTS
 from brain_core.manipulators.graspgenx.frames import T_FIX
 from brain_core.manipulators.scripted.manipulator import LIFT_M
 from brain_core.ports import Cancelled, CancelToken, Item, ItemShape, Outcome, Senses
 from brain_core.robot import ArmDescriptions, CartesianPath, JointPlan, MoveCheck, MoveEnd
 from brain_core.stages import GrabReports, Stage
 
-POINTS = np.array([[0.40, 0.10, 0.44], [0.41, 0.10, 0.45], [0.40, 0.11, 0.46]], dtype=np.float32)
+# Three points, each 34 times: the server takes no fewer than 100.
+POINTS = np.repeat(np.array([[0.40, 0.10, 0.44], [0.41, 0.10, 0.45], [0.40, 0.11, 0.46]], dtype=np.float32), 34, axis=0)
 DOWN_ROTATION = np.diag([-1.0, 1.0, -1.0])  # tcp +Z down, +Y along the robot's +Y
 DOWN_Q = tuple(float(v) for v in quaternion_of(tuple(tuple(row) for row in DOWN_ROTATION)))
 FIRST = (0.40, 0.10, 0.45)
@@ -160,7 +161,7 @@ async def test_a_grab_plans_to_the_entry_of_the_best_grasp_moves_in_closes_lifts
     assert robot.calls[8] == ("grip", "left_gripper", 0.0, 12.0)
     assert close(robot.calls[9][1], lifted(FIRST))
     messages = grab_lines(log)
-    assert messages[0].startswith("GraspGenX for item 'lime_1-t0': 3 points sent, 2 grasps back in 7 ms, 2 of score 0.70")
+    assert messages[0].startswith("GraspGenX for item 'lime_1-t0': 102 points sent, 2 grasps back in 7 ms, 2 of score 0.70")
     assert messages[1].startswith("GraspGenX grasp 1 of 2 for item 'lime_1-t0' (robot frame, tcp): score 0.900, position [0.400, 0.100, 0.450]")
     [record] = list(tmp_path.iterdir())
     assert record.name == "7_lime_1-t0.npz"
@@ -179,8 +180,8 @@ async def test_start_warms_the_server_up_with_the_long_timeout_and_a_grab_gets_t
     assert server.timeouts == [TIMEOUT_MS, WARM_TIMEOUT_MS]
 
 
-@pytest.mark.parametrize("fault", [GraspGenXError("no answer"), TypeError("argument of type 'int' is not iterable")])
-async def test_after_a_warm_up_that_fails_in_any_way_the_long_timeout_stays_until_the_server_answers(tmp_path, caplog, fault):
+async def test_after_a_warm_up_with_no_reply_the_long_timeout_stays_until_the_server_answers(tmp_path, caplog):
+    fault = GraspGenXNoReply("the GraspGenX server at tcp://localhost:5556 did not answer within 30000 ms")
     server = FakeServer(a_reply(graspgenx_grasp(FIRST)), first=[fault])
     manipulator, robot, store = await started(server, tmp_path)
     holds_after_the_lift(robot, store)
@@ -190,6 +191,35 @@ async def test_after_a_warm_up_that_fails_in_any_way_the_long_timeout_stays_unti
     assert log.records[0].getMessage() == f"GraspGenX warm-up call failed: {fault!r}"
     await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
     assert server.timeouts == [TIMEOUT_MS, TIMEOUT_MS, WARM_TIMEOUT_MS]
+
+
+@pytest.mark.parametrize("fault", [GraspGenXError("ValueError: point_cloud must be (N, 3)"), TypeError("argument of type 'int' is not iterable")])
+async def test_a_warm_up_that_gets_a_reply_it_cannot_use_still_gives_the_next_call_the_short_timeout(tmp_path, caplog, fault):
+    server = FakeServer(a_reply(graspgenx_grasp(FIRST)), first=[fault])
+    manipulator, robot, store = await started(server, tmp_path)
+    holds_after_the_lift(robot, store)
+    with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
+        assert (await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)).success
+    assert server.timeouts == [TIMEOUT_MS, WARM_TIMEOUT_MS]
+    assert log.records[0].getMessage() == f"GraspGenX warm-up call failed: {fault!r}"
+
+
+async def test_an_item_with_fewer_points_than_the_server_takes_fails_before_any_call(tmp_path):
+    server = FakeServer(a_reply(graspgenx_grasp(FIRST)))
+    manipulator, robot, store = await started(server, tmp_path)
+    outcome = await manipulator.grab(lime(points=POINTS[: MIN_POINTS - 1]), LEFT, 12.0, CancelToken(), QUIET_GRAB)
+    assert outcome == Outcome(False, "item 'lime_1-t0' has 99 depth points, and GraspGenX takes 100 or more: the look saw too little of it")
+    assert len(server.points) == 1 and robot.calls == []
+
+
+async def test_the_move_in_runs_as_slowly_as_a_line_down_and_stops_on_contact(tmp_path):
+    server = FakeServer(a_reply(graspgenx_grasp(FIRST)))
+    manipulator, robot, store = await started(server, tmp_path)
+    holds_after_the_lift(robot, store)
+    assert (await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)).success
+    [move_in, lift] = [bars for kind, bars in robot.bars if kind == "move"]
+    assert move_in == line_down_bars(ENTRY_M / manipulator.line_down_speed_m_s)
+    assert lift["contact_gap_m"] == 0.0
 
 
 async def test_a_cancel_while_the_server_works_ends_the_grab_at_once_before_any_move(tmp_path):

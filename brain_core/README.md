@@ -753,14 +753,15 @@ no aligner, so a grab, a place and a drop call no model.
    close, the tests run again, and the jaws open at the entry point, where
    the planner must find the arm clear, as in the second path of the
    scripted grab.
-4. It runs that plan, moves straight into the grasp, closes with the goal's
-   `max_effort`, lifts `lift_m`, and judges the hold as the scripted grab
+4. It runs that plan, moves straight into the grasp as slowly as the
+   scripted line down, stopping on contact, closes with the goal's
+   `max_effort` where the move stopped, lifts `lift_m`, and judges the hold as the scripted grab
    does. A step that fails from the entry point on opens the jaws and goes
    back to the entry point; a slip after the lift opens them at the lifted
    point.
 
-The grab fails, and its message gives the cause, when the item has no depth
-points, the server does not answer, no grasp is kept, or the arm reaches no
+The grab fails, and its message gives the cause, when the item has fewer
+than 100 depth points (the server takes no fewer), the server does not answer, no grasp is kept, or the arm reaches no
 kept grasp (the count of each kind of refusal, the jaws put back as they
 were). A planner that refuses the start with the jaws open and closed
 fails the grab. It never becomes a grab of another kind.

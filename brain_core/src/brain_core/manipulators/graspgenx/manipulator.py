@@ -40,15 +40,16 @@ A grab:
    planner must find the arm clear, as in the second path of the
    scripted grab;
 5. runs that plan (or one move_arm), moves straight into the grasp pose
-   along its approach, closes with the goal's `max_effort`, lifts straight
-   up `lift_m`, and judges the hold as the scripted grab does.
+   along its approach as slowly as the scripted line down, stopping on
+   contact (`_move_in`), closes with the goal's `max_effort` where the move
+   stopped, lifts straight up `lift_m`, and judges the hold as the
+   scripted grab does.
 
-There is no search of rolls beyond the half turn, no alignment and no slow
-line down. A step that fails from the entry point on (the move in, the
+There is no search of rolls beyond the half turn and no alignment. A step that fails from the entry point on (the move in, the
 close, the lift) opens the jaws and goes back the way the arm came in, to
 the entry point; a slip after the lift opens them at the lifted point. The
-grab fails, and its message gives the cause, when the item has no depth
-points, the server does not answer, no grasp is kept, or the arm reaches no
+grab fails, and its message gives the cause, when the item has fewer depth
+points than the server takes (`client.MIN_POINTS`), the server does not answer, no grasp is kept, or the arm reaches no
 kept grasp (the count of each kind of refusal, the jaws put back as they
 were). It never becomes a grab of another kind. Its outcome has no step
 records: the steps of the scripted grab (the carry, the align step, the
@@ -91,10 +92,21 @@ from ..scripted.manipulator import (
     _Failed,
     _NoReach,
     _numbers,
+    _offset_cm,
     _opening_of,
     _Refused,
+    line_down_duration_s,
 )
-from .client import TIMEOUT_MS, WARM_TIMEOUT_MS, GraspGenXError, GraspReply, address_from, infer_grasps
+from .client import (
+    MIN_POINTS,
+    TIMEOUT_MS,
+    WARM_TIMEOUT_MS,
+    GraspGenXError,
+    GraspGenXNoReply,
+    GraspReply,
+    address_from,
+    infer_grasps,
+)
 from .frames import MIN_SCORE, TOP_COUNT, Candidate, best_candidates
 from .record import record_dir_from, write_record
 
@@ -106,14 +118,14 @@ MAX_APPROACH_UP = 0.0
 # How far back along its approach from the grasp pose the plan ends: more
 # than the planner's clearance, 4.1 cm, from what is under the item.
 ENTRY_M = 0.06
-# The cloud of the warm-up call: 256 points on a 3 cm ball. The server
-# refuses a cloud of fewer than 100 points.
+# The cloud of the warm-up call: 256 points on a 3 cm ball, more than the
+# server's `client.MIN_POINTS`.
 WARM_UP_POINTS = (
     0.4 + 0.03 * np.array([[np.sin(t) * np.cos(p), np.sin(t) * np.sin(p), np.cos(t)] for t in np.linspace(0.2, 2.9, 16) for p in np.linspace(0.0, 5.9, 16)])
 ).astype(np.float32)
 # How far above the surface under the item the box around the open gripper
-# stays at the grasp pose. The box (`frames.GRIPPER_BOX_MIN`) holds the
-# gripper with a margin of its own.
+# stays at the grasp pose. The boxes (`frames.GRIPPER_BOXES`) hold the
+# gripper with a margin of their own.
 SURFACE_MARGIN_M = 0.005
 # The point index of a refusal by the surface check, which comes before
 # the reach test of any point.
@@ -215,7 +227,7 @@ class GraspGenXManipulator(ScriptedManipulator):
         back_to, back_words = reach.entry, "the entry point"
         try:
             await reports.grasp_along_approach()
-            await self._move(gripper.arm, point, orientation, cancel)
+            await self._move_in(gripper.arm, reach.entry, point, orientation, cancel, notes)
             closed, closed_at = await self._close_and_judge(gripper, max_effort, point, "the GraspGenX grasp point", cancel, notes)
             await self._move(gripper.arm, lift, orientation, cancel)
             back_to, back_words = lift, "the lifted point"
@@ -244,6 +256,10 @@ class GraspGenXManipulator(ScriptedManipulator):
         if item.points is None or len(item.points) == 0:
             raise _Failed(f"item '{item.item_id}' has no depth points for GraspGenX: identify it first")
         points = item.points
+        if len(points) < MIN_POINTS:
+            raise _Failed(
+                f"item '{item.item_id}' has {len(points)} depth points, and GraspGenX takes {MIN_POINTS} or more: the look saw too little of it"
+            )
         if self._warming is not None and not self._warming.done():
             await until(cancel.wait(), asyncio.shield(self._warming))
             cancel.check()
@@ -271,10 +287,29 @@ class GraspGenXManipulator(ScriptedManipulator):
         return candidates
 
     async def _call_server(self, points: np.ndarray, timeout_ms: int) -> GraspReply:
-        """The call to the server in a thread of its own."""
-        reply = await in_daemon_thread(self._ask_server, points, timeout_ms)
+        """The call to the server in a thread of its own. Any reply, an
+        error reply too, tells that the server has answered a call."""
+        try:
+            reply = await in_daemon_thread(self._ask_server, points, timeout_ms)
+        except GraspGenXNoReply:
+            raise
+        except Exception:
+            self._answered = True
+            raise
         self._answered = True
         return reply
+
+    async def _move_in(self, arm: str, entry: Vec3, point: Vec3, orientation: Quat, cancel: CancelToken, notes: list[str]) -> None:
+        """The move from the entry point into the grasp pose along the
+        approach, as the line down of the scripted grab: at
+        `line_down_speed_m_s`, and it stops on contact with
+        `line_down_contact_gap_m`. The jaws then close where it stopped."""
+        moved = await self._move(
+            arm, point, orientation, cancel,
+            duration_s=line_down_duration_s(entry, point, self.line_down_speed_m_s), contact_gap_m=self.line_down_contact_gap_m,
+        )
+        on_contact = ", on contact" if moved.ended_on_contact else ""
+        notes.append(f"moved in {_offset_cm(moved.final_position, point)} from the grasp point{on_contact}")
 
     def _ask_server(self, points: np.ndarray, timeout_ms: int) -> GraspReply:
         """The blocking call to the server, for a thread of its own."""

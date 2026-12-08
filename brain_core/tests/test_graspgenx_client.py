@@ -13,6 +13,7 @@ from control_core_py.geometry import rotate
 
 from brain_core.manipulators.graspgenx.client import (
     GraspGenXError,
+    GraspGenXNoReply,
     GraspReply,
     address_from,
     infer_grasps,
@@ -27,9 +28,10 @@ POINTS = np.array([[0.30, 0.10, 0.45], [0.31, 0.11, 0.46], [0.29, 0.09, 0.44]], 
 
 
 class FakeServer:
-    """A REP socket on a free port of 127.0.0.1 that answers each request
-    with `reply` and keeps the requests it got; with `reply` None it reads
-    the request and never answers."""
+    """A REP socket on a free port of 127.0.0.1 that answers one request
+    with `reply`, msgpack with numpy arrays or the bytes as they are, and
+    keeps the request it got; with `reply` None no thread reads the socket,
+    so no request gets an answer."""
 
     def __init__(self, reply) -> None:
         self.reply = reply
@@ -38,16 +40,15 @@ class FakeServer:
         self.socket.setsockopt(zmq.LINGER, 0)
         port = self.socket.bind_to_random_port("tcp://127.0.0.1")
         self.address = f"tcp://127.0.0.1:{port}"
-        self.got_request = threading.Event()
-        self.thread = threading.Thread(target=self._serve_one, daemon=True)
-        self.thread.start()
+        if reply is not None:
+            self.thread = threading.Thread(target=self._serve_one, daemon=True)
+            self.thread.start()
 
     def _serve_one(self) -> None:
         raw = self.socket.recv()
         self.requests.append(msgpack.unpackb(raw, object_hook=msgpack_numpy.decode, raw=False))
-        self.got_request.set()
-        if self.reply is not None:
-            self.socket.send(msgpack.packb(self.reply, default=msgpack_numpy.encode, use_bin_type=True))
+        reply = self.reply if isinstance(self.reply, bytes) else msgpack.packb(self.reply, default=msgpack_numpy.encode, use_bin_type=True)
+        self.socket.send(reply)
 
     def close(self) -> None:
         self.socket.close(linger=0)
@@ -86,12 +87,22 @@ def test_an_error_reply_raises_with_the_servers_words():
         server.close()
 
 
+@pytest.mark.parametrize("raw", [b"not msgpack", msgpack.packb({"grasps": {"nd": True}})])
+def test_a_reply_that_is_not_msgpack_with_numpy_arrays_raises_a_graspgenx_error(raw):
+    server = FakeServer(raw)
+    try:
+        with pytest.raises(GraspGenXError, match="sent a reply that is not msgpack with numpy arrays") as raised:
+            infer_grasps(POINTS, address=server.address, timeout_ms=5_000)
+    finally:
+        server.close()
+    assert not isinstance(raised.value, GraspGenXNoReply)
+
+
 def test_a_server_that_never_answers_raises_and_the_next_call_still_works():
     silent = FakeServer(None)
     try:
-        with pytest.raises(GraspGenXError, match="did not answer"):
+        with pytest.raises(GraspGenXNoReply, match="did not answer within 200 ms"):
             infer_grasps(POINTS, address=silent.address, timeout_ms=200)
-        assert silent.got_request.is_set()
     finally:
         silent.close()
     server = FakeServer(a_reply(1))

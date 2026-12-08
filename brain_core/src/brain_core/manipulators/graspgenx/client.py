@@ -33,10 +33,17 @@ TOPK_NUM_GRASPS = 100
 # the next ones, which take 150 to 270 ms on the VLA box.
 TIMEOUT_MS = 30_000
 WARM_TIMEOUT_MS = 5_000
+# The server refuses a cloud of fewer points.
+MIN_POINTS = 100
 
 
 class GraspGenXError(Exception):
     """The server did not answer in time, or answered with an error."""
+
+
+class GraspGenXNoReply(GraspGenXError):
+    """No reply came back: the server did not answer in time, or ZMQ could
+    not send the request."""
 
 
 @dataclass(frozen=True)
@@ -155,9 +162,13 @@ def infer_grasps(
         socket.send(msgpack.packb(request, default=msgpack_numpy.encode, use_bin_type=True))
         raw = socket.recv()
     except zmq.Again:
-        raise GraspGenXError(f"the GraspGenX server at {address} did not answer within {timeout_ms} ms") from None
+        raise GraspGenXNoReply(f"the GraspGenX server at {address} did not answer within {timeout_ms} ms") from None
     except zmq.ZMQError as error:
-        raise GraspGenXError(f"the GraspGenX server at {address}: {error}") from None
+        raise GraspGenXNoReply(f"the GraspGenX server at {address}: {error}") from None
     finally:
         socket.close(linger=0)
-    return parse_reply(msgpack.unpackb(raw, object_hook=msgpack_numpy.decode, raw=False))
+    try:
+        reply = msgpack.unpackb(raw, object_hook=msgpack_numpy.decode, raw=False)
+    except Exception as error:  # noqa: BLE001 - msgpack and msgpack_numpy raise many kinds for a reply they cannot read
+        raise GraspGenXError(f"the GraspGenX server at {address} sent a reply that is not msgpack with numpy arrays: {error!r}") from None
+    return parse_reply(reply)
