@@ -76,13 +76,8 @@ fn each_step_is_the_controller_servers() {
                     panic!("{what}: the plan in the grid's own frame: {refused}")
                 }
             };
-            let first = cases
-                .plan
-                .iter()
-                .position(|p| p[..2] == [pruned.poses()[0].x(), pruned.poses()[0].y()])
-                .expect("the pruned plan's first pose is a pose of the plan");
             assert_eq!(
-                Some((first, pruned.poses().len())),
+                Some((plan.closest_index(), pruned.poses().len())),
                 step.pruned,
                 "{what}: the pruned plan's first pose and count"
             );

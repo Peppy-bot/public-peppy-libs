@@ -16,4 +16,10 @@ namespace ros_reference {
 
 nlohmann::json path_through_poses(const nlohmann::json& scenario, Inputs& inputs);
 
+// The value of `field`, a field of another kind's scenario: the field as given, or, where
+// it is {"planned_by": <name>}, the `member` of the path through poses scenario <name>:
+// its "grid" or its "costs", read from that scenario as an input, or its "path", the
+// smoothed path of its first plan, which this run's reference of it wrote.
+nlohmann::json planned(const nlohmann::json& field, const std::string& member, Inputs& inputs);
+
 }  // namespace ros_reference

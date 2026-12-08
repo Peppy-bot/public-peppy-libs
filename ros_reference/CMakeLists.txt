@@ -104,6 +104,8 @@ add_executable(ros_reference
   reference_programs/smac_2d.cpp
   reference_programs/path_through_poses.cpp
   reference_programs/passed_poses.cpp
+  reference_programs/goal_nearby.cpp
+  reference_programs/path_progress.cpp
   reference_programs/inflation.cpp
   reference_programs/obstacles.cpp
   reference_programs/obstacle_projection.cpp

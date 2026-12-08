@@ -21,6 +21,7 @@
 
 #include "costmap.hpp"
 #include "nav2_node.hpp"
+#include "path_through_poses.hpp"
 #include "scenario.hpp"
 
 namespace ros_reference {
@@ -84,17 +85,6 @@ nlohmann::json twist_read(const geometry_msgs::msg::Twist& twist) {
   return {twist.linear.x, twist.linear.y, twist.angular.z};
 }
 
-// The index in `plan` of the pose at `pose`'s position.
-std::size_t index_in(const nav_msgs::msg::Path& plan, const geometry_msgs::msg::Pose& pose) {
-  for (std::size_t i = 0; i < plan.poses.size(); ++i) {
-    const auto& position = plan.poses[i].pose.position;
-    if (position.x == pose.position.x && position.y == pose.position.y) {
-      return i;
-    }
-  }
-  throw std::runtime_error("the pruned plan holds a pose the plan does not");
-}
-
 }  // namespace
 
 ControllerPlugins::ControllerPlugins(const std::string& node_name, const nlohmann::json& scene) {
@@ -102,6 +92,13 @@ ControllerPlugins::ControllerPlugins(const std::string& node_name, const nlohman
   const auto& goal_checker_parameters = scene.at("goal_checker");
   const auto& progress_checker_parameters = scene.at("progress_checker");
   const auto& path_handler_parameters = scene.at("path_handler");
+  if (path_handler_parameters.at("enforce_path_inversion").get<bool>() ||
+      path_handler_parameters.at("enforce_path_rotation").get<bool>()) {
+    throw std::runtime_error(
+        "a constraint of the path handler erases poses its cycle did not pass, which the index "
+        "of the pruned plan's first pose does not count: give enforce_path_inversion and "
+        "enforce_path_rotation false");
+  }
   node_ = nav2_node(node_name,
                     {{controller_name, controller_parameters},
                      {goal_checker_name, goal_checker_parameters},
@@ -132,6 +129,7 @@ void ControllerPlugins::set_plan(const nlohmann::json& plan) {
   }
   controller_.newPathReceived(plan_);
   path_handler_.setPlan(plan_);
+  passed_ = 0;
   goal_checker_.reset();
   progress_checker_.reset();
 }
@@ -147,6 +145,9 @@ nlohmann::json ControllerPlugins::cycle(const nlohmann::json& step) {
   nav_msgs::msg::Path pruned;
   try {
     const auto [closest_point, pruned_plan_end] = path_handler_.findPlanSegment(pose);
+    // transformLocalPlan erases the poses before the one found from the handler's plan
+    // (nav2_controller 1.5.2 plugins/feasible_path_handler.cpp:236), also where it throws.
+    passed_ += path_handler_.index_of(closest_point);
     pruned = path_handler_.transformLocalPlan(closest_point, pruned_plan_end);
   } catch (const nav2_core::InvalidPath&) {
     record.update({{"pruned", nlohmann::json::array()},
@@ -156,7 +157,7 @@ nlohmann::json ControllerPlugins::cycle(const nlohmann::json& step) {
                    {"twist", nlohmann::json::array()}});
     return record;
   }
-  record["pruned"] = {index_in(plan_, pruned.poses.front().pose), pruned.poses.size()};
+  record["pruned"] = {passed_, pruned.poses.size()};
   const auto goal = path_handler_.getTransformedGoal(pose.header.stamp);
   const bool reached = goal_checker_.isGoalReached(pose.pose, goal.pose, speed, pruned);
   record["goal_reached"] = reached;
@@ -187,9 +188,17 @@ double ControllerPlugins::circumscribed_radius() const {
   return costmap_->getLayeredCostmap()->getCircumscribedRadius();
 }
 
-nlohmann::json pure_pursuit(const nlohmann::json& scenario, Inputs&) {
-  ControllerPlugins plugins("pure_pursuit_reference", scenario);
-  plugins.set_plan(scenario.at("plan"));
+nlohmann::json scene_planned(nlohmann::json scene, Inputs& inputs) {
+  scene["grid"] = planned(scene.at("grid"), "grid", inputs);
+  scene["costs"] = planned(scene.at("costs"), "costs", inputs);
+  scene["plan"] = planned(scene.at("plan"), "path", inputs);
+  return scene;
+}
+
+nlohmann::json pure_pursuit(const nlohmann::json& scenario, Inputs& inputs) {
+  const auto scene = scene_planned(scenario, inputs);
+  ControllerPlugins plugins("pure_pursuit_reference", scene);
+  plugins.set_plan(scene.at("plan"));
   auto steps = nlohmann::json::array();
   for (const auto& step : scenario.at("steps")) {
     steps.push_back(plugins.cycle(step));

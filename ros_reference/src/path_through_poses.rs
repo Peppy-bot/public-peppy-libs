@@ -11,6 +11,65 @@ use crate::smac_2d::{PlannerParameters, SmootherParameters};
 use crate::{Grid, Kind, read_reference, read_scenario, scenario_names};
 use serde::Deserialize;
 
+/// A field of another kind's scenario: given there, or named by `planned_by`, the path
+/// through poses scenario whose grid, costs or path the field takes: the grid and the costs
+/// from that scenario, and the path, the smoothed path of its first plan, from its reference
+/// output, each read checked against its digest.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum GivenOrPlanned<T> {
+    PlannedBy(PlannedBy),
+    Given(T),
+}
+
+/// The name of a path through poses scenario, by its file name under `scenarios/`, without
+/// `.json`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlannedBy {
+    planned_by: String,
+}
+
+impl GivenOrPlanned<Grid> {
+    /// The grid as given, or the planning scenario's.
+    pub(crate) fn grid(self) -> Grid {
+        match self {
+            Self::Given(grid) => grid,
+            Self::PlannedBy(PlannedBy { planned_by }) => {
+                read_scenario::<Scenario>(&planned_by).grid
+            }
+        }
+    }
+}
+
+impl GivenOrPlanned<Vec<Vec<u8>>> {
+    /// The costs as given, or the planning scenario's, one row of cells a member.
+    pub(crate) fn costs(self) -> Vec<Vec<u8>> {
+        match self {
+            Self::Given(costs) => costs,
+            Self::PlannedBy(PlannedBy { planned_by }) => {
+                read_scenario::<Scenario>(&planned_by).costs
+            }
+        }
+    }
+}
+
+impl GivenOrPlanned<Vec<[f64; 3]>> {
+    /// The path as given, or the smoothed path of the planning scenario's first plan, each
+    /// pose x, y and a heading.
+    pub(crate) fn path(self) -> Vec<[f64; 3]> {
+        let planned_by = match self {
+            Self::Given(path) => return path,
+            Self::PlannedBy(PlannedBy { planned_by }) => planned_by,
+        };
+        let Reference { plans, .. } = read_reference(&planned_by);
+        match plans.into_iter().next().map(|plan| plan.smoothed) {
+            Some(Planned::Path { poses }) => poses,
+            other => panic!("{planned_by} plans no path to take by planned_by: {other:?}"),
+        }
+    }
+}
+
 /// The `kind` of a path through poses scenario and of its reference output, which refuses
 /// every other kind.
 #[derive(Deserialize)]
@@ -155,6 +214,22 @@ fn pair(name: String, scenario: Scenario, reference: Reference) -> Cases {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A field takes its value, or the name of the path through poses scenario that plans
+    // it under planned_by alone: route (a)'s path, out 1.5 m and back, of 61 poses.
+    #[test]
+    fn a_field_takes_its_value_or_the_scenario_that_plans_it() {
+        let given: GivenOrPlanned<Vec<[f64; 3]>> =
+            serde_json::from_str("[[0.0, 1.0, 2.0]]").expect("a path");
+        assert_eq!(given.path(), [[0.0, 1.0, 2.0]]);
+        let planned: GivenOrPlanned<Vec<[f64; 3]>> =
+            serde_json::from_str(r#"{"planned_by": "path_through_poses_route_a"}"#)
+                .expect("a planning scenario's name");
+        let path = planned.path();
+        assert_eq!((path.len(), path[0], path[30][0]), (61, [0.0; 3], 1.5));
+        let more = r#"{"planned_by": "path_through_poses_route_a", "plans": 0}"#;
+        assert!(serde_json::from_str::<GivenOrPlanned<Vec<[f64; 3]>>>(more).is_err());
+    }
 
     #[test]
     fn a_scenario_of_another_kind_is_refused() {

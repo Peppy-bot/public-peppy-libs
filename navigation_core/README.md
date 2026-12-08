@@ -394,6 +394,15 @@ amd64 build, so it runs with no ROS on the machine.
 - `tests/ros_reference_passed_poses.rs`: for the same goals, radius and base poses,
   `Goals::remove_passed` leaves after each tick the goals that Nav2's RemovePassedGoals
   node leaves, the last of the scenario's.
+- `tests/ros_reference_goal_nearby.rs`: for the same paths, threshold, search distance and
+  base poses, a new `GoalNearby` on each new path, each tick finds the goal near where
+  Nav2's IsGoalNearby node does, at the pose it found, and `truncate_local`,
+  `closest_point_index` and `checked_poses` start where TruncatePathLocal's path and
+  ValidatePath's check start.
+- `tests/ros_reference_path_progress.rs`: for the same paths, window and base poses, one
+  navigation from its start, `PathProgress` gives at each tick the segment and the
+  distance of Nav2's navigators' feedback, bit for bit, and none with no path. It runs on
+  amd64.
 - `tests/ros_reference_inflation.rs`: for the same costs, footprint, padding and
   parameters, the padded footprint and its inscribed radius are Nav2's, and the inflated
   grid of a radius at least that inscribed radius is that of Nav2's inflation layer, bit
@@ -417,13 +426,16 @@ amd64 build, so it runs with no ROS on the machine.
   camera's view, and the test checks that it does. It runs on amd64.
 - `tests/ros_reference_pure_pursuit.rs`: for the same plan, pose, speed and cost grid,
   the plan in the cost grid's own frame and pruned by the controller server's path
-  handler, the command equals Nav2's regulated pure pursuit's within 1e-9, and the goal
-  and progress checkers decide as Nav2's.
+  handler from the pose it found (`GlobalPlan::closest_index`), the command equals
+  Nav2's regulated pure pursuit's within 1e-9, and the goal and progress checkers decide
+  as Nav2's.
 - `tests/ros_reference_controller_server.rs`: for the same plan, poses, speeds, times, cost
   grid and failure tolerance, each cycle of `Follow::step` gives the command of Nav2's
   controller server within 1e-9, no command where the server sends zero velocity within
-  its failure tolerance, and at the step where the server ends the follow, the same
-  ending: the goal reached, no progress, no valid command, or patience exceeded.
+  its failure tolerance, the path handler's pose found at each cycle
+  (`Follow::closest_index`), and at the step where the server ends the follow, the same
+  ending: the goal reached, no progress, no valid command, or patience exceeded. On route
+  (a), out 1.5 m and back, both take the way back 0.3 m out.
 - `tests/ros_reference_collision_monitor.rs`: for the same points, read as a source's
   newest points on a free grid that holds every pose of the projection, padded footprint,
   velocity and clock, the source's readings stamped at their arrival, the stop slows and

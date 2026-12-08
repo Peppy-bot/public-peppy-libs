@@ -23,7 +23,12 @@ on its goal:
 - path_through_poses_walls: two walls that leave a gap at opposite ends, a block and a
   square that a wall closes off, each ringed by cost; a plan whose second goal lies inside
   the block, a plan whose second goal lies in the closed square, a plan whose first goal
-  does, and a plan through three goals around the walls.
+  does, and a plan through three goals around the walls;
+- path_through_poses_route_a: a free floor of 5 m a side in cells of 5 cm, centered on the
+  start, as a base's grid of the floor centers on the base; a plan out to a goal 1.5 m
+  ahead along x and back to the start, turned to face back. The scenarios of the other
+  kinds that run on that route name it by planned_by (`ROUTE_A_PLANNED`), and take its
+  grid, its costs and the smoothed path its reference plans.
 
 Each grid's origin is a multiple of 1/8 m, as draw_smac_2d.py gives its own.
 
@@ -41,6 +46,14 @@ from drawing import write
 # a wall closes off.
 BLOCK = 1
 CLOSED = 2
+ROUTE_A = "path_through_poses_route_a"
+# The field of another kind's scenario that takes route (a)'s grid, costs or path.
+ROUTE_A_PLANNED = {"planned_by": ROUTE_A}
+# The side of route (a)'s floor in cells, and the cells' side in meters.
+ROUTE_CELLS = 100
+ROUTE_RESOLUTION = 0.05
+# How far ahead along x route (a)'s far goal lies from its start, in meters.
+ROUTE_A_FAR_M = 1.5
 
 
 def scenario(name, grid, plans, blocked=()):
@@ -96,9 +109,18 @@ def walls():
     scenario("path_through_poses_walls", grid, plans, blocked=[grid.center(*block)])
 
 
+def route_a():
+    half = ROUTE_CELLS * ROUTE_RESOLUTION / 2
+    grid = Grid(ROUTE_CELLS, ROUTE_CELLS, [-half, -half], resolution=ROUTE_RESOLUTION)
+    plans = [{"start": [0.0, 0.0, 0.0],
+              "goals": [[ROUTE_A_FAR_M, 0.0, 0.0], [0.0, 0.0, math.pi]]}]
+    scenario(ROUTE_A, grid, plans)
+
+
 def main():
     open_floor()
     walls()
+    route_a()
 
 
 if __name__ == "__main__":

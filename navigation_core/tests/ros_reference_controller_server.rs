@@ -72,6 +72,13 @@ fn each_cycle_and_the_ending_are_the_controller_servers() {
                 step.at_ns,
                 PlanarPose::IDENTITY,
             );
+            if let Some((first, _)) = step.pruned {
+                assert_eq!(
+                    follow.closest_index(),
+                    first,
+                    "{what}: the pose the handler found"
+                );
+            }
             let ends_here = (index == last && cases.ends != Ends::Steps).then_some(cases.ends);
             match (ours, ends_here, step.outcome, step.twist) {
                 (Ok(Followed::Command(command)), None, Outcome::Command, Some(theirs)) => {

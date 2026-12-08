@@ -4,8 +4,10 @@
 //! checker: on each scenario's cost grid and footprint, following the scenario's plan, it
 //! takes each step at its own time with the base's pose and speed, and gives the pruned
 //! plan, whether the goal is reached, whether the base makes progress, and the command or
-//! the exception that ended the step.
+//! the exception that ended the step. A scenario's grid, costs and plan are each given, or
+//! named by `planned_by`, the path through poses scenario that plans them.
 
+use crate::path_through_poses::GivenOrPlanned;
 use crate::{Grid, Kind, read_reference, read_scenario, scenario_names};
 use serde::Deserialize;
 
@@ -97,9 +99,9 @@ pub struct PathHandlerParameters {
 #[serde(deny_unknown_fields)]
 struct Scenario {
     kind: ThisKind,
-    grid: Grid,
+    grid: GivenOrPlanned<Grid>,
     /// One row of cells a member, from the first row.
-    costs: Vec<Vec<u8>>,
+    costs: GivenOrPlanned<Vec<Vec<u8>>>,
     track_unknown_space: bool,
     footprint: Vec<[f64; 2]>,
     controller_frequency: f64,
@@ -108,7 +110,7 @@ struct Scenario {
     progress_checker: ProgressCheckerParameters,
     path_handler: PathHandlerParameters,
     /// Each pose x and y in meters and a heading in radians.
-    plan: Vec<[f64; 3]>,
+    plan: GivenOrPlanned<Vec<[f64; 3]>>,
     steps: Vec<StepInput>,
 }
 
@@ -237,8 +239,8 @@ fn scene_of(scenario: Scenario) -> (Scene, Vec<[f64; 3]>, Vec<StepInput>) {
         steps,
     } = scenario;
     let scene = Scene {
-        grid,
-        costs: costs.into_iter().flatten().collect(),
+        grid: grid.grid(),
+        costs: costs.costs().into_iter().flatten().collect(),
         track_unknown_space,
         footprint,
         controller_frequency,
@@ -247,7 +249,7 @@ fn scene_of(scenario: Scenario) -> (Scene, Vec<[f64; 3]>, Vec<StepInput>) {
         progress_checker,
         path_handler,
     };
-    (scene, plan, steps)
+    (scene, plan.path(), steps)
 }
 
 /// The scene and the plan of the pure pursuit scenario `name`, which a controller server

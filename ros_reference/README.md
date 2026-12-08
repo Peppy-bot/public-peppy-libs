@@ -34,11 +34,13 @@ change of the reference, which `run.sh --check` proves.
 | `smac_2d` | Nav2's Smac 2D planner: on a cost grid, the path of each start and goal by `SmacPlanner2D::createPlan`'s steps at a goal tolerance of 0, with its smoother off and smoothed at an iteration bound, or the failure it throws | `navigation_core/tests/ros_reference_smac_2d.rs` |
 | `path_through_poses` | The loop of Nav2's planner server that plans through poses (`PlannerServer::computePlanThroughPoses` of nav2_planner 1.5.2), transliterated in the reference program over the Smac 2D reference's planners: on a cost grid, the path from each start through its goals, a leg to each goal by `SmacPlanner2D::createPlan`'s steps, the first from the start and each later one from the last pose of the path so far, the legs joined with the pose where two meet held once, with the smoother off and smoothed at an iteration bound, or the failure that ends the plan with the leg it ends at. The kind shows that the library's join and this transliteration give the same path over Smac's packaged search and smoother; it does not run Nav2's planner server | `navigation_core/tests/ros_reference_path_through_poses.rs` |
 | `passed_poses` | Nav2's RemovePassedGoals node (nav2_behavior_tree 1.5.2), loaded from its packaged library and ticked in a tree of that node alone, with the base's pose in tf at each tick: the number of goals it leaves after each tick, the last of the scenario's goals | `navigation_core/tests/ros_reference_passed_poses.rs` |
+| `goal_nearby` | The branch of Nav2's default trees that keeps a path: its IsGoalNearby and TruncatePathLocal nodes (nav2_behavior_tree 1.5.2), loaded from their packaged libraries, each ticked in a tree of that node alone, TruncatePathLocal at the trees' values, with the base's pose in tf and the tick's path on the blackboard at each tick, a path other than the tick before's as a new plan; and ValidatePath's search of the truncated path for the pose nearest the base (`IsPathValidService::findClosestPointIndex` of nav2_planner 1.5.2), transliterated in the reference program: at each tick, whether IsGoalNearby finds the goal near, the index of the pose it found, the index where the truncated path starts and the index where ValidatePath's check starts | `navigation_core/tests/ros_reference_goal_nearby.rs` |
+| `path_progress` | The distance left along a navigation's path that Nav2's navigators give in their feedback (`NavigateThroughPosesNavigator::onLoop` of nav2_bt_navigator 1.5.2), transliterated in the reference program over the packaged functions of nav2_util 1.5.2 it calls, for one navigation from its start: at each tick, with the tick's path or none and the base's pose, the index of the segment the distance runs from and the distance, or none with no path. It does not run Nav2's navigator | `navigation_core/tests/ros_reference_path_progress.rs` |
 | `inflation` | Nav2's inflation layer: the costs of a grid inflated around its lethal cells for a footprint padded as Costmap2DROS pads it, over the whole grid, the padded footprint, and the inscribed radius it takes from it | `navigation_core/tests/ros_reference_inflation.rs` |
 | `obstacle_projection` | Nav2's obstacle layer: the lethal cells of the points of a depth frame in a height band, from one observation source with clearing off, after it clears the cells under a padded footprint at a base pose, and the points in the grid's frame as it transforms them | `navigation_core/tests/ros_reference_obstacle_projection.rs` |
 | `global_costmap` | A Nav2 global cost map of a static, an obstacle and an inflation layer: the costs after one update at a base pose, with a saved map that map_io reads as a trinary map, the points of a depth frame and a padded footprint the obstacle layer clears under, and the map and the points as the layers read them | `navigation_core/tests/ros_reference_global_costmap.rs` |
 | `velocity_smoother` | Nav2's velocity smoother in open loop with the axes scaled together: the velocity each cycle of its timer publishes, or that it publishes none, for setpoints and cycles at their own times on the node's clock | `control_core/tests/ros_reference_velocity_smoother.rs` |
-| `pure_pursuit` | Nav2's regulated pure pursuit as its controller server runs it with the feasible path handler, the simple goal checker and the simple progress checker: at each step of a base along a plan on a cost grid, the pruned plan, the checkers' verdicts, and the command or the exception that ended the step | `navigation_core/tests/ros_reference_pure_pursuit.rs` |
+| `pure_pursuit` | Nav2's regulated pure pursuit as its controller server runs it with the feasible path handler, the simple goal checker and the simple progress checker: at each step of a base along a plan on a cost grid, the pruned plan, by the index in the plan of the pose the path handler found and its count of poses, the checkers' verdicts, and the command or the exception that ended the step | `navigation_core/tests/ros_reference_pure_pursuit.rs` |
 | `controller_server` | The cycle of Nav2's controller server (`ControllerServer::computeControl` of nav2_controller 1.5.2) with the rule that ends a follow, transliterated in the reference program over the pure pursuit reference's plugins: on a pure pursuit scenario's cost grid, footprint and plugin parameters, the follow of that scenario's plan, or of the scenario's own, from the time it starts, each step's record as the pure pursuit kind gives it, up to the step that ends the follow, and how the follow ends: at a goal reached, at a failed progress check, at a step with no valid command, at once with a failure tolerance of 0 and once none has been valid for longer than a tolerance above 0, or not within the scenario's steps. It does not run Nav2's controller server | `navigation_core/tests/ros_reference_controller_server.rs` |
 | `collision_monitor` | Nav2's collision monitor with the base's footprint in approach mode, a contact at one point, and one point cloud source stamped at its arrival: the action it takes and the velocity it allows for a velocity and the newest cloud, points at the centers of a grid's cells, which the stop under test reads as a source's newest points, or a depth frame's points, or for no cloud or a stale one | `navigation_core/tests/ros_reference_collision_monitor.rs` |
 | `diff_drive_odometry` | The odometry of ros2_controllers' diff drive controller: the pose and the velocity after each update from the wheel positions at a fixed period | `control_core/tests/ros_reference_diff_drive_odometry.rs` |
@@ -47,7 +49,7 @@ change of the reference, which `run.sh --check` proves.
 
 | Path | What it holds |
 |---|---|
-| `scenarios/` | One JSON file per scenario. Its `kind` names the reference that runs on it. |
+| `scenarios/` | One JSON file per scenario. Its `kind` names the reference that runs on it. The grid, the costs and the plan of a pure pursuit scenario, and each path of a path progress scenario, take `{"planned_by": <name>}` in place of their value: the grid and the costs of the path through poses scenario `<name>`, and the smoothed path of its first plan, which the reference of that scenario writes in the same run. |
 | `drives/` | The lidar drives that room dataset scenarios name, each a lidar, the walls of a room and a timed route through it (see Lidar drives). |
 | `robots/` | The model directories of the robots that the tools draw for scenarios, each in robot_description's layout, its URDF, its SRDF and its meshes: `primitive_arm/`, an arm of 7 joints dressed in boxes, cylinders and spheres and in `meshes/wedge.stl`, turned about its origin. A scenario that poses a robot names its model directory as its `description`: `robot_description/models/<model id>` for a robot model of the repository, or a directory of `robots/`. |
 | `reference/` | The reference output of each scenario, under the scenario's file name; `SHA256SUMS`, the SHA-256 digest of each output; and `INPUTS.SHA256SUMS`, the SHA-256 digest of each file of the repository that an output depends on, by its path from the repository root: each scenario and the files it names, which the reference program lists as it reads them, and the sources of each local-only kind, which the statistics program adds. Every number of an output is a JSON number, the shortest decimal that reads back to the reference's own bits. |
@@ -73,7 +75,9 @@ The script builds the reference image for the architecture of the host, and runs
 reference program on each scenario in it, each scenario in a container of its own, at most
 `--jobs` of them at once, as many as the CPUs `nproc` counts without it, so a run takes
 about the time of its longest scenario, or of a mapping scenario and the longest scenario
-that localizes in its map. It prints the run time of each reference as it
+that localizes in its map. A scenario that names another by `map_scenario` or by
+`planned_by`, in itself or in the scene it names, starts once the reference of that one has
+ended. It prints the run time of each reference as it
 ends, and the output of a reference that fails. It runs the image by the id that its build
 gives, so each checkout runs the image of its own files, and `docker image prune` removes
 the images of earlier builds. It names each container that it starts
@@ -461,12 +465,22 @@ arguments that the launcher fragment gives, and names each episode it drops and 
    each of 13 poses with a corner, which Smac's smoother smooths, and a grid of two walls,
    a block and a square that a wall closes off, with a plan whose second goal lies inside
    the block, one whose second goal lies in the closed square, one whose first goal does,
-   and one through three goals around the walls; for passed poses, the two scenarios of
+   and one through three goals around the walls, and route (a)'s free floor of 5 m a side
+   with a plan out 1.5 m and back to its start; for passed poses, the two scenarios of
    `tools/draw_passed_poses.py`, a base that drives past three goals to a fourth, with a
    tick that has no goal within the radius, one with the first goal within it, one with
    the first two goals left within it and one with the last goal within it, and a tick
    with the second goal within the radius and the first beyond it, one with the first goal
-   at exactly the radius and one with the one goal left within it; for
+   at exactly the radius and one with the one goal left within it; for goal nearby, the two
+   scenarios of `tools/draw_goal_nearby.py`, a path out 2.5 m and back with a base along
+   the way there, at the turn and along the way back, and a path of poses a quarter meter
+   apart with a base where the path left is the threshold, one equally near two poses, one
+   past the search's reach, one that goes back, the same poses as a new path, and a path
+   that holds a pose twice; for path progress, the two scenarios of
+   `tools/draw_path_progress.py`, route (a)'s path with a base out 0.3 m and back, and a
+   path of poses a quarter meter apart and its replans: the same count and last position,
+   no path, another count, another last position, a path of one pose, and a base past the
+   window; for
    inflation, the eight grids of `tools/draw_inflation.py` over three footprints, padded
    by 1 cm, by 2 cm with a vertex on an axis, and not at all, and parameter sets, one grid
    with no lethal cell and the others with lethal cells alone, in a block and on two
@@ -486,20 +500,22 @@ arguments that the launcher fragment gives, and names each episode it drops and 
    setpoint past every limit, a cycle exactly the velocity timeout after the last
    setpoint, the ramp to rest after it and a setpoint in the deadband, six setpoints drawn
    on the differential base and twelve at drawn times on the holonomic one; for pure
-   pursuit, the three plans of `tools/draw_pure_pursuit.py`, on a free floor a base turned
+   pursuit, the four plans of `tools/draw_pure_pursuit.py`, on a free floor a base turned
    far off the plan, steps on a straight run, on an arc, on the approach to the goal,
    within its tolerance and at its heading, and a step after a pause past the movement
    allowance; on a cluttered grid, inflated blocks beside the plan, unknown cells on it
    and a lethal wall across it; and with a lookahead scaled by the speed and a minimum
    distance to obstacles, a base slowing to rest, a base off the grid and a plan that
-   leaves it, with four steps drawn on each plan; for the controller server, the seven
+   leaves it, with four steps drawn on each plan; and route (a)'s path at the botshare
+   navigator's settings with a base at its start; for the controller server, the eight
    follows of `tools/draw_controller_server.py`, on the pure pursuit kind's free floor a
    follow to its goal, a base that stands through `movement_time_allowance` and one step
    more, a base that stands within the goal's tolerance at a step past that allowance, and
    one step of a base past the look-ahead point of a plan of two poses 1 m apart, and on
    its cluttered grid a base before the wall across the plan, with a failure tolerance of
    0, at each cycle through a tolerance of 0.3 s and one step more, and through two waits
-   of that tolerance with a turn in place between them; for the collision
+   of that tolerance with a turn in place between them, and on route (a)'s scene a base at
+   each cell of the way there out to 0.5 m; for the collision
    monitor, the cases of `tools/draw_collision_monitor.py`, points at the centers of a
    grid's cells, which the stop reads as a source's newest points: no cloud, a stale one
    and one as old as the timeout, a wall within and beyond reach ahead, points inside the

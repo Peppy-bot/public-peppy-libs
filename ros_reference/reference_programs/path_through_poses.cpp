@@ -1,6 +1,8 @@
 #include "path_through_poses.hpp"
 
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -71,6 +73,28 @@ nlohmann::json planned_through(Smac2dPlanner& planner,
 }
 
 }  // namespace
+
+nlohmann::json planned(const nlohmann::json& field, const std::string& member, Inputs& inputs) {
+  if (!field.is_object() || !field.contains("planned_by")) {
+    return field;
+  }
+  const auto name = field.at("planned_by").get<std::string>();
+  if (member == "path") {
+    const auto output = inputs.output_of(name);
+    const auto& smoothed = output.at("plans").at(0).at("smoothed");
+    if (smoothed.at("outcome") != "path") {
+      throw std::runtime_error(name + " plans no path to take by planned_by: " + smoothed.dump());
+    }
+    return smoothed.at("poses");
+  }
+  const auto scenario =
+      nlohmann::json::parse(inputs.read("ros_reference/scenarios/" + name + ".json"));
+  if (scenario.at("kind") != "path_through_poses") {
+    throw std::runtime_error("planned_by names " + name +
+                             ", which is no path through poses scenario");
+  }
+  return scenario.at(member);
+}
 
 nlohmann::json path_through_poses(const nlohmann::json& scenario, Inputs&) {
   Smac2dPlanners planners(scenario);

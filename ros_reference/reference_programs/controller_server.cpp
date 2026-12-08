@@ -14,7 +14,8 @@ namespace ros_reference {
 
 namespace {
 
-// The scenario `name` of the harness, a pure pursuit scenario, read as an input.
+// The scenario `name` of the harness, a pure pursuit scenario, read as an input, its grid,
+// costs and plan as given or as planned_by names them (scene_planned).
 nlohmann::json scene_of(const std::string& name, Inputs& inputs) {
   const auto scene =
       nlohmann::json::parse(inputs.read("ros_reference/scenarios/" + name + ".json"));
@@ -22,7 +23,7 @@ nlohmann::json scene_of(const std::string& name, Inputs& inputs) {
     throw std::runtime_error("the scene " + name +
                              " is no pure pursuit scenario: name one of ros_reference/scenarios/");
   }
-  return scene;
+  return scene_planned(scene, inputs);
 }
 
 }  // namespace

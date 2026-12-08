@@ -24,6 +24,21 @@ namespace ros_reference {
 Inputs::Inputs(std::filesystem::path repository_root)
     : repository_root_(std::move(repository_root)) {}
 
+Inputs::Inputs(std::filesystem::path repository_root, std::filesystem::path outputs)
+    : repository_root_(std::move(repository_root)), outputs_(std::move(outputs)) {}
+
+nlohmann::json Inputs::output_of(const std::string& name) const {
+  if (!outputs_) {
+    throw std::runtime_error("no output of this run is at hand to read " + name + " from");
+  }
+  std::ifstream file(*outputs_ / (name + ".json"));
+  if (!file) {
+    throw std::runtime_error("this run wrote no output of " + name +
+                             ": name a scenario of ros_reference/scenarios/ by planned_by");
+  }
+  return nlohmann::json::parse(file);
+}
+
 std::string Inputs::read(const std::string& path) {
   std::ifstream file(repository_root_ / path);
   if (!file) {

@@ -29,7 +29,13 @@ drawn amounts:
 - pure_pursuit_scaled_lookahead: a lookahead scaled by the base's speed and a minimum
   distance to obstacles on a straight plan that leaves the grid; a block of inflated cost
   beside the plan, a base slowing to rest, its lookahead at its lower bound, a base off the
-  grid, and a base whose nearest plan pose lies off the grid.
+  grid, and a base whose nearest plan pose lies off the grid;
+- pure_pursuit_route_a: route (a)'s grid, costs and smoothed path, a free floor of 5 m a
+  side centered on its start, named by planned_by (draw_path_through_poses.py), at the
+  botshare navigator's settings (launchers-hub botshare/fragments/base_navigator.json5):
+  the lookahead scaled by the speed, a regulated minimum speed of 0.25 m/s, the path
+  handler's search over half the floor's side, as Nav2 derives it, and its prune distance
+  of 2 m; a base at the start, at rest. controller_server_route_a steps a base along it.
 
 Run it from any directory:
 
@@ -41,6 +47,7 @@ The second draws a large set for a local run, which the README describes.
 
 import math
 
+from draw_path_through_poses import ROUTE_A_PLANNED, ROUTE_CELLS, ROUTE_RESOLUTION
 from drawing import generator, options, write
 
 FREE = 0
@@ -212,8 +219,13 @@ class Grid:
     def __init__(self):
         self.costs = [[FREE] * CELLS for _ in range(CELLS)]
 
-    def cell(self, x, y):
-        return int(x / RESOLUTION), int(y / RESOLUTION)
+    def fields(self):
+        """The grid and the costs, as a scenario holds them."""
+        return {
+            "grid": {"size_x": CELLS, "size_y": CELLS, "resolution": RESOLUTION,
+                     "origin": [0.0, 0.0]},
+            "costs": self.costs,
+        }
 
     def fill(self, low, high, cost):
         """Sets the cells whose centers lie between the corners `low` and `high`."""
@@ -240,19 +252,18 @@ class Grid:
                     self.costs[cy][cx] = max(self.costs[cy][cx], cost)
 
 
-def scenario(name, grid, plan, steps, track_unknown_space=True, **changes):
+def scenario(name, grid_fields, plan, steps, track_unknown_space=True,
+             path_handler=PATH_HANDLER, **changes):
     write(name, {
         "kind": "pure_pursuit",
-        "grid": {"size_x": CELLS, "size_y": CELLS, "resolution": RESOLUTION,
-                 "origin": [0.0, 0.0]},
-        "costs": grid.costs,
+        **grid_fields,
         "track_unknown_space": track_unknown_space,
         "footprint": FOOTPRINT,
         "controller_frequency": 20.0,
         "controller": controller(**changes),
         "goal_checker": GOAL_CHECKER,
         "progress_checker": PROGRESS_CHECKER,
-        "path_handler": PATH_HANDLER,
+        "path_handler": path_handler,
         "plan": plan,
         "steps": steps.steps,
     })
@@ -275,7 +286,7 @@ def open_floor(drawn):
     steps.add([end[0] + 0.05, end[1] - 0.12, end[2] - 0.7], [0.0, 0.0, 0.0])
     steps.add([end[0] + 0.02, end[1] - 0.18, end[2] - 0.3], [0.0, 0.0, 1.0])
     steps.add([end[0] + 0.01, end[1] - 0.05, end[2] - 0.1], [0.0, 0.0, 0.4])
-    scenario(name, Grid(), plan, steps)
+    scenario(name, Grid().fields(), plan, steps)
     return length
 
 
@@ -293,7 +304,7 @@ def cluttered(drawn):
     steps = Steps(generator(name))
     steps.along(route, (0.2, 0.45, 0.6, 0.9, 1.8, 2.25), 1.0, 1.7, drawn,
                 speed=[0.4, 0.0, 0.0])
-    scenario(name, grid, route.ending(0.0), steps)
+    scenario(name, grid.fields(), route.ending(0.0), steps)
 
 
 def scaled_lookahead(drawn):
@@ -312,8 +323,19 @@ def scaled_lookahead(drawn):
     steps.beside(route, 2.9, speed=[0.05, 0.0, 0.0])
     steps.beside(route, 2.92, speed=[0.0, 0.0, 0.0])
     steps.add([4.1, 2.0, 0.0], [0.0, 0.0, 0.0])
-    scenario(name, grid, route.ending(0.0), steps, use_velocity_scaled_lookahead_dist=True,
-             min_distance_to_obstacle=0.4)
+    scenario(name, grid.fields(), route.ending(0.0), steps,
+             use_velocity_scaled_lookahead_dist=True, min_distance_to_obstacle=0.4)
+
+
+def route_a():
+    name = "pure_pursuit_route_a"
+    half = ROUTE_CELLS * ROUTE_RESOLUTION / 2
+    planned = {"grid": ROUTE_A_PLANNED, "costs": ROUTE_A_PLANNED}
+    steps = Steps(generator(name))
+    steps.add([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    path_handler = {**PATH_HANDLER, "max_robot_pose_search_dist": half, "prune_distance": 2.0}
+    scenario(name, planned, ROUTE_A_PLANNED, steps, path_handler=path_handler,
+             use_velocity_scaled_lookahead_dist=True, regulated_linear_scaling_min_speed=0.25)
 
 
 def main():
@@ -322,6 +344,7 @@ def main():
     open_floor(drawn)
     cluttered(drawn)
     scaled_lookahead(drawn)
+    route_a()
 
 
 if __name__ == "__main__":

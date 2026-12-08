@@ -11,12 +11,14 @@
 // runs the same plugins, cycle by cycle.
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <string>
 
 #include <nav2_controller/plugins/feasible_path_handler.hpp>
 #include <nav2_controller/plugins/simple_goal_checker.hpp>
 #include <nav2_controller/plugins/simple_progress_checker.hpp>
+#include <nav2_core/path_handler.hpp>
 #include <nav2_costmap_2d/costmap_2d_ros.hpp>
 #include <nav2_regulated_pure_pursuit_controller/regulated_pure_pursuit_controller.hpp>
 #include <nav2_ros_common/lifecycle_node.hpp>
@@ -29,6 +31,21 @@
 namespace ros_reference {
 
 nlohmann::json pure_pursuit(const nlohmann::json& scenario, Inputs& inputs);
+
+// `scene`, a pure pursuit scenario, its grid, its costs and its plan each as given or as
+// the path through poses scenario it names by planned_by gives it (path_through_poses.hpp).
+nlohmann::json scene_planned(nlohmann::json scene, Inputs& inputs);
+
+// The feasible path handler, with the place of a pose that findPlanSegment found among the
+// poses the handler holds.
+class IndexedPathHandler : public nav2_controller::FeasiblePathHandler {
+ public:
+  // The index of `pose`, an iterator findPlanSegment gave, among the poses of the plan the
+  // handler holds: those from the first that transformLocalPlan has not erased.
+  std::size_t index_of(const nav2_core::PathIterator& pose) const {
+    return static_cast<std::size_t>(pose - global_plan_up_to_constraint_.poses.begin());
+  }
+};
 
 // The controller server's plugins as a pure pursuit scenario configures them: regulated
 // pure pursuit, the simple goal checker, the simple progress checker and the feasible path
@@ -64,8 +81,11 @@ class ControllerPlugins {
   nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController controller_;
   nav2_controller::SimpleGoalChecker goal_checker_;
   nav2_controller::SimpleProgressChecker progress_checker_;
-  nav2_controller::FeasiblePathHandler path_handler_;
+  IndexedPathHandler path_handler_;
   nav_msgs::msg::Path plan_;
+  // How many of the plan's poses transformLocalPlan has erased from the handler's plan: the
+  // index in the plan of the pose the newest cycle found.
+  std::size_t passed_ = 0;
 };
 
 }  // namespace ros_reference
