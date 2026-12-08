@@ -18,7 +18,11 @@
 //! at 0, so the search plans to the goal's cell itself, and one that ends
 //! without reaching it, its iteration bound included, fails with
 //! [`PlanError::NoPath`]. The planner reads no clock: it runs as Smac 2D runs
-//! with a `max_planning_time` that no search reaches.
+//! with a `max_planning_time` that no search reaches. The search reads the
+//! caller's cancel checker once every `terminal_checking_interval`
+//! iterations, the first among them, and fails with [`PlanError::Cancelled`]
+//! once it reads true, as Smac 2D throws `PlannerCancelled`
+//! (a_star_impl.hpp:384-390).
 //!
 //! The failures follow base_navigation:v1's rule, which departs from Smac 2D
 //! three ways:
@@ -91,6 +95,9 @@ pub struct SearchParams {
     pub allow_unknown: bool,
     /// The most cells the search expands (`max_iterations`).
     pub max_iterations: NonZeroU32,
+    /// How many iterations the search runs between two reads of its cancel
+    /// checker (`terminal_checking_interval`).
+    pub terminal_checking_interval: NonZeroU32,
 }
 
 /// The planner's settings, Smac 2D's parameters of the same names.
@@ -141,6 +148,9 @@ pub enum PlanError {
          base can reach"
     )]
     NoPath,
+    /// The caller's cancel checker ended the search (`PlannerCancelled`).
+    #[error("the plan was cancelled before its search ended: plan again to have a path")]
+    Cancelled,
 }
 
 /// The cells of an A* path, from the start's cell to the goal's cell.
@@ -156,12 +166,14 @@ impl GridPath {
 }
 
 /// Smac 2D's A* path on `grid` from `start` towards `goal`, points in meters
-/// in the grid's frame: one cell when both lie in one cell.
+/// in the grid's frame: one cell when both lie in one cell. `cancel_checker`
+/// ends the search when it reads true.
 pub fn search(
     grid: &CostGrid,
     start: [f64; 2],
     goal: [f64; 2],
     params: &SearchParams,
+    cancel_checker: &impl Fn() -> bool,
 ) -> Result<GridPath, PlanError> {
     let start_point = grid
         .geometry()
@@ -171,7 +183,7 @@ pub fn search(
         .geometry()
         .locate(goal)
         .ok_or(PlanError::GoalOffGrid(goal))?;
-    search_located(grid, start_point, goal_point, params)
+    search_located(grid, start_point, goal_point, params, cancel_checker)
 }
 
 /// Smac 2D's A* path on `grid` between two points located in it.
@@ -180,6 +192,7 @@ fn search_located(
     start: GridPoint,
     goal: GridPoint,
     params: &SearchParams,
+    cancel_checker: &impl Fn() -> bool,
 ) -> Result<GridPath, PlanError> {
     let passable = |cell: Cell| !in_collision(grid.cost(cell), params.allow_unknown);
     if !passable(start.cell()) {
@@ -197,21 +210,22 @@ fn search_located(
         cost_travel_multiplier: params.cost_travel_multiplier.get(),
         allow_unknown: params.allow_unknown,
         max_iterations: params.max_iterations.get(),
+        terminal_checking_interval: params.terminal_checking_interval.get(),
     };
-    a_star(grid, start.cell(), goal, limits)
-        .map(|cells| GridPath { cells })
-        .ok_or(PlanError::NoPath)
+    a_star(grid, start.cell(), goal, limits, cancel_checker).map(|cells| GridPath { cells })
 }
 
 /// Smac 2D's path on `grid` from `start` to `goal`, poses in the grid's
 /// frame, for a base of `footprint`: its poses in the grid's frame, from the
-/// start's cell to the goal.
+/// start's cell to the goal. `cancel_checker` ends the search when it reads
+/// true.
 pub fn plan(
     grid: &CostGrid,
     footprint: &PaddedFootprint,
     start: PlanarPose,
     goal: PlanarPose,
     params: &PlannerParams,
+    cancel_checker: &impl Fn() -> bool,
 ) -> Result<Vec<PlanarPose>, PlanError> {
     let start_xy = [start.x(), start.y()];
     let goal_xy = [goal.x(), goal.y()];
@@ -223,7 +237,13 @@ pub fn plan(
         .geometry()
         .locate(goal_xy)
         .ok_or(PlanError::GoalOffGrid(goal_xy))?;
-    let path = search_located(grid, start_point, goal_point, &params.search)?;
+    let path = search_located(
+        grid,
+        start_point,
+        goal_point,
+        &params.search,
+        cancel_checker,
+    )?;
     let [goal_x, goal_y] = goal_point.world();
     if start_point.cell() == goal_point.cell() {
         let yaw = if start.yaw() != goal.yaw() && params.use_final_approach_orientation {
@@ -287,13 +307,15 @@ pub struct LegError {
 /// `allow_partial_planning` false: the first leg is [`plan`] from `start`,
 /// each later leg is [`plan`] from the last pose of the path so far, and the
 /// path holds the pose where two legs meet once, a leg of one pose added
-/// whole.
+/// whole. Each leg's search reads `cancel_checker`, the server's one checker
+/// of the request (:398-400, :424).
 pub fn plan_through(
     grid: &CostGrid,
     footprint: &PaddedFootprint,
     start: PlanarPose,
     goals: &Goals,
     params: &PlannerParams,
+    cancel_checker: &impl Fn() -> bool,
 ) -> Result<Vec<PlanarPose>, LegError> {
     goals
         .poses()
@@ -301,7 +323,7 @@ pub fn plan_through(
         .enumerate()
         .try_fold(Vec::new(), |path: Vec<PlanarPose>, (leg, &goal)| {
             let leg_start = path.last().copied().unwrap_or(start);
-            let leg_path = plan(grid, footprint, leg_start, goal, params)
+            let leg_path = plan(grid, footprint, leg_start, goal, params, cancel_checker)
                 .map_err(|error| LegError { leg, error })?;
             // A later leg starts at the path's last pose, which the path holds once; a leg of
             // one pose adds it whole.

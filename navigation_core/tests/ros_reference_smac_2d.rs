@@ -24,7 +24,8 @@ mod common;
 
 use common::footprints::padded;
 use common::planners::{
-    HEADING_RAD, SMOOTHED_M, cell_of, grid_of, heading_difference, raw_params, smoothed_params,
+    HEADING_RAD, SMOOTHED_M, cell_of, grid_of, heading_difference, not_cancelled, raw_params,
+    smoothed_params,
 };
 use common::poses::pose_of;
 use navigation_core::grid::CostGrid;
@@ -65,8 +66,8 @@ fn the_planner_gives_smac_2ds_paths() {
         for (index, expected) in cases.plans.iter().enumerate() {
             let what = format!("{} plan {index}", cases.name);
             let (start, goal) = (pose_of(expected.start), pose_of(expected.goal));
-            let ours_raw = plan(&grid, &footprint, start, goal, &raw);
-            let ours_smoothed = plan(&grid, &footprint, start, goal, &smoothed);
+            let ours_raw = plan(&grid, &footprint, start, goal, &raw, &not_cancelled);
+            let ours_smoothed = plan(&grid, &footprint, start, goal, &smoothed, &not_cancelled);
             let failure = match expected.outcome {
                 Outcome::Path => None,
                 Outcome::StartOccupied => Some(PlanError::StartOccupied(cell_of(&grid, start))),
@@ -102,6 +103,7 @@ fn the_planner_gives_smac_2ds_paths() {
                 [start.x(), start.y()],
                 [goal.x(), goal.y()],
                 &raw.search,
+                &not_cancelled,
             )
             .unwrap_or_else(|e| panic!("{what}: the search fails: {e}"));
             let smac_cells: Vec<(u32, u32)> = expected

@@ -54,7 +54,10 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   the search over at its first segment, and a path of no pose gives no distance.
 - `planner` holds Smac 2D's planner: `search`, its A* to the goal's cell, and `plan`, its
   path, smoothed by its smoother; and `plan_through`, the path through goals, its legs
-  joined as Nav2's planner server joins them.
+  joined as Nav2's planner server joins them. Each search reads the caller's cancel checker
+  once every `terminal_checking_interval` iterations, the first among them, and fails with
+  `PlanError::Cancelled` once it reads true, as Smac throws `PlannerCancelled`; the legs of
+  a plan through goals read one checker.
 - `path_handler` prunes a planner's path to the poses ahead of the base, as Nav2's
   controller server hands it to its controller (`GlobalPlan::prune`, the feasible path
   handler): the plan's frame placed in the cost grid's, the base read in the plan's frame
@@ -131,6 +134,7 @@ let params = PlannerParams {
         cost_travel_multiplier: CostTravelMultiplier::parse(2.0)?,
         allow_unknown: true,
         max_iterations: NonZeroU32::new(1_000_000).unwrap(),
+        terminal_checking_interval: NonZeroU32::new(5000).unwrap(),
     },
     use_final_approach_orientation: false,
     smoother: Some(SmootherParams {
@@ -143,7 +147,7 @@ let params = PlannerParams {
 };
 let start = PlanarPose::new(0.0, 0.0, 0.0)?;
 let goal = PlanarPose::new(3.0, 1.5, 1.0)?;
-let path = plan(&grid, &footprint, start, goal, &params)?;
+let path = plan(&grid, &footprint, start, goal, &params, &|| false)?;
 ```
 
 ## The planner

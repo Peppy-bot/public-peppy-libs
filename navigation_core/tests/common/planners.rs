@@ -21,6 +21,15 @@ pub const SMOOTHED_M: f64 = 1e-9;
 /// its quaternion, which reads back within rounding of the angle that made it.
 pub const HEADING_RAD: f64 = 1e-9;
 
+/// Smac 2D's default `terminal_checking_interval` (nav2_smac_planner
+/// include/nav2_smac_planner/smac_planner_2d_impl.hpp:83-84).
+pub const TERMINAL_CHECKING_INTERVAL: NonZeroU32 = NonZeroU32::new(5000).unwrap();
+
+/// A cancel checker that never reads true: the plans of the suites run to their end.
+pub fn not_cancelled() -> bool {
+    false
+}
+
 fn count(value: u32) -> NonZeroU32 {
     NonZeroU32::new(value).expect("the scenario's bound is positive")
 }
@@ -32,6 +41,7 @@ pub fn raw_params(planner: &PlannerParameters) -> PlannerParams {
             cost_travel_multiplier: multiplier(planner.cost_travel_multiplier),
             allow_unknown: planner.allow_unknown,
             max_iterations: count(planner.max_iterations),
+            terminal_checking_interval: count(planner.terminal_checking_interval),
         },
         use_final_approach_orientation: planner.use_final_approach_orientation,
         smoother: None,

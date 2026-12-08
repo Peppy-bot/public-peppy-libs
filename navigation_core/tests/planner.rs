@@ -9,10 +9,12 @@
 
 mod common;
 
+use std::cell::Cell as Counter;
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use common::finite::{multiplier, non_negative};
 use common::footprints::padded;
+use common::planners::{TERMINAL_CHECKING_INTERVAL, not_cancelled};
 use common::poses::planar;
 use common::properties::{
     COST_TOLERANCE, corner, grids, obstacle_costs, passable, passable_cells, with_cost,
@@ -42,6 +44,7 @@ fn search_params(tc: &TestCase) -> SearchParams {
         cost_travel_multiplier: multiplier(tc.draw(gs::floats().min_value(0.0).max_value(5.0))),
         allow_unknown: tc.draw(gs::booleans()),
         max_iterations: NonZeroU32::new(1_000_000).expect("positive"),
+        terminal_checking_interval: TERMINAL_CHECKING_INTERVAL,
     }
 }
 
@@ -166,6 +169,7 @@ fn a_star_is_as_cheap_as_brute_force_on_small_grids(tc: TestCase) {
         grid.geometry().center_of(start),
         corner(&grid, goal),
         &params,
+        &not_cancelled,
     );
     match (found, cheapest(&grid, &params, start, goal)) {
         (Ok(path), Some(least)) => {
@@ -209,7 +213,7 @@ fn a_goal_in_an_obstacle_fails_goal_occupied(tc: TestCase) {
     let start = at_center(&grid, tc.draw(gs::sampled_from(&starts)));
     let goal_pose = at_center(&grid, goal);
     assert_eq!(
-        search(&grid, xy(start), xy(goal_pose), &params),
+        search(&grid, xy(start), xy(goal_pose), &params, &not_cancelled),
         Err(PlanError::GoalOccupied(goal))
     );
     assert_eq!(
@@ -218,7 +222,8 @@ fn a_goal_in_an_obstacle_fails_goal_occupied(tc: TestCase) {
             &small_footprint(),
             start,
             goal_pose,
-            &planner_params(params)
+            &planner_params(params),
+            &not_cancelled
         ),
         Err(PlanError::GoalOccupied(goal))
     );
@@ -236,7 +241,7 @@ fn a_start_in_an_obstacle_fails_start_occupied(tc: TestCase) {
     let start_pose = at_center(&grid, start);
     let goal = at_center(&grid, tc.draw(gs::sampled_from(&all)));
     assert_eq!(
-        search(&grid, xy(start_pose), xy(goal), &params),
+        search(&grid, xy(start_pose), xy(goal), &params, &not_cancelled),
         Err(PlanError::StartOccupied(start))
     );
     assert_eq!(
@@ -245,7 +250,8 @@ fn a_start_in_an_obstacle_fails_start_occupied(tc: TestCase) {
             &small_footprint(),
             start_pose,
             goal,
-            &planner_params(params)
+            &planner_params(params),
+            &not_cancelled
         ),
         Err(PlanError::StartOccupied(start))
     );
@@ -279,7 +285,7 @@ fn a_closed_grid_fails_no_path(tc: TestCase) {
     let goal = at([x + offset[0] * resolution, y + offset[1] * resolution]);
     assert_eq!(geometry.cell_of(xy(goal)), Some(goal_cell));
     assert_eq!(
-        search(&grid, xy(start), xy(goal), &params),
+        search(&grid, xy(start), xy(goal), &params, &not_cancelled),
         Err(PlanError::NoPath)
     );
     assert_eq!(
@@ -288,7 +294,8 @@ fn a_closed_grid_fails_no_path(tc: TestCase) {
             &small_footprint(),
             start,
             goal,
-            &planner_params(params)
+            &planner_params(params),
+            &not_cancelled
         ),
         Err(PlanError::NoPath)
     );
@@ -322,15 +329,27 @@ fn an_unseen_goal_plans_with_unknown_allowed_and_fails_goal_occupied_without(tc:
         allow_unknown: true,
         ..drawn_params
     };
-    let path = search(&grid, xy(start), xy(goal_pose), &with_unknown)
-        .expect("every cell is passable with unknown cells allowed");
+    let path = search(
+        &grid,
+        xy(start),
+        xy(goal_pose),
+        &with_unknown,
+        &not_cancelled,
+    )
+    .expect("every cell is passable with unknown cells allowed");
     assert_eq!(path.cells().last(), Some(&goal));
     let without_unknown = SearchParams {
         allow_unknown: false,
         ..drawn_params
     };
     assert_eq!(
-        search(&grid, xy(start), xy(goal_pose), &without_unknown),
+        search(
+            &grid,
+            xy(start),
+            xy(goal_pose),
+            &without_unknown,
+            &not_cancelled
+        ),
         Err(PlanError::GoalOccupied(goal))
     );
 }
@@ -347,13 +366,108 @@ fn the_iteration_bound_ends_a_search() {
         cost_travel_multiplier: multiplier(1.0),
         allow_unknown: false,
         max_iterations: NonZeroU32::new(iterations).unwrap(),
+        terminal_checking_interval: TERMINAL_CHECKING_INTERVAL,
     };
     assert_eq!(
-        search(&grid, xy(start), xy(goal), &bounded(9)),
+        search(&grid, xy(start), xy(goal), &bounded(9), &not_cancelled),
         Err(PlanError::NoPath)
     );
-    let path = search(&grid, xy(start), xy(goal), &bounded(10)).expect("room to finish");
+    let path =
+        search(&grid, xy(start), xy(goal), &bounded(10), &not_cancelled).expect("room to finish");
     assert_eq!(path.cells().len(), 10);
+}
+
+/// A cancel checker that reads true from its read `from` on, the first read 1, and counts
+/// its reads.
+fn cancelled_from(from: usize, reads: &Counter<usize>) -> impl Fn() -> bool + '_ {
+    move || {
+        reads.set(reads.get() + 1);
+        reads.get() >= from
+    }
+}
+
+// The search reads its cancel checker at each iteration whose count is a multiple of the
+// terminal checking interval, the first among them (a_star_impl.hpp:384-390). With an
+// interval of 4 and a checker that reads true from its second read on, the search that
+// reaches its fifth iteration ends cancelled, and the one bounded at four iterations ends
+// at its bound first, with no path: the second read comes at the fourth iteration, within
+// the interval. A checker true from its first read ends the search before it expands a
+// cell, and a search that reaches its goal within the interval reads it once.
+#[test]
+fn a_cancel_ends_the_search_at_its_next_check() {
+    let geometry = GridGeometry::new(10, 1, PositiveFinite::parse(1.0).unwrap(), [0.0; 2]).unwrap();
+    let grid = CostGrid::filled(geometry, FREE);
+    let start = xy(at_center(&grid, geometry.cell(0, 0).unwrap()));
+    let goal = xy(at_center(&grid, geometry.cell(9, 0).unwrap()));
+    let every_four = |iterations: u32| SearchParams {
+        cost_travel_multiplier: multiplier(1.0),
+        allow_unknown: false,
+        max_iterations: NonZeroU32::new(iterations).unwrap(),
+        terminal_checking_interval: NonZeroU32::new(4).unwrap(),
+    };
+    let reads = Counter::new(0);
+    let second_on = cancelled_from(2, &reads);
+    assert_eq!(
+        search(&grid, start, goal, &every_four(5), &second_on),
+        Err(PlanError::Cancelled)
+    );
+    assert_eq!(reads.get(), 2);
+    reads.set(0);
+    assert_eq!(
+        search(&grid, start, goal, &every_four(4), &second_on),
+        Err(PlanError::NoPath)
+    );
+    assert_eq!(reads.get(), 1);
+    reads.set(0);
+    assert_eq!(
+        search(
+            &grid,
+            start,
+            goal,
+            &every_four(100),
+            &cancelled_from(1, &reads)
+        ),
+        Err(PlanError::Cancelled)
+    );
+    assert_eq!(reads.get(), 1);
+    reads.set(0);
+    let near = xy(at_center(&grid, geometry.cell(3, 0).unwrap()));
+    let path = search(&grid, start, near, &every_four(100), &second_on).expect("within four");
+    assert_eq!((path.cells().len(), reads.get()), (4, 1));
+}
+
+// A plan through goals reads one cancel checker at each leg's search, as the planner server
+// hands each leg its one checker (planner_server.cpp:398-400, :424): with an interval of 1,
+// the leg to the neighbouring first goal reads it twice and reaches its goal, and the
+// checker, true from its fifth read on, ends the second leg, which fails cancelled.
+#[test]
+fn each_leg_reads_the_plans_one_cancel_checker() {
+    let geometry = GridGeometry::new(10, 1, PositiveFinite::parse(1.0).unwrap(), [0.0; 2]).unwrap();
+    let grid = CostGrid::filled(geometry, FREE);
+    let center = |x: u32| at_center(&grid, geometry.cell(x, 0).unwrap());
+    let params = planner_params(SearchParams {
+        cost_travel_multiplier: multiplier(1.0),
+        allow_unknown: false,
+        max_iterations: NonZeroU32::new(100).unwrap(),
+        terminal_checking_interval: NonZeroU32::new(1).unwrap(),
+    });
+    let reads = Counter::new(0);
+    let through = plan_through(
+        &grid,
+        &small_footprint(),
+        center(0),
+        &goals(&[center(1), center(9)]),
+        &params,
+        &cancelled_from(5, &reads),
+    );
+    assert_eq!(
+        through,
+        Err(LegError {
+            leg: 1,
+            error: PlanError::Cancelled
+        })
+    );
+    assert_eq!(reads.get(), 5);
 }
 
 // Live obstacles recentered by a drawn whole number of cells along each axis, their new
@@ -419,8 +533,17 @@ fn a_recentered_grid_plans_from_the_starts_own_cell(tc: TestCase) {
         cost_travel_multiplier: multiplier(2.0),
         allow_unknown: false,
         max_iterations: NonZeroU32::new(1_000_000).expect("positive"),
+        terminal_checking_interval: TERMINAL_CHECKING_INTERVAL,
     });
-    let path = plan(&grid, &small_footprint(), start, goal, &params).expect("a free grid");
+    let path = plan(
+        &grid,
+        &small_footprint(),
+        start,
+        goal,
+        &params,
+        &not_cancelled,
+    )
+    .expect("a free grid");
     let first = path.first().expect("a path holds a pose");
     assert_eq!(
         new.cell_of([first.x() + side / 2.0, first.y() + side / 2.0]),
@@ -441,24 +564,25 @@ fn a_start_or_a_goal_off_the_grid_is_refused() {
         cost_travel_multiplier: multiplier(1.0),
         allow_unknown: false,
         max_iterations: NonZeroU32::new(100).unwrap(),
+        terminal_checking_interval: TERMINAL_CHECKING_INTERVAL,
     });
     let on = at([1.5, 1.5]);
     let off = at([4.5, 1.5]);
     let footprint = small_footprint();
     assert_eq!(
-        plan(&grid, &footprint, off, off, &params),
+        plan(&grid, &footprint, off, off, &params, &not_cancelled),
         Err(PlanError::StartOffGrid(xy(off)))
     );
     assert_eq!(
-        plan(&grid, &footprint, on, off, &params),
+        plan(&grid, &footprint, on, off, &params, &not_cancelled),
         Err(PlanError::GoalOffGrid(xy(off)))
     );
     assert_eq!(
-        search(&grid, xy(on), xy(off), &params.search),
+        search(&grid, xy(on), xy(off), &params.search, &not_cancelled),
         Err(PlanError::GoalOffGrid(xy(off)))
     );
     assert!(matches!(
-        search(&grid, [f64::NAN, 1.5], xy(on), &params.search),
+        search(&grid, [f64::NAN, 1.5], xy(on), &params.search, &not_cancelled),
         Err(PlanError::StartOffGrid([x, _])) if x.is_nan()
     ));
 }
@@ -476,11 +600,19 @@ fn a_grid_at_the_edge_of_single_precision_plans() {
         cost_travel_multiplier: multiplier(1.0),
         allow_unknown: false,
         max_iterations: NonZeroU32::new(100).unwrap(),
+        terminal_checking_interval: TERMINAL_CHECKING_INTERVAL,
     });
     let start = planar(origin + 0.5 * side, 0.5 * side, 0.0);
     let goal = planar(origin + 2.5 * side, 0.5 * side, 0.0);
-    let path =
-        plan(&grid, &small_footprint(), start, goal, &params).expect("a path on a free grid");
+    let path = plan(
+        &grid,
+        &small_footprint(),
+        start,
+        goal,
+        &params,
+        &not_cancelled,
+    )
+    .expect("a path on a free grid");
     assert_eq!(path.len(), 3);
     assert_eq!(path.last().map(|pose| xy(*pose)), Some(xy(goal)));
 }
@@ -523,13 +655,21 @@ fn a_start_and_a_goal_in_one_cell_keep_the_start_heading_on_a_final_approach() {
         cost_travel_multiplier: multiplier(1.0),
         allow_unknown: false,
         max_iterations: NonZeroU32::new(100).unwrap(),
+        terminal_checking_interval: TERMINAL_CHECKING_INTERVAL,
     };
     let approach = PlannerParams {
         use_final_approach_orientation: true,
         ..planner_params(search)
     };
     assert_eq!(
-        plan(&grid, &small_footprint(), start, goal, &approach),
+        plan(
+            &grid,
+            &small_footprint(),
+            start,
+            goal,
+            &approach,
+            &not_cancelled
+        ),
         Ok(vec![planar(goal.x(), goal.y(), 0.3)])
     );
     assert_eq!(
@@ -538,7 +678,8 @@ fn a_start_and_a_goal_in_one_cell_keep_the_start_heading_on_a_final_approach() {
             &small_footprint(),
             start,
             goal,
-            &planner_params(search)
+            &planner_params(search),
+            &not_cancelled
         ),
         Ok(vec![goal])
     );
@@ -556,6 +697,7 @@ fn through_params() -> PlannerParams {
         cost_travel_multiplier: multiplier(1.0),
         allow_unknown: false,
         max_iterations: NonZeroU32::new(10_000).unwrap(),
+        terminal_checking_interval: TERMINAL_CHECKING_INTERVAL,
     })
 }
 
@@ -573,8 +715,16 @@ fn a_plan_through_one_goal_is_the_plan_to_it() {
     let (grid, footprint, params) = (free_grid(), small_footprint(), through_params());
     let (start, goal) = (planar(0.5, 0.5, 0.0), planar(3.5, 2.5, 1.0));
     assert_eq!(
-        plan_through(&grid, &footprint, start, &Goals::one(goal), &params),
-        plan(&grid, &footprint, start, goal, &params).map_err(|error| LegError { leg: 0, error })
+        plan_through(
+            &grid,
+            &footprint,
+            start,
+            &Goals::one(goal),
+            &params,
+            &not_cancelled
+        ),
+        plan(&grid, &footprint, start, goal, &params, &not_cancelled)
+            .map_err(|error| LegError { leg: 0, error })
     );
 }
 
@@ -585,10 +735,19 @@ fn legs_join_with_the_pose_where_they_meet_held_once() {
     let (grid, footprint, params) = (free_grid(), small_footprint(), through_params());
     let start = planar(0.5, 0.5, 0.0);
     let (first, second) = (planar(3.5, 0.5, 0.0), planar(3.5, 3.5, 1.5));
-    let path = plan_through(&grid, &footprint, start, &goals(&[first, second]), &params)
-        .expect("a path on a free grid");
-    let to_first = plan(&grid, &footprint, start, first, &params).expect("the first leg");
-    let to_second = plan(&grid, &footprint, first, second, &params).expect("the second leg");
+    let path = plan_through(
+        &grid,
+        &footprint,
+        start,
+        &goals(&[first, second]),
+        &params,
+        &not_cancelled,
+    )
+    .expect("a path on a free grid");
+    let to_first =
+        plan(&grid, &footprint, start, first, &params, &not_cancelled).expect("the first leg");
+    let to_second =
+        plan(&grid, &footprint, first, second, &params, &not_cancelled).expect("the second leg");
     assert!(to_second.len() > 1);
     assert_eq!(path, [&to_first[..], &to_second[1..]].concat());
     assert_eq!(path.iter().filter(|&&pose| pose == first).count(), 1);
@@ -601,9 +760,17 @@ fn a_leg_of_one_pose_is_added_whole() {
     let (grid, footprint, params) = (free_grid(), small_footprint(), through_params());
     let start = planar(0.5, 0.5, 0.0);
     let (first, second) = (planar(3.25, 0.5, 0.0), planar(3.75, 0.25, 1.0));
-    let path = plan_through(&grid, &footprint, start, &goals(&[first, second]), &params)
-        .expect("a path on a free grid");
-    let to_first = plan(&grid, &footprint, start, first, &params).expect("the first leg");
+    let path = plan_through(
+        &grid,
+        &footprint,
+        start,
+        &goals(&[first, second]),
+        &params,
+        &not_cancelled,
+    )
+    .expect("a path on a free grid");
+    let to_first =
+        plan(&grid, &footprint, start, first, &params, &not_cancelled).expect("the first leg");
     assert_eq!(path, [&to_first[..], &[second]].concat());
 }
 
@@ -619,9 +786,17 @@ fn each_leg_starts_at_the_last_pose_of_the_path_so_far() {
     };
     let start = planar(0.5, 0.5, 0.0);
     let (first, second) = (planar(3.25, 0.5, 2.0), planar(3.75, 0.25, 1.0));
-    let path = plan_through(&grid, &footprint, start, &goals(&[first, second]), &params)
-        .expect("a path on a free grid");
-    let to_first = plan(&grid, &footprint, start, first, &params).expect("the first leg");
+    let path = plan_through(
+        &grid,
+        &footprint,
+        start,
+        &goals(&[first, second]),
+        &params,
+        &not_cancelled,
+    )
+    .expect("a path on a free grid");
+    let to_first =
+        plan(&grid, &footprint, start, first, &params, &not_cancelled).expect("the first leg");
     let approach = to_first.last().expect("a leg holds a pose").yaw();
     assert_ne!(approach, first.yaw());
     assert_eq!(path.last(), Some(&planar(second.x(), second.y(), approach)));
@@ -635,8 +810,16 @@ fn a_leg_that_fails_gives_its_place_and_its_failure() {
     let (footprint, params) = (small_footprint(), through_params());
     let start = planar(0.5, 0.5, 0.0);
     let (first, second) = (planar(3.5, 0.5, 0.0), planar(6.5, 6.5, 0.0));
-    let through =
-        |grid: &CostGrid| plan_through(grid, &footprint, start, &goals(&[first, second]), &params);
+    let through = |grid: &CostGrid| {
+        plan_through(
+            grid,
+            &footprint,
+            start,
+            &goals(&[first, second]),
+            &params,
+            &not_cancelled,
+        )
+    };
     let free = free_grid();
     let start_cell = cell_at(&free, [0.5, 0.5]);
     assert_eq!(
@@ -686,8 +869,15 @@ fn a_later_legs_start_passes_the_start_test() {
     let grid = with_cost(&free, cell_at(&free, [3.5, 0.5]), INSCRIBED - 1);
     let start = planar(0.5, 0.5, 0.0);
     let (first, second) = (planar(3.5, 0.5, 0.0), planar(3.5, 3.5, 0.0));
-    let path = plan_through(&grid, &footprint, start, &goals(&[first, second]), &params)
-        .expect("a path through a passable cell");
+    let path = plan_through(
+        &grid,
+        &footprint,
+        start,
+        &goals(&[first, second]),
+        &params,
+        &not_cancelled,
+    )
+    .expect("a path through a passable cell");
     assert_eq!(path.last(), Some(&second));
 }
 
@@ -729,9 +919,24 @@ fn a_plan_through_goals_passes_each_in_order_in_steps_of_cells(tc: TestCase) {
         ..through_params()
     };
     let footprint = small_footprint();
-    let path = plan_through(&grid, &footprint, start, &goals(&through), &params)
-        .expect("a path on a free grid");
-    let to_first = plan(&grid, &footprint, start, through[0], &params).expect("the first leg");
+    let path = plan_through(
+        &grid,
+        &footprint,
+        start,
+        &goals(&through),
+        &params,
+        &not_cancelled,
+    )
+    .expect("a path on a free grid");
+    let to_first = plan(
+        &grid,
+        &footprint,
+        start,
+        through[0],
+        &params,
+        &not_cancelled,
+    )
+    .expect("the first leg");
     assert_eq!(path[..to_first.len()], to_first[..]);
     let reached = through.iter().try_fold(0, |from, goal| {
         path[from..]

@@ -17,7 +17,8 @@ mod common;
 
 use common::footprints::padded;
 use common::planners::{
-    HEADING_RAD, SMOOTHED_M, cell_of, grid_of, heading_difference, raw_params, smoothed_params,
+    HEADING_RAD, SMOOTHED_M, cell_of, grid_of, heading_difference, not_cancelled, raw_params,
+    smoothed_params,
 };
 use common::poses::pose_of;
 use control_core::planar_pose::PlanarPose;
@@ -54,6 +55,7 @@ fn planned(
         pose_of(plan.start),
         &goals,
         params,
+        &not_cancelled,
     ))
 }
 
