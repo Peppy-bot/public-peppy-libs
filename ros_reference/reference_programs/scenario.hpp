@@ -18,6 +18,10 @@ class Inputs {
  public:
   explicit Inputs(std::filesystem::path repository_root);
 
+  // The inputs of a reference whose run writes its outputs into `outputs`, the directory
+  // of this reference's own output, where `output_of` reads the outputs of the run.
+  Inputs(std::filesystem::path repository_root, std::filesystem::path outputs);
+
   // The text of the file at `path`, relative to the repository root, which becomes an
   // input.
   std::string read(const std::string& path);
@@ -36,6 +40,11 @@ class Inputs {
   // as `<name>/<path>`.
   std::filesystem::path dataset(const std::string& name, const std::string& path);
 
+  // The reference output of the scenario `name`, which this run wrote into the directory of
+  // this reference's own output: run.sh starts a scenario that names another by planned_by
+  // once the reference of that one has ended. Throws for inputs that name no such directory.
+  nlohmann::json output_of(const std::string& name) const;
+
   const std::filesystem::path& repository_root() const { return repository_root_; }
 
   // The path of each input, in the order of the reads.
@@ -46,6 +55,7 @@ class Inputs {
 
  private:
   std::filesystem::path repository_root_;
+  std::optional<std::filesystem::path> outputs_;
   std::vector<std::string> paths_;
   std::vector<std::string> datasets_read_;
 };

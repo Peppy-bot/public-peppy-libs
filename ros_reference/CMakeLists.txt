@@ -7,6 +7,7 @@ project(ros_reference LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+find_package(behaviortree_cpp REQUIRED)
 find_package(Boost REQUIRED COMPONENTS serialization thread)
 find_package(Ceres REQUIRED)
 find_package(chomp_motion_planner REQUIRED)
@@ -20,6 +21,7 @@ find_package(moveit_ros_occupancy_map_monitor REQUIRED)
 find_package(moveit_ros_perception REQUIRED)
 find_package(moveit_ros_planning REQUIRED)
 find_package(nav2_amcl REQUIRED)
+find_package(nav2_behavior_tree REQUIRED)
 find_package(nav2_collision_monitor REQUIRED)
 find_package(nav2_controller REQUIRED)
 find_package(nav2_core REQUIRED)
@@ -100,12 +102,17 @@ add_executable(ros_reference
   reference_programs/costmap.cpp
   reference_programs/nav2_node.cpp
   reference_programs/smac_2d.cpp
+  reference_programs/path_through_poses.cpp
+  reference_programs/passed_poses.cpp
+  reference_programs/goal_nearby.cpp
+  reference_programs/path_progress.cpp
   reference_programs/inflation.cpp
   reference_programs/obstacles.cpp
   reference_programs/obstacle_projection.cpp
   reference_programs/global_costmap.cpp
   reference_programs/velocity_smoother.cpp
   reference_programs/pure_pursuit.cpp
+  reference_programs/controller_server.cpp
   reference_programs/collision_monitor.cpp
   reference_programs/diff_drive_odometry.cpp
   reference_programs/transform_lookup.cpp
@@ -113,6 +120,7 @@ add_executable(ros_reference
 # The velocity smoother exports its library and headers as variables, and no target.
 target_include_directories(ros_reference PRIVATE ${nav2_velocity_smoother_INCLUDE_DIRS})
 target_link_libraries(ros_reference PRIVATE
+  behaviortree_cpp::behaviortree_cpp
   Boost::serialization
   Boost::thread
   chomp_motion_planner::chomp_motion_planner
@@ -134,6 +142,7 @@ target_link_libraries(ros_reference PRIVATE
   moveit_ros_perception::moveit_pointcloud_octomap_updater_core
   moveit_ros_planning::moveit_kinematics_plugin_loader
   nav2_amcl::amcl_core
+  nav2_behavior_tree::nav2_behavior_tree
   nav2_collision_monitor::collision_monitor_core
   nav2_controller::feasible_path_handler
   nav2_controller::simple_goal_checker

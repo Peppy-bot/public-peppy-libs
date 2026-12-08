@@ -1,0 +1,15 @@
+{
+  "kind": "goal_nearby",
+  "ticks": [
+    {"checked":100,"closest":0,"local":100,"nearby":false},
+    {"checked":92,"closest":8,"local":92,"nearby":false},
+    {"checked":84,"closest":16,"local":84,"nearby":false},
+    {"checked":76,"closest":24,"local":76,"nearby":true},
+    {"checked":68,"closest":32,"local":68,"nearby":true},
+    {"checked":60,"closest":60,"local":60,"nearby":true},
+    {"checked":51,"closest":60,"local":51,"nearby":true},
+    {"checked":60,"closest":60,"local":60,"nearby":true},
+    {"checked":76,"closest":76,"local":76,"nearby":true},
+    {"checked":92,"closest":92,"local":92,"nearby":true}
+  ]
+}

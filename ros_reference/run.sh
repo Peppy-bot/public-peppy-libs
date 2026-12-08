@@ -12,8 +12,10 @@
 #
 # The reference of each scenario runs in a container of its own, at most --jobs of them at
 # once, so a run takes about the time of its longest scenario, or of a mapping scenario and
-# the longest scenario that localizes in its map. The script prints the run
-# time of each reference as it ends, and the output of a reference that fails.
+# the longest scenario that localizes in its map. A scenario that names another by
+# map_scenario or planned_by starts once the reference of that one has ended. The script
+# prints the run time of each reference as it ends, and the output of a reference that
+# fails.
 #
 # A local-only kind reads datasets that the repository does not hold. With --datasets, the
 # script fetches each archive that datasets.txt lists into the dataset cache,
@@ -455,32 +457,46 @@ wait_for_a_reference() {
   unset "running[$pid]"
 }
 
-# The file name of the scenario whose map the scenario $1 localizes in, or nothing for a
-# scenario that names none.
-map_scenario_of() {
-  { grep -o '"map_scenario": *"[^"]*"' "$harness/scenarios/$1" || true; } |
-    sed 's/.*"\([^"]*\)"$/\1.json/'
+# The file names of the scenarios whose outputs the reference of the scenario $1 reads, one
+# a line, none for a scenario that reads none: the scenario whose map it localizes in
+# (map_scenario), and the path through poses scenario whose path it takes (planned_by),
+# named in it or in the scene it names.
+sources_of() {
+  local file=$harness/scenarios/$1 scene
+  scene=$({ grep -o '"scene": *"[^"]*"' "$file" || true; } | sed 's/.*"\([^"]*\)"$/\1.json/')
+  { grep -h -o '"\(map_scenario\|planned_by\)": *"[^"]*"' "$file" \
+    ${scene:+"$harness/scenarios/$scene"} || true; } | sed 's/.*"\([^"]*\)"$/\1.json/' | sort -u
 }
 
 mkdir "$scratch/logs" "$outputs/inputs"
-# Each scenario starts as soon as a job is free, and a scenario that localizes once the
-# scenario whose map it reads has ended.
-declare -A map_of_scenario=()
+# Each scenario starts as soon as a job is free, and a scenario that reads the outputs of
+# others once their references have ended.
+declare -A sources_of_scenario=()
 for name in "${scenarios[@]}"; do
-  map=$(map_scenario_of "$name")
-  map_of_scenario[$name]=$map
-  if [[ -n $map && " ${scenarios[*]} " != *" $map "* ]]; then
-    echo "$name localizes in the map of $map, which is no scenario of this run: name a" \
-      "mapping scenario of ros_reference/scenarios/" >&2
-    exit 1
-  fi
+  sources=$(sources_of "$name" | paste -s -d ' ' -)
+  sources_of_scenario[$name]=$sources
+  for source in $sources; do
+    if [[ " ${scenarios[*]} " != *" $source "* ]]; then
+      echo "$name reads the output of $source, which is no scenario of this run: name a" \
+        "scenario of ros_reference/scenarios/ that the run runs" >&2
+      exit 1
+    fi
+  done
 done
+
+# Whether the reference of each scenario whose output the scenario $1 reads has ended.
+sources_ended() {
+  local source
+  for source in ${sources_of_scenario[$1]}; do
+    [[ -n ${ended[$source]-} ]] || return 1
+  done
+}
+
 pending=("${scenarios[@]}")
 while ((${#pending[@]})); do
   waiting=()
   for name in "${pending[@]}"; do
-    map=${map_of_scenario[$name]}
-    if ((${#running[@]} >= jobs)) || [[ -n $map && -z ${ended[$map]-} ]]; then
+    if ((${#running[@]} >= jobs)) || ! sources_ended "$name"; then
       waiting+=("$name")
       continue
     fi

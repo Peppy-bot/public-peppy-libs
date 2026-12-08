@@ -84,6 +84,18 @@ geometry_msgs::msg::PoseStamped pose_stamped_of(const nlohmann::json& pose,
   return stamped;
 }
 
+geometry_msgs::msg::TransformStamped base_transform(const geometry_msgs::msg::PoseStamped& pose,
+                                                    const std::string& base_frame) {
+  geometry_msgs::msg::TransformStamped transform;
+  transform.header = pose.header;
+  transform.child_frame_id = base_frame;
+  transform.transform.translation.x = pose.pose.position.x;
+  transform.transform.translation.y = pose.pose.position.y;
+  transform.transform.translation.z = pose.pose.position.z;
+  transform.transform.rotation = pose.pose.orientation;
+  return transform;
+}
+
 nlohmann::json pose_read(const geometry_msgs::msg::Pose& pose) {
   return {pose.position.x, pose.position.y, tf2::getYaw(pose.orientation)};
 }
