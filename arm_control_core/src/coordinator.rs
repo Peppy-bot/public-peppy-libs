@@ -2043,8 +2043,8 @@ mod tests {
     use crate::robot::postures_of;
     use crate::settle::{ContactGap, Settle};
     use crate::test_support::{
-        ARMS_WOULD_MEET, OpenGuard, Refusing, Witness, Witnessed, WitnessedEnd, arm_launch,
-        claimed_move_slot, distance_to_segment, gripper_step, lift_at, lift_goal,
+        ARMS_WOULD_MEET, OpenGuard, Refusing, Witness, Witnessed, WitnessedEnd, admitted_lift_move,
+        arm_launch, claimed_move_slot, distance_to_segment, gripper_step, lift_at, lift_goal,
         measured_at_setpoints, path_goal_through, plan_config, planner_holding, seen, share_reply,
         standing_at, test_guard, test_settle,
     };
@@ -3827,52 +3827,92 @@ mod tests {
         assert_eq!(answer.await.expect("the loop answers"), from_recovered);
     }
 
+    /// The plan check of the right arm's pose at [`BOTH_HELD`], which its
+    /// planner finds reachable.
+    fn right_arm_where_it_holds(planners: &PerArm<Planner, ARMS>) -> ArmMoveRequest {
+        let pose = planners[RIGHT].root_ee_pose(&BOTH_HELD[RIGHT]);
+        ArmMoveRequest {
+            arm: RIGHT,
+            position: pose.translation,
+            orientation: Some(pose.rotation),
+            duration: Duration::ZERO,
+        }
+    }
+
+    /// The loop's answer to the plan check `request`, both arms live.
+    async fn plan_check(
+        request: ArmMoveRequest,
+        channels: &mut PerArm<ArmChannels, ARMS>,
+        planners: &mut PerArm<Planner, ARMS>,
+    ) -> Result<PlanCheck, Failure> {
+        let (requests_tx, mut requests) = mpsc::channel(1);
+        let (reply, answer) = oneshot::channel();
+        requests_tx
+            .try_send(CoordinatorRequest::CheckArmMove { request, reply })
+            .expect("queue the check");
+        let live = PerArm::from_fn(|_| Admission::Live);
+        serve_all(
+            &mut requests,
+            channels,
+            planners,
+            live,
+            false,
+            Instant::now(),
+        )
+        .await;
+        answer.await.expect("the loop answers")
+    }
+
     // A plan check of an arm a holder that is no goal holds is refused in
     // the holder's words, and one of a free arm asks its planner.
     #[tokio::test]
     async fn a_plan_check_of_an_arm_a_holder_holds_is_refused_in_its_words() {
         let (mut channels, mut planners) = both_arms();
-        let pose = planners[RIGHT].root_ee_pose(&BOTH_HELD[RIGHT]);
-        let request = ArmMoveRequest {
-            arm: RIGHT,
-            position: pose.translation,
-            orientation: Some(pose.rotation),
-            duration: Duration::ZERO,
-        };
+        let request = right_arm_where_it_holds(&planners);
         let asked = planner_holding(RIGHT, BOTH_HELD[RIGHT]).check_cartesian(&request);
         assert!(matches!(asked, Ok(PlanCheck::Reachable(_))), "{asked:?}");
-        let check = async |channels: &mut PerArm<ArmChannels, ARMS>,
-                           planners: &mut PerArm<Planner, ARMS>| {
-            let (requests_tx, mut requests) = mpsc::channel(1);
-            let (reply, answer) = oneshot::channel();
-            requests_tx
-                .try_send(CoordinatorRequest::CheckArmMove { request, reply })
-                .expect("queue the check");
-            let live = PerArm::from_fn(|_| Admission::Live);
-            serve_all(
-                &mut requests,
-                channels,
-                planners,
-                live,
-                false,
-                Instant::now(),
-            )
-            .await;
-            answer.await.expect("the loop answers")
-        };
         let held = channels[RIGHT]
             .move_slot
             .hold(LIFT_GOAL_RUNS)
             .expect("a free arm");
         assert_eq!(
-            check(&mut channels, &mut planners).await,
+            plan_check(request, &mut channels, &mut planners).await,
             Err(Failure::new(
                 FailureKind::PreconditionFailed,
                 LIFT_GOAL_RUNS
             ))
         );
         drop(held);
-        assert_eq!(check(&mut channels, &mut planners).await, asked);
+        assert_eq!(
+            plan_check(request, &mut channels, &mut planners).await,
+            asked
+        );
+    }
+
+    // A plan check of an arm while a move_lift goal the lift's admission took
+    // runs is refused `precondition_failed` in the lift goal's words, and once
+    // that goal ends, its holds dropped, the check asks the arm's planner.
+    #[tokio::test]
+    async fn a_plan_check_while_a_lift_goal_runs_is_refused_until_the_goal_ends() {
+        let (mut channels, mut planners) = both_arms();
+        let request = right_arm_where_it_holds(&planners);
+        let asked = planner_holding(RIGHT, BOTH_HELD[RIGHT]).check_cartesian(&request);
+        assert!(matches!(asked, Ok(PlanCheck::Reachable(_))), "{asked:?}");
+        let arm_slots = PerArm::from_fn(|arm| channels[arm].move_slot.clone());
+        let gripper_slots = PerArm::from_fn(|arm| channels[arm].gripper_move_slot.clone());
+        let lift_move = admitted_lift_move(&arm_slots, &gripper_slots);
+        assert_eq!(
+            plan_check(request, &mut channels, &mut planners).await,
+            Err(Failure::new(
+                FailureKind::PreconditionFailed,
+                LIFT_GOAL_RUNS
+            ))
+        );
+        drop(lift_move);
+        assert_eq!(
+            plan_check(request, &mut channels, &mut planners).await,
+            asked
+        );
     }
 
     // A goal's slot clears its limb's streamed command each tick; a holder

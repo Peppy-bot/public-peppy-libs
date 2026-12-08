@@ -6,10 +6,10 @@
 //! pose setpoint it places, a placer over a tree whose frame rises between two
 //! times, the limbs of one kind with the queues of their goals, both arms ready
 //! to move as an admission reads them and the refusal of an admission that
-//! refuses, move slots claimed as at a goal's admission, the one goal context of
-//! every goal, which
-//! sees whether its slot is free when each end is built and reads and waits for
-//! a cancel its test raises, a goal of the lift, a measurement of it and the
+//! refuses, move slots claimed as at a goal's admission, the one goal context
+//! of every goal, which sees whether its slot is free when each end is built
+//! and reads and waits for a cancel its test raises, a goal of the lift, the
+//! holds a move_lift goal's admission takes, a measurement of the lift and the
 //! base it stands on, the goals of joint paths and where their shares report, a
 //! path guard that lets every path through and one that holds every path short,
 //! the guard the tests judge paths against, the stop of a judgment that runs to
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use arm_fixtures::{V1, bundled_arm, description, measured_at};
+use arm_fixtures::{V1, bundled_arm, description, measured_at, platform_lift};
 use control_core::loop_time::{Instants, LoopTime};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::node_clock::NodeClock;
@@ -35,6 +35,7 @@ use srs_model::{ARM_DOF, JointVec, Limit};
 use tokio::sync::{mpsc, watch};
 
 use crate::actions::MoveSlots;
+use crate::actions::lift::{LiftAdmission, LiftGoalFields, admit_lift_move};
 use crate::actions::path::{JointPathContext, PathArmResult};
 use crate::actions::postures::{ArmPoses, Limbs, PostureContext};
 use crate::arm_order::ArmOrder;
@@ -561,6 +562,36 @@ pub(crate) fn lift_goal(target: f64, witness: Witness, claims: Vec<SlotRelease>)
         ctx: Box::new(witness),
         claims,
     }
+}
+
+/// The holds and the claim of a move_lift goal to the platform's lower limit, as the lift's
+/// admission takes them on a lift that reports and a base at rest: the arms' slots
+/// `arm_slots` and the grippers' `gripper_slots` held in the words of
+/// [`LIFT_GOAL_RUNS`](crate::lift::LIFT_GOAL_RUNS) while they live, as a running goal holds
+/// its limbs until it ends.
+pub(crate) fn admitted_lift_move(
+    arm_slots: &MoveSlots,
+    gripper_slots: &MoveSlots,
+) -> Vec<SlotRelease> {
+    let lift = platform_lift();
+    let fields = LiftGoalFields {
+        joint_position: lift.lower,
+        duration_s: 0.0,
+        settle_tolerance_m: 0.001,
+        settle_timeout_s: 1.0,
+    };
+    let admission = LiftAdmission {
+        lift: Arc::new(lift),
+        measured: watch::channel(None).1,
+        lift_status: lift_status(true),
+        lift_slot: MoveSlot::default(),
+        arm_slots: arm_slots.clone(),
+        gripper_slots: gripper_slots.clone(),
+        base: TestBase::resting(),
+    };
+    let (_request, claims) =
+        admit_lift_move(&fields, &admission, Ok(0)).expect("a move_lift goal on free limbs");
+    claims
 }
 
 /// The lift standing still at `position`, measured at `timestamp`.

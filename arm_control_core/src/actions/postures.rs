@@ -659,7 +659,7 @@ mod tests {
     use crate::lift::LIFT_GOAL_RUNS;
     use crate::robot::gripper_name;
     use crate::robot::postures_of;
-    use crate::test_support::{Witness, WitnessedEnd, fresh_arms, limbs, seen};
+    use crate::test_support::{Witness, WitnessedEnd, admitted_lift_move, fresh_arms, limbs, seen};
     use arm_fixtures::{LEFT, RIGHT, V2, driven};
 
     /// [`admit_posture`] on a robot whose arms deliver fresh state.
@@ -777,6 +777,25 @@ mod tests {
             "the holder keeps its arm"
         );
         assert_eq!(held(&grippers), NONE_HELD);
+    }
+
+    /// A posture goal while a move_lift goal the lift's admission took runs is
+    /// refused `precondition_failed` in the lift goal's words, naming the first
+    /// arm it holds; once that goal ends, its holds dropped, the posture goal is
+    /// admitted.
+    #[test]
+    fn a_posture_goal_while_a_lift_goal_runs_is_refused_until_the_goal_ends() {
+        let (arms, grippers) = (admitted_limbs(), admitted_limbs::<GripperGoal>());
+        let lift_move = admitted_lift_move(&arms.move_slots, &grippers.move_slots);
+        assert_eq!(
+            admit(1.0, &arms, Some(&grippers)).err(),
+            refused(
+                FailureKind::PreconditionFailed,
+                &format!("left_arm: {LIFT_GOAL_RUNS}")
+            )
+        );
+        drop(lift_move);
+        assert!(admit(1.0, &arms, Some(&grippers)).is_ok());
     }
 
     /// A leader that streams a gripper refuses the goal that closes it, and
