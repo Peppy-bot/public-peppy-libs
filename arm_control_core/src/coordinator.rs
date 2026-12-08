@@ -6161,16 +6161,18 @@ mod tests {
     }
 
     // On the node's clock a follower's stale limit runs on the clock's time: the right arm,
-    // measured once at the seed, stays fresh while at most 100 ms of the clock have run since,
-    // through the tick 100 ms past the seed, and is stale from the tick after, the left arm
+    // measured once at the seed, stays fresh while at most the launch's stale window, 40 ms, of
+    // the clock has run since, through the tick 40 ms past the seed, and is stale from the tick
+    // after, the left arm
     // measured on each tick; no time of tokio's timer passes. The run's pace is ready at once on
     // each tick, so the loop can run ticks past the last before it takes its stop: the ticks
     // through two past the last fresh one are judged.
     #[tokio::test(start_paused = true)]
     async fn on_the_node_clock_a_follower_goes_stale_on_the_clocks_time() {
-        const STALE_LIMIT: Duration = Duration::from_millis(100);
+        let launch = arm_launch();
+        let stale_limit = launch.stale_limit;
         let fresh_through =
-            1 + u32::try_from(STALE_LIMIT.as_nanos() / arm_launch().cycle_period.as_nanos())
+            1 + u32::try_from(stale_limit.as_nanos() / launch.cycle_period.as_nanos())
                 .expect("a limit of a few periods");
         let judged = fresh_through + 2;
         let started = tokio::time::Instant::now();
@@ -6179,7 +6181,7 @@ mod tests {
         let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         run_scripted_on(
             RunTime::NodeClock,
-            STALE_LIMIT,
+            stale_limit,
             judged,
             move |tick, scene| {
                 scene.ends.measured[LEFT].send_replace(Some(ArmState {

@@ -39,10 +39,11 @@ pub mod base {
     /// Nav2's regulated pure pursuit's default `rotate_to_heading_min_angle`, as
     /// botshare_openarm_sim gives it.
     pub const ROTATE_TO_HEADING_MIN_ANGLE_RAD: f64 = 0.785;
-    /// The slowest turn rate and drive speeds a move commands, each above its deadband and below
-    /// one step of the deceleration, so the limiter stops each within a step: a leg at its floor
-    /// comes at most a step at it past its end, 1.5 mrad of turn and 1 mm of drive, the finest
-    /// tolerances a move takes, no finer than the tests ask.
+    /// The slowest turn rate and drive speeds a move commands, below botshare_openarm_sim's
+    /// 0.4 rad/s and 0.1 m/s: each above its deadband and below one step of the deceleration, so
+    /// the limiter stops each within a step: a leg at its floor comes at most a step at it past
+    /// its end, 1.5 mrad of turn and 1 mm of drive, the finest tolerances a move takes, no finer
+    /// than the tests ask.
     pub const MIN_TURN_RATE_RAD_S: f64 = 0.03;
     pub const MIN_FORWARD_SPEED_M_S: f64 = 0.02;
     pub const MIN_BACKWARD_SPEED_M_S: f64 = 0.02;
@@ -68,7 +69,8 @@ pub mod arms {
     /// Each joint's acceleration cap (rad/s^2), in joint order: above the manifests' default,
     /// so a move a test plays takes few ticks.
     pub const MAX_JOINT_ACCELERATION_RAD_S2: [f64; JOINTS] = [5.0; JOINTS];
-    /// The startup end-effector speed cap of a streamed chase (m/s).
+    /// The startup end-effector speed cap of a streamed chase (m/s): above the launchers' 0.5
+    /// and 0.25, so a chase the rigs stream converges in few ticks.
     pub const MAX_STREAM_EE_VELOCITY_M_S: f64 = 2.0;
     /// The fastest a gripper's opening moves (fraction of its travel per s): the manifests'
     /// default.
