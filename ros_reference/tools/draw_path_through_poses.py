@@ -24,11 +24,12 @@ on its goal:
   square that a wall closes off, each ringed by cost; a plan whose second goal lies inside
   the block, a plan whose second goal lies in the closed square, a plan whose first goal
   does, and a plan through three goals around the walls;
-- path_through_poses_route_a: a free floor of 5 m a side in cells of 5 cm, centered on the
-  start, as a base's grid of the floor centers on the base; a plan out to a goal 1.5 m
-  ahead along x and back to the start, turned to face back. The scenarios of the other
-  kinds that run on that route name it by planned_by (`ROUTE_A_PLANNED`), and take its
-  grid, its costs and the smoothed path its reference plans.
+- path_through_poses_out_and_back, the out-and-back route: a free floor of 5 m a side in
+  cells of 5 cm, centered on the start, as a base's grid of the floor centers on the base;
+  a plan out to a goal 1.5 m ahead along x and back to the start, turned to face back. The
+  scenarios of the other kinds that run on that route name it by planned_by
+  (`OUT_AND_BACK_PLANNED`), and take its grid, its costs and the smoothed path its
+  reference plans.
 
 Each grid's origin is a multiple of 1/8 m, as draw_smac_2d.py gives its own.
 
@@ -46,14 +47,15 @@ from drawing import write
 # a wall closes off.
 BLOCK = 1
 CLOSED = 2
-ROUTE_A = "path_through_poses_route_a"
-# The field of another kind's scenario that takes route (a)'s grid, costs or path.
-ROUTE_A_PLANNED = {"planned_by": ROUTE_A}
-# The side of route (a)'s floor in cells, and the cells' side in meters.
+OUT_AND_BACK = "path_through_poses_out_and_back"
+# The field of another kind's scenario that takes the out-and-back route's grid, costs or
+# path.
+OUT_AND_BACK_PLANNED = {"planned_by": OUT_AND_BACK}
+# The side of the out-and-back route's floor in cells, and the cells' side in meters.
 ROUTE_CELLS = 100
 ROUTE_RESOLUTION = 0.05
-# How far ahead along x route (a)'s far goal lies from its start, in meters.
-ROUTE_A_FAR_M = 1.5
+# How far ahead along x the out-and-back route's far goal lies from its start, in meters.
+OUT_AND_BACK_FAR_M = 1.5
 
 
 def scenario(name, grid, plans, blocked=()):
@@ -109,18 +111,18 @@ def walls():
     scenario("path_through_poses_walls", grid, plans, blocked=[grid.center(*block)])
 
 
-def route_a():
+def out_and_back():
     half = ROUTE_CELLS * ROUTE_RESOLUTION / 2
     grid = Grid(ROUTE_CELLS, ROUTE_CELLS, [-half, -half], resolution=ROUTE_RESOLUTION)
     plans = [{"start": [0.0, 0.0, 0.0],
-              "goals": [[ROUTE_A_FAR_M, 0.0, 0.0], [0.0, 0.0, math.pi]]}]
-    scenario(ROUTE_A, grid, plans)
+              "goals": [[OUT_AND_BACK_FAR_M, 0.0, 0.0], [0.0, 0.0, math.pi]]}]
+    scenario(OUT_AND_BACK, grid, plans)
 
 
 def main():
     open_floor()
     walls()
-    route_a()
+    out_and_back()
 
 
 if __name__ == "__main__":

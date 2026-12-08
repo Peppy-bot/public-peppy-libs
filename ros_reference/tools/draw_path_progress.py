@@ -12,9 +12,10 @@ src/navigators/navigate_through_poses.cpp:49), the paths, each pose x and y in m
 heading in radians, and the ticks of one navigation from its start, each the index of the
 path on the blackboard, or null for none, and the base's pose, in one frame:
 
-- path_progress_route_a: route (a)'s smoothed path, out 1.5 m along x and back, named by
-  planned_by (draw_path_through_poses.py), and a base at each cell of the way there out to
-  0.3 m and back to the start, as the navigator's base drove on that route;
+- path_progress_out_and_back: the out-and-back route's smoothed path, out 1.5 m along x
+  and back, named by planned_by (draw_path_through_poses.py), and a base at each cell of
+  the way there out to 0.3 m and back to the start, as the navigator's base drove on that
+  route;
 - path_progress_replans: on a path of poses a quarter meter apart, a base whose segment is
   found, one far ahead within the window, and one that goes back; then a path of the same
   count of poses and last position, whose search goes on; a tick with no path; another
@@ -30,15 +31,15 @@ Run it from any directory:
 
 import math
 
-from draw_path_through_poses import ROUTE_A_PLANNED, ROUTE_RESOLUTION
+from draw_path_through_poses import OUT_AND_BACK_PLANNED, ROUTE_RESOLUTION
 from drawing import write
 
 # The navigators' search_window (navigate_through_poses.cpp:49).
 SEARCH_WINDOW = 2.0
 # A spacing of poses whose sums are exact, in meters.
 QUARTER = 0.25
-# How many of route (a)'s cells the base drives out along it: 0.3 m.
-ROUTE_A_OUT = 6
+# How many of the out-and-back route's cells the base drives out along it: 0.3 m.
+CELLS_OUT = 6
 
 
 def along_x(xs, y=0.0):
@@ -54,10 +55,11 @@ def scenario(name, paths, ticks):
     })
 
 
-def route_a():
-    out = [[k * ROUTE_RESOLUTION, 0.0, 0.0] for k in range(ROUTE_A_OUT + 1)]
-    back = [[k * ROUTE_RESOLUTION, 0.0, math.pi] for k in range(ROUTE_A_OUT - 1, -1, -1)]
-    scenario("path_progress_route_a", [ROUTE_A_PLANNED], [(0, base) for base in out + back])
+def out_and_back():
+    out = [[k * ROUTE_RESOLUTION, 0.0, 0.0] for k in range(CELLS_OUT + 1)]
+    back = [[k * ROUTE_RESOLUTION, 0.0, math.pi] for k in range(CELLS_OUT - 1, -1, -1)]
+    bases = [(0, base) for base in out + back]
+    scenario("path_progress_out_and_back", [OUT_AND_BACK_PLANNED], bases)
 
 
 def replans():
@@ -83,7 +85,7 @@ def replans():
 
 
 def main():
-    route_a()
+    out_and_back()
     replans()
 
 

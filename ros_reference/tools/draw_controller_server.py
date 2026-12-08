@@ -37,11 +37,11 @@ plan stands on a pose of it, which this script reads from the scene's file:
 - controller_server_past_the_lookahead_point: on the free floor, a plan of two poses 1 m
   apart in place of the scene's, and one step of a base at rest 0.45 m past the first pose
   and 5 mm to the left of the line, facing along it, 0.05 m past the look-ahead point;
-- controller_server_route_a: on route (a)'s scene, whose plan runs out 1.5 m along x and
-  back the same way, a base at each cell of the way there out to 0.5 m, facing along it
-  at 0.15 m/s, each step at the time that speed takes it there: the step where the path
-  handler takes the pose's twin on the way back, which its search reaches within half the
-  floor's side along the plan, and the base turns back.
+- controller_server_out_and_back: on the out-and-back route's scene, whose plan runs out
+  1.5 m along x and back the same way, a base at each cell of the way there out to 0.5 m,
+  facing along it at 0.15 m/s, each step at the time that speed takes it there: the step
+  where the path handler takes the pose's twin on the way back, which its search reaches
+  within half the floor's side along the plan, and the base turns back.
 
 Run it from any directory:
 
@@ -57,7 +57,7 @@ from drawing import SCENARIOS, write
 
 OPEN_FLOOR = "pure_pursuit_open_floor"
 CLUTTERED = "pure_pursuit_cluttered"
-ROUTE_A = "pure_pursuit_route_a"
+OUT_AND_BACK = "pure_pursuit_out_and_back"
 # The failure tolerance of the scenarios that wait before the wall, in nanoseconds: six
 # cycles of the controller server.
 PATIENCE_NS = 6 * STEP_NS
@@ -74,10 +74,10 @@ BEFORE_THE_WALL_M = 1.95
 # How far a base that turns in place is turned off the plan, in radians, past the
 # controller's rotate_to_heading_min_angle.
 TURNED_AWAY = 1.2
-# The speed of the base along route (a)'s way there, in m/s, the back-up speed of the
-# botshare navigator's recoveries, and how far out it steps, in meters.
-ROUTE_A_SPEED = 0.15
-ROUTE_A_OUT_M = 0.5
+# The speed of the base along the out-and-back route's way there, in m/s, the back-up
+# speed of the botshare navigator's recoveries, and how far out it steps, in meters.
+OUT_AND_BACK_SPEED = 0.15
+OUT_AND_BACK_OUT_M = 0.5
 
 
 def plan_of(scene):
@@ -176,13 +176,13 @@ def past_the_lookahead_point():
     scenario("controller_server_past_the_lookahead_point", OPEN_FLOOR, 0.0, steps, plan)
 
 
-def route_a():
-    step_ns = round(ROUTE_RESOLUTION / ROUTE_A_SPEED * 1e9)
+def out_and_back():
+    step_ns = round(ROUTE_RESOLUTION / OUT_AND_BACK_SPEED * 1e9)
     steps = [
-        step(k * step_ns, [k * ROUTE_RESOLUTION, 0.0, 0.0], [ROUTE_A_SPEED, 0.0, 0.0])
-        for k in range(round(ROUTE_A_OUT_M / ROUTE_RESOLUTION) + 1)
+        step(k * step_ns, [k * ROUTE_RESOLUTION, 0.0, 0.0], [OUT_AND_BACK_SPEED, 0.0, 0.0])
+        for k in range(round(OUT_AND_BACK_OUT_M / ROUTE_RESOLUTION) + 1)
     ]
-    scenario("controller_server_route_a", ROUTE_A, 0.0, steps)
+    scenario("controller_server_out_and_back", OUT_AND_BACK, 0.0, steps)
 
 
 def main():
@@ -193,7 +193,7 @@ def main():
     closed_way_patience()
     patience_starts_over()
     past_the_lookahead_point()
-    route_a()
+    out_and_back()
 
 
 if __name__ == "__main__":

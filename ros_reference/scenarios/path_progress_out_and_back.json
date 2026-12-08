@@ -2,7 +2,7 @@
   "kind": "path_progress",
   "search_window": 2.0,
   "paths": [
-    {"planned_by":"path_through_poses_route_a"}
+    {"planned_by":"path_through_poses_out_and_back"}
   ],
   "ticks": [
     {"path":0,"base":[0.0,0.0,0.0]},

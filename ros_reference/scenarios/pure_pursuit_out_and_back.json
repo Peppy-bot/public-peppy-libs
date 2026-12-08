@@ -1,7 +1,7 @@
 {
   "kind": "pure_pursuit",
-  "grid": {"planned_by":"path_through_poses_route_a"},
-  "costs": {"planned_by":"path_through_poses_route_a"},
+  "grid": {"planned_by":"path_through_poses_out_and_back"},
+  "costs": {"planned_by":"path_through_poses_out_and_back"},
   "track_unknown_space": true,
   "footprint": [
     [-0.2,-0.15],
@@ -14,7 +14,7 @@
   "goal_checker": {"xy_goal_tolerance":0.25,"xy_goal_tolerance_buffer":0.0,"yaw_goal_tolerance":0.25,"path_length_tolerance":1.0,"stateful":true,"symmetric_yaw_tolerance":false},
   "progress_checker": {"required_movement_radius":0.5,"movement_time_allowance":10.0},
   "path_handler": {"reject_unit_path":false,"max_robot_pose_search_dist":2.5,"prune_distance":2.0,"enforce_path_inversion":false,"enforce_path_rotation":false,"inversion_xy_tolerance":0.2,"inversion_yaw_tolerance":0.4,"minimum_rotation_angle":0.785},
-  "plan": {"planned_by":"path_through_poses_route_a"},
+  "plan": {"planned_by":"path_through_poses_out_and_back"},
   "steps": [
     {"at_ns":1000000000,"pose":[0.0,0.0,0.0],"speed":[0.0,0.0,0.0]}
   ]

@@ -27,7 +27,7 @@ nlohmann::json failed(const nav2_core::PlannerException& failure, unsigned int l
 }
 
 // PlannerServer::computePlanThroughPoses from `start` through `goals` with `planner` as its
-// planner (nav2_planner 1.5.2 planner_server.cpp:388-390 and :403-462), allow_partial_planning
+// planner (nav2_planner 1.5.2 planner_server.cpp:388-390 and :403-469), allow_partial_planning
 // false: the record of the joined path, or of the failure the server throws.
 nlohmann::json planned_through(Smac2dPlanner& planner,
                                const geometry_msgs::msg::PoseStamped& start,

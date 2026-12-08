@@ -465,22 +465,22 @@ arguments that the launcher fragment gives, and names each episode it drops and 
    each of 13 poses with a corner, which Smac's smoother smooths, and a grid of two walls,
    a block and a square that a wall closes off, with a plan whose second goal lies inside
    the block, one whose second goal lies in the closed square, one whose first goal does,
-   and one through three goals around the walls, and route (a)'s free floor of 5 m a side
-   with a plan out 1.5 m and back to its start; for passed poses, the two scenarios of
-   `tools/draw_passed_poses.py`, a base that drives past three goals to a fourth, with a
-   tick that has no goal within the radius, one with the first goal within it, one with
-   the first two goals left within it and one with the last goal within it, and a tick
-   with the second goal within the radius and the first beyond it, one with the first goal
-   at exactly the radius and one with the one goal left within it; for goal nearby, the two
-   scenarios of `tools/draw_goal_nearby.py`, a path out 2.5 m and back with a base along
-   the way there, at the turn and along the way back, and a path of poses a quarter meter
-   apart with a base where the path left is the threshold, one equally near two poses, one
-   past the search's reach, one that goes back, the same poses as a new path, and a path
-   that holds a pose twice; for path progress, the two scenarios of
-   `tools/draw_path_progress.py`, route (a)'s path with a base out 0.3 m and back, and a
-   path of poses a quarter meter apart and its replans: the same count and last position,
-   no path, another count, another last position, a path of one pose, and a base past the
-   window; for
+   and one through three goals around the walls, and the out-and-back route's free floor
+   of 5 m a side with a plan out 1.5 m and back to its start; for passed poses, the two
+   scenarios of `tools/draw_passed_poses.py`, a base that drives past three goals to a
+   fourth, with a tick that has no goal within the radius, one with the first goal within
+   it, one with the first two goals left within it and one with the last goal within it,
+   and a tick with the second goal within the radius and the first beyond it, one with the
+   first goal at exactly the radius and one with the one goal left within it; for goal
+   nearby, the two scenarios of `tools/draw_goal_nearby.py`, a path out 2.5 m and back
+   with a base along the way there, at the turn and along the way back, and a path of
+   poses a quarter meter apart with a base where the path left is the threshold, one
+   equally near two poses, one past the search's reach, one that goes back, the same poses
+   as a new path, and a path that holds a pose twice; for path progress, the two scenarios
+   of `tools/draw_path_progress.py`, the out-and-back route's path with a base out 0.3 m
+   and back, and a path of poses a quarter meter apart and its replans: the same count and
+   last position, no path, another count, another last position, a path of one pose, and a
+   base past the window; for
    inflation, the eight grids of `tools/draw_inflation.py` over three footprints, padded
    by 1 cm, by 2 cm with a vertex on an axis, and not at all, and parameter sets, one grid
    with no lethal cell and the others with lethal cells alone, in a block and on two
@@ -506,16 +506,17 @@ arguments that the launcher fragment gives, and names each episode it drops and 
    allowance; on a cluttered grid, inflated blocks beside the plan, unknown cells on it
    and a lethal wall across it; and with a lookahead scaled by the speed and a minimum
    distance to obstacles, a base slowing to rest, a base off the grid and a plan that
-   leaves it, with four steps drawn on each plan; and route (a)'s path at the botshare
-   navigator's settings with a base at its start; for the controller server, the eight
+   leaves it, with four steps drawn on each plan; and the out-and-back route's path at the
+   botshare navigator's lookahead, minimum speed and path handler settings, with a base at
+   its start; for the controller server, the eight
    follows of `tools/draw_controller_server.py`, on the pure pursuit kind's free floor a
    follow to its goal, a base that stands through `movement_time_allowance` and one step
    more, a base that stands within the goal's tolerance at a step past that allowance, and
    one step of a base past the look-ahead point of a plan of two poses 1 m apart, and on
    its cluttered grid a base before the wall across the plan, with a failure tolerance of
    0, at each cycle through a tolerance of 0.3 s and one step more, and through two waits
-   of that tolerance with a turn in place between them, and on route (a)'s scene a base at
-   each cell of the way there out to 0.5 m; for the collision
+   of that tolerance with a turn in place between them, and on the out-and-back route's
+   scene a base at each cell of the way there out to 0.5 m; for the collision
    monitor, the cases of `tools/draw_collision_monitor.py`, points at the centers of a
    grid's cells, which the stop reads as a source's newest points: no cloud, a stale one
    and one as old as the timeout, a wall within and beyond reach ahead, points inside the

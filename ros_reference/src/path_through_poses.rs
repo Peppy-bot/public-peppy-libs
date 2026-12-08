@@ -227,18 +227,19 @@ mod tests {
     }
 
     // A field takes its value, or the name of the path through poses scenario that plans
-    // it under planned_by alone: route (a)'s path, out 1.5 m and back, of 61 poses.
+    // it under planned_by alone: the out-and-back route's path, out 1.5 m and back, of 61
+    // poses.
     #[test]
     fn a_field_takes_its_value_or_the_scenario_that_plans_it() {
         let given: GivenOrPlanned<Vec<[f64; 3]>> =
             serde_json::from_str("[[0.0, 1.0, 2.0]]").expect("a path");
         assert_eq!(given.path(), [[0.0, 1.0, 2.0]]);
         let planned: GivenOrPlanned<Vec<[f64; 3]>> =
-            serde_json::from_str(r#"{"planned_by": "path_through_poses_route_a"}"#)
+            serde_json::from_str(r#"{"planned_by": "path_through_poses_out_and_back"}"#)
                 .expect("a planning scenario's name");
         let path = planned.path();
         assert_eq!((path.len(), path[0], path[30][0]), (61, [0.0; 3], 1.5));
-        let more = r#"{"planned_by": "path_through_poses_route_a", "plans": 0}"#;
+        let more = r#"{"planned_by": "path_through_poses_out_and_back", "plans": 0}"#;
         assert!(serde_json::from_str::<GivenOrPlanned<Vec<[f64; 3]>>>(more).is_err());
     }
 

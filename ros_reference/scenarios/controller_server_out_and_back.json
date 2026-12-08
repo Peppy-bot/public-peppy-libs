@@ -1,6 +1,6 @@
 {
   "kind": "controller_server",
-  "scene": "pure_pursuit_route_a",
+  "scene": "pure_pursuit_out_and_back",
   "plan": null,
   "failure_tolerance": 0.0,
   "start_ns": 1000000000,

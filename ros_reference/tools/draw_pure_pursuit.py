@@ -30,12 +30,13 @@ drawn amounts:
   distance to obstacles on a straight plan that leaves the grid; a block of inflated cost
   beside the plan, a base slowing to rest, its lookahead at its lower bound, a base off the
   grid, and a base whose nearest plan pose lies off the grid;
-- pure_pursuit_route_a: route (a)'s grid, costs and smoothed path, a free floor of 5 m a
-  side centered on its start, named by planned_by (draw_path_through_poses.py), at the
-  botshare navigator's settings (launchers-hub botshare/fragments/base_navigator.json5):
-  the lookahead scaled by the speed, a regulated minimum speed of 0.25 m/s, the path
-  handler's search over half the floor's side, as Nav2 derives it, and its prune distance
-  of 2 m; a base at the start, at rest. controller_server_route_a steps a base along it.
+- pure_pursuit_out_and_back: the out-and-back route's grid, costs and smoothed path, a free
+  floor of 5 m a side centered on its start, named by planned_by
+  (draw_path_through_poses.py), with these settings of the botshare navigator
+  (launchers-hub botshare/fragments/base_navigator.json5): the lookahead scaled by the
+  speed, a regulated minimum speed of 0.25 m/s, the path handler's search over half the
+  floor's side, as Nav2 derives it, and its prune distance of 2 m; a base at the start, at
+  rest. controller_server_out_and_back steps a base along it.
 
 Run it from any directory:
 
@@ -47,7 +48,7 @@ The second draws a large set for a local run, which the README describes.
 
 import math
 
-from draw_path_through_poses import ROUTE_A_PLANNED, ROUTE_CELLS, ROUTE_RESOLUTION
+from draw_path_through_poses import OUT_AND_BACK_PLANNED, ROUTE_CELLS, ROUTE_RESOLUTION
 from drawing import generator, options, write
 
 FREE = 0
@@ -327,14 +328,14 @@ def scaled_lookahead(drawn):
              use_velocity_scaled_lookahead_dist=True, min_distance_to_obstacle=0.4)
 
 
-def route_a():
-    name = "pure_pursuit_route_a"
+def out_and_back():
+    name = "pure_pursuit_out_and_back"
     half = ROUTE_CELLS * ROUTE_RESOLUTION / 2
-    planned = {"grid": ROUTE_A_PLANNED, "costs": ROUTE_A_PLANNED}
+    planned = {"grid": OUT_AND_BACK_PLANNED, "costs": OUT_AND_BACK_PLANNED}
     steps = Steps(generator(name))
     steps.add([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
     path_handler = {**PATH_HANDLER, "max_robot_pose_search_dist": half, "prune_distance": 2.0}
-    scenario(name, planned, ROUTE_A_PLANNED, steps, path_handler=path_handler,
+    scenario(name, planned, OUT_AND_BACK_PLANNED, steps, path_handler=path_handler,
              use_velocity_scaled_lookahead_dist=True, regulated_linear_scaling_min_speed=0.25)
 
 
@@ -344,7 +345,7 @@ def main():
     open_floor(drawn)
     cluttered(drawn)
     scaled_lookahead(drawn)
-    route_a()
+    out_and_back()
 
 
 if __name__ == "__main__":
