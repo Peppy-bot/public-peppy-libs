@@ -252,3 +252,34 @@ def test_an_item_keeps_the_shape_of_the_look_that_last_saw_it_and_a_place_clears
     state.clear_held_placed(gripper, item.item_id, (0.4, 0.1, 0.5), None)
     assert item.shape is None
     assert state.mint_from_pose((0.5, 0.1, 0.7), None, 3).shape is None
+
+
+async def test_a_scan_gives_each_detection_its_depth_points_as_float32():
+    scene = sd.render([LIME])
+    frames = FrameStore()
+    frames.add_color(rgb_frame(sd.WIDTH, sd.HEIGHT, capture_index=3))
+    frames.add_depth(z16(scene.depth_m))
+    frames.depth_unit = 0.001
+    perceiver = Perceiver(frames, CameraModel(intrinsics=sd.CHEST.intrinsics), FixedPlacer(sd.CHEST.pose))
+    box = scene.box(0, label="lime")
+    look = await perceiver.scan(FakeDetector([box]), ["lime"], CancelToken(), timeout_s=0.0)
+    [lime] = look.detections
+    read = decode_depth(z16(scene.depth_m), 0.001)
+    expected = item_points(read, box, sd.WIDTH, sd.HEIGHT, sd.CHEST).points
+    assert lime.points.dtype == np.float32
+    np.testing.assert_allclose(lime.points, expected, atol=1e-6)
+
+
+def test_an_item_keeps_the_points_of_the_look_that_last_saw_it_and_a_place_clears_them():
+    state = State(parse_limbs("left_arm:left_gripper"), "t0")
+    first = np.array([[0.3, -0.2, 0.45]], dtype=np.float32)
+    second = np.array([[0.31, -0.2, 0.45], [0.32, -0.2, 0.44]], dtype=np.float32)
+    [item] = state.remember([Detection("lime", (0.3, -0.2, 0.45), 0.9, points=first)], 1, coverage=Coverage(every_label=True))
+    assert item.points is first
+    [again] = state.remember([Detection("lime", (0.31, -0.2, 0.45), 0.9, points=second)], 2, coverage=Coverage(every_label=True))
+    assert again is item and item.points is second
+    gripper = state.grippers["left_gripper"]
+    state.set_held(gripper, item.item_id)
+    state.clear_held_placed(gripper, item.item_id, (0.4, 0.1, 0.5), None)
+    assert item.points is None
+    assert state.mint_from_pose((0.5, 0.1, 0.7), None, 3).points is None

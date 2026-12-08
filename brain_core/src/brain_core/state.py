@@ -255,6 +255,7 @@ class State:
             item.position_is_grasp_point = True
             item.top_z = None
             item.shape = None
+            item.points = None
 
     def forget(self) -> list[str]:
         """Forgets every known item and every hold, and returns the ids of
@@ -345,6 +346,7 @@ class State:
                 item.width_m = detection.width_m
                 item.top_z = detection.top_z
                 item.shape = detection.shape
+                item.points = detection.points
             else:
                 _refresh(item, detection, now_ns, coverage)
             claimed.add(item.item_id)
@@ -429,6 +431,7 @@ def _refresh(item: Item, detection: Detection, now_ns: int, coverage: Coverage) 
     item.width_m = detection.width_m
     item.top_z = detection.top_z
     item.shape = _kept_shape(item.shape, detection.shape)
+    item.points = detection.points
     if coverage.covers(detection.label):
         item.label = detection.label
 
