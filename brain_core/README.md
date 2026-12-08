@@ -113,7 +113,7 @@ the starting model of each role, `perception_model` and
 | `handlers` | One module per exposed member |
 | `serve`, `waiting` | The loop of an exposed action or service, and the one way a part waits unless a stop comes first |
 | `perception` | The `Perceiver` (frames in, world detections out, each with its shape for the motion planner, which the look's log line names), `item_points` (the depth readings inside a box, less the surface under the item, the group that holds the reading nearest the box's centre) and `item_box` (the upright box around them, turned to the smallest rectangle from above, from the surface to the highest point: an `ItemShape`), the frame store, the camera model, the intrinsics learner and the `Placer` (the robot frame from sensor_mounts; the frame a picture names at its capture time, and a goal's target at its timestamp, placed in it by transform_lookup), `in_daemon_thread` for a detector whose model blocks, `NoneDetector`; `wrist`, the newest frame of each arm's wrist camera, the wait for one captured after a move, and the period of each camera as its frames arrive |
-| `manipulators` | The `Manipulator` port (started with the `Senses`; `grab`, `drop`, `place`, each given the reports of its goal, `stop`, `why_unavailable` and `starting`); `none`, the `NoneManipulator`; `scripted`, the `ScriptedManipulator`, a grab from above through a fixed sequence of moves, with the `CentreProposer`, the grasp from the item's position, the geometry (`grasp`: the orientations workspace_core tries, the pre-grasp and lifted points, the turn about the vertical, `Grasp` and the `GraspProposer` port) and the `Aligner` port (`aligning`) of the step a node may put between the move above the item and the descent, given the reports of the goal; `graspgenx`, the `GraspGenXManipulator`, a grab at a grasp that a GraspGenX server gives for the item's depth points (`client`, the ZMQ client; `frames`, the grasp as the tcp and the order of the grasps; `record`, the `.npz` record of each call), with the scripted grab when it has no grasp |
+| `manipulators` | The `Manipulator` port (started with the `Senses`; `grab`, `drop`, `place`, each given the reports of its goal, `stop`, `why_unavailable` and `starting`); `none`, the `NoneManipulator`; `scripted`, the `ScriptedManipulator`, a grab from above through a fixed sequence of moves, with the `CentreProposer`, the grasp from the item's position, the geometry (`grasp`: the orientations workspace_core tries, the pre-grasp and lifted points, the turn about the vertical, `Grasp` and the `GraspProposer` port) and the `Aligner` port (`aligning`) of the step a node may put between the move above the item and the descent, given the reports of the goal; `graspgenx`, the `GraspGenXManipulator`, a grab at a grasp that a GraspGenX server gives for the item's depth points (`client`, the ZMQ client; `frames`, the grasp as the tcp and the order of the grasps; `record`, the `.npz` record of each call), a grab that fails with its cause when it has no grasp |
 | `bindings`, `node` | The generated modules a node passes in, and the shared entry |
 
 ## Tests
@@ -725,31 +725,49 @@ no aligner, so a grab, a place and a drop call no model.
 1. It sends the item's depth points (`Item.points`, robot frame, from the
    look that last saw the item) to the GraspGenX server at
    `GRASPGENX_ADDRESS` (`tcp://localhost:5556` when unset), gripper
-   `openarm_v2`, in a thread of its own so the event loop runs on.
+   `openarm_v2`, in a thread of its own so the event loop runs on. The
+   manipulator's start sends a warm-up call in the background, since the
+   first call warms CUDA up; a grab waits for it. A call may take 30 s
+   until the server has answered one, then 5 s. A stop ends the wait at
+   once.
 2. It keeps the grasps of confidence `min_score` (0.7) or more whose approach
-   does not point up, and of those the `count` (5) whose approach points
-   down the most, the higher score first between two alike: the arm reaches
-   a grasp from above far more often than one from the side. Each grasp
+   does not point up, the `count` (20) of the highest score, the highest
+   first. The direction of the approach gives no preference. Each grasp
    becomes the tcp pose, `T_tcp = T_grasp @ T_FIX`, where `T_FIX` is the
    gripper's base rotation times the URDF's tcp joint, 16 cm along the
-   approach. It logs each kept grasp and writes the record of the call into
-   `GRASPGENX_RECORD_DIR` (`/tmp/graspgenx_records` when unset).
+   approach. It logs each kept grasp and, when `GRASPGENX_RECORD_DIR` names
+   a folder, writes the record of the call into it.
 3. It opens the jaws fully, and takes the first kept grasp that the arm
-   reaches. With the motion planner, that is a plan to the entry point,
-   `entry_m` (6 cm) back along the grasp's approach, and a reach test of the
-   line from there into the grasp and up to the lifted point, with the
+   reaches, each tried as it is and then turned a half turn about its
+   approach. A pose whose open gripper would stand less than 0.5 cm above
+   the item's lowest depth point is refused before any plan: GraspGenX
+   does not know the table. With the motion planner, that is a plan to the
+   entry point, `entry_m` (6 cm) back along the grasp's approach, and a
+   reach test of the line from there into the grasp and up to the lifted point, with the
    item's object in the planning scene. The plan ends at the entry point
    because the planner refuses a goal nearer than its clearance (4.1 cm) to
    the map, and at the grasp pose the fingertips stand nearer than that to
    the table. Without the planner, check_arm_move tests the three points.
+   It logs the result of each reach test. When the planner refuses the
+   start with the jaws open, the start is the same for each pose: the jaws
+   close, the tests run again, and the jaws open at the entry point, where
+   the planner must find the arm clear, as in the second path of the
+   scripted grab.
 4. It runs that plan, moves straight into the grasp, closes with the goal's
    `max_effort`, lifts `lift_m`, and judges the hold as the scripted grab
-   does. A step that fails after the arm reached the grasp opens the jaws
-   and lifts.
+   does. A step that fails from the entry point on opens the jaws and goes
+   back to the entry point; a slip after the lift opens them at the lifted
+   point.
 
-An item with no depth points, a server that does not answer, no kept grasp,
-or no kept grasp that the arm reaches gives the scripted grab, and the log
-line of the grab says why.
+The grab fails, and its message gives the cause, when the item has no depth
+points, the server does not answer, no grasp is kept, or the arm reaches no
+kept grasp (the count of each kind of refusal, the jaws put back as they
+were). A planner that refuses the start with the jaws open and closed
+fails the grab. It never becomes a grab of another kind.
+
+The place and the drop go from above: an item that the hand took from the
+side turns with the hand. The gripper name and `T_FIX` are of the OpenArm v2
+alone.
 
 ### Cancel, abort and shutdown
 

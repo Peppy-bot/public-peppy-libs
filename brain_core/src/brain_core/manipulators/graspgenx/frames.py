@@ -36,27 +36,66 @@ T_FIX = np.array(
     ]
 )
 # The grasps a grab keeps: a confidence of at least MIN_SCORE, the
-# TOP_COUNT best.
+# TOP_COUNT best. On the VLA box (2026-12-08) the first grasp the arm
+# reached was the 6th of an apple's.
 MIN_SCORE = 0.7
-TOP_COUNT = 5
+TOP_COUNT = 20
+# Two boxes around the open gripper in the GraspGenX gripper frame, each as
+# (min, max), from the vertices of `assets/proc_grippers/openarm_v2/
+# coll_mesh.obj` of GraspGenX: the body with the roots of the fingers, from
+# the base (z 0) to the end of ee_base_link (z 0.1106), and the ends of the
+# open fingers beyond it. The open fingers reach 14.7 cm along the approach;
+# they reach 17.0 cm only when they close on nothing (joint 6.8 cm, finger
+# 10.2 cm).
+GRIPPER_BOXES = (
+    ((-0.0827, -0.0319, 0.0), (0.0823, 0.0451, 0.1106)),
+    ((-0.0904, -0.0289, 0.1106), (0.0903, 0.0260, 0.1467)),
+)
+# The corners of those boxes in the tcp frame, (4, 16) homogeneous.
+_BOX_CORNERS_TCP = np.linalg.inv(T_FIX) @ np.array(
+    [[x, y, z, 1.0] for low, high in GRIPPER_BOXES for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])]
+).T
+# A half turn about the tcp +Z: a gripper with two fingers holds the same
+# grasp after it.
+HALF_TURN = np.diag([-1.0, -1.0, 1.0, 1.0])
 
 
 @dataclass(frozen=True)
 class Candidate:
     """One grasp a grab may take, in the robot frame: its index in the
-    reply, its confidence, the tcp pose as a 4x4 matrix, and that pose as a
-    point and a unit quaternion [x, y, z, w]."""
+    reply, its confidence, the tcp pose as a 4x4 matrix, that pose as a
+    point and a unit quaternion [x, y, z, w], and whether it is the reply's
+    grasp turned a half turn about its approach."""
 
     index: int
     score: float
     tcp: np.ndarray = field(compare=False, repr=False)
     position: Vec3
     orientation: Quat
+    turned: bool = False
+
+    def half_turned(self) -> Candidate:
+        """The same grasp turned a half turn about its approach."""
+        tcp = self.tcp @ HALF_TURN
+        position, orientation = pose_of(tcp)
+        return Candidate(self.index, self.score, tcp, position, orientation, not self.turned)
+
+    @property
+    def lowest_z(self) -> float:
+        """The lowest z of the boxes around the open gripper at this pose."""
+        return float((self.tcp @ _BOX_CORNERS_TCP)[2].min())
+
+    @property
+    def approach(self) -> Vec3:
+        """The unit approach of the grasp, the tcp +Z, in the robot frame."""
+        return tuple(float(value) for value in self.tcp[:3, 2])
 
     def describe(self) -> str:
         position = ", ".join(f"{value:.3f}" for value in self.position)
         orientation = ", ".join(f"{value:.4f}" for value in self.orientation)
-        return f"score {self.score:.3f}, position [{position}], quaternion [x, y, z, w] [{orientation}]"
+        approach = ", ".join(f"{value:.2f}" for value in self.approach)
+        turned = ", turned a half turn" if self.turned else ""
+        return f"score {self.score:.3f}{turned}, position [{position}], approach [{approach}], quaternion [x, y, z, w] [{orientation}]"
 
 
 def tcp_poses(grasps: np.ndarray) -> np.ndarray:
@@ -74,16 +113,12 @@ def pose_of(matrix: np.ndarray) -> tuple[Vec3, Quat]:
     return position, tuple(float(value) for value in q)
 
 
-def best_candidates(
-    grasps: np.ndarray, scores: np.ndarray, *, min_score: float = MIN_SCORE, count: int = TOP_COUNT, preference=None,
-) -> list[Candidate]:
-    """The `count` grasps at or above `min_score`, each as its tcp pose: the
-    highest `preference` first (the score itself when none), the higher
-    score first between two of one preference."""
+def best_candidates(grasps: np.ndarray, scores: np.ndarray, *, min_score: float = MIN_SCORE, count: int = TOP_COUNT) -> list[Candidate]:
+    """The `count` grasps at or above `min_score`, the highest score first,
+    each as its tcp pose."""
     scores = np.asarray(scores, dtype=np.float64).reshape(-1)
-    preference = scores if preference is None else np.asarray(preference, dtype=np.float64).reshape(-1)
     poses = tcp_poses(grasps)
-    order = [int(i) for i in np.lexsort((-scores, -preference)) if scores[i] >= min_score][:count]
+    order = [int(i) for i in np.argsort(-scores, kind="stable") if scores[i] >= min_score][:count]
     candidates = []
     for index in order:
         position, orientation = pose_of(poses[index])

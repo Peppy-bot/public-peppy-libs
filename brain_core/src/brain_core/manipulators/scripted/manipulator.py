@@ -307,11 +307,13 @@ class _Refused:
     """The first point of the moves of an orientation that does not pass
     its reach test: its index among the points, the words for it, and
     whether the planner refused the start of the plan to the pre point
-    (`start_in_collision`)."""
+    (`start_in_collision`). `kind` is the planner's failure kind of a
+    refused plan, empty for any other refusal."""
 
     point: int
     words: str
     start_refused: bool = False
+    kind: str = ""
 
 
 class _After(Enum):
@@ -744,13 +746,40 @@ class ScriptedManipulator:
         landed = _passed(await self._descend(gripper.arm, pre, point, orientation, cancel), steps)
         on_contact = ", on contact" if landed.on_contact else ""
         notes.append(f"landed {_offset_cm(landed.position, point)} from the grasp point{on_contact}")
+        closed, closed_at = await self._close_and_judge(gripper, max_effort, point, "it", cancel, notes)
+        return await self._lift_and_judge(item, gripper, closed, closed_at, lift, orientation, cancel, notes, steps)
+
+    async def _close_and_judge(
+        self, gripper: Gripper, max_effort: float, point: Vec3, point_words: str, cancel: CancelToken, notes: list[str],
+    ) -> tuple[float, Optional[Vec3]]:
+        """Closes `gripper` with `max_effort` where the arm stands, at the
+        grasp `point` (`point_words` names it in `notes`). Returns the
+        opening it closed at and where limb_states put the grasp point
+        then; a `_Failed` when it closed on nothing."""
         closed = await self._grip(gripper.name, CLOSED, max_effort, cancel)
         closed_at = self._arm_position(gripper.arm)
-        notes.append(f"limb_state at the close {_offset_cm(closed_at, point)} from it")
+        notes.append(f"limb_state at the close {_offset_cm(closed_at, point)} from {point_words}")
         notes.append(f"closed at {closed:.3f}")
         if closed < self.hold_opening_min:
             raise _Failed(f"gripper '{gripper.name}' closed on nothing")
+        return closed, closed_at
+
+    async def _lift_and_judge(
+        self, item: Item, gripper: Gripper, closed: float, closed_at: Optional[Vec3], lift: Vec3, orientation: Quat,
+        cancel: CancelToken, notes: list[str], steps: list[StepRecord],
+    ) -> Outcome:
+        """Lifts to `lift` after a close at `closed` and judges the hold
+        again (`_judge_after_lift`)."""
         await self._move(gripper.arm, lift, orientation, cancel)
+        return await self._judge_after_lift(item, gripper, closed, closed_at, cancel, notes, steps)
+
+    async def _judge_after_lift(
+        self, item: Item, gripper: Gripper, closed: float, closed_at: Optional[Vec3], cancel: CancelToken, notes: list[str],
+        steps: list[StepRecord],
+    ) -> Outcome:
+        """Judges the hold once the lift after a close at `closed` ended:
+        the hold, with where the jaws closed (`closed_at`), or a `_Failed`
+        when the item slipped."""
         after = await self._snapshot_after(self._limb_states.latest, cancel)
         opening = _opening_of(after, gripper.name)
         notes.append(f"{opening:.3f} after the lift")
@@ -1253,7 +1282,7 @@ class ScriptedManipulator:
             raise _Failed(plan.message or "plan_joint_path was cancelled", stopped=True)
         if not plan.completed:
             words = plan.words or "plan_joint_path found no path"
-            return _Refused(0, words, start_refused=plan.failure_kind == START_IN_COLLISION), None
+            return _Refused(0, words, start_refused=plan.failure_kind == START_IN_COLLISION, kind=plan.failure_kind), None
         if len(points) == 1:
             return None, plan
         started = self._clock()

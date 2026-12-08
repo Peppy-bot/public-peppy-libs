@@ -11,9 +11,17 @@ import pytest
 import zmq
 from control_core_py.geometry import rotate
 
-from brain_core.manipulators.graspgenx.client import GraspGenXError, GraspReply, infer_grasps, parse_points
+from brain_core.manipulators.graspgenx.client import (
+    GraspGenXError,
+    GraspReply,
+    address_from,
+    infer_grasps,
+    parse_address,
+    parse_points,
+    parse_reply,
+)
 from brain_core.manipulators.graspgenx.frames import T_FIX, best_candidates, pose_of, tcp_poses
-from brain_core.manipulators.graspgenx.record import write_record
+from brain_core.manipulators.graspgenx.record import record_dir_from, write_record
 
 POINTS = np.array([[0.30, 0.10, 0.45], [0.31, 0.11, 0.46], [0.29, 0.09, 0.44]], dtype=np.float32)
 
@@ -104,6 +112,53 @@ def _rotation_y(angle: float) -> np.ndarray:
     return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
 
 
+@pytest.mark.parametrize("address", ["tcp://localhost:5556", "tcp://127.0.0.1:5556", "tcp://[::1]:5556", "ipc:///tmp/graspgenx"])
+def test_a_zmq_address_parses_to_itself(address):
+    assert parse_address(address) == address
+
+
+@pytest.mark.parametrize("address", [
+    "localhost:5556", "", "tcp://localhost", "tcp://:5556", "tcp://localhost:0", "tcp://localhost:99999",
+    "tcp://localhost:port", "http://localhost:5556", "ipc://",
+])
+def test_an_address_zmq_cannot_take_is_refused_with_why(address):
+    with pytest.raises(ValueError, match=f"^GRASPGENX_ADDRESS '{address}' "):
+        parse_address(address)
+
+
+def test_the_address_comes_from_the_environment_or_the_default():
+    assert address_from({}) == "tcp://localhost:5556"
+    assert address_from({"GRASPGENX_ADDRESS": "tcp://10.0.0.2:6000"}) == "tcp://10.0.0.2:6000"
+    with pytest.raises(ValueError, match="localhost:5556"):
+        address_from({"GRASPGENX_ADDRESS": "localhost:5556"})
+
+
+def test_an_address_zmq_refuses_at_connect_raises_a_graspgenx_error():
+    with pytest.raises(GraspGenXError, match="^the GraspGenX server at localhost:5556: "):
+        infer_grasps(POINTS, address="localhost:5556", timeout_ms=200)
+
+
+def test_a_reply_with_no_grasps_parses_to_empty_arrays():
+    reply = parse_reply({"grasps": [], "confidences": []})
+    assert reply.grasps.shape == (0, 4, 4) and reply.confidences.shape == (0,)
+
+
+NOT_K_SHAPES = r"not \(K, 4, 4\) and \(K,\)"
+
+
+@pytest.mark.parametrize("grasps, confidences, words", [
+    (np.zeros((2, 16)), np.zeros(2), NOT_K_SHAPES),
+    (np.zeros((2, 4, 4)), np.zeros(3), NOT_K_SHAPES),
+    (np.zeros((2, 4, 4)), np.zeros((2, 1)), NOT_K_SHAPES),
+    (np.full((1, 4, 4), np.nan), np.zeros(1), "not finite"),
+    (np.zeros((1, 4, 4)), np.array([np.inf]), "not finite"),
+    ([["a"]], [0.5], "not numbers"),
+])
+def test_a_reply_with_bad_arrays_is_refused_with_a_graspgenx_error(grasps, confidences, words):
+    with pytest.raises(GraspGenXError, match=words):
+        parse_reply({"grasps": grasps, "confidences": confidences})
+
+
 def test_t_fix_is_the_base_rotation_times_the_urdf_tcp_joint():
     base_rotation = np.eye(4)
     base_rotation[:3, :3] = [[0, 1, 0], [1, 0, 0], [0, 0, -1]]
@@ -125,6 +180,29 @@ def test_the_tcp_of_a_grasp_approaches_along_its_z_and_closes_along_its_x():
     np.testing.assert_allclose(position, (0.3, 0.1 - 0.0014, 0.6 - 0.16), atol=1e-9)
 
 
+def test_a_half_turn_keeps_the_point_and_the_approach_and_turns_the_closing_axis():
+    [candidate] = best_candidates(np.eye(4)[None] @ np.linalg.inv(T_FIX), np.array([0.9]))
+    turned = candidate.half_turned()
+    assert turned.turned and not turned.half_turned().turned
+    np.testing.assert_allclose(turned.position, candidate.position, atol=1e-12)
+    np.testing.assert_allclose(turned.approach, candidate.approach, atol=1e-12)
+    np.testing.assert_allclose(turned.tcp[:3, 1], -candidate.tcp[:3, 1], atol=1e-12)
+    np.testing.assert_allclose(turned.half_turned().tcp, candidate.tcp, atol=1e-12)
+
+
+def test_the_lowest_point_of_the_open_gripper_from_above_is_its_finger_ends_and_from_the_side_its_half_width():
+    down = np.eye(4)
+    down[:3, :3] = np.diag([-1.0, 1.0, -1.0])
+    down[2, 3] = 0.5
+    [from_above] = best_candidates((down @ np.linalg.inv(T_FIX))[None], np.array([0.9]))
+    # The finger ends stand 0.16 - 0.1467 m back from the tcp along the approach.
+    assert from_above.lowest_z == pytest.approx(0.5 + 0.16 - 0.1467)
+    side = down.copy()
+    side[:3, :3] = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])  # approach +x, closing axis +z
+    [from_the_side] = best_candidates((side @ np.linalg.inv(T_FIX))[None], np.array([0.9]))
+    assert from_the_side.lowest_z == pytest.approx(0.5 - 0.0904, abs=2e-3)
+
+
 def test_the_kept_grasps_are_the_best_at_or_above_the_score_best_first():
     grasps = np.repeat(np.eye(4)[None], 7, axis=0)
     scores = np.array([0.5, 0.95, 0.7, 0.8, 0.99, 0.69, 0.75])
@@ -132,8 +210,6 @@ def test_the_kept_grasps_are_the_best_at_or_above_the_score_best_first():
     assert [candidate.index for candidate in kept] == [4, 1, 3, 6, 2]
     assert best_candidates(grasps, scores, min_score=0.96) == best_candidates(grasps, scores)[:1]
     assert best_candidates(grasps, np.full(7, 0.1)) == []
-    preference = np.array([0.0, 0.2, 0.9, 0.2, 0.0, 1.0, 0.9])
-    assert [c.index for c in best_candidates(grasps, scores, preference=preference, count=4)] == [6, 2, 1, 3]
 
 
 def test_a_record_holds_the_request_and_the_raw_reply_and_leaves_no_partial_file(tmp_path):
@@ -149,3 +225,9 @@ def test_a_record_holds_the_request_and_the_raw_reply_and_leaves_no_partial_file
     np.testing.assert_allclose(saved["tcp_poses"], tcp_poses(reply.grasps))
     assert list(saved["top"]) == [0, 1]
     assert str(saved["item_id"]) == "lime_1-t0" and str(saved["gripper"]) == "left_gripper"
+
+
+def test_the_record_folder_is_the_one_graspgenx_record_dir_names_and_none_when_unset(tmp_path):
+    assert record_dir_from({"GRASPGENX_RECORD_DIR": str(tmp_path)}) == tmp_path
+    assert record_dir_from({}) is None
+    assert record_dir_from({"GRASPGENX_RECORD_DIR": ""}) is None

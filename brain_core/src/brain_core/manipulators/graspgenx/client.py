@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import msgpack
 import msgpack_numpy
@@ -29,8 +30,9 @@ GRIPPER_NAME = "openarm_v2"
 NUM_GRASPS = 200
 TOPK_NUM_GRASPS = 100
 # The first call after the server starts warms CUDA up and takes longer than
-# the next ones.
+# the next ones, which take 150 to 270 ms on the VLA box.
 TIMEOUT_MS = 30_000
+WARM_TIMEOUT_MS = 5_000
 
 
 class GraspGenXError(Exception):
@@ -49,7 +51,31 @@ class GraspReply:
 
 
 def address_from(environ=os.environ) -> str:
-    return environ.get("GRASPGENX_ADDRESS", DEFAULT_ADDRESS)
+    """The server address GRASPGENX_ADDRESS gives, `DEFAULT_ADDRESS` when
+    unset, parsed (`parse_address`)."""
+    return parse_address(environ.get("GRASPGENX_ADDRESS", DEFAULT_ADDRESS))
+
+
+def parse_address(text: str) -> str:
+    """`text` as a ZMQ REQ socket connects to it: `tcp://<host>:<port>`
+    (an IPv6 host in brackets, not the bind wildcard `*`) or
+    `ipc://<path>`; a ValueError that says why for any other text."""
+    parts = urlsplit(text)
+    if (parts.scheme == "tcp" and parts.path) or parts.query or parts.fragment:
+        raise ValueError(f"GRASPGENX_ADDRESS '{text}' has a path, a query or a fragment after tcp://<host>:<port>")
+    if parts.scheme == "ipc":
+        if not (parts.netloc + parts.path):
+            raise ValueError(f"GRASPGENX_ADDRESS '{text}' names no ipc path")
+        return text
+    if parts.scheme != "tcp":
+        raise ValueError(f"GRASPGENX_ADDRESS '{text}' is not tcp://<host>:<port> or ipc://<path>")
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if not parts.hostname or parts.hostname == "*" or port is None or port == 0:
+        raise ValueError(f"GRASPGENX_ADDRESS '{text}' is not tcp://<host>:<port> with a port from 1 to 65535")
+    return text
 
 
 def parse_points(points) -> np.ndarray:
@@ -65,16 +91,37 @@ def parse_points(points) -> np.ndarray:
 
 
 def parse_reply(reply: dict) -> GraspReply:
-    """The grasps and confidences of a reply; a GraspGenXError for the
-    server's error or a reply whose arrays do not agree."""
+    """The grasps and confidences of a reply; a GraspGenXError for a reply
+    that is not a map, the server's error, grasps that are not (K, 4, 4),
+    confidences that are not (K,), a value that is not finite, or a timing
+    that is not a map."""
+    if not isinstance(reply, dict):
+        raise GraspGenXError(f"the reply is a {type(reply).__name__}, not a map")
+    if not isinstance(reply.get("timing", {}), dict):
+        raise GraspGenXError("the reply's timing is not a map")
     if "error" in reply:
         raise GraspGenXError(f"the GraspGenX server failed: {reply['error']}")
-    grasps = np.asarray(reply.get("grasps", ()), dtype=np.float32).reshape(-1, 4, 4)
-    confidences = np.asarray(reply.get("confidences", ()), dtype=np.float32).reshape(-1)
-    if len(grasps) != len(confidences):
-        raise GraspGenXError(f"the reply has {len(grasps)} grasps and {len(confidences)} confidences")
-    infer_ms = float(reply.get("timing", {}).get("infer_ms", float("nan")))
-    return GraspReply(grasps, confidences, infer_ms)
+    try:
+        grasps = np.asarray(reply.get("grasps", ()), dtype=np.float32)
+        confidences = np.asarray(reply.get("confidences", ()), dtype=np.float32)
+    except (TypeError, ValueError) as error:
+        raise GraspGenXError(f"the reply holds arrays that are not numbers: {error}") from None
+    if grasps.size == 0 and confidences.size == 0:
+        return GraspReply(grasps.reshape(0, 4, 4), confidences.reshape(0), _infer_ms(reply))
+    if grasps.ndim != 3 or grasps.shape[1:] != (4, 4) or confidences.shape != grasps.shape[:1]:
+        raise GraspGenXError(f"the reply has grasps of shape {grasps.shape} and confidences of shape {confidences.shape}, not (K, 4, 4) and (K,)")
+    if not (np.isfinite(grasps).all() and np.isfinite(confidences).all()):
+        raise GraspGenXError("the reply holds a value that is not finite")
+    return GraspReply(grasps, confidences, _infer_ms(reply))
+
+
+def _infer_ms(reply: dict) -> float:
+    """The server's time for the inference (ms), NaN when the reply gives
+    no number for it."""
+    try:
+        return float(reply.get("timing", {}).get("infer_ms", float("nan")))
+    except (TypeError, ValueError):
+        return float("nan")
 
 
 def infer_grasps(
@@ -102,11 +149,15 @@ def infer_grasps(
         socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
         socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
         socket.setsockopt(zmq.LINGER, 0)
+        # An IPv6 host connects only with IPv6 on.
+        socket.setsockopt(zmq.IPV6, 1)
         socket.connect(address)
         socket.send(msgpack.packb(request, default=msgpack_numpy.encode, use_bin_type=True))
         raw = socket.recv()
     except zmq.Again:
         raise GraspGenXError(f"the GraspGenX server at {address} did not answer within {timeout_ms} ms") from None
+    except zmq.ZMQError as error:
+        raise GraspGenXError(f"the GraspGenX server at {address}: {error}") from None
     finally:
         socket.close(linger=0)
     return parse_reply(msgpack.unpackb(raw, object_hook=msgpack_numpy.decode, raw=False))
