@@ -5850,6 +5850,16 @@ mod tests {
             .collect()
     }
 
+    // The proximity readout comes every 50 ms of the loop, in whole ticks and at least one:
+    // 5 ticks at 100 Hz, 3 at 50 Hz (60 ms), 1 at 10 Hz and 1 at 2 Hz.
+    #[test]
+    fn the_readout_comes_every_50_ms_of_the_loop_in_whole_ticks_at_least_one() {
+        assert_eq!(ticks_per_readout(0.01), 5);
+        assert_eq!(ticks_per_readout(0.02), 3);
+        assert_eq!(ticks_per_readout(0.1), 1);
+        assert_eq!(ticks_per_readout(0.5), 1);
+    }
+
     /// The ticks from one readout of the loop to the next on the tests'
     /// launch ([`ticks_per_readout`]).
     fn readout_every() -> u32 {
