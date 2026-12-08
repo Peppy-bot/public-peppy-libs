@@ -1,15 +1,15 @@
 //! Gripper move execution: an accepted gripper goal ([`GripperGoal`]), a
 //! `move_gripper` goal or the close of a gripper for a `move_to_home` goal,
 //! run as a [`GripperMove`] through the same per-tick governing as every
-//! other DOF. Each tick the coordinator services each arm here: a queued
-//! goal is admitted into a free arm, and the move in flight ends once the
+//! other DOF. Each tick the coordinator services each gripper here: a queued
+//! goal is admitted into a free gripper, and the move in flight ends once the
 //! jaws stand still from the planned end of the commanded travel on, at its
 //! settle timeout, at its travel timeout when it has one, on a cancel, on a
 //! follower gone stale, once the loop holds the gripper for the lift's
 //! silence, or once the runtime clock goes back. The coordinator hands in the
 //! opening the governor published last tick (`CommandedOpening`) and the
 //! opening the follower measured (`MeasuredOpening`). The move holds its
-//! arm's move slot until it ends.
+//! gripper's move slot until it ends.
 
 use std::time::{Duration, Instant};
 
@@ -289,9 +289,9 @@ async fn fail_gripper_goal(ctx: &dyn MoveGripperContext, failure: Failure) {
 
 /// A backbone-executed gripper move in flight: the motion its terminal is
 /// decided from, the effort cap it relays, and where it reports its
-/// terminal. The move holds the arm's move slot until it ends, so a second
-/// gripper goal on the arm is refused until then; its claim frees
-/// the slot on any exit.
+/// terminal. The move holds the gripper's move slot until it ends, so a
+/// second goal on the gripper is refused until then; its claim frees the slot
+/// on any exit.
 pub struct GripperMove {
     motion: GripperMotion,
     effort: EffortCap,
@@ -544,7 +544,7 @@ fn gripper_move_terminal(
     (since_end >= motion.settle_timeout).then_some(GripperTerminal::SettleTimedOut)
 }
 
-/// Admit a queued gripper goal into a free arm, the move taking the goal's
+/// Admit a queued gripper goal into a free gripper, the move taking the goal's
 /// claim, and end an in-flight move on the terminal
 /// `gripper_move_terminal` decides. A queued goal does not start, and frees
 /// the move slot its admission claimed:

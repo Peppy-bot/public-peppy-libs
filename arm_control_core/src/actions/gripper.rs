@@ -3,8 +3,9 @@
 //! (gripper_name, finiteness, the [0, 1] opening range, a non-negative effort
 //! cap, a settle timeout from 0 to 60 s), refusing a value it does not take
 //! with `rejected`, refuse it while the gripper's follower delivers no fresh
-//! state or a leader streams the gripper, claim the arm's move slot, and
-//! hand the accepted goal to the coordinator over its gripper goal channel.
+//! state or a leader streams the gripper, claim the gripper's own move slot,
+//! which bringup keeps apart from its arm's, and hand the accepted goal to the
+//! coordinator over its gripper goal channel.
 //! The coordinator runs the motion through the same per-tick governing as
 //! every other DOF, completes the goal once the jaws stand still after the
 //! planned end of the commanded travel or at the goal's settle timeout, and
@@ -70,8 +71,9 @@ fn gripper_goal_request(
 }
 
 /// Admit a `move_gripper` goal of `fields`: its values parsed, a value it
-/// does not take refused with `rejected`, then its gripper free and its arm's
-/// move slot claimed (`admit_limb`), giving the request and its claim.
+/// does not take refused with `rejected`, then its gripper free and the
+/// gripper's move slot claimed (`admit_limb`), giving the request and its
+/// claim.
 pub fn admit_gripper_move(
     fields: &GripperGoalFields<'_>,
     readiness: &ArmReadiness,
@@ -256,8 +258,8 @@ mod tests {
     }
 
     // A gripper move is refused with `rejected` for a value it does not
-    // take; an admitted move claims its arm's slot and starts on its arm's
-    // goal channel, and a start whose coordinator is gone breaks the
+    // take; an admitted move claims its gripper's slot and starts on its
+    // gripper's goal channel, and a start whose coordinator is gone breaks the
     // handler's loop.
     #[tokio::test]
     async fn a_gripper_move_is_admitted_and_started_on_its_arm() {

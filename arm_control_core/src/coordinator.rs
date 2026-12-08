@@ -1474,7 +1474,7 @@ async fn step_grippers(
 }
 
 /// Service both arms' backbone-executed gripper moves: admit a queued goal
-/// into a free arm, and end an in-flight move once its jaws stand still or
+/// into a free gripper, and end an in-flight move once its jaws stand still or
 /// its settle timeout passes, on cancellation, on a follower gone stale, or
 /// on a gripper the loop holds for the lift's silence (`readiness`); a
 /// queued goal admitted before the step back `step_back` names fails.
