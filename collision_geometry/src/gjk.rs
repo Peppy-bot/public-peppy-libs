@@ -40,7 +40,7 @@ const MAX_ITERS: u32 = 32;
 
 /// EPA convergence: stop expanding once a new support point lies within this of
 /// the current closest face of the Minkowski difference (meters).
-const EPA_TOL: f64 = 1e-9;
+pub const EPA_TOL: f64 = 1e-9;
 
 /// EPA expansion cap. Penetration on convex pieces resolves in a few dozen
 /// faces; this backstops a numerical stall.

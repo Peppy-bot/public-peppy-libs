@@ -52,12 +52,40 @@ pub enum Contact {
     Own { a: String, b: String },
 }
 
-impl std::fmt::Display for Contact {
+/// A pair a state touches, and how deep its bodies overlap.
+#[derive(Debug, PartialEq)]
+pub struct Overlap {
+    pub pair: Contact,
+    /// The pair's signed distance as the checker measures it, negated (m): the depth of
+    /// the overlap of two convex bodies, a body's against the triangle of a mesh it
+    /// crosses, and a body's distance to the surface of a mesh it lies wholly inside; 0
+    /// where the bodies touch, and infinite where the checker answers no number.
+    pub depth: f64,
+}
+
+impl Overlap {
+    /// The overlap of `pair` at the signed distance `distance`, 0 or less: 0 less the
+    /// distance, +0 at an exact touch.
+    fn at(pair: Contact, distance: f64) -> Self {
+        Self {
+            pair,
+            depth: 0.0 - distance,
+        }
+    }
+}
+
+/// The pair and how deep its bodies overlap, as a message names them.
+impl std::fmt::Display for Overlap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Map { body } => write!(f, "{body} touches the occupancy map"),
-            Self::Object { body, object } => write!(f, "{body} touches {object}"),
-            Self::Own { a, b } => write!(f, "{a} touches {b}"),
+        match &self.pair {
+            Contact::Map { body } => write!(f, "{body} overlaps the occupancy map")?,
+            Contact::Object { body, object } => write!(f, "{body} overlaps {object}")?,
+            Contact::Own { a, b } => write!(f, "{a} overlaps {b}")?,
+        }
+        if self.depth.is_finite() {
+            write!(f, " by {:.4} m", self.depth)
+        } else {
+            write!(f, " by a depth the checker cannot measure")
         }
     }
 }
@@ -87,6 +115,16 @@ fn nearest(readings: impl IntoIterator<Item = Reading>) -> Option<Reading> {
     readings
         .into_iter()
         .min_by(|a, b| a.distance.total_cmp(&b.distance))
+}
+
+/// The deepest of the pairs of `readings` at a distance of 0 or less, if any.
+fn deepest(readings: impl IntoIterator<Item = Reading>) -> Option<Overlap> {
+    nearest(
+        readings
+            .into_iter()
+            .filter(|reading| reading.distance <= 0.0),
+    )
+    .map(|reading| Overlap::at(reading.pair, reading.distance))
 }
 
 /// How far past the least distance found a bound from bounding spheres, a body's screen
@@ -222,10 +260,7 @@ impl<'a> Surroundings<'a> {
         let read = |pairs: Vec<Pair>, term: usize| -> Vec<Reading> {
             pairs
                 .iter()
-                .map(|pair| Reading {
-                    pair: pair.contact(),
-                    distance: pair.least_with(f64::INFINITY, self.clearances[term]),
-                })
+                .map(|pair| pair.reading(pair.least_with(f64::INFINITY, self.clearances[term])))
                 .collect()
         };
         [
@@ -241,9 +276,7 @@ impl<'a> Surroundings<'a> {
     /// clearance: exact where it lies within it, and a lower bound at or above it elsewhere.
     fn map_reading(&self, body: &GroupBody) -> Reading {
         Reading {
-            pair: Contact::Map {
-                body: body.name.to_string(),
-            },
+            pair: map_pair(body),
             distance: self
                 .screened(&body.body)
                 .map_or(f64::NEG_INFINITY, |screen| {
@@ -269,10 +302,7 @@ impl<'a> Surroundings<'a> {
             .world_pairs(&bodies, Moving::All)
             .into_iter()
             .filter(|pair| matches!(pair, Pair::Obstacle { object, .. } if free.contains(object)))
-            .map(|pair| Reading {
-                pair: pair.contact(),
-                distance: pair.least_with(f64::INFINITY, self.clearances[WORLD]),
-            })
+            .map(|pair| pair.reading(pair.least_with(f64::INFINITY, self.clearances[WORLD])))
             .collect::<Vec<_>>();
         nearest(
             self.on_the_map(&bodies, Moving::All)
@@ -320,40 +350,52 @@ impl<'a> Surroundings<'a> {
             .collect()
     }
 
-    /// What `arms` at `q` touch, if anything: a pair of the robot's own body first, of
-    /// the self model and then an object an arm carries and another arm or its object;
-    /// then the map; then an object; then a piece of the robot that an object an arm
-    /// carries touches.
+    /// What `arms` at `q` touch, if anything, and how deep, each group of pairs after the
+    /// one before touches nothing: a pair of the self model; an object an arm carries and
+    /// another arm or its object; a body and the map; a body and an object, or an object
+    /// an arm carries and a part of the robot the plan does not move; an object an arm
+    /// carries and a link of that arm. Of the pairs of a group that touch, the deepest, a
+    /// body against the map as deep as its deepest occupied voxel's box.
     pub fn contact<const N: usize, const D: usize>(
         &self,
         arms: &Arms<N, D>,
         q: &[f64; D],
-    ) -> Option<Contact> {
-        let modeled = arms
-            .self_model()
-            .filter(|model| short_if_nan(model.clearance(q, Moving::All, TOUCHING_M)) <= 0.0)
-            .map(|model| {
+    ) -> Option<Overlap> {
+        let modeled = arms.self_model().and_then(|model| {
+            let distance = short_if_nan(model.clearance(q, Moving::All, TOUCHING_M));
+            (distance <= 0.0).then(|| {
                 let (a, b) = model.nearest_pair(q, Moving::All);
-                Contact::Own { a, b }
-            });
+                Overlap::at(Contact::Own { a, b }, distance)
+            })
+        });
         modeled.or_else(|| {
             let bodies = arms.bodies(q);
-            let touching =
-                |pairs: Vec<Pair>| pairs.iter().find(|pair| pair.touches()).map(Pair::contact);
-            touching(self.own_pairs(&bodies, Moving::All))
+            let deepest_of = |pairs: Vec<Pair>| {
+                deepest(pairs.iter().filter_map(Pair::reading_where_spheres_meet))
+            };
+            deepest_of(self.own_pairs(&bodies, Moving::All))
                 .or_else(|| {
-                    self.on_the_map(&bodies, Moving::All)
-                        .find(|body| {
-                            self.near_voxels(&body.body)
-                                .any(|key| self.voxel_distance(&body.body, key) <= 0.0)
-                        })
-                        .map(|body| Contact::Map {
-                            body: body.name.to_string(),
-                        })
+                    deepest(
+                        self.on_the_map(&bodies, Moving::All)
+                            .map(|body| self.map_contact_reading(body)),
+                    )
                 })
-                .or_else(|| touching(self.world_pairs(&bodies, Moving::All)))
-                .or_else(|| touching(self.held_pairs(&bodies, Moving::All)))
+                .or_else(|| deepest_of(self.world_pairs(&bodies, Moving::All)))
+                .or_else(|| deepest_of(self.held_pairs(&bodies, Moving::All)))
         })
+    }
+
+    /// A body's distance from the map, as a contact names the pair: the distance to the
+    /// nearest box of the occupied voxels its bounding sphere grown by the world clearance
+    /// can reach, and infinite where it reaches none.
+    fn map_contact_reading(&self, body: &GroupBody) -> Reading {
+        Reading {
+            pair: map_pair(body),
+            distance: self
+                .near_voxels(&body.body)
+                .map(|key| self.voxel_distance(&body.body, key))
+                .fold(f64::INFINITY, f64::min),
+        }
     }
 
     /// The bodies of `bodies` that keep a clearance from the map and whose pair with it
@@ -564,6 +606,13 @@ struct Held<'b> {
     shape: &'b PlacedShape<'b>,
 }
 
+/// The pair of `body` and the map, as a contact names it.
+fn map_pair(body: &GroupBody) -> Contact {
+    Contact::Map {
+        body: body.name.to_string(),
+    }
+}
+
 /// Each shape of an object an arm carries among `bodies`.
 fn carried<'b>(bodies: &'b [GroupBody<'b>]) -> impl Iterator<Item = Held<'b>> {
     bodies.iter().filter_map(|body| {
@@ -650,9 +699,17 @@ impl Pair<'_> {
         self.gap() >= clearance || self.distance() >= clearance
     }
 
-    /// Whether the pair's bodies touch.
-    fn touches(&self) -> bool {
-        self.gap() <= 0.0 && self.distance() <= 0.0
+    /// The pair at `distance`, as a contact names it.
+    fn reading(&self, distance: f64) -> Reading {
+        Reading {
+            pair: self.contact(),
+            distance,
+        }
+    }
+
+    /// The pair at its distance where its bounding spheres meet.
+    fn reading_where_spheres_meet(&self) -> Option<Reading> {
+        (self.gap() <= 0.0).then(|| self.reading(self.distance()))
     }
 
     /// The least of `least` and the pair's distance as a term at `clearance` reads it:
@@ -732,6 +789,7 @@ fn short_if_nan(distance: f64) -> f64 {
 mod tests {
     use chain_kinematics::{ChainSpec, JointSelection};
     use collision_geometry::chain::ChainGeometry;
+    use collision_geometry::gjk::EPA_TOL;
     use control_core::positive_finite::PositiveFinite;
     use frame_tree::FrameName;
     use hegel::TestCase;
@@ -742,6 +800,7 @@ mod tests {
     use super::*;
     use crate::arm::tests::turn;
     use crate::arm::{Arm, SelfModel};
+    use crate::plan::tests::box_at;
     use crate::scene::{
         AttachRequest, ObjectRequest, PlanningScene, RobotLinks, RobotPart, ShapeFields,
     };
@@ -870,8 +929,8 @@ mod tests {
     }
 
     // A self model that answers no number at a configuration leaves the arm short of
-    // every clearance of its own body there: not clear, in contact, and at minus
-    // infinity.
+    // every clearance of its own body there: not clear, in contact at a depth the
+    // checker cannot measure, and at minus infinity.
     #[test]
     fn a_self_model_that_answers_no_number_counts_as_short() {
         let geometry = geometry::<1>(ONE_BOX, "link_1");
@@ -881,10 +940,19 @@ mod tests {
         assert!(!surroundings.clear(&arms, &[0.0]));
         assert_eq!(
             surroundings.contact(&arms, &[0.0]),
-            Some(Contact::Own {
-                a: "a link".to_string(),
-                b: "its neighbor".to_string()
+            Some(Overlap {
+                pair: Contact::Own {
+                    a: "a link".to_string(),
+                    b: "its neighbor".to_string()
+                },
+                depth: f64::INFINITY
             })
+        );
+        assert_eq!(
+            (surroundings.contact(&arms, &[0.0]))
+                .expect("in contact")
+                .to_string(),
+            "a link overlaps its neighbor by a depth the checker cannot measure"
         );
         assert_eq!(
             surroundings.distances(&arms, &[0.0], Moving::All)[OWN],
@@ -1518,5 +1586,173 @@ mod tests {
             surroundings.clear(&arms, &q),
             exact_own >= own_clearance && exact_held >= held_clearance
         );
+    }
+
+    /// Whether `overlap` names `pair` at `depth` within the checker's resolution.
+    fn overlaps(overlap: &Option<Overlap>, pair: &Contact, depth: f64) -> bool {
+        overlap
+            .as_ref()
+            .is_some_and(|overlap| overlap.pair == *pair && (overlap.depth - depth).abs() < EPA_TOL)
+    }
+
+    // `ONE_BOX` at 0 spans 5 cm each way from the origin, and the map's 2 cm voxels lie
+    // on even centimeters. The voxel from -6 to -4 cm along x overlaps the box by 1 cm,
+    // and the voxel wholly inside it, from 0 to 2 cm, by the 5 cm that moves the box off
+    // it: a body touching the map names its deepest voxel, which the map lists after the
+    // shallow one.
+    #[test]
+    fn a_contact_with_the_map_names_how_deep_its_deepest_voxel_overlaps() {
+        let geometry = geometry::<1>(ONE_BOX, "link_1");
+        let arms = one_arm(&geometry, None);
+        let link = Contact::Map {
+            body: "link_1".to_string(),
+        };
+        let at_the_face = [-0.05, 0.01, 0.01];
+        let (map, field) = world(0.02, &[at_the_face]);
+        let surroundings = Surroundings::new(&map, &field, [0.0; TERMS]);
+        let contact = surroundings.contact(&arms, &[0.0]);
+        assert!(overlaps(&contact, &link, 0.01), "{contact:?}");
+        assert_eq!(
+            contact.expect("in contact").to_string(),
+            "link_1 overlaps the occupancy map by 0.0100 m"
+        );
+        let (map, field) = world(0.02, &[at_the_face, [0.01, -0.01, 0.01]]);
+        let surroundings = Surroundings::new(&map, &field, [0.0; TERMS]);
+        let contact = surroundings.contact(&arms, &[0.0]);
+        assert!(overlaps(&contact, &link, 0.05), "{contact:?}");
+    }
+
+    // `ONE_BOX` at 0 spans 5 cm each way from the origin. A cup, a 4 cm cube 6 cm along
+    // y, overlaps it by 1 cm, and a shelf, a 10 cm cube 8 cm along x, by 2 cm: a body
+    // touching objects names the deepest pair.
+    #[test]
+    fn a_contact_with_an_object_names_how_deep_the_deepest_pair_overlaps() {
+        let geometry = geometry::<1>(ONE_BOX, "link_1");
+        let arms = one_arm(&geometry, None);
+        let (mut map, _) = world(0.04, &[]);
+        let mut scene = PlanningScene::new(RobotLinks::new(
+            ["link_1".to_string()],
+            ["link_1".to_string()],
+        ));
+        scene
+            .apply_collision_objects(
+                &[
+                    box_at("cup", [0.0, 0.06, 0.0], 0.04),
+                    box_at("shelf", [0.08, 0.0, 0.0], 0.1),
+                ],
+                &mut map,
+            )
+            .expect("the objects apply");
+        let field = DistanceField::of(&map);
+        let objects = scene.for_arms(&["link_1"], |link| panic!("{link} is no other arm's"));
+        let surroundings =
+            Surroundings::new(&map, &field, [0.0; TERMS]).with_objects(objects.objects(&[]));
+        let contact = surroundings.contact(&arms, &[0.0]);
+        let shelf = Contact::Object {
+            body: "link_1".to_string(),
+            object: "shelf".to_string(),
+        };
+        assert!(overlaps(&contact, &shelf, 0.02), "{contact:?}");
+        assert_eq!(
+            contact.expect("in contact").to_string(),
+            "link_1 overlaps shelf by 0.0200 m"
+        );
+    }
+
+    /// A self model whose nearest pair touches at a distance of exactly 0.
+    struct TouchingExactly;
+
+    impl SelfModel<1> for TouchingExactly {
+        fn clearance(&self, _: &[f64; 1], _: Moving, _: f64) -> f64 {
+            0.0
+        }
+
+        fn nearest_pair(&self, _: &[f64; 1], _: Moving) -> (String, String) {
+            ("a link".to_string(), "its neighbor".to_string())
+        }
+    }
+
+    // A pair at a distance of exactly 0 touches, overlapping by +0.
+    #[test]
+    fn an_exact_touch_overlaps_by_zero() {
+        let geometry = geometry::<1>(ONE_BOX, "link_1");
+        let arms = one_arm(&geometry, Some(&TouchingExactly));
+        let (map, field) = world(0.05, &[]);
+        let surroundings = Surroundings::new(&map, &field, [0.0; TERMS]);
+        let contact = surroundings.contact(&arms, &[0.0]).expect("in contact");
+        assert!(contact.depth.is_sign_positive(), "{contact:?}");
+        assert_eq!(
+            contact.to_string(),
+            "a link overlaps its neighbor by 0.0000 m"
+        );
+    }
+
+    /// A self model whose nearest pair overlaps by 3 mm.
+    struct ThreeMillimetersDeep;
+
+    impl SelfModel<2> for ThreeMillimetersDeep {
+        fn clearance(&self, _: &[f64; 2], _: Moving, _: f64) -> f64 {
+            -0.003
+        }
+
+        fn nearest_pair(&self, _: &[f64; 2], _: Moving) -> (String, String) {
+            ("link_1".to_string(), "the torso".to_string())
+        }
+    }
+
+    // `BOXES_AND_A_BALL` at 0 holds an item, a 4 cm cube, on its tip, 1 cm into the top
+    // of `link_1`'s outer box, which rises 3 cm: the item and the link overlap by 1 cm.
+    // With a self model whose nearest pair overlaps by 3 mm, the contact names that pair
+    // and its depth.
+    #[test]
+    fn a_contact_within_the_robots_body_names_how_deep_its_pair_overlaps() {
+        let geometry = geometry::<2>(BOXES_AND_A_BALL, "link_2");
+        let q = [0.0; 2];
+        let (mut map, _) = world(0.04, &[]);
+        let mut scene = PlanningScene::new(RobotLinks::new(
+            ["link_1", "link_2"].map(String::from),
+            ["link_2".to_string()],
+        ));
+        scene
+            .apply_collision_objects(&[box_at("item", [0.3, 0.0, 0.04], 0.04)], &mut map)
+            .expect("the item applies");
+        scene
+            .apply_attached_collision_object(
+                &AttachRequest::Attach {
+                    object_id: "item".to_string(),
+                    link_name: "link_2".to_string(),
+                    touch_links: Vec::new(),
+                },
+                |_| Some(geometry.chain().root_ee_pose(&q)),
+                &mut map,
+            )
+            .expect("the item attaches to the tip");
+        let field = DistanceField::of(&map);
+        let objects = scene.for_arms(&["link_2"], |link| panic!("{link} is no other arm's"));
+        let riders = scene.riders("link_2", &geometry);
+        let carrying = || {
+            Arm::new("arm", &geometry)
+                .riding(&riders)
+                .expect("the item rides the tip")
+        };
+        let surroundings =
+            Surroundings::new(&map, &field, [0.0; TERMS]).with_objects(objects.objects(&[]));
+        let contact = surroundings.contact(&Arms::<2, 2>::new(vec![carrying()], None), &q);
+        let item = Contact::Own {
+            a: "item".to_string(),
+            b: "link_1".to_string(),
+        };
+        assert!(overlaps(&contact, &item, 0.01), "{contact:?}");
+        assert_eq!(
+            contact.expect("in contact").to_string(),
+            "item overlaps link_1 by 0.0100 m"
+        );
+        let modeled = Arms::<2, 2>::new(vec![carrying()], Some(&ThreeMillimetersDeep));
+        let contact = surroundings.contact(&modeled, &q);
+        let torso = Contact::Own {
+            a: "link_1".to_string(),
+            b: "the torso".to_string(),
+        };
+        assert!(overlaps(&contact, &torso, 0.003), "{contact:?}");
     }
 }
