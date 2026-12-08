@@ -24,7 +24,22 @@ fn origin() -> PlanarPose {
 
 #[test]
 fn no_goal_is_refused() {
-    assert_eq!(Goals::new(Vec::new()), Err(NoGoals));
+    assert_eq!(Goals::<PlanarPose>::new(Vec::new()), Err(NoGoals));
+}
+
+// A step maps the goals in their order, and the first goal a step refuses
+// gives its error.
+#[test]
+fn a_step_maps_the_goals_in_their_order() {
+    let named = Goals::new(vec!["first", "second", "third"]).expect("three goals");
+    let lengths = named.clone().map(str::len);
+    assert_eq!(lengths.clone().into_poses(), vec![5, 6, 5]);
+    assert_eq!(lengths.clone().try_map(Ok::<usize, ()>), Ok(lengths));
+    let refused = named.try_map(|name| match name {
+        "first" => Ok(name),
+        other => Err(other),
+    });
+    assert_eq!(refused, Err("second"));
 }
 
 #[test]

@@ -9,18 +9,20 @@ use control_core::planar_pose::PlanarPose;
 
 /// The poses a plan passes through, in their order, at least one: the goals
 /// of Nav2's ComputePathThroughPoses, which refuses a list of none
-/// (planner_server.cpp:388-390).
+/// (planner_server.cpp:388-390). A caller that places its goals in steps
+/// holds each step's poses as `P`, and maps them to the planar poses a plan
+/// takes.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Goals(Vec<PlanarPose>);
+pub struct Goals<P = PlanarPose>(Vec<P>);
 
 /// A list of no pose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the goals hold no pose: give at least one pose")]
 pub struct NoGoals;
 
-impl Goals {
+impl<P> Goals<P> {
     /// The goals `poses`, in their order.
-    pub fn new(poses: Vec<PlanarPose>) -> Result<Self, NoGoals> {
+    pub fn new(poses: Vec<P>) -> Result<Self, NoGoals> {
         if poses.is_empty() {
             return Err(NoGoals);
         }
@@ -28,14 +30,35 @@ impl Goals {
     }
 
     /// The goals of one pose.
-    pub fn one(pose: PlanarPose) -> Self {
+    pub fn one(pose: P) -> Self {
         Self(vec![pose])
     }
 
-    pub fn poses(&self) -> &[PlanarPose] {
+    pub fn poses(&self) -> &[P] {
         &self.0
     }
 
+    pub fn into_poses(self) -> Vec<P> {
+        self.0
+    }
+
+    /// Each goal mapped by `step`, in their order.
+    pub fn map<Q>(self, step: impl FnMut(P) -> Q) -> Goals<Q> {
+        Goals(self.0.into_iter().map(step).collect())
+    }
+
+    /// Each goal mapped by `step`, in their order, or the error of the first
+    /// goal that `step` refuses.
+    pub fn try_map<Q, E>(self, step: impl FnMut(P) -> Result<Q, E>) -> Result<Goals<Q>, E> {
+        self.0
+            .into_iter()
+            .map(step)
+            .collect::<Result<_, _>>()
+            .map(Goals)
+    }
+}
+
+impl Goals {
     /// The pose the plan ends at.
     pub fn last(&self) -> PlanarPose {
         *self.0.last().expect("goals hold at least one pose")
