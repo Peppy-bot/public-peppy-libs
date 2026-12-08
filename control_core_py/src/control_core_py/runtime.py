@@ -137,10 +137,12 @@ async def _next_message(subscription, token: CancellationToken) -> Any:
 async def messages(
     subscription, token: CancellationToken, label: str, log_line: Callable[[str], None] = log
 ) -> AsyncIterator[Any]:
-    """Every (producer, message) until the token cancels or the subscription
-    closes; a failed receive logs and backs off instead of ending the stream,
-    once a run of failures, to `log_line`: the node's log line unless the
-    caller gives its own, such as a logging.Logger's warning."""
+    """Every (sender, message) the subscription gives, the sender a pairing
+    slot's `PeerInfo` or a topic's `ProducerRef`, until the token cancels or
+    the subscription closes; a failed receive logs and backs off instead of
+    ending the stream, once a run of failures, to `log_line`: the node's log
+    line unless the caller gives its own, such as a logging.Logger's
+    warning."""
     failing = Latch(log_line)
     while not token.is_cancelled():
         try:
@@ -166,7 +168,7 @@ async def consume_gated(
     on_conform=None,
 ) -> None:
     """One wire-input stream: age-gate on the wire timestamp, then
-    handle(peer, message), `peer` the message's producer as the subscription
+    handle(peer, message), `peer` the message's sender as the subscription
     gives it (a pairing slot's `PeerInfo`), awaiting what it returns when that
     is awaitable. The gate is symmetric and what arrival-side freshness
     cannot give: a backlog replayed after a stall, a future-stamped message,
