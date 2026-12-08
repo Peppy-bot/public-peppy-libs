@@ -165,11 +165,13 @@ async def consume_gated(
     on_conform=None,
 ) -> None:
     """One wire-input stream: age-gate on the wire timestamp, then
-    handle(message), awaiting what it returns when that is awaitable. The
-    gate is symmetric and what arrival-side freshness cannot give: a backlog
-    replayed after a stall, a future-stamped message, or an unstampable one
-    must not be followed as fresh commands. A message with no timestamp, a
-    command at the latest time, has no age, and the gate passes it.
+    handle(peer, message), `peer` the message's producer as the subscription
+    gives it (a pairing slot's `PeerInfo`), awaiting what it returns when that
+    is awaitable. The gate is symmetric and what arrival-side freshness
+    cannot give: a backlog replayed after a stall, a future-stamped message,
+    or an unstampable one must not be followed as fresh commands. A message
+    with no timestamp, a command at the latest time, has no age, and the gate
+    passes it.
 
     A SetpointError rejects the message (on_reject may raise an alert; a
     later conforming message calls on_conform); any other handler surprise,
@@ -180,7 +182,7 @@ async def consume_gated(
     require_positive("stale_timeout_s", stale_timeout_s)
     rejected = Latch()
     stale = Latch()
-    async for _producer, message in messages(subscription, token, label):
+    async for peer, message in messages(subscription, token, label):
         try:
             if message.timestamp is not None:
                 age_s = now_s() - message.timestamp
@@ -188,7 +190,7 @@ async def consume_gated(
                     stale.trip(f"{label} stale, future-stamped, or unstampable on arrival; dropping")
                     continue
             stale.clear()
-            handled = handle(message)
+            handled = handle(peer, message)
             if inspect.isawaitable(handled):
                 await handled
         except SetpointError as e:

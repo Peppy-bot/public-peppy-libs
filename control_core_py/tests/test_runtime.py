@@ -26,7 +26,8 @@ class FakeToken:
 
 
 class FakeSubscription:
-    """Serves a scripted message list, then blocks until cancelled."""
+    """Serves a scripted message list, each with its peer, then blocks until
+    cancelled."""
 
     def __init__(self, messages):
         self._messages = list(messages)
@@ -34,7 +35,8 @@ class FakeSubscription:
 
     async def next(self):
         if self._messages:
-            return ("producer", self._messages.pop(0))
+            message = self._messages.pop(0)
+            return (message.peer, message)
         self._drained.set()
         await asyncio.Event().wait()
 
@@ -43,9 +45,10 @@ class FakeSubscription:
 
 
 class Message:
-    def __init__(self, timestamp, value=0):
+    def __init__(self, timestamp, value=0, peer="producer"):
         self.timestamp = timestamp
         self.value = value
+        self.peer = peer
 
 
 class StoppingService:
@@ -182,7 +185,7 @@ async def test_consume_gated_rejects_an_invalid_stale_timeout(stale_timeout_s):
     with pytest.raises(ValueError):
         await runtime.consume_gated(
             FakeSubscription([]), FakeToken(), "test", time.time,
-            stale_timeout_s, lambda m: None,
+            stale_timeout_s, lambda _peer, m: None,
         )
 
 
@@ -196,7 +199,7 @@ async def test_consume_gated_drops_stale_future_and_unstampable():
             Message(float("nan"), "unstampable"),
             Message(time.time(), "fresh"),
         ],
-        lambda m: handled.append(m.value),
+        lambda _peer, m: handled.append(m.value),
     )
     assert handled == ["fresh"]
 
@@ -205,15 +208,27 @@ async def test_consume_gated_passes_a_message_with_no_timestamp():
     handled = []
     await run_gated(
         [Message(None, "latest"), Message(time.time() - 60.0, "stale")],
-        lambda m: handled.append(m.value),
+        lambda _peer, m: handled.append(m.value),
     )
     assert handled == ["latest"]
+
+
+async def test_consume_gated_hands_each_message_its_peer():
+    handled = []
+    await run_gated(
+        [
+            Message(time.time(), "first", peer="alpha"),
+            Message(time.time(), "second", peer="bravo"),
+        ],
+        lambda peer, m: handled.append((peer, m.value)),
+    )
+    assert handled == [("alpha", "first"), ("bravo", "second")]
 
 
 async def test_consume_gated_awaits_an_awaitable_handler_in_order():
     handled = []
 
-    async def handle(m):
+    async def handle(_peer, m):
         await asyncio.sleep(0)
         if m.value == "bad":
             raise SetpointError("bad value")
@@ -235,7 +250,7 @@ async def test_consume_gated_awaits_an_awaitable_handler_in_order():
 async def test_consume_gated_reject_and_conform_lifecycle():
     events = []
 
-    def handle(m):
+    def handle(_peer, m):
         if m.value == "bad":
             raise SetpointError("bad value")
         events.append(("handled", m.value))
@@ -258,7 +273,7 @@ async def test_consume_gated_reject_and_conform_lifecycle():
 async def test_consume_gated_survives_handler_surprises():
     handled = []
 
-    def handle(m):
+    def handle(_peer, m):
         if m.value == "boom":
             raise RuntimeError("surprise")
         handled.append(m.value)
