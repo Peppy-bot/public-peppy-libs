@@ -110,13 +110,6 @@ pub struct PostureClaims {
     duration: Duration,
 }
 
-impl PostureClaims {
-    /// The duration the goal asks for, as its admission parsed it.
-    fn duration(&self) -> Duration {
-        self.duration
-    }
-}
-
 /// Admit a posture goal of `duration_s` that moves both arms and first
 /// closes `grippers`, when it has some: the goal then holds the move slot of
 /// every limb it moves. The refusals, in their order, the arms ahead of the
@@ -304,21 +297,21 @@ async fn run_shares<G>(
 /// - close the grippers of its claims, when it has some. A close that does
 ///   not complete ends the goal there, and the arms, which no planner took,
 ///   are freed;
-/// - move each arm to its `posture` over `duration`. A stop that came since the
-///   admission of the goal, the time of the close included, marked the arms'
-///   move slots, and each planner ends its share cancelled when it takes it.
+/// - move each arm to its `posture` over the duration of its claims. A stop
+///   that came since the admission of the goal, the time of the close
+///   included, marked the arms' move slots, and each planner ends its share
+///   cancelled when it takes it.
 async fn run_posture(
     action: &str,
     ctx: &impl PostureContext,
     arms: &Limbs<Goal>,
     claims: PostureClaims,
     posture: &Posture,
-    duration: Duration,
 ) -> PostureEnd {
     let PostureClaims {
         arms: arm_claims,
         closes,
-        ..
+        duration,
     } = claims;
     let cancelled = Arc::new(AtomicBool::new(false));
     if let Some((grippers, gripper_claims)) = closes {
@@ -456,8 +449,7 @@ pub async fn run_posture_goal(
     robot_frame: &str,
     clock: RuntimeClock,
 ) {
-    let duration = claims.duration();
-    let end = run_posture(action, &ctx, arms, claims, posture, duration).await;
+    let end = run_posture(action, &ctx, arms, claims, posture).await;
     let ended = match end {
         PostureEnd::Failed(failure) => ctx.fail(failure).await,
         PostureEnd::Completed => match measured_arm_poses(requests, action, clock).await {
@@ -871,14 +863,15 @@ mod tests {
         }
     }
 
-    /// The share of the arm move that `queue` holds, and its target.
-    async fn next_arm_move(queue: &mut mpsc::Receiver<Goal>) -> (JointVec, PostureShare) {
+    /// The share of the arm move that `queue` holds, its target and its duration.
+    async fn next_arm_move(queue: &mut mpsc::Receiver<Goal>) -> (JointVec, Duration, PostureShare) {
         match queue.recv().await.expect("an arm move") {
             Goal::Joint {
                 target,
+                duration,
                 reply: JointReply::Posture(share),
                 ..
-            } => (target, share),
+            } => (target, duration, share),
             _ => panic!("not a posture share"),
         }
     }
@@ -926,7 +919,7 @@ mod tests {
         let claims = admitted(&arms, Some(&grippers));
         let home = postures_of(driven(V2), states::HOME).expect("each arm's posture");
         let ctx = context(None);
-        let run = run_posture("move_to_home", &ctx, &arms, claims, &home, Duration::ZERO);
+        let run = run_posture("move_to_home", &ctx, &arms, claims, &home);
         let robot = async {
             let (arm, left_close) = next_close(&mut gripper_queues[LEFT]).await;
             assert_eq!(arm, LEFT);
@@ -939,7 +932,7 @@ mod tests {
             assert!(both_empty(&mut arm_queues), "an arm moved ahead of a close");
             right_close.report("right_gripper", Outcome::Complete).await;
             for arm in PerArm::<(), ARMS>::ids() {
-                let (target, share) = next_arm_move(&mut arm_queues[arm]).await;
+                let (target, _, share) = next_arm_move(&mut arm_queues[arm]).await;
                 assert_eq!(
                     target,
                     postures_of(driven(V2), states::HOME).expect("each arm's posture")[arm]
@@ -952,22 +945,24 @@ mod tests {
         assert_eq!(end, PostureEnd::Completed);
     }
 
-    /// A goal that closes no gripper gives the arms their moves at once; with
-    /// no cancel from its caller, no share of it reads one.
+    /// A goal that closes no gripper gives the arms their moves at once, each
+    /// over the duration the goal asks for; with no cancel from its caller, no
+    /// share of it reads one.
     #[tokio::test]
     async fn a_goal_that_closes_no_gripper_moves_the_arms_at_once() {
         let (arms, mut arm_queues) = limbs();
-        let claims = admitted(&arms, None);
+        let claims = admit(2.5, &arms, None).expect("a posture goal on free limbs");
         let ready = postures_of(driven(V2), states::READY).expect("each arm's posture");
         let ctx = context(None);
-        let run = run_posture("move_to_ready", &ctx, &arms, claims, &ready, Duration::ZERO);
+        let run = run_posture("move_to_ready", &ctx, &arms, claims, &ready);
         let robot = async {
             for arm in PerArm::<(), ARMS>::ids() {
-                let (target, share) = next_arm_move(&mut arm_queues[arm]).await;
+                let (target, duration, share) = next_arm_move(&mut arm_queues[arm]).await;
                 assert_eq!(
                     target,
                     postures_of(driven(V2), states::READY).expect("each arm's posture")[arm]
                 );
+                assert_eq!(duration, Duration::from_millis(2500));
                 assert_uncancelled(&share);
                 share.report(arm_name(arm), Outcome::Complete).await;
             }
@@ -987,7 +982,7 @@ mod tests {
         let (grippers, mut gripper_queues) = limbs();
         let claims = admitted(&arms, Some(&grippers));
         let home = postures_of(driven(V2), states::HOME).expect("each arm's posture");
-        let run = run_posture("move_to_home", ctx, &arms, claims, &home, Duration::ZERO);
+        let run = run_posture("move_to_home", ctx, &arms, claims, &home);
         let (end, ()) = tokio::join!(run, end_closes(&mut gripper_queues, outcome_of));
         assert!(both_empty(&mut arm_queues), "an arm moved");
         assert_eq!(held(&arms), NONE_HELD, "the goal keeps an arm");
@@ -1049,7 +1044,7 @@ mod tests {
         let claims = admitted(&arms, Some(&grippers));
         let home = postures_of(driven(V2), states::HOME).expect("each arm's posture");
         let ctx = context(Some(CALLER));
-        let run = run_posture("move_to_home", &ctx, &arms, claims, &home, Duration::ZERO);
+        let run = run_posture("move_to_home", &ctx, &arms, claims, &home);
         let robot = async {
             for expected in PerArm::<(), ARMS>::ids() {
                 let (arm, share) = next_close(&mut gripper_queues[expected]).await;
@@ -1075,15 +1070,7 @@ mod tests {
         drop(gripper_queues);
         let claims = admitted(&arms, Some(&grippers));
         let home = postures_of(driven(V2), states::HOME).expect("each arm's posture");
-        let end = run_posture(
-            "move_to_home",
-            &context(None),
-            &arms,
-            claims,
-            &home,
-            Duration::ZERO,
-        )
-        .await;
+        let end = run_posture("move_to_home", &context(None), &arms, claims, &home).await;
         assert_eq!(
             end,
             PostureEnd::Failed(Failure::new(
@@ -1354,7 +1341,7 @@ mod tests {
     fn a_goals_claims_carry_the_duration_it_asks_for() {
         let arms = admitted_limbs::<Goal>();
         let claims = admit(2.5, &arms, None).expect("a posture goal on free limbs");
-        assert_eq!(claims.duration(), Duration::from_millis(2500));
+        assert_eq!(claims.duration, Duration::from_millis(2500));
     }
 
     /// The node's clock at 30 s.
@@ -1419,7 +1406,7 @@ mod tests {
             );
             let robot = async {
                 for arm in PerArm::<(), ARMS>::ids() {
-                    let (_, share) = next_arm_move(&mut arm_queues[arm]).await;
+                    let (_, _, share) = next_arm_move(&mut arm_queues[arm]).await;
                     share.report(arm_name(arm), outcome.clone()).await;
                 }
             };
