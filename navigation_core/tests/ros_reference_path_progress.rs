@@ -15,7 +15,7 @@
 mod common;
 
 use common::finite::non_negative;
-use common::poses::pose_of;
+use common::poses::{pose_of, poses_of};
 use control_core::planar_pose::PlanarPose;
 use navigation_core::path_progress::PathProgress;
 use ros_reference::path_progress::Cases;
@@ -29,11 +29,7 @@ fn each_tick_gives_the_navigators_distance() {
         "the harness holds a path progress scenario"
     );
     for cases in &scenarios {
-        let paths: Vec<Vec<PlanarPose>> = cases
-            .paths
-            .iter()
-            .map(|path| path.iter().copied().map(pose_of).collect())
-            .collect();
+        let paths: Vec<Vec<PlanarPose>> = cases.paths.iter().map(|path| poses_of(path)).collect();
         let mut progress = PathProgress::new(non_negative(cases.search_window));
         for (index, tick) in cases.ticks.iter().enumerate() {
             let what = format!("{} tick {index}", cases.name);

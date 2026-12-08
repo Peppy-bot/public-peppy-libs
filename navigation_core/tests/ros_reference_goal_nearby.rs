@@ -16,7 +16,7 @@
 mod common;
 
 use common::finite::non_negative;
-use common::poses::pose_of;
+use common::poses::{pose_of, poses_of};
 use control_core::planar_pose::PlanarPose;
 use navigation_core::kept_path::{
     GoalNearby, GoalNearbyParams, checked_poses, closest_point_index, truncate_local,
@@ -37,11 +37,7 @@ fn each_tick_keeps_the_path_as_the_trees_branch_does() {
             proximity_threshold_m: non_negative(cases.proximity_threshold),
             max_robot_pose_search_dist_m: non_negative(cases.max_robot_pose_search_dist),
         };
-        let paths: Vec<Vec<PlanarPose>> = cases
-            .paths
-            .iter()
-            .map(|path| path.iter().copied().map(pose_of).collect())
-            .collect();
+        let paths: Vec<Vec<PlanarPose>> = cases.paths.iter().map(|path| poses_of(path)).collect();
         let mut on_plan: Option<(usize, GoalNearby)> = None;
         for (index, tick) in cases.ticks.iter().enumerate() {
             let what = format!("{} tick {index}", cases.name);

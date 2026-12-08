@@ -12,7 +12,7 @@
 mod common;
 
 use common::footprints::padded;
-use common::poses::pose_of;
+use common::poses::{pose_of, poses_of};
 use common::scenes::{
     BOUND, controller_params, goal_checker, grid, inflation, path_handler, progress_checker,
 };
@@ -25,7 +25,7 @@ use ros_reference::pure_pursuit::{Cases, Outcome};
 
 fn global_plan(cases: &Cases) -> GlobalPlan {
     GlobalPlan::new(
-        cases.plan.iter().copied().map(pose_of).collect(),
+        poses_of(&cases.plan),
         path_handler(&cases.name, &cases.scene),
         goal_checker(&cases.name, &cases.scene),
     )

@@ -12,8 +12,7 @@
 mod common;
 
 use common::finite::non_negative;
-use common::poses::pose_of;
-use control_core::planar_pose::PlanarPose;
+use common::poses::{pose_of, poses_of};
 use navigation_core::goals::Goals;
 use ros_reference::passed_poses::Cases;
 
@@ -26,7 +25,7 @@ fn each_tick_leaves_the_goals_remove_passed_goals_leaves() {
         "the harness holds a passed poses scenario"
     );
     for cases in &scenarios {
-        let given: Vec<PlanarPose> = cases.goals.iter().copied().map(pose_of).collect();
+        let given = poses_of(&cases.goals);
         let radius = non_negative(cases.radius);
         let mut goals = Goals::new(given.clone()).expect("the scenario's goals");
         for (index, tick) in cases.ticks.iter().enumerate() {

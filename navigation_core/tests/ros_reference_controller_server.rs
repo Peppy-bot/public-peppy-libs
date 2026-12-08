@@ -16,7 +16,7 @@ mod common;
 
 use common::finite::non_negative;
 use common::footprints::padded;
-use common::poses::pose_of;
+use common::poses::{pose_of, poses_of};
 use common::scenes::{
     BOUND, controller_params, goal_checker, grid, inflation, path_handler, progress_checker,
 };
@@ -39,7 +39,7 @@ fn follow(cases: &Cases) -> Follow {
     };
     let footprint = padded(&scene.footprint, 0.0);
     Follow::new(
-        cases.plan.iter().copied().map(pose_of).collect(),
+        poses_of(&cases.plan),
         params,
         &inflation(scene, &footprint),
         cases.start_ns,

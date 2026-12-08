@@ -15,32 +15,22 @@
 
 mod common;
 
-use common::footprints::padded;
 use common::planners::{
-    HEADING_RAD, SMOOTHED_M, cell_of, grid_of, heading_difference, not_cancelled, raw_params,
-    smoothed_params,
+    Planning, assert_the_references_path, failure_paired_with, not_cancelled, planning,
+    the_same_bits, within_the_smoothed_bound,
 };
-use common::poses::pose_of;
+use common::poses::{pose_of, poses_of};
 use control_core::planar_pose::PlanarPose;
 use navigation_core::PaddedFootprint;
 use navigation_core::goals::{Goals, NoGoals};
 use navigation_core::grid::CostGrid;
-use navigation_core::planner::{LegError, PlanError, PlannerParams, plan_through};
+use navigation_core::planner::{LegError, PlannerParams, plan_through};
 use ros_reference::path_through_poses::{Cases, Plan, Planned};
+use ros_reference::smac_2d::Outcome;
 
 /// What ours gives for a plan: the refusal of goals of no pose, or the path through the
 /// goals, or the leg that ends the plan.
 type Ours = Result<Result<Vec<PlanarPose>, LegError>, NoGoals>;
-
-/// Whether a coordinate of ours is the reference's, bit for bit.
-fn the_same_bits(ours: f64, theirs: f64) -> bool {
-    ours.to_bits() == theirs.to_bits()
-}
-
-/// Whether a coordinate of ours lies within `SMOOTHED_M` of the reference's.
-fn within_the_smoothed_bound(ours: f64, theirs: f64) -> bool {
-    (ours - theirs).abs() <= SMOOTHED_M
-}
 
 fn planned(
     grid: &CostGrid,
@@ -48,7 +38,7 @@ fn planned(
     plan: &Plan,
     params: &PlannerParams,
 ) -> Ours {
-    let goals = Goals::new(plan.goals.iter().copied().map(pose_of).collect())?;
+    let goals = Goals::new(poses_of(&plan.goals))?;
     Ok(plan_through(
         grid,
         footprint,
@@ -60,20 +50,21 @@ fn planned(
 }
 
 /// Our failure of `plan` that pairs with `expected`, the reference's failure of a leg, as
-/// `ros_reference_smac_2d.rs` pairs a plan's. A leg after the first starts on the goal the
-/// leg before ended on.
+/// `failure_paired_with` pairs Smac's failure of the leg's plan. A leg after the first
+/// starts on the goal the leg before ended on.
 fn leg_error(grid: &CostGrid, plan: &Plan, expected: &Planned) -> Option<LegError> {
-    let cell = |pose: [f64; 3]| cell_of(grid, pose_of(pose));
-    let leg_start = |leg: usize| match leg.checked_sub(1) {
+    let (leg, outcome) = match *expected {
+        Planned::StartOccupied { leg } => (leg, Outcome::StartOccupied),
+        Planned::GoalOccupied { leg } => (leg, Outcome::GoalOccupied),
+        Planned::NoValidPath { leg } => (leg, Outcome::NoValidPath),
+        Planned::TimedOut { leg } => (leg, Outcome::TimedOut),
+        Planned::Path { .. } | Planned::NoViapointsGiven => return None,
+    };
+    let leg_start = match leg.checked_sub(1) {
         Some(before) => plan.goals[before],
         None => plan.start,
     };
-    let (leg, error) = match *expected {
-        Planned::StartOccupied { leg } => (leg, PlanError::StartOccupied(cell(leg_start(leg)))),
-        Planned::GoalOccupied { leg } => (leg, PlanError::GoalOccupied(cell(plan.goals[leg]))),
-        Planned::NoValidPath { leg } | Planned::TimedOut { leg } => (leg, PlanError::NoPath),
-        Planned::Path { .. } | Planned::NoViapointsGiven => return None,
-    };
+    let error = failure_paired_with(grid, outcome, pose_of(leg_start), pose_of(plan.goals[leg]))?;
     Some(LegError { leg, error })
 }
 
@@ -90,23 +81,7 @@ fn assert_the_references(
     match (ours, expected) {
         (Err(NoGoals), Planned::NoViapointsGiven) => {}
         (Ok(Ok(path)), Planned::Path { poses }) => {
-            assert_eq!(path.len(), poses.len(), "{what}: the path's length");
-            for (i, (ours, theirs)) in path.iter().zip(poses).enumerate() {
-                assert!(
-                    same_position(ours.x(), theirs[0]) && same_position(ours.y(), theirs[1]),
-                    "{what} pose {i}: ours ({}, {}), the reference's ({}, {})",
-                    ours.x(),
-                    ours.y(),
-                    theirs[0],
-                    theirs[1]
-                );
-                assert!(
-                    heading_difference(ours.yaw(), theirs[2]) <= HEADING_RAD,
-                    "{what} pose {i}: our heading {}, the reference's {}",
-                    ours.yaw(),
-                    theirs[2]
-                );
-            }
+            assert_the_references_path(what, &path, poses, same_position)
         }
         (Ok(Err(ours)), expected) => assert_eq!(
             Some(ours),
@@ -128,15 +103,19 @@ fn the_path_through_goals_is_the_planner_servers() {
         "the harness holds a path through poses scenario"
     );
     for cases in &scenarios {
-        assert_eq!(
-            cases.planner.tolerance, 0.0,
-            "{}: Smac plans with a goal tolerance of 0, as ours does",
-            cases.name
+        let Planning {
+            grid,
+            footprint,
+            raw,
+            smoothed,
+        } = planning(
+            &cases.name,
+            cases.grid,
+            &cases.costs,
+            &cases.footprint,
+            &cases.planner,
+            &cases.smoother,
         );
-        let grid = grid_of(cases.grid, &cases.costs);
-        let footprint = padded(&cases.footprint, 0.0);
-        let raw = raw_params(&cases.planner);
-        let smoothed = smoothed_params(&cases.planner, &cases.smoother);
         for (index, plan) in cases.plans.iter().enumerate() {
             let what = format!("{} plan {index}", cases.name);
             assert_the_references(
