@@ -253,6 +253,8 @@ impl ArmLaunch {
 mod tests {
     use super::*;
 
+    use node_test_support::parameters::arms;
+
     use crate::test_support::arm_params as params;
 
     /// The refusal of `params` as an operator reads it: the whole Display
@@ -268,11 +270,19 @@ mod tests {
         chain.join(": ")
     }
 
+    // A launch parses into a period of one cycle of the loop, a stale window of four periods of
+    // the followers' rate, and its upstream mode.
     #[test]
     fn a_launch_parses_into_the_period_the_window_and_the_mode() {
         let launch = ArmLaunch::parse(&params()).expect("the test launch");
-        assert_eq!(launch.cycle_period, Duration::from_millis(20));
-        assert_eq!(launch.stale_limit, Duration::from_millis(40));
+        assert_eq!(
+            launch.cycle_period,
+            Duration::from_secs(1) / arms::CONTROL_RATE_HZ
+        );
+        assert_eq!(
+            launch.stale_limit,
+            Duration::from_secs(4) / arms::FOLLOWER_STATE_RATE_HZ
+        );
         assert_eq!(launch.upstream_mode, UpstreamMode::Joints);
         assert_eq!(launch.stop_answer_timeout, Duration::from_secs(5));
     }
@@ -298,7 +308,7 @@ mod tests {
             ("start_tolerance_rad", |p| p.start_tolerance_rad = 0.0),
             ("stop_answer_timeout_s", |p| p.stop_answer_timeout_s = 0.0),
             ("velocity_filter_cutoff_hz", |p| {
-                p.velocity_filter_cutoff_hz = 25.0
+                p.velocity_filter_cutoff_hz = f64::from(p.control_rate_hz) / 2.0
             }),
             ("d_stop_m", |p| p.d_stop_m = 0.05),
             ("telepathy", |p| p.upstream_mode = "telepathy".to_string()),

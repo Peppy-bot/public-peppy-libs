@@ -53,10 +53,9 @@ pub mod base {
 /// The arms' parameters: joints-mode upstream, the launchers' collision band, the manifests'
 /// joint velocity caps, and a permissive end-effector cap so streamed chases converge fast.
 pub mod arms {
-    /// The rate of the arms' and the lift's loop: a 20 ms cycle, its Nyquist 25 Hz above the
-    /// 15 Hz cutoff of the velocity filter. Below the launchers' 100 Hz, as the tests of the loop
-    /// count its ticks, the stamps of its readouts and the steps of its moves in 20 ms cycles.
-    pub const CONTROL_RATE_HZ: u32 = 50;
+    /// The rate of the arms' and the lift's loop, the launchers' value: a 10 ms cycle, its
+    /// Nyquist 50 Hz above the 15 Hz cutoff of the velocity filter.
+    pub const CONTROL_RATE_HZ: u32 = 100;
     /// The declared rate of the arms' and grippers' followers, the launchers' value: four of its
     /// periods make the 40 ms stale limit.
     pub const FOLLOWER_STATE_RATE_HZ: u32 = 100;

@@ -69,7 +69,7 @@ use crate::streams::{
     ArmState, GovernorConfig, GripperCommand, GripperState, Latest, LeaderActivity,
 };
 use crate::test_support::{
-    TestBase, arm_params, lift_status, limbs, placer_on_a_moving_mount, plan_config,
+    TestBase, arm_params, gripper_step, lift_status, limbs, placer_on_a_moving_mount, plan_config,
 };
 use crate::transforms::JointTransforms;
 use crate::upstream::Upstream;
@@ -1097,8 +1097,10 @@ fn gap(gap_m: f64) -> ContactGap {
 // names publishes them.
 #[tokio::test(start_paused = true)]
 async fn the_port_sends_each_output_of_the_loop_on_its_slot_field_for_field() {
-    const TARGETS: [f64; ARMS] = [0.4375, 0.5625];
     const CAPS: [f64; ARMS] = [20.0, 30.0];
+    // Each gripper's target lies half a step of the opening rate from where it measures, so
+    // its first setpoint stands on its target.
+    let targets = GRIPPERS.map(|_, measured| measured.fraction - gripper_step() / 2.0);
     let now_ns = ns(measured_at()) + 20 * NANOS_PER_MILLI;
     RUNTIME_NS.set(now_ns);
     let (ticks, feed) = NodeClock::simulation();
@@ -1142,7 +1144,7 @@ async fn the_port_sends_each_output_of_the_loop_on_its_slot_field_for_field() {
         tokio::time::sleep(launch.cycle_period / 2).await;
         for arm in PerArm::<(), ARMS>::ids() {
             let goal = GripperGoal {
-                opening: TARGETS[arm.place()],
+                opening: targets[arm],
                 effort: EffortCap::Named(Some(CAPS[arm.place()])),
                 settle_timeout: secs(5.0),
                 travel_timeout: None,
@@ -1237,7 +1239,7 @@ async fn the_port_sends_each_output_of_the_loop_on_its_slot_field_for_field() {
             first_on(&runner, gripper_setpoints),
             Message::Opening {
                 timestamp: wire_from_ns(now_ns + period_ns),
-                opening: TARGETS[arm.place()],
+                opening: targets[arm],
                 max_effort: CAPS[arm.place()],
             }
         );

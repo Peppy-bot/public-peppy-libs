@@ -84,6 +84,13 @@ pub(crate) fn arm_launch() -> ArmLaunch {
     ArmLaunch::parse(&arm_params()).expect("the tests' launch")
 }
 
+/// The step of a gripper's opening on each tick of the tests' loop: the
+/// opening rate of [`arm_params`] over one period of its loop.
+pub(crate) fn gripper_step() -> f64 {
+    let params = arm_params();
+    params.max_gripper_rate_frac_s / f64::from(params.control_rate_hz)
+}
+
 /// The planner config of the tests: a 10 ms period, 10 rad/s on every
 /// joint, [`A_MAX`], a 1 m/s stream cap, joint limits of +-10 rad, a start
 /// tolerance of 0.01 rad, and the host's time with a runtime clock that

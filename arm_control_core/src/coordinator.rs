@@ -325,9 +325,7 @@ pub async fn run(
     // What each arm's readiness was on the last tick: an arm that turns
     // held for the lift's silence on this one fails its move and holds.
     let mut last_readiness: PerArm<Readiness, ARMS> = PerArm::from_fn(|_| Readiness::Fresh);
-    // The proximity readout is for human eyes, so it publishes at ~20 Hz: one
-    // extra distance query every `readout_every` ticks.
-    let readout_every = (0.05 / dt).round().max(1.0) as u64;
+    let readout_every = ticks_per_readout(dt);
     let mut tick: u64 = 0;
     let mut pacer =
         Pacer::on(cycle_period, &time).expect("control_rate_hz is asserted > 0 at startup");
@@ -629,6 +627,13 @@ impl LiftReading {
     fn holds_arms(&self, d_stop: f64) -> bool {
         !self.reporting && (self.newest.position - self.commanded).abs() >= d_stop
     }
+}
+
+/// The ticks from one proximity readout to the next on a loop of period `dt` (s), at least
+/// one: the readout is for human eyes, so it publishes at about 20 Hz, one extra distance
+/// query each time.
+fn ticks_per_readout(dt: f64) -> u64 {
+    (0.05 / dt).round().max(1.0) as u64
 }
 
 /// The readiness of a limb its follower's `admission` admits: stale for a
@@ -2039,7 +2044,7 @@ mod tests {
     use crate::settle::{ContactGap, Settle};
     use crate::test_support::{
         ARMS_WOULD_MEET, OpenGuard, Refusing, Witness, Witnessed, WitnessedEnd, arm_launch,
-        arm_params, claimed_move_slot, distance_to_segment, lift_at, lift_goal,
+        claimed_move_slot, distance_to_segment, gripper_step, lift_at, lift_goal,
         measured_at_setpoints, path_goal_through, plan_config, planner_holding, seen, share_reply,
         standing_at, test_guard, test_settle,
     };
@@ -5788,11 +5793,34 @@ mod tests {
         recorded.clone()
     }
 
-    /// The step of the left gripper's opening on each tick of a run: the
-    /// opening rate of the tests' launch over one period of its loop.
-    fn gripper_step() -> f64 {
-        let params = arm_params();
-        params.max_gripper_rate_frac_s / f64::from(params.control_rate_hz)
+    /// The tick on which the left gripper's setpoint of a run, stepping
+    /// [`gripper_step`] a tick from [`ON_THE_ITEM`] toward the closed opening
+    /// its leader streams, stands closed.
+    fn closed_on() -> u32 {
+        (ON_THE_ITEM / gripper_step()).ceil() as u32
+    }
+
+    /// The left gripper's setpoints of a run from its first tick through
+    /// [`closed_on`]: each [`gripper_step`] closer to closed.
+    fn closing() -> Vec<(u32, f64)> {
+        let closed = closed_on();
+        (1..closed)
+            .map(|tick| (tick, ON_THE_ITEM - f64::from(tick) * gripper_step()))
+            .chain([(closed, 0.0)])
+            .collect()
+    }
+
+    /// The ticks from one readout of the loop to the next on the tests'
+    /// launch ([`ticks_per_readout`]).
+    fn readout_every() -> u32 {
+        u32::try_from(ticks_per_readout(arm_launch().cycle_period.as_secs_f64()))
+            .expect("a few ticks")
+    }
+
+    /// The tick of a run on which the loop gives its readout `n`, counted from
+    /// 0 on the first tick.
+    fn readout_tick(n: u32) -> u32 {
+        1 + n * readout_every()
     }
 
     /// Whether the setpoints of the left gripper a run recorded are
@@ -5811,55 +5839,52 @@ mod tests {
     /// A gripper whose jaws squeeze an item, its last setpoint closed and
     /// its measured opening on the item, keeps its closed setpoint through a
     /// hold of the lift's silence and after it: the loop sends it nothing
-    /// once its leader's stream leaves it, while the lift holds it and once
-    /// the lift reports again.
+    /// once its leader's stream leaves it, on the tick its setpoint closes,
+    /// while the lift holds it and once the lift reports again.
     #[tokio::test(start_paused = true)]
     async fn a_gripper_squeezing_an_item_keeps_its_setpoint_through_a_lift_hold() {
-        let recorded = run_scripted(8, |tick, scene| match tick {
-            3 => scene.left_leader_streams(None),
-            4 => scene.lift_measures(LIFT_MOVED_TO),
-            5 => scene.silence_lift(),
-            7 => scene.lift_measures(LIFT_MOVED_TO),
-            _ => {}
+        let closed = closed_on();
+        let recorded = run_scripted(closed + 5, move |tick, scene| {
+            match tick.checked_sub(closed) {
+                Some(0) => scene.left_leader_streams(None),
+                Some(1) => scene.lift_measures(LIFT_MOVED_TO),
+                Some(2) => scene.silence_lift(),
+                Some(4) => scene.lift_measures(LIFT_MOVED_TO),
+                _ => {}
+            }
         })
         .await;
-        let step = gripper_step();
-        assert_setpoints(
-            &recorded.left_gripper,
-            &[
-                (1, ON_THE_ITEM - step),
-                (2, ON_THE_ITEM - 2.0 * step),
-                (3, 0.0),
-            ],
-        );
+        assert_setpoints(&recorded.left_gripper, &closing());
     }
 
     /// A gripper its leader streams holds its last setpoint while the lift's
     /// silence holds it, chased neither to the opening it measures nor to a
     /// new opening its leader streams, and once the lift reports again it
-    /// follows its leader from that setpoint.
+    /// follows its leader from that setpoint. The lift moves on the tick the
+    /// setpoint closes.
     #[tokio::test(start_paused = true)]
     async fn a_streamed_gripper_the_lift_holds_resumes_from_its_last_setpoint() {
-        let recorded = run_scripted(8, |tick, scene| match tick {
-            3 => scene.lift_measures(LIFT_MOVED_TO),
-            4 => scene.silence_lift(),
-            5 => scene.left_leader_streams(Some(1.0)),
-            6 => scene.lift_measures(LIFT_MOVED_TO),
-            _ => {}
+        let closed = closed_on();
+        let recorded = run_scripted(closed + 5, move |tick, scene| {
+            match tick.checked_sub(closed) {
+                Some(0) => scene.lift_measures(LIFT_MOVED_TO),
+                Some(1) => scene.silence_lift(),
+                Some(2) => scene.left_leader_streams(Some(1.0)),
+                Some(3) => scene.lift_measures(LIFT_MOVED_TO),
+                _ => {}
+            }
         })
         .await;
         let step = gripper_step();
-        assert_setpoints(
-            &recorded.left_gripper,
-            &[
-                (1, ON_THE_ITEM - step),
-                (2, ON_THE_ITEM - 2.0 * step),
-                (3, 0.0),
-                (4, 0.0),
-                (7, step),
-                (8, 2.0 * step),
-            ],
-        );
+        let expected: Vec<_> = closing()
+            .into_iter()
+            .chain([
+                (closed + 1, 0.0),
+                (closed + 4, step),
+                (closed + 5, 2.0 * step),
+            ])
+            .collect();
+        assert_setpoints(&recorded.left_gripper, &expected);
     }
 
     /// The path of an execute_joint_path goal that reaches the loop while
@@ -5937,7 +5962,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_limb_readout_stamped_ahead_of_the_clock_goes_out_with_its_stamp() {
         const AHEAD: Duration = Duration::from_millis(50);
-        let recorded = run_scripted(7, |tick, scene| {
+        let [first, second] = [1, 2].map(readout_tick);
+        let recorded = run_scripted(second, |tick, scene| {
             if tick == 2 {
                 scene.arms_measure(run_now() + AHEAD);
             }
@@ -5949,7 +5975,7 @@ mod tests {
             .into_iter()
             .filter(|&(tick, _)| tick > 2)
             .collect();
-        assert_eq!(after_the_stamp, [(4, stamp), (7, stamp)]);
+        assert_eq!(after_the_stamp, [(first, stamp), (second, stamp)]);
     }
 
     /// Arms and a lift whose every sample is stamped ahead of each reading
@@ -5960,9 +5986,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn snapshots_stamped_ahead_of_the_loops_reading_go_out_on_every_readout_of_the_run() {
         const AHEAD: Duration = Duration::from_millis(5);
-        // The ticks from one readout of the loop to the next on the tests'
-        // launch.
-        const READOUT_EVERY: usize = 3;
         let period = arm_launch().cycle_period;
         let last = u32::try_from(2 * lift_silence().as_nanos() / period.as_nanos())
             .expect("a run of a few ticks");
@@ -5973,7 +5996,7 @@ mod tests {
         })
         .await;
         let readouts: Vec<_> = (1..=last)
-            .step_by(READOUT_EVERY)
+            .step_by(readout_every() as usize)
             .map(|tick| (tick, measured_at() + period * tick + AHEAD))
             .collect();
         assert_eq!(recorded.limb_states, readouts);
@@ -5987,25 +6010,26 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn limb_states_go_on_after_a_late_sample_from_before_a_step_back() {
         const STEP_BACK: Duration = Duration::from_secs(60);
-        let recorded = run_scripted(10, |tick, scene| match tick {
-            5 => {
+        let [gathering, sending] = [2, 3].map(readout_tick);
+        let (stepped_back_on, measured_on) = (gathering - 2, gathering + 1);
+        let recorded = run_scripted(sending, move |tick, scene| {
+            if tick == stepped_back_on {
                 scene.arms_measure(run_now() + Duration::from_millis(5));
                 scene.step_clock_back(STEP_BACK);
             }
-            8 => {
+            if tick == measured_on {
                 scene.arms_measure(run_now());
                 scene.lift_measures(LIFT_AT);
             }
-            _ => {}
         })
         .await;
-        let new_times = measured_at() + arm_launch().cycle_period * 8 - STEP_BACK;
+        let new_times = measured_at() + arm_launch().cycle_period * measured_on - STEP_BACK;
         let after_the_step: Vec<_> = recorded
             .limb_states
             .into_iter()
-            .filter(|&(tick, _)| tick > 5)
+            .filter(|&(tick, _)| tick > stepped_back_on)
             .collect();
-        assert_eq!(after_the_step, [(10, new_times)]);
+        assert_eq!(after_the_step, [(sending, new_times)]);
     }
 
     /// How long the joint move of a run on the node's clock asks to take.
@@ -6016,11 +6040,19 @@ mod tests {
 
     // On the node's clock a joint move runs on the clock's time alone: the run's port steps
     // the clock one period a tick, and no time of tokio's timer passes. The move, sent on tick
-    // 1, starts on tick 2, asks for 200 ms (ten periods) to step the left arm's first joint
-    // 0.01 rad from home, and ends completed on tick 12, the first whose time is 200 ms past
-    // its start: the arm, measured at home, stands within its settle tolerance.
+    // 1, starts on tick 2, asks for 200 ms, a whole number of periods, to step the left arm's
+    // first joint 0.01 rad from home, and ends completed on the first tick whose time is 200 ms
+    // past its start: the arm, measured at home, stands within its settle tolerance.
     #[tokio::test(start_paused = true)]
     async fn on_the_node_clock_a_joint_move_runs_to_its_end_on_the_clocks_time() {
+        let period = arm_launch().cycle_period;
+        assert_eq!(
+            MOVE_TIME.as_nanos() % period.as_nanos(),
+            0,
+            "a move of whole periods"
+        );
+        let ends_on = 2 + u32::try_from(MOVE_TIME.as_nanos() / period.as_nanos())
+            .expect("a move of a few periods");
         let started = tokio::time::Instant::now();
         let ends: Arc<Mutex<EndsByTick>> = Arc::default();
         let recorded = ends.clone();
@@ -6028,41 +6060,46 @@ mod tests {
         let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
         let mut target = home[LEFT];
         target[0] += 0.01;
-        run_scripted_on(RunTime::NodeClock, NEVER_STALE, 16, move |tick, scene| {
-            if tick == 1 {
-                let slot = &scene.ends.move_slots[LEFT];
-                let claim = Admitted::claim(slot).expect("a free slot");
-                let (witness, seen) = Witness::of(slot, None);
-                let goal = Goal::Joint {
-                    target,
-                    duration: MOVE_TIME,
-                    reply: planner::JointReply::MoveArmJoints {
-                        ctx: Box::new(witness),
-                        settle: Settle {
-                            tolerance: [0.05; ARM_DOF],
-                            timeout: Duration::from_secs(1),
+        run_scripted_on(
+            RunTime::NodeClock,
+            NEVER_STALE,
+            ends_on + 4,
+            move |tick, scene| {
+                if tick == 1 {
+                    let slot = &scene.ends.move_slots[LEFT];
+                    let claim = Admitted::claim(slot).expect("a free slot");
+                    let (witness, seen) = Witness::of(slot, None);
+                    let goal = Goal::Joint {
+                        target,
+                        duration: MOVE_TIME,
+                        reply: planner::JointReply::MoveArmJoints {
+                            ctx: Box::new(witness),
+                            settle: Settle {
+                                tolerance: [0.05; ARM_DOF],
+                                timeout: Duration::from_secs(1),
+                            },
+                            contact: ContactGap::NONE,
                         },
-                        contact: ContactGap::NONE,
-                    },
-                    move_slot: claim,
-                };
-                scene.ends.goals[LEFT]
-                    .try_send(goal)
-                    .unwrap_or_else(|_| panic!("room for the goal"));
-                witnessed = Some(seen);
-            }
-            let ended = witnessed.as_ref().map(seen).unwrap_or_default();
-            recorded
-                .lock()
-                .expect("no panic while recording")
-                .push((tick, ended));
-        })
+                        move_slot: claim,
+                    };
+                    scene.ends.goals[LEFT]
+                        .try_send(goal)
+                        .unwrap_or_else(|_| panic!("room for the goal"));
+                    witnessed = Some(seen);
+                }
+                let ended = witnessed.as_ref().map(seen).unwrap_or_default();
+                recorded
+                    .lock()
+                    .expect("no panic while recording")
+                    .push((tick, ended));
+            },
+        )
         .await;
         let ends = ends.lock().expect("no panic while recording");
         let first_end = ends.iter().find(|(_, ended)| !ended.is_empty());
         assert_eq!(
             first_end,
-            Some(&(12, vec![(WitnessedEnd::Completed, false)])),
+            Some(&(ends_on, vec![(WitnessedEnd::Completed, false)])),
             "{ends:?}"
         );
         assert_eq!(
@@ -6073,31 +6110,41 @@ mod tests {
     }
 
     // On the node's clock a follower's stale limit runs on the clock's time: the right arm,
-    // measured once at the seed, stays fresh while 100 ms of the clock have run since, through
-    // tick 6, and is stale from tick 7, 120 ms past the seed, the left arm measured on each
-    // tick; no time of tokio's timer passes. The run's pace is ready at once on each tick, so
-    // the loop can run ticks past the last before it takes its stop: the first 8 are judged.
+    // measured once at the seed, stays fresh while at most 100 ms of the clock have run since,
+    // through the tick 100 ms past the seed, and is stale from the tick after, the left arm
+    // measured on each tick; no time of tokio's timer passes. The run's pace is ready at once on
+    // each tick, so the loop can run ticks past the last before it takes its stop: the ticks
+    // through two past the last fresh one are judged.
     #[tokio::test(start_paused = true)]
     async fn on_the_node_clock_a_follower_goes_stale_on_the_clocks_time() {
         const STALE_LIMIT: Duration = Duration::from_millis(100);
+        let fresh_through =
+            1 + u32::try_from(STALE_LIMIT.as_nanos() / arm_launch().cycle_period.as_nanos())
+                .expect("a limit of a few periods");
+        let judged = fresh_through + 2;
         let started = tokio::time::Instant::now();
         let readiness: Arc<Mutex<Vec<(u32, Readiness)>>> = Arc::default();
         let recorded = readiness.clone();
         let home = postures_of(driven(PLATFORM), states::HOME).expect("each arm's posture");
-        run_scripted_on(RunTime::NodeClock, STALE_LIMIT, 8, move |tick, scene| {
-            scene.ends.measured[LEFT].send_replace(Some(ArmState {
-                timestamp: run_now(),
-                ..standing_at(home[LEFT])
-            }));
-            recorded
-                .lock()
-                .expect("no panic while recording")
-                .push((tick, scene.ends.readiness[RIGHT].get()));
-        })
+        run_scripted_on(
+            RunTime::NodeClock,
+            STALE_LIMIT,
+            judged,
+            move |tick, scene| {
+                scene.ends.measured[LEFT].send_replace(Some(ArmState {
+                    timestamp: run_now(),
+                    ..standing_at(home[LEFT])
+                }));
+                recorded
+                    .lock()
+                    .expect("no panic while recording")
+                    .push((tick, scene.ends.readiness[RIGHT].get()));
+            },
+        )
         .await;
-        let expected: Vec<(u32, Readiness)> = (1..=8)
+        let expected: Vec<(u32, Readiness)> = (1..=judged)
             .map(|tick| {
-                let readiness = if tick <= 6 {
+                let readiness = if tick <= fresh_through {
                     Readiness::Fresh
                 } else {
                     Readiness::Stale
