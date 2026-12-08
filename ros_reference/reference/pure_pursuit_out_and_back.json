@@ -1,0 +1,8 @@
+{
+  "circumscribed_radius": 0.25,
+  "inscribed_radius": 0.15,
+  "kind": "pure_pursuit",
+  "steps": [
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[0,41],"twist":[0.5,0,0]}
+  ]
+}

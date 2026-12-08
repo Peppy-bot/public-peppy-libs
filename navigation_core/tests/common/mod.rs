@@ -5,9 +5,13 @@
 #![allow(dead_code)]
 
 pub mod clouds;
+pub mod controllers;
 pub mod finite;
 pub mod footprints;
 pub mod layers;
+pub mod paths;
 pub mod placements;
+pub mod planners;
 pub mod poses;
 pub mod properties;
+pub mod scenes;

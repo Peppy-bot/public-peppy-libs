@@ -1,6 +1,6 @@
 // What the Nav2 references share: a scenario's grid as Nav2's Costmap2D, a scenario's
-// footprint as Nav2's polygon, a scenario's pose as Nav2's stamped pose, and each of them
-// as a reference output holds it.
+// footprint as Nav2's polygon, a scenario's pose as Nav2's stamped pose, a base's pose as
+// tf holds it, and each of the first three as a reference output holds it.
 #pragma once
 
 #include <memory>
@@ -10,6 +10,7 @@
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav2_costmap_2d/costmap_2d.hpp>
 #include <nlohmann/json.hpp>
 
@@ -36,6 +37,11 @@ std::vector<geometry_msgs::msg::Point> padded_footprint_of(const nlohmann::json&
 // quaternion made from the heading as nav2_util's orientationAroundZAxis makes it.
 geometry_msgs::msg::PoseStamped pose_stamped_of(const nlohmann::json& pose,
                                                 const std::string& frame);
+
+// The pose `pose` of a base in the pose's frame, at the pose's stamp, as tf holds it: the
+// transform of `base_frame` in that frame.
+geometry_msgs::msg::TransformStamped base_transform(const geometry_msgs::msg::PoseStamped& pose,
+                                                    const std::string& base_frame);
 
 // The x, y and heading of `pose`, the heading read back from its quaternion, as a
 // reference output holds them.

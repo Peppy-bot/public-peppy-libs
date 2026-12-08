@@ -1,0 +1,18 @@
+{
+  "kind": "path_progress",
+  "ticks": [
+    {"distance_remaining":2.9999999999999973,"start_index":0},
+    {"distance_remaining":2.9999999999999973,"start_index":0},
+    {"distance_remaining":2.9499999999999975,"start_index":1},
+    {"distance_remaining":2.8999999999999977,"start_index":2},
+    {"distance_remaining":2.849999999999998,"start_index":3},
+    {"distance_remaining":2.799999999999998,"start_index":4},
+    {"distance_remaining":2.7499999999999982,"start_index":5},
+    {"distance_remaining":2.7499999999999982,"start_index":5},
+    {"distance_remaining":2.7499999999999982,"start_index":5},
+    {"distance_remaining":2.7499999999999982,"start_index":5},
+    {"distance_remaining":2.7499999999999982,"start_index":5},
+    {"distance_remaining":2.7499999999999982,"start_index":5},
+    {"distance_remaining":2.7499999999999982,"start_index":5}
+  ]
+}

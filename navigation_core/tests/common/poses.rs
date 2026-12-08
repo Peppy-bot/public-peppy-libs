@@ -8,6 +8,16 @@ pub fn planar(x: f64, y: f64, yaw: f64) -> PlanarPose {
     PlanarPose::new(x, y, yaw).expect("a finite pose")
 }
 
+/// The pose a scenario gives as x, y and a heading.
+pub fn pose_of([x, y, yaw]: [f64; 3]) -> PlanarPose {
+    planar(x, y, yaw)
+}
+
+/// The poses a scenario gives, each as x, y and a heading, in their order.
+pub fn poses_of(poses: &[[f64; 3]]) -> Vec<PlanarPose> {
+    poses.iter().copied().map(pose_of).collect()
+}
+
 /// The pose of a sensor at `sensor` in the map's frame, in the frame of a base at `base` on
 /// the map's floor: where the sensor sits on that base.
 pub fn on_base(base: PlanarPose, sensor: &Transform) -> Transform {

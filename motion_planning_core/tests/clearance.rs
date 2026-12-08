@@ -7,7 +7,7 @@ mod openarm_v2;
 use hegel::TestCase;
 use hegel::generators as gs;
 use kinematics_properties::{configs, unit_vectors};
-use motion_planning_core::{Arms, Contact, Surroundings};
+use motion_planning_core::{Arms, Contact, Overlap, Surroundings};
 use nalgebra::Point3;
 use occupancy_map::{DistanceField, VoxelMap};
 
@@ -112,7 +112,11 @@ fn a_finger_keeps_its_clearance_as_the_links_do() {
     assert!(!surroundings.clear(&riding, &q));
     let contact = surroundings.contact(&riding, &q);
     assert!(
-        matches!(&contact, Some(Contact::Map { body }) if riders.iter().any(|r| r.name == *body)),
+        matches!(
+            &contact,
+            Some(Overlap { pair: Contact::Map { body }, .. })
+                if riders.iter().any(|r| r.name == *body)
+        ),
         "{contact:?}"
     );
 }

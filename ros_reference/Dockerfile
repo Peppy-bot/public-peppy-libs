@@ -5,8 +5,10 @@
 # (moveit_planners_ompl) and its KDL inverse kinematics (moveit_kinematics), MoveIt's
 # CHOMP optimizer (chomp_motion_planner), random_numbers, rclcpp, sensor_msgs, tf2's
 # buffer (tf2) with the transforms it takes (geometry_msgs),
-# pointcloud_to_laserscan, slam_toolbox, Nav2's AMCL, cost map (nav2_costmap_2d), map
-# server (nav2_map_server), Smac planner (nav2_smac_planner), regulated pure pursuit
+# pointcloud_to_laserscan, slam_toolbox, Nav2's AMCL, behavior tree nodes
+# (nav2_behavior_tree) with BehaviorTree.CPP (behaviortree_cpp), cost map
+# (nav2_costmap_2d), map server (nav2_map_server), Smac planner (nav2_smac_planner),
+# regulated pure pursuit
 # controller (nav2_regulated_pure_pursuit_controller), controller server plugins
 # (nav2_controller), collision monitor (nav2_collision_monitor) and velocity smoother
 # (nav2_velocity_smoother) with nav2_common, which their CMake packages find, the diff
@@ -44,6 +46,7 @@ RUN rm /etc/apt/sources.list.d/ros2.sources \
       cmake \
       libpng-dev \
       nlohmann-json3-dev \
+      ros-lyrical-behaviortree-cpp \
       ros-lyrical-chomp-motion-planner \
       ros-lyrical-diff-drive-controller \
       ros-lyrical-geometric-shapes \
@@ -54,6 +57,7 @@ RUN rm /etc/apt/sources.list.d/ros2.sources \
       ros-lyrical-moveit-ros-perception \
       ros-lyrical-moveit-ros-planning \
       ros-lyrical-nav2-amcl \
+      ros-lyrical-nav2-behavior-tree \
       ros-lyrical-nav2-collision-monitor \
       ros-lyrical-nav2-common \
       ros-lyrical-nav2-controller \

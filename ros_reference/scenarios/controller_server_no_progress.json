@@ -1,0 +1,12 @@
+{
+  "kind": "controller_server",
+  "scene": "pure_pursuit_open_floor",
+  "plan": null,
+  "failure_tolerance": 0.0,
+  "start_ns": 1000000000,
+  "steps": [
+    {"at_ns":1000000000,"pose":[0.9,0.6,0.0],"speed":[0.0,0.0,0.0]},
+    {"at_ns":11000000000,"pose":[0.9,0.6,0.0],"speed":[0.0,0.0,0.0]},
+    {"at_ns":11050000000,"pose":[0.9,0.6,0.0],"speed":[0.0,0.0,0.0]}
+  ]
+}

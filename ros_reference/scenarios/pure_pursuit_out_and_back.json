@@ -1,0 +1,21 @@
+{
+  "kind": "pure_pursuit",
+  "grid": {"planned_by":"path_through_poses_out_and_back"},
+  "costs": {"planned_by":"path_through_poses_out_and_back"},
+  "track_unknown_space": true,
+  "footprint": [
+    [-0.2,-0.15],
+    [0.2,-0.15],
+    [0.2,0.15],
+    [-0.2,0.15]
+  ],
+  "controller_frequency": 20.0,
+  "controller": {"max_linear_vel":0.5,"min_linear_vel":-0.5,"max_angular_vel":2.5,"min_angular_vel":-2.5,"lookahead_dist":0.4,"min_lookahead_dist":0.3,"max_lookahead_dist":0.9,"lookahead_time":1.5,"rotate_to_heading_angular_vel":1.8,"use_velocity_scaled_lookahead_dist":true,"min_approach_linear_velocity":0.05,"approach_velocity_scaling_dist":0.6,"max_allowed_time_to_collision_up_to_carrot":1.0,"min_distance_to_obstacle":-1.0,"use_regulated_linear_velocity_scaling":true,"use_cost_regulated_linear_velocity_scaling":true,"cost_scaling_dist":0.6,"cost_scaling_gain":1.0,"inflation_cost_scaling_factor":3.0,"regulated_linear_scaling_min_radius":0.9,"regulated_linear_scaling_min_speed":0.25,"use_fixed_curvature_lookahead":false,"curvature_lookahead_dist":0.6,"use_rotate_to_heading":true,"rotate_to_heading_min_angle":0.785,"max_linear_accel":2.5,"max_linear_decel":-2.5,"max_angular_accel":3.2,"max_angular_decel":-3.2,"use_cancel_deceleration":false,"cancel_deceleration":3.2,"allow_reversing":false,"interpolate_curvature_after_goal":false,"use_collision_detection":true,"use_dynamic_window":false,"allow_obstacle_checking_beyond_goal":false},
+  "goal_checker": {"xy_goal_tolerance":0.25,"xy_goal_tolerance_buffer":0.0,"yaw_goal_tolerance":0.25,"path_length_tolerance":1.0,"stateful":true,"symmetric_yaw_tolerance":false},
+  "progress_checker": {"required_movement_radius":0.5,"movement_time_allowance":10.0},
+  "path_handler": {"reject_unit_path":false,"max_robot_pose_search_dist":2.5,"prune_distance":2.0,"enforce_path_inversion":false,"enforce_path_rotation":false,"inversion_xy_tolerance":0.2,"inversion_yaw_tolerance":0.4,"minimum_rotation_angle":0.785},
+  "plan": {"planned_by":"path_through_poses_out_and_back"},
+  "steps": [
+    {"at_ns":1000000000,"pose":[0.0,0.0,0.0],"speed":[0.0,0.0,0.0]}
+  ]
+}

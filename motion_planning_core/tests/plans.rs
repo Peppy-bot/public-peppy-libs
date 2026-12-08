@@ -29,9 +29,9 @@ use control_core::positive_finite::PositiveFinite;
 use motion_planning_core::{
     ArmGoal, Arms, AttachRequest, CheckFailure, CheckRequest, Contact, Frame, Goal, GoalSampler,
     IkGoalSampler, JointTarget, MAX_STEP_M, Moving, ObjectRequest, Objects, OrientationTarget,
-    PathCheck, PathFault, Place, PlacedGoal, PlanFailure, PlanObjects, PlanRequest, PlanningScene,
-    PositionTarget, Reading, Reference, Refiner, RobotLinks, RobotPart, Scene, ShapeFields,
-    StartFault, Surroundings, check_path, plan_path, term_clearances,
+    Overlap, PathCheck, PathFault, Place, PlacedGoal, PlanFailure, PlanObjects, PlanRequest,
+    PlanningScene, PositionTarget, Reading, Reference, Refiner, RobotLinks, RobotPart, Scene,
+    ShapeFields, StartFault, Surroundings, check_path, plan_path, term_clearances,
 };
 use nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
 use occupancy_map::{DistanceField, VoxelMap};
@@ -1093,7 +1093,11 @@ fn a_start_inside_an_obstacle_is_refused() {
         &scene,
         &request(Planner::RrtConnect, LOW, &goal, &sampler),
     );
-    let Err(PlanFailure::Start(StartFault::InCollision(Contact::Map { body }))) = refused else {
+    let Err(PlanFailure::Start(StartFault::InCollision(Overlap {
+        pair: Contact::Map { body },
+        ..
+    }))) = refused
+    else {
         panic!("a start inside the box gives {refused:?}");
     };
     assert!(
@@ -1522,7 +1526,11 @@ fn a_start_whose_finger_touches_the_map_is_refused_naming_it() {
         &scene,
         &request(Planner::RrtConnect, LOW, &goal, &sampler),
     );
-    let Err(PlanFailure::Start(StartFault::InCollision(Contact::Map { body }))) = refused else {
+    let Err(PlanFailure::Start(StartFault::InCollision(Overlap {
+        pair: Contact::Map { body },
+        ..
+    }))) = refused
+    else {
         panic!("a start whose finger holds a voxel gives {refused:?}");
     };
     assert!(
@@ -1900,9 +1908,10 @@ fn a_check_answers_the_faults_of_its_start() {
     assert!(
         matches!(
             checked.fault,
-            Some(PathFault::Start(StartFault::InCollision(
-                Contact::Map { .. }
-            )))
+            Some(PathFault::Start(StartFault::InCollision(Overlap {
+                pair: Contact::Map { .. },
+                ..
+            })))
         ),
         "{checked:?}"
     );
@@ -2353,7 +2362,10 @@ fn an_attached_item_is_carried_around_the_box() {
     assert!(
         matches!(
             &refused,
-            Err(PlanFailure::Start(StartFault::InCollision(Contact::Own { a, b })))
+            Err(PlanFailure::Start(StartFault::InCollision(Overlap {
+                pair: Contact::Own { a, b },
+                ..
+            })))
                 if a == "item" && GRIPPER.contains(&b.as_str())
         ),
         "an item touching the gripper with no touch links gives {refused:?}"
@@ -2479,7 +2491,10 @@ fn a_deep_grasp_near_its_own_arm_keeps_out_of_contact_alone() {
         assert!(
             matches!(
                 &checked.fault,
-                Some(PathFault::Start(StartFault::InCollision(Contact::Own { a, b })))
+                Some(PathFault::Start(StartFault::InCollision(Overlap {
+                    pair: Contact::Own { a, b },
+                    ..
+                })))
                     if a == "item" && !GRIPPER.contains(&b.as_str())
             ),
             "{checked:?}"
@@ -2634,7 +2649,10 @@ fn pairs_let_the_item_rest_on_the_table_and_the_fingers_close_on_it() {
     let touching = |checked: &PathCheck, body: &str, object: &str| {
         matches!(
             &checked.fault,
-            Some(PathFault::Start(StartFault::InCollision(Contact::Object { body: b, object: o })))
+            Some(PathFault::Start(StartFault::InCollision(Overlap {
+                pair: Contact::Object { body: b, object: o },
+                ..
+            })))
                 if b == body && o == object
         )
     };
@@ -2655,7 +2673,10 @@ fn pairs_let_the_item_rest_on_the_table_and_the_fingers_close_on_it() {
     assert!(
         matches!(
             &between.fault,
-            Some(PathFault::Start(StartFault::InCollision(Contact::Object { body, object })))
+            Some(PathFault::Start(StartFault::InCollision(Overlap {
+                pair: Contact::Object { body, object },
+                ..
+            })))
                 if GRIPPER.contains(&body.as_str()) && object == "item"
         ),
         "{between:?}"
@@ -2747,7 +2768,10 @@ fn an_object_the_other_arm_holds_stands_where_it_holds_it() {
     assert!(
         matches!(
             &untouchable.fault,
-            Some(PathFault::Start(StartFault::InCollision(Contact::Object { body, object })))
+            Some(PathFault::Start(StartFault::InCollision(Overlap {
+                pair: Contact::Object { body, object },
+                ..
+            })))
                 if GRIPPER.contains(&body.as_str()) && object == "item"
         ),
         "{untouchable:?}"
@@ -2883,7 +2907,10 @@ fn a_body_passes_the_corner_of_an_l_and_collides_inside_a_mesh() {
     assert!(
         matches!(
             &checked.fault,
-            Some(PathFault::Start(StartFault::InCollision(Contact::Object { body, object })))
+            Some(PathFault::Start(StartFault::InCollision(Overlap {
+                pair: Contact::Object { body, object },
+                ..
+            })))
                 if body == "cube" && object == "crate"
         ),
         "{checked:?}"
@@ -2980,7 +3007,10 @@ fn a_pair_with_the_map_lets_a_held_item_touch_it() {
     assert!(
         matches!(
             &touching.fault,
-            Some(PathFault::Start(StartFault::InCollision(Contact::Map { body }))) if body == "item"
+            Some(PathFault::Start(StartFault::InCollision(Overlap {
+                pair: Contact::Map { body },
+                ..
+            }))) if body == "item"
         ),
         "{touching:?}"
     );

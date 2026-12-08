@@ -1,0 +1,15 @@
+{
+  "kind": "path_progress",
+  "ticks": [
+    {"distance_remaining":2,"start_index":4},
+    {"distance_remaining":0.25,"start_index":11},
+    {"distance_remaining":0.25,"start_index":11},
+    {"distance_remaining":0.2692582403567252,"start_index":11},
+    {"distance_remaining":null,"start_index":11},
+    {"distance_remaining":0.2692582403567252,"start_index":11},
+    {"distance_remaining":3,"start_index":0},
+    {"distance_remaining":1.2071067811865475,"start_index":4},
+    {"distance_remaining":0,"start_index":0},
+    {"distance_remaining":1,"start_index":8}
+  ]
+}

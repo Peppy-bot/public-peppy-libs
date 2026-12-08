@@ -17,14 +17,17 @@
 //! `first_after_integrated_distance` ends the range there
 //! (include/nav2_util/geometry_utils.hpp:132-145), up to the first placed off
 //! the grid (:201-254), and the plan's goal (:256-272). The poses before the
-//! nearest one leave the plan, so the next prune searches from there. Each
-//! plan holds its goal checker, made with the plan ([`crate::goal_checker`]).
+//! nearest one leave the plan, so the next prune searches from there, and the
+//! plan gives that pose's index among the poses it was made of
+//! ([`GlobalPlan::closest_index`]). Each plan holds its goal checker, made
+//! with the plan ([`crate::goal_checker`]).
 
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::planar_pose::PlanarPose;
 
 use crate::goal_checker::{GoalChecker, GoalCheckerParams};
 use crate::grid::GridGeometry;
+use crate::path_geometry::{first_after_integrated_distance, min_by};
 
 /// The path handler's settings, by Nav2's names.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,12 +69,13 @@ pub enum PruneError {
     NotFinite { grid_from_plan: PlanarPose },
 }
 
-/// The plan a base follows: the poses it has not passed, the pose the whole
-/// plan ends at, and the goal checker that judges it.
+/// The plan a base follows: the poses it has not passed, how many it passed,
+/// the pose the whole plan ends at, and the goal checker that judges it.
 #[derive(Debug, PartialEq)]
 pub struct GlobalPlan {
     params: PathHandlerParams,
     remaining: Vec<PlanarPose>,
+    passed: usize,
     goal: PlanarPose,
     goal_checker: GoalChecker,
 }
@@ -110,9 +114,17 @@ impl GlobalPlan {
         Ok(Self {
             params,
             remaining: poses,
+            passed: 0,
             goal,
             goal_checker: GoalChecker::new(goal_checker),
         })
+    }
+
+    /// The index, among the poses the plan was made of, of the pose the
+    /// newest prune found nearest the base (`closest_point`), never the last
+    /// of two or more; the first before a prune.
+    pub fn closest_index(&self) -> usize {
+        self.passed
     }
 
     /// The plan's goal checker, which judges the pruned plans of this plan.
@@ -138,19 +150,20 @@ impl GlobalPlan {
         let not_finite = PruneError::NotFinite { grid_from_plan };
         let base_in_plan = base.seen_from(grid_from_plan).map_err(|_| not_finite)?;
         let poses = &self.remaining;
-        let search_end = first_after_integrated_distance(
-            poses,
-            0,
-            self.params.max_robot_pose_search_dist_m.get(),
-        );
-        let nearest = nearest_pose(&poses[..search_end], base_in_plan);
+        let search_end =
+            first_after_integrated_distance(poses, self.params.max_robot_pose_search_dist_m.get());
+        let nearest = min_by(&poses[..search_end], |pose| base_in_plan.distance_to(*pose))
+            .expect("the plan holds a pose");
         let closest = if poses.len() > 1 && nearest == poses.len() - 1 {
             nearest - 1
         } else {
             nearest
         };
-        let pruned_end =
-            first_after_integrated_distance(poses, closest, self.params.prune_distance_m.get());
+        let pruned_end = closest
+            + first_after_integrated_distance(
+                &poses[closest..],
+                self.params.prune_distance_m.get(),
+            );
         let ahead: Vec<PlanarPose> = poses[closest..pruned_end]
             .iter()
             .map_while(|&pose| {
@@ -161,41 +174,13 @@ impl GlobalPlan {
             })
             .collect();
         self.remaining.drain(..closest);
+        self.passed += closest;
         if ahead.is_empty() {
             return Err(PruneError::OffGrid);
         }
         let goal = grid_from_plan.compose(self.goal).map_err(|_| not_finite)?;
         Ok(PrunedPlan { poses: ahead, goal })
     }
-}
-
-/// `first_after_integrated_distance` from `start`: the index of the first
-/// pose whose distance along the plan from `start` exceeds `limit`, or the
-/// plan's length when none does.
-fn first_after_integrated_distance(poses: &[PlanarPose], start: usize, limit: f64) -> usize {
-    let mut integrated = 0.0;
-    for (index, step) in poses[start..].windows(2).enumerate() {
-        integrated += step[0].distance_to(step[1]);
-        if integrated > limit {
-            return start + index + 1;
-        }
-    }
-    poses.len()
-}
-
-/// `min_by` of the distance to `pose`: the index of the nearest of `poses`,
-/// the last of equally near ones.
-fn nearest_pose(poses: &[PlanarPose], pose: PlanarPose) -> usize {
-    let mut nearest = 0;
-    let mut lowest = pose.distance_to(poses[0]);
-    for (index, &candidate) in poses.iter().enumerate().skip(1) {
-        let here = pose.distance_to(candidate);
-        if here <= lowest {
-            lowest = here;
-            nearest = index;
-        }
-    }
-    nearest
 }
 
 #[cfg(test)]
@@ -249,19 +234,22 @@ mod tests {
         pruned.poses().iter().map(|p| p.x()).collect()
     }
 
-    // The base at 1.1 m stands nearest the pose at 1.0 m: the pruned plan
-    // runs from it through the poses within 1.2 m along the plan, leaving out
-    // the pose at 2.5 m, the first past that distance; the poses before the
-    // one at 1.0 m leave the plan, so a base back at the start next finds the
-    // pose at 1.0 m nearest.
+    // The base at 1.1 m stands nearest the pose at 1.0 m, the plan's third:
+    // the pruned plan runs from it through the poses within 1.2 m along the
+    // plan, leaving out the pose at 2.5 m, the first past that distance; the
+    // poses before the one at 1.0 m leave the plan, so a base back at the
+    // start next finds the pose at 1.0 m nearest, still the plan's third.
     #[test]
     fn a_prune_drops_the_passed_poses_and_reaches_the_prune_distance() {
         let mut plan = GlobalPlan::new(line(10), params(10.0, 1.2), goal_checker()).unwrap();
+        assert_eq!(plan.closest_index(), 0);
         let pruned = plan.prune(pose(1.1, 0.2), IDENTITY, &geometry()).unwrap();
         assert_eq!(xs(&pruned), [1.0, 1.5, 2.0]);
+        assert_eq!(plan.closest_index(), 2);
         let again = plan.prune(pose(0.0, 0.0), IDENTITY, &geometry()).unwrap();
         assert_eq!(xs(&again), [1.0, 1.5, 2.0]);
         assert_eq!(again.goal().x(), 4.5);
+        assert_eq!(plan.closest_index(), 2);
     }
 
     // The search reaches only the poses within its distance along the plan,
@@ -271,6 +259,33 @@ mod tests {
         let mut plan = GlobalPlan::new(line(10), params(0.6, 0.0), goal_checker()).unwrap();
         let pruned = plan.prune(pose(4.5, 0.0), IDENTITY, &geometry()).unwrap();
         assert_eq!(pruned.poses()[0].x(), 0.5);
+    }
+
+    // A plan that goes out 2 m and comes back the same way: a base 0.5 m
+    // out stands on a pose of the way there and on its twin of the way back.
+    // While the twin lies past the search distance along the plan, the base
+    // takes the pose of the way there, the plan's second. Once the search
+    // reaches the twin, the plan's eighth, the base takes it, the last of two
+    // equally near poses, and the pruned plan leads back.
+    #[test]
+    fn on_a_path_that_comes_back_onto_itself_the_handler_takes_the_way_back_within_its_search_distance()
+     {
+        let there = line(5);
+        let back = there.iter().rev().skip(1).copied();
+        let there_and_back: Vec<PlanarPose> = there.iter().copied().chain(back).collect();
+        let base = pose(0.5, 0.0);
+        let pruned_with_search = |search_m: f64| {
+            let mut plan = GlobalPlan::new(
+                there_and_back.clone(),
+                params(search_m, 1.0),
+                goal_checker(),
+            )
+            .unwrap();
+            let pruned = xs(&plan.prune(base, IDENTITY, &geometry()).unwrap());
+            (pruned, plan.closest_index())
+        };
+        assert_eq!(pruned_with_search(2.9), (vec![0.5, 1.0, 1.5], 1));
+        assert_eq!(pruned_with_search(3.5), (vec![0.5, 0.0], 7));
     }
 
     // A base past the plan's end takes the last pose but one, so the pruned
