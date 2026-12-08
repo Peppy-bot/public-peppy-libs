@@ -2,15 +2,14 @@
 //! of the generated items it names: the followers of a link of transforms take a message of
 //! each of its topics into the robot's tree under the publisher that sent it, each follower
 //! ending once its topic gives no message more, the payload of a message of transforms, and
-//! that of a message of static transforms, carries each record field for field and goes out on
-//! a publisher through the node's messaging, the
-//! node's clock is the wall clock or reads the ticks of its simulated domain until their end
-//! ends the node, the runtime's clock reads the runtime's reading in nanoseconds and as a time
-//! on the wire, and the bringup gate opens once the robot's initializer reports the robot
-//! ready. The macros name the node's crates by the paths `::peppygen` and `::peppylib`, so this
-//! crate stands in for both under those names, its root holding the items of each, those every
-//! such test shares from node_test_support. It needs nothing of this crate's test code, so it
-//! builds against the crate as a user does.
+//! that of a message of static transforms, carry each record field for field and go out on a
+//! publisher through the node's messaging, the node's clock is the wall clock or reads the
+//! ticks of its simulated domain until their end ends the node, the runtime's clock reads the
+//! runtime's reading in nanoseconds and as a time on the wire, and the bringup gate opens once
+//! the robot's initializer reports the robot ready. The macros name the node's crates by the
+//! paths `::peppygen` and `::peppylib`, so this crate stands in for both under those names, its
+//! root holding the items of each, those every such test shares from node_test_support. It
+//! needs nothing of this crate's test code, so it builds against the crate as a user does.
 
 extern crate self as peppygen;
 extern crate self as peppylib;
