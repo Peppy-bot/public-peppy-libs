@@ -2,8 +2,8 @@
 //! port: the message went out, or why not ([`PortError`]); the log of one
 //! output's failures, throttled ([`Slot`]); the messaging a node's port
 //! sends through ([`Messaging`]), the node's own declared by
-//! [`messaging!`](crate::messaging); and one outbound slot of a port, its
-//! publisher declared ([`declared`]) with the slot's build ([`Outbound`]).
+//! [`messaging!`](crate::messaging); and one output of a port, its
+//! publisher declared ([`declared`]) with the output's build ([`Outbound`]).
 
 use std::fmt::Display;
 use std::future::Future;
@@ -62,7 +62,7 @@ pub type Built<M> = Result<<M as Messaging>::Payload, <M as Messaging>::Error>;
 /// started.
 pub type TransformsBuild<M> = fn(MovingMessage) -> Built<M>;
 
-/// One outbound slot of a node's port: its declared publisher and the slot's
+/// One output of a node's port: its declared publisher and the output's
 /// build, the function that builds each of its messages.
 pub struct Outbound<M: Messaging, B> {
     publisher: M::Publisher,
@@ -70,13 +70,13 @@ pub struct Outbound<M: Messaging, B> {
 }
 
 impl<M: Messaging, B> Outbound<M, B> {
-    /// The slot of `publisher`, each message built by `build`.
+    /// The output of `publisher`, each message built by `build`.
     pub fn new(publisher: M::Publisher, build: B) -> Self {
         Self { publisher, build }
     }
 
-    /// The slot named `what`, its publisher [`declared`] by `declaring`, each
-    /// message built by `build`.
+    /// The output named `what`, its publisher [`declared`] by `declaring`,
+    /// each message built by `build`.
     pub async fn declare(
         what: &str,
         declaring: impl Future<Output = Result<M::Publisher, M::Error>>,
@@ -85,13 +85,13 @@ impl<M: Messaging, B> Outbound<M, B> {
         Ok(Self::new(declared(what, declaring).await?, build))
     }
 
-    /// The slot's build.
+    /// The output's build.
     pub fn build(&self) -> &B {
         &self.build
     }
 
-    /// Publish `built` on the slot's publisher, or say why it was not built or
-    /// not published.
+    /// Publish `built` on the output's publisher, or say why it was not built
+    /// or not published.
     pub async fn send(&self, built: Built<M>) -> Result<(), PortError> {
         M::send(&self.publisher, built).await
     }
@@ -246,9 +246,9 @@ mod tests {
     }
 
     // A publisher that is declared logs nothing; one that is not is the
-    // slot's failure, logged naming the slot.
+    // output's failure, logged naming the output.
     #[tokio::test]
-    async fn a_slot_whose_publisher_is_not_declared_logs_its_name_and_why() {
+    async fn an_output_whose_publisher_is_not_declared_logs_its_name_and_why() {
         let (logged, _guard) = Logged::capture();
         let declared = Outbound::<Recording, ()>::declare(
             "limb_states",

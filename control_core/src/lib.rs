@@ -12,8 +12,8 @@
 //! from synchronous code, the reason a robot stop gives each move it ends,
 //! drive_link's window and follow_state, the mapping of a person's drive
 //! controls to drive_link's setpoints, the arms a request
-//! names, and the messaging a node's port sends through with its outbound
-//! slots, for robot nodes and the kinematics crates that plan their moves; and
+//! names, and the messaging a node's port sends through with its outputs,
+//! for robot nodes and the kinematics crates that plan their moves; and
 //! the glue a robot node expands over its generated crate: its messaging, its
 //! followers of a link of transforms, the payload of its transforms, its clock,
 //! its reading of the runtime's clock and its bringup gate.
@@ -122,8 +122,8 @@
 //! - [`port`]: why a message a library's loop sends through its node's port
 //!   did not go out, the throttled failure log of each of its outputs, the
 //!   messaging the port sends through ([`Messaging`](port::Messaging)), and
-//!   one outbound slot of the port, its publisher declared with the slot's
-//!   build ([`Outbound`](port::Outbound)), the build of a message of
+//!   one output of the port, its publisher declared with the output's build
+//!   ([`Outbound`](port::Outbound)), the build of a message of
 //!   transforms among them ([`TransformsBuild`](port::TransformsBuild)).
 //! - [`report_once`]: marking a run of repeated failures, so only its first is
 //!   reported.
