@@ -325,8 +325,6 @@ pub fn plan_through(
             let leg_start = path.last().copied().unwrap_or(start);
             let leg_path = plan(grid, footprint, leg_start, goal, params, cancel_checker)
                 .map_err(|error| LegError { leg, error })?;
-            // A later leg starts at the path's last pose, which the path holds once; a leg of
-            // one pose adds it whole.
             let added = if leg > 0 && leg_path.len() > 1 {
                 &leg_path[1..]
             } else {
