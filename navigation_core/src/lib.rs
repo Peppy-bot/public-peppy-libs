@@ -22,6 +22,16 @@
 //! - [`goals`]: the poses a plan passes through, in their order, and the
 //!   poses a base has passed dropped from them as Nav2's RemovePassedGoals
 //!   drops them.
+//! - [`path_geometry`]: a path's geometry as nav2_util measures it: the pose
+//!   that minimizes a value, the stretch within a distance along a path, a
+//!   path's length from a pose, and a point's distance to a segment.
+//! - [`kept_path`]: whether a navigation keeps the path it has, as the
+//!   branch of Nav2's default trees decides it: IsGoalNearby on the path left
+//!   from the pose nearest the base, searched forward within a distance, then
+//!   ValidatePath on the poses from the pose nearest the base over the whole
+//!   path, as TruncatePathLocal cuts it.
+//! - [`path_progress`]: the distance left along a navigation's path, as
+//!   Nav2's navigators give it in their feedback.
 //! - [`planner`]: Smac 2D's A* on a cost grid to the goal's cell
 //!   ([`planner::search`]) and its path, smoothed by Smac's smoother
 //!   ([`planner::plan`]), with the failures [`planner::PlanError`] names, and
@@ -30,7 +40,7 @@
 //! - [`path_handler`]: a planner's path pruned to the poses ahead of the
 //!   base, the nearest pose found in the plan's frame and the poses ahead and
 //!   the goal placed in the cost grid's, as Nav2's controller server hands it
-//!   to its controller.
+//!   to its controller, and the index of the pose found.
 //! - [`goal_checker`]: whether the base reached the goal of the plan it
 //!   follows, as Nav2's stateful goal checker judges it, each plan with its
 //!   own checker.
@@ -73,8 +83,11 @@ pub mod goal_checker;
 pub mod goals;
 pub mod grid;
 pub mod inflation;
+pub mod kept_path;
 pub mod obstacles;
+pub mod path_geometry;
 pub mod path_handler;
+pub mod path_progress;
 pub mod planner;
 mod pose;
 pub mod progress_checker;

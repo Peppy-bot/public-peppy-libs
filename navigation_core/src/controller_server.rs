@@ -140,6 +140,13 @@ impl Follow {
         Ok(())
     }
 
+    /// The index, among the poses of the plan the follow follows, of the pose
+    /// its newest cycle found nearest the base
+    /// ([`GlobalPlan::closest_index`]).
+    pub fn closest_index(&self) -> usize {
+        self.plan.closest_index()
+    }
+
     /// One cycle for a base at `pose` moving at `velocity` on `grid`, both in
     /// the grid's frame, at `now_ns`, the plan's frame placed in the grid's
     /// at `grid_from_plan`.

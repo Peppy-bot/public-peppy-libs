@@ -5,24 +5,13 @@
 
 mod common;
 
-use std::f64::consts::PI;
-
 use common::finite::non_negative;
+use common::paths::{REACH, poses};
 use common::poses::planar;
 use control_core::planar_pose::PlanarPose;
 use hegel::TestCase;
 use hegel::generators as gs;
 use navigation_core::goals::{Goals, NoGoals};
-
-/// The farthest a drawn pose lies from the origin along an axis, in meters.
-const REACH: f64 = 10.0;
-
-/// A pose within [`REACH`] of the origin along each axis.
-#[hegel::composite]
-fn poses(tc: &TestCase) -> PlanarPose {
-    let [x, y]: [f64; 2] = tc.draw(gs::arrays(gs::floats().min_value(-REACH).max_value(REACH)));
-    planar(x, y, tc.draw(gs::floats().min_value(-PI).max_value(PI)))
-}
 
 /// The goals at `points` along x, in their order.
 fn along_x(points: &[f64]) -> Goals {

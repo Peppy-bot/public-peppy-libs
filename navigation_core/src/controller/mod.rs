@@ -44,8 +44,9 @@ use crate::footprint::PaddedFootprint;
 use crate::goal_checker::GoalChecker;
 use crate::grid::{CostGrid, FREE, UNKNOWN};
 use crate::inflation::Inflation;
+use crate::path_geometry::calculate_path_length;
 use crate::path_handler::PrunedPlan;
-use crate::pose::{heading, path_length, point_distance};
+use crate::pose::{heading, point_distance};
 use collision::FootprintCheck;
 use lookahead::lookahead_point;
 
@@ -279,7 +280,7 @@ impl PurePursuit {
             linear,
             angular,
             carrot_dist,
-            dist_to_path_end: path_length(&local),
+            dist_to_path_end: calculate_path_length(&local, 0),
         };
         if self.collision_imminent(&check, pose, arc) {
             return Err(ControlError::NoValidControl);
@@ -378,7 +379,7 @@ impl PurePursuit {
         local: &[PlanarPose],
     ) -> f64 {
         let scaling_dist = self.params.approach_velocity_scaling_dist_m.get();
-        let velocity_scaling = if path_length(local) < scaling_dist {
+        let velocity_scaling = if calculate_path_length(local, 0) < scaling_dist {
             let last = local.last().expect("a pruned plan holds a pose");
             last.x().hypot(last.y()) / scaling_dist
         } else {

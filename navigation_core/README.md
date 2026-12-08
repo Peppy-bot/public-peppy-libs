@@ -31,6 +31,27 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   them, as Nav2's layered cost map composes its layers.
 - `goals` holds the poses a plan passes through, in their order, and drops the ones a base
   has passed as Nav2's RemovePassedGoals drops them.
+- `path_geometry` measures a path as nav2_util measures it: `min_by`, the index of the
+  least value, the last of equally low ones; `first_after_integrated_distance`, the end of
+  the stretch of a path within a distance along it; `calculate_path_length`, a path's
+  length from one of its poses; and `distance_to_path_segment`, a point's distance to a
+  segment.
+- `kept_path` decides whether a navigation keeps its path, as the branch of Nav2's default
+  trees decides it. `GoalNearby` is IsGoalNearby on one plan: each tick finds the plan's
+  pose nearest the base among those within `max_robot_pose_search_dist_m` along the plan
+  from the pose the tick before found, or from the first pose of a new plan, the last of
+  equally near poses, and finds the goal near when the plan from it is shorter than
+  `proximity_threshold_m`. `truncate_local` is TruncatePathLocal at the trees' values: the
+  plan from its pose nearest the base over the whole plan, the last of equally near poses.
+  `closest_point_index` is ValidatePath's search of that path for the pose nearest the
+  base, by distances in single precision, the first of equally near poses, and
+  `checked_poses` gives the poses ValidatePath checks from there.
+- `path_progress` gives the distance left along a navigation's path, as Nav2's navigators
+  give it in their feedback (`PathProgress`): the segment nearest the base, searched
+  forward within `search_window_m` along the path from the one found before, the first of
+  equally near segments, and the path's length from that segment's first pose. A path of
+  another count of poses with the same last position, or of another last position, starts
+  the search over at its first segment, and a path of no pose gives no distance.
 - `planner` holds Smac 2D's planner: `search`, its A* to the goal's cell, and `plan`, its
   path, smoothed by its smoother; and `plan_through`, the path through goals, its legs
   joined as Nav2's planner server joins them.
@@ -38,7 +59,8 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   controller server hands it to its controller (`GlobalPlan::prune`, the feasible path
   handler): the plan's frame placed in the cost grid's, the base read in the plan's frame
   for the pose nearest it, and the poses ahead and the plan's goal placed in the grid's
-  frame, ending at the first placed off the grid.
+  frame, ending at the first placed off the grid. `GlobalPlan::closest_index` gives the
+  index, among the plan's poses, of the pose the newest prune found.
 - `goal_checker` judges whether the base reached the goal of the plan it follows, as
   Nav2's simple goal checker with `stateful` true judges it: once the position is reached,
   only the heading must still converge. Each `GlobalPlan` holds its own goal checker,
@@ -415,4 +437,5 @@ amd64 build, so it runs with no ROS on the machine.
 `cargo test` runs the parity tests above and the properties and cases of each module on
 drawn grids, maps, scenes and plans (`tests/planner.rs`, `tests/goals.rs`,
 `tests/inflation.rs`, `tests/obstacles.rs`, `tests/controller.rs`, `tests/controller_server.rs`,
-`tests/goal_checker.rs`, `tests/progress_checker.rs`, `tests/stop.rs`, `tests/behaviors.rs`).
+`tests/goal_checker.rs`, `tests/progress_checker.rs`, `tests/stop.rs`, `tests/behaviors.rs`,
+`tests/path_geometry.rs`, `tests/kept_path.rs`, `tests/path_progress.rs`).
