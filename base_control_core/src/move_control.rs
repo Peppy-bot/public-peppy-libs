@@ -2014,20 +2014,19 @@ mod tests {
     }
 
     // On the rig's limits, every floor at 0.5, a turn at its floor passes its end
-    // by up to the finest yaw, 0.055 rad. A move asked for 4
-    // s to a target 0.5 m to the left within 0.125 m and that yaw tolerance turns
-    // toward the target, which then lies within the finest yaw of the heading,
-    // and its drive, aimed within twice that, holds its bearing: the base rests
-    // within its tolerances by TAIL_S past its planned end.
+    // by up to the finest yaw, 0.055 rad. A move asked for 4 s to a target 0.5 m
+    // to the left within 0.125 m and that yaw tolerance turns toward the target,
+    // which then lies within the finest yaw of the heading, and its drive, aimed
+    // within twice that, holds its bearing: the base rests within its tolerances
+    // by TAIL_S past its planned end.
     #[test]
     fn a_drive_aimed_within_twice_the_finest_yaw_holds_its_bearing() {
-        let axes = AXES;
         let slowest = SlowestSpeeds {
             turn_rate: 0.5,
             forward: 0.5,
             backward: 0.5,
         };
-        let move_axes = axes.move_axes(slowest, DT);
+        let move_axes = AXES.move_axes(slowest, DT);
         assert!(
             (move_axes.finest.yaw - 0.055).abs() < 1e-12,
             "{move_axes:?}"
@@ -2041,7 +2040,7 @@ mod tests {
             },
             rotate_to_heading_min_angle: ROTATE_TO_HEADING_MIN_ANGLE_RAD,
         };
-        let mut limited = LimitedRun::start(&axes, &move_axes, [0.0; 2], run);
+        let mut limited = LimitedRun::start(&AXES, &move_axes, [0.0; 2], run);
         let settled_by_ns = nanoseconds(limited.planned_s + TAIL_S);
         while !limited.settled() {
             assert!(
