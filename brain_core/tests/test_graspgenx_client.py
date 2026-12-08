@@ -87,7 +87,7 @@ def test_an_error_reply_raises_with_the_servers_words():
         server.close()
 
 
-@pytest.mark.parametrize("raw", [b"not msgpack", msgpack.packb({"grasps": {"nd": True}})])
+@pytest.mark.parametrize("raw", [b"not msgpack", msgpack.packb(a_reply(), default=msgpack_numpy.encode, use_bin_type=True)[:-5]])
 def test_a_reply_that_is_not_msgpack_with_numpy_arrays_raises_a_graspgenx_error(raw):
     server = FakeServer(raw)
     try:

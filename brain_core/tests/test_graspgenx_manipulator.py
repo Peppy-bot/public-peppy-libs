@@ -209,7 +209,9 @@ async def test_an_item_with_fewer_points_than_the_server_takes_fails_before_any_
     manipulator, robot, store = await started(server, tmp_path)
     outcome = await manipulator.grab(lime(points=POINTS[: MIN_POINTS - 1]), LEFT, 12.0, CancelToken(), QUIET_GRAB)
     assert outcome == Outcome(False, "item 'lime_1-t0' has 99 depth points, and GraspGenX takes 100 or more: the look saw too little of it")
-    assert len(server.points) == 1 and robot.calls == []
+    # The warm-up call alone may reach the server.
+    assert all(points is WARM_UP_POINTS for points in server.points)
+    assert robot.calls == []
 
 
 async def test_the_move_in_runs_as_slowly_as_a_line_down_and_stops_on_contact(tmp_path):
