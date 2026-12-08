@@ -71,7 +71,7 @@ fn leg_error(grid: &CostGrid, plan: &Plan, expected: &Planned) -> Option<LegErro
     let (leg, error) = match *expected {
         Planned::StartOccupied { leg } => (leg, PlanError::StartOccupied(cell(leg_start(leg)))),
         Planned::GoalOccupied { leg } => (leg, PlanError::GoalOccupied(cell(plan.goals[leg]))),
-        Planned::NoValidPath { leg } => (leg, PlanError::NoPath),
+        Planned::NoValidPath { leg } | Planned::TimedOut { leg } => (leg, PlanError::NoPath),
         Planned::Path { .. } | Planned::NoViapointsGiven => return None,
     };
     Some(LegError { leg, error })

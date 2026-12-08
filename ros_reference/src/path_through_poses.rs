@@ -130,6 +130,8 @@ pub enum Planned {
     GoalOccupied { leg: usize },
     /// Smac threw `NoValidPathCouldBeFound` at the leg.
     NoValidPath { leg: usize },
+    /// Smac threw `PlannerTimedOut` at the leg.
+    TimedOut { leg: usize },
     /// The server threw `NoViapointsGiven`.
     NoViapointsGiven,
 }
@@ -214,6 +216,15 @@ fn pair(name: String, scenario: Scenario, reference: Reference) -> Cases {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A plan that Smac ends with PlannerTimedOut at a leg reads as timed out at that leg,
+    // the outcome the reference program writes for it.
+    #[test]
+    fn a_plan_timed_out_at_a_leg_reads_as_timed_out() {
+        let read: Planned = serde_json::from_str(r#"{"outcome": "timed_out", "leg": 1}"#)
+            .expect("a plan's outcome");
+        assert_eq!(read, Planned::TimedOut { leg: 1 });
+    }
 
     // A field takes its value, or the name of the path through poses scenario that plans
     // it under planned_by alone: route (a)'s path, out 1.5 m and back, of 61 poses.
