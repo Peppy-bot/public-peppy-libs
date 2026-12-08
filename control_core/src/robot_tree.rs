@@ -14,8 +14,10 @@
 //! [`MOBILE_ROBOT_FRAME`], with the place of the one in the other
 //! ([`RobotTree::robot_in_odom`]) and the starts of the odometry the tree holds
 //! ([`RobotTree::odometry_starts`]). A node expands its followers of a link of transforms with
-//! [`follow_tree!`](crate::follow_tree), and the payload of a message of transforms as its
-//! emitted transforms topic carries it with [`transforms_payload!`](crate::transforms_payload).
+//! [`follow_tree!`](crate::follow_tree), the payload of a message of transforms as its
+//! emitted transforms topic carries it with [`transforms_payload!`](crate::transforms_payload),
+//! and that of a message of static transforms as its emitted static_transforms topic carries it
+//! with [`static_transforms_payload!`](crate::static_transforms_payload).
 //!
 //! Each message and each lookup looks at the node's clock first, so a clock that went back
 //! since the look before drops every moving stamp before the tree changes or answers, as
@@ -845,6 +847,38 @@ macro_rules! transforms_payload {
                 $crate::__transform_records!(records => $topic::MessageTransformsItem),
                 start_timestamp,
             )
+        }
+    };
+}
+
+/// Declares the payload of a message of static transforms as a node's
+/// emitted static_transforms topic carries it.
+///
+/// Input: the node's generated module of the topic, as in
+/// `use peppygen::emitted_topics::transforms::static_transforms;` then
+/// `control_core::static_transforms_payload!(static_transforms);`.
+///
+/// Emits `pub(crate) fn static_payload(message: StaticMessage) ->
+/// peppygen::Result<peppylib::Payload>`, the message's records field for
+/// field as the topic's items, built by the topic's `build_message`.
+///
+/// Needs: in the topic's module, the generated `MessageTransformsItem` and
+/// `build_message`; the node's dependencies `peppygen` and `peppylib` under
+/// those names, as the paths `::peppygen` and `::peppylib` name them where the
+/// macro expands.
+#[macro_export]
+macro_rules! static_transforms_payload {
+    ($topic:ident) => {
+        /// `message` as the static_transforms topic carries it.
+        pub(crate) fn static_payload(
+            message: $crate::__private::frame_tree::StaticMessage,
+        ) -> ::peppygen::Result<::peppylib::Payload> {
+            let $crate::__private::frame_tree::StaticMessage {
+                transforms: records,
+            } = message;
+            $topic::build_message($crate::__transform_records!(
+                records => $topic::MessageTransformsItem
+            ))
         }
     };
 }

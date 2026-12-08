@@ -15,8 +15,9 @@
 //! names, and the messaging a node's port sends through with its outputs,
 //! for robot nodes and the kinematics crates that plan their moves; and
 //! the glue a robot node expands over its generated crate: its messaging, its
-//! followers of a link of transforms, the payload of its transforms, its clock,
-//! its reading of the runtime's clock and its bringup gate.
+//! followers of a link of transforms, the payload of its transforms and of its
+//! static transforms, its clock, its reading of the runtime's clock and its
+//! bringup gate.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, on the host's time or a
 //!   node's clock, with overrun accounting.
@@ -159,6 +160,8 @@
 //!   its [`RobotTree`](robot_tree::RobotTree).
 //! - [`transforms_payload!`]: the payload of a message of transforms as the
 //!   node's emitted transforms topic carries it.
+//! - [`static_transforms_payload!`]: the payload of a message of static
+//!   transforms as the node's emitted static_transforms topic carries it.
 //! - [`node_clock!`]: the clock the launcher binds the node to, the wall clock
 //!   or the simulation clock of its domain, and the end of the node at the end
 //!   of that clock's ticks.

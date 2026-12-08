@@ -1,8 +1,9 @@
 //! The macros a robot node expands over its generated crate, each expanded against stand-ins
 //! of the generated items it names: the followers of a link of transforms take a message of
 //! each of its topics into the robot's tree under the publisher that sent it, each follower
-//! ending once its topic gives no message more, the payload of a message of transforms carries
-//! each record field for field and goes out on a publisher through the node's messaging, the
+//! ending once its topic gives no message more, the payload of a message of transforms, and
+//! that of a message of static transforms, carries each record field for field and goes out on
+//! a publisher through the node's messaging, the
 //! node's clock is the wall clock or reads the ticks of its simulated domain until their end
 //! ends the node, the runtime's clock reads the runtime's reading in nanoseconds and as a time
 //! on the wire, and the bringup gate opens once the robot's initializer reports the robot
@@ -27,7 +28,7 @@ use control_core::node_clock::NodeClock;
 use control_core::port::Messaging;
 use control_core::robot_tree::RobotTree;
 use frame_tree::arithmetic::IDENTITY;
-use frame_tree::{FrameName, LookupTime, MovingMessage, Stamp, TransformRecord};
+use frame_tree::{FrameName, LookupTime, MovingMessage, Stamp, StaticMessage, TransformRecord};
 use node_test_support::generated::take_queued;
 use node_test_support::within;
 use tokio::sync::watch;
@@ -224,7 +225,7 @@ mod transforms {
         transforms: Vec<MessageTransformsItem>,
         start_timestamp: SystemTime,
     ) -> Result<Payload> {
-        Ok(Payload {
+        Ok(Payload::Moving {
             timestamp,
             transforms,
             start_timestamp,
@@ -232,12 +233,30 @@ mod transforms {
     }
 }
 
-/// A message of the transforms topic as its `build_message` builds it.
+/// The node's generated module of its emitted static_transforms topic.
+mod static_transforms {
+    pub(crate) use crate::TransformsItem as MessageTransformsItem;
+    use crate::{Payload, Result};
+
+    pub const TOPIC: &str = module_path!();
+
+    pub fn build_message(transforms: Vec<MessageTransformsItem>) -> Result<Payload> {
+        Ok(Payload::Static { transforms })
+    }
+}
+
+/// A message of the transforms topic or of the static_transforms topic, as its
+/// `build_message` builds it.
 #[derive(Debug, PartialEq)]
-struct Payload {
-    timestamp: SystemTime,
-    transforms: Vec<TransformsItem>,
-    start_timestamp: SystemTime,
+enum Payload {
+    Moving {
+        timestamp: SystemTime,
+        transforms: Vec<TransformsItem>,
+        start_timestamp: SystemTime,
+    },
+    Static {
+        transforms: Vec<TransformsItem>,
+    },
 }
 
 type TopicPublisher = node_test_support::generated::TopicPublisher<Payload>;
@@ -254,6 +273,12 @@ mod transforms_topic {
     use peppygen::transforms;
 
     control_core::transforms_payload!(transforms);
+}
+
+mod static_transforms_topic {
+    use peppygen::static_transforms;
+
+    control_core::static_transforms_payload!(static_transforms);
 }
 
 mod bound_clock {
@@ -377,10 +402,39 @@ async fn a_message_of_transforms_goes_out_field_for_field() {
         *runner.published.lock().expect("an unpoisoned lock"),
         [(
             transforms::TOPIC,
-            Payload {
+            Payload::Moving {
                 timestamp: time(20),
                 transforms: vec![item("base_link", "arm", [1.0, 2.0, 3.0])],
                 start_timestamp: time(1),
+            }
+        )]
+    );
+}
+
+// A message of static transforms goes out through the node's messaging as the topic's
+// message, each record's fields in the item's fields of the same name.
+#[tokio::test]
+async fn a_message_of_static_transforms_goes_out_field_for_field() {
+    let runner = NodeRunner::default();
+    let publisher = runner.publisher(static_transforms::TOPIC);
+    let message = StaticMessage {
+        transforms: vec![TransformRecord::new(
+            "base_link",
+            "camera",
+            [1.0, 2.0, 3.0],
+            IDENTITY,
+        )],
+    };
+
+    let sent = Peppy::send(&publisher, static_transforms_topic::static_payload(message)).await;
+
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(
+        *runner.published.lock().expect("an unpoisoned lock"),
+        [(
+            static_transforms::TOPIC,
+            Payload::Static {
+                transforms: vec![item("base_link", "camera", [1.0, 2.0, 3.0])],
             }
         )]
     );
