@@ -717,8 +717,8 @@ mod tests {
     #[test]
     fn a_drive_within_the_axes_ranges_is_taken() {
         let request =
-            drive([-0.5, 0.0, 0.0], [0.0, 0.0, 1.5], 60.0, 2.0).expect("within the ranges");
-        assert_eq!(request.velocity, PlanarTwist::new(-0.5, 0.0, 1.5).unwrap());
+            drive([-0.2, 0.0, 0.0], [0.0, 0.0, 0.5], 60.0, 2.0).expect("within the ranges");
+        assert_eq!(request.velocity, PlanarTwist::new(-0.2, 0.0, 0.5).unwrap());
         assert_eq!(request.hold_duration_ns, 60_000_000_000);
         assert_eq!(request.settle_timeout_ns, 2_000_000_000);
     }
@@ -729,15 +729,15 @@ mod tests {
             drive([0.6, 0.0, 0.0], [0.0; 3], 1.0, 1.0),
             Err(
                 "the velocity's linear_velocity x, placed in the robot frame, is 0.6, outside the \
-                 base's linear_limits along x of -0.5 to 0.5: send a velocity within them"
+                 base's linear_limits along x of -0.2 to 0.2: send a velocity within them"
                     .to_string()
             )
         );
         assert_eq!(
-            drive([0.0; 3], [0.0, 0.0, -1.6], 1.0, 1.0),
+            drive([0.0; 3], [0.0, 0.0, -0.6], 1.0, 1.0),
             Err(
-                "the velocity's angular_velocity z, placed in the robot frame, is -1.6, outside \
-                 the base's angular_limits of -1.5 to 1.5: send a velocity within them"
+                "the velocity's angular_velocity z, placed in the robot frame, is -0.6, outside \
+                 the base's angular_limits of -0.5 to 0.5: send a velocity within them"
                     .to_string()
             )
         );
@@ -796,10 +796,10 @@ mod tests {
     // base does not: refused, saying what to send.
     #[test]
     fn a_placed_y_within_1e_9_of_0_is_taken_as_0_and_one_past_it_is_refused() {
-        let rounded = drive([0.3, 1e-16, 0.0], [0.0; 3], 1.0, 1.0).expect("a y of rounding size");
-        assert_eq!(rounded.velocity, PlanarTwist::new(0.3, 0.0, 0.0).unwrap());
+        let rounded = drive([0.1, 1e-16, 0.0], [0.0; 3], 1.0, 1.0).expect("a y of rounding size");
+        assert_eq!(rounded.velocity, PlanarTwist::new(0.1, 0.0, 0.0).unwrap());
         let heading: f64 = 0.3;
-        let along_heading = [0.3 * heading.cos(), 0.3 * heading.sin(), 0.0];
+        let along_heading = [0.1 * heading.cos(), 0.1 * heading.sin(), 0.0];
         let fields = drive_fields(&drive_goal(along_heading, [0.0; 3], 1.0, 1.0), &placer())
             .expect("the fields");
         let placed = Twist::parse(rotate(quaternion_of_yaw(-heading), along_heading), [0.0; 3])
@@ -807,11 +807,11 @@ mod tests {
         let turned = drive_request(fields, placed, &AXES).expect("a drive along the heading");
         assert_eq!(turned.velocity.linear_y(), 0.0);
         assert!(
-            (turned.velocity.linear_x() - 0.3).abs() < 1e-12,
+            (turned.velocity.linear_x() - 0.1).abs() < 1e-12,
             "{turned:?}"
         );
         assert_eq!(
-            drive([0.3, 2e-9, 0.0], [0.0; 3], 1.0, 1.0),
+            drive([0.1, 2e-9, 0.0], [0.0; 3], 1.0, 1.0),
             Err(
                 "the velocity's linear_velocity, placed in the robot frame, moves 0.000000002 m/s \
                  along y: send a velocity in the robot frame of [vx, vy, 0] and [0, 0, wz], with \

@@ -12,29 +12,22 @@ pub const CACHE_WINDOW_S: f64 = 10.0;
 /// publishes before its goal to reach the tree.
 pub const LOOKUP_TIMEOUT_S: f64 = 1.0;
 
-/// The base's parameters: limits with their accelerations apart from their decelerations, and a
-/// rest velocity apart from every limit along x.
+/// The base's parameters: botshare_openarm_sim's limits, and a rest velocity apart from every
+/// limit along x.
 pub mod base {
-    /// linear_limits' max_velocity, and its min_velocity backward (m/s): above
-    /// botshare_openarm_sim's 0.2, as the tests drive at speeds up to it and refuse a drive past
-    /// it.
-    pub const MAX_LINEAR_SPEED_M_S: f64 = 0.5;
-    /// angular_limits' max_rate, and its min_rate the other way (rad/s): above
-    /// botshare_openarm_sim's 0.5, as the tests turn at rates up to it, a turn floor of 1.5 rad/s
-    /// among them.
-    pub const MAX_ANGULAR_SPEED_RAD_S: f64 = 1.5;
-    /// The base's acceleration and deceleration limits, each pair apart, so a ramp up tells
-    /// itself from a ramp down: per 50 ms step, 0.05 m/s up and 0.1 m/s down, 0.15 rad/s up and
-    /// 0.2 rad/s down.
+    /// linear_limits' max_velocity, and its min_velocity backward (m/s): botshare_openarm_sim's.
+    pub const MAX_LINEAR_SPEED_M_S: f64 = 0.2;
+    /// angular_limits' max_rate, and its min_rate the other way (rad/s): botshare_openarm_sim's.
+    pub const MAX_ANGULAR_SPEED_RAD_S: f64 = 0.5;
+    /// The base's acceleration and deceleration limits, botshare_openarm_sim's: per 50 ms step,
+    /// 0.05 m/s up and 0.125 m/s down, and 0.15 rad/s either way.
     pub const LINEAR_ACCELERATION_M_S2: f64 = 1.0;
-    pub const LINEAR_DECELERATION_M_S2: f64 = 2.0;
+    pub const LINEAR_DECELERATION_M_S2: f64 = 2.5;
     pub const ANGULAR_ACCELERATION_RAD_S2: f64 = 3.0;
-    pub const ANGULAR_DECELERATION_RAD_S2: f64 = 4.0;
-    /// The deadbands of linear_limits (m/s) and of angular_limits (rad/s): above
-    /// botshare_openarm_sim's 0, as the tests refuse a way whose fastest speed lies within its
-    /// axis's deadband, where base_state's limiter executes a command as 0.
-    pub const LINEAR_DEADBAND_M_S: f64 = 0.005;
-    pub const ANGULAR_DEADBAND_RAD_S: f64 = 0.01;
+    pub const ANGULAR_DECELERATION_RAD_S2: f64 = 3.0;
+    /// The deadbands of linear_limits (m/s) and of angular_limits (rad/s): botshare_openarm_sim's.
+    pub const LINEAR_DEADBAND_M_S: f64 = 0.0;
+    pub const ANGULAR_DEADBAND_RAD_S: f64 = 0.0;
     /// The rest velocity: botshare_openarm_sim's, botshare's measured odometry noise floor
     /// (trans_stopped_velocity), below the slowest speed the tests drive at, 0.1 m/s.
     pub const REST_LINEAR_M_S: f64 = 0.02;

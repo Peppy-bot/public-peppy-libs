@@ -885,11 +885,11 @@ mod tests {
     };
 
     use crate::config::{BaseAxes, BaseParameters, BaseParams, SlowestSpeeds};
-    use crate::test_support::{
-        AXES, PLATFORM_AXES, move_axes, params, params_with, platform_move_axes,
-    };
+    use crate::test_support::{AXES, move_axes, params, params_with, platform_move_axes};
 
-    /// The profiles of the rig's axes, floored at the rig's slowest speeds.
+    /// The profiles the tests of planning and steering run on: faster than botshare's, each
+    /// axis's acceleration apart from its deceleration, so a ramp up tells itself from a ramp
+    /// down, and floored at the rig's slowest speeds.
     const LINEAR: AxisProfile = AxisProfile {
         positive: Way {
             speed: 0.5,
@@ -960,11 +960,31 @@ mod tests {
         *velocity
     }
 
+    // The rig's axes give the profiles of their speeds, accelerations and
+    // decelerations, each way floored at the rig's slowest speed of that way.
     #[test]
     fn the_profiles_are_those_of_the_axes() {
         let axes = move_axes(&AXES);
-        assert_eq!(axes.linear, LINEAR);
-        assert_eq!(axes.angular, ANGULAR);
+        let profile = |limits: AxisLimitsParams, floors: [f64; 2]| AxisProfile {
+            positive: Way {
+                speed: limits.max_velocity,
+                floor: floors[0],
+            },
+            negative: Way {
+                speed: -limits.min_velocity,
+                floor: floors[1],
+            },
+            acceleration: limits.max_acceleration,
+            deceleration: limits.max_deceleration,
+        };
+        assert_eq!(
+            axes.linear,
+            profile(AXES.linear, [MIN_FORWARD_SPEED_M_S, MIN_BACKWARD_SPEED_M_S])
+        );
+        assert_eq!(
+            axes.angular,
+            profile(AXES.angular, [MIN_TURN_RATE_RAD_S, MIN_TURN_RATE_RAD_S])
+        );
     }
 
     // A floor is the node's slowest speed, raised to just above the deadband and
@@ -978,7 +998,7 @@ mod tests {
         let slow_back = AxisProfile::of(
             &AxisLimitsParams {
                 min_velocity: -0.05,
-                ..PLATFORM_AXES.linear
+                ..AXES.linear
             },
             0.1,
             0.1,
@@ -1866,13 +1886,22 @@ mod tests {
     }
 
     // A move admitted the moment a leader's stream ends starts with the limiter
-    // still carrying the base ahead. On the rig's limits at 0.5 m/s, toward a
-    // target 13 mm ahead within 2 cm, the base rolls past the target and out of
-    // the tolerance: the limiter brings it to rest, and it backs up to the target
-    // and rests there, its heading held, the base never turning.
+    // still carrying the base ahead. At 0.5 m/s, toward a target 13 mm ahead
+    // within 2 cm, the base rolls past the target and out of the tolerance: the
+    // limiter brings it to rest, and it backs up to the target and rests there,
+    // its heading held, the base never turning.
     #[test]
     fn a_base_rolling_past_its_target_backs_up_to_it() {
-        let axes = move_axes(&AXES);
+        // Faster than botshare's 0.2 m/s, so the base rolls out of the target's tolerance.
+        let rolling = BaseAxes {
+            linear: AxisLimitsParams {
+                min_velocity: -0.5,
+                max_velocity: 0.5,
+                ..AXES.linear
+            },
+            ..AXES
+        };
+        let axes = move_axes(&rolling);
         let run = LimitedMove {
             target: pose(0.013, 0.0, 0.0),
             duration_s: 0.0,
@@ -1882,7 +1911,7 @@ mod tests {
             },
             rotate_to_heading_min_angle: ROTATE_TO_HEADING_MIN_ANGLE_RAD,
         };
-        let mut limited = LimitedRun::start(&AXES, &axes, [0.0; 2], run).rolling(0.5);
+        let mut limited = LimitedRun::start(&rolling, &axes, [0.0; 2], run).rolling(0.5);
         let mut backed_up = false;
         while !limited.settled() {
             assert!(
@@ -1984,24 +2013,15 @@ mod tests {
         );
     }
 
-    // On the rig's limits without deadbands and every floor at 0.5, a turn at its
-    // floor passes its end by up to the finest yaw, 0.045 rad. A move asked for 4
+    // On the rig's limits, every floor at 0.5, a turn at its floor passes its end
+    // by up to the finest yaw, 0.055 rad. A move asked for 4
     // s to a target 0.5 m to the left within 0.125 m and that yaw tolerance turns
     // toward the target, which then lies within the finest yaw of the heading,
     // and its drive, aimed within twice that, holds its bearing: the base rests
     // within its tolerances by TAIL_S past its planned end.
     #[test]
     fn a_drive_aimed_within_twice_the_finest_yaw_holds_its_bearing() {
-        let axes = BaseAxes {
-            linear: AxisLimitsParams {
-                deadband: 0.0,
-                ..AXES.linear
-            },
-            angular: AxisLimitsParams {
-                deadband: 0.0,
-                ..AXES.angular
-            },
-        };
+        let axes = AXES;
         let slowest = SlowestSpeeds {
             turn_rate: 0.5,
             forward: 0.5,
@@ -2009,7 +2029,7 @@ mod tests {
         };
         let move_axes = axes.move_axes(slowest, DT);
         assert!(
-            (move_axes.finest.yaw - 0.045).abs() < 1e-12,
+            (move_axes.finest.yaw - 0.055).abs() < 1e-12,
             "{move_axes:?}"
         );
         let run = LimitedMove {
@@ -2120,7 +2140,7 @@ mod tests {
             true => [0.01, 0.05],
             false => [0.0; 2],
         };
-        assert_settles(&PLATFORM_AXES, &axes, stuck_below, run);
+        assert_settles(&AXES, &axes, stuck_below, run);
     }
 
     // A leg comes past its end by at most the finest tolerance of its axis

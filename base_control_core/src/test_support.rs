@@ -1,7 +1,6 @@
 //! The base the unit tests run on, of node_test_support's base parameters, which
-//! the test rigs of the base's backbones run too: limits with their accelerations
-//! apart from their decelerations, and a rest velocity apart from every limit along
-//! x; and botshare_openarm_sim's axes.
+//! the test rigs of the base's backbones run too: botshare_openarm_sim's limits, and
+//! a rest velocity apart from every limit along x.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -23,6 +22,7 @@ use crate::port::{BasePort, BaseState, DriveState, FinalPose, GoalContext, MoveF
 /// The words of a goal of another part that holds the base.
 pub const HOLDER: &str = "a goal of another part holds the base: wait for it to end";
 
+/// The rig's axes, botshare_openarm_sim's.
 pub const AXES: BaseAxes = BaseAxes {
     linear: AxisLimitsParams {
         min_velocity: -MAX_LINEAR_SPEED_M_S,
@@ -51,25 +51,6 @@ pub fn move_axes(axes: &BaseAxes) -> MoveAxes {
     axes.move_axes(slowest, 1.0 / SMOOTHING_FREQUENCY_HZ)
 }
 
-/// botshare_openarm_sim's limits (launchers-hub botshare/fragments/botshare_openarm_sim.json5),
-/// whose floors lie above one step of the deceleration.
-pub const PLATFORM_AXES: BaseAxes = BaseAxes {
-    linear: AxisLimitsParams {
-        min_velocity: -0.2,
-        max_velocity: 0.2,
-        max_acceleration: 1.0,
-        max_deceleration: 2.5,
-        deadband: 0.0,
-    },
-    angular: AxisLimitsParams {
-        min_velocity: -0.5,
-        max_velocity: 0.5,
-        max_acceleration: 3.0,
-        max_deceleration: 3.0,
-        deadband: 0.0,
-    },
-};
-
 /// botshare_openarm_sim's floors: Spin's min_rotational_vel and DriveOnHeading's
 /// minimum_speed each way.
 pub const PLATFORM_SLOWEST: SlowestSpeeds = SlowestSpeeds {
@@ -78,10 +59,10 @@ pub const PLATFORM_SLOWEST: SlowestSpeeds = SlowestSpeeds {
     backward: 0.1,
 };
 
-/// [`PLATFORM_AXES`] as move_base plans and steers along them, floored as
+/// The rig's axes as move_base plans and steers along them, floored as
 /// botshare_openarm_sim floors them, under its limiter's rate, which is the rig's.
 pub fn platform_move_axes() -> MoveAxes {
-    PLATFORM_AXES.move_axes(PLATFORM_SLOWEST, 1.0 / SMOOTHING_FREQUENCY_HZ)
+    AXES.move_axes(PLATFORM_SLOWEST, 1.0 / SMOOTHING_FREQUENCY_HZ)
 }
 
 /// The rig's parameters with the limits of `axes` and the floors `slowest`.

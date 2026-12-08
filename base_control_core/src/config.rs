@@ -739,18 +739,28 @@ mod tests {
 
     use control_core::odometry::WheelGeometry;
     use node_test_support::parameters::base::{
-        ANGULAR_DEADBAND_RAD_S, LINEAR_DEADBAND_M_S, REST_LINEAR_M_S, SMOOTHING_FREQUENCY_HZ,
+        MAX_LINEAR_SPEED_M_S, REST_LINEAR_M_S, SMOOTHING_FREQUENCY_HZ,
     };
 
-    use crate::test_support::{PLATFORM_AXES, PLATFORM_SLOWEST, params as parameters, params_with};
+    use crate::test_support::{AXES, PLATFORM_SLOWEST, params as parameters, params_with};
 
     /// What spoils one parameter of a base the node takes.
     type Spoil = fn(&mut BaseParams);
 
     /// Asserts that every spoil of `spoiled` is refused as `refused` says.
     fn assert_refused(spoiled: &[(&str, Spoil)], refused: fn(&ConfigError, &str) -> bool) {
+        assert_refused_from(parameters, spoiled, refused);
+    }
+
+    /// Asserts that every spoil of `spoiled`, each of the parameters `base` gives, is refused
+    /// as `refused` says.
+    fn assert_refused_from(
+        base: fn() -> BaseParams,
+        spoiled: &[(&str, Spoil)],
+        refused: fn(&ConfigError, &str) -> bool,
+    ) {
         for (field, spoil) in spoiled {
-            let mut params = parameters();
+            let mut params = base();
             spoil(&mut params);
             match BaseParameters::parse(&params) {
                 Err(error) => assert!(refused(&error, field), "{field}: {error:?}"),
@@ -768,7 +778,7 @@ mod tests {
             .configure("botshare_base", SystemTime::UNIX_EPOCH)
             .expect("the bundled base");
         assert_eq!(config.step_ns, 50_000_000);
-        assert_eq!(config.move_axes.linear.positive.speed, 0.5);
+        assert_eq!(config.move_axes.linear.positive.speed, MAX_LINEAR_SPEED_M_S);
         assert_eq!(config.rest.velocity, REST_LINEAR_M_S);
         assert_eq!(
             config.wheels,
@@ -863,7 +873,7 @@ mod tests {
 
     // Each floor is the node's slowest speed of its way, raised to just above the
     // deadband and held to the way's speed; the finest yaw tolerance is a step at
-    // the floor and the stop from it: at the rig's 0.03 rad/s, below the 0.2
+    // the floor and the stop from it: at the rig's 0.03 rad/s, below the 0.15
     // rad/s step of its deceleration, 1.5 mrad.
     #[test]
     fn the_move_axes_are_floored_at_the_slowest_speeds() {
@@ -874,7 +884,7 @@ mod tests {
             .move_axes;
         assert_eq!(
             (axes.linear.positive.floor, axes.linear.negative.floor),
-            (0.02, 0.5)
+            (0.02, MAX_LINEAR_SPEED_M_S)
         );
         assert_eq!(
             (axes.angular.positive.floor, axes.angular.negative.floor),
@@ -887,12 +897,9 @@ mod tests {
     // rotate_to_heading_min_angle_rad, and its turn toward the target comes to
     // rest within the finest yaw tolerance of it, so an angle below twice the
     // finest yaw is refused, naming both: at the rig's 0.03 rad/s, 1.5 mrad and 3
-    // mrad. At a floor of 0.4 rad/s the rig's turn steps 0.02 rad and stops from
-    // it in a step at 0.2 rad/s, 0.01 rad, whose sums land the finest a few units
-    // in the last place above 0.03 rad: 0.06 rad is taken, and an angle past the
-    // slack below it is refused, naming it. At botshare_openarm_sim's limits and floors,
-    // a finest yaw of 0.0375 rad, the launcher's 0.785 rad and 0.075 rad are
-    // taken, and an angle past the slack below 0.075 rad is refused.
+    // mrad. At botshare_openarm_sim's floors, a finest yaw of 0.0375 rad, the
+    // launcher's 0.785 rad and 0.075 rad are taken, and an angle past the slack
+    // below 0.075 rad is refused, naming it.
     #[test]
     fn a_rotate_to_heading_angle_below_twice_the_finest_yaw_is_refused() {
         let refusal = |min_turn_rate: f64, angle: f64| {
@@ -916,17 +923,10 @@ mod tests {
             )
         };
         assert_eq!(refused.to_string(), message("0.0015", "0.003", "0.001"));
-        assert_eq!(refusal(0.4, 0.06).expect("twice the finest yaw"), 0.06);
-        assert_eq!(
-            refusal(0.4, 0.059_999_999_9)
-                .expect_err("past the slack")
-                .to_string(),
-            message("0.03", "0.06", "0.0599999999")
-        );
         let platform = |angle: f64| {
             BaseParameters::parse(&BaseParams {
                 rotate_to_heading_min_angle_rad: angle,
-                ..params_with(&PLATFORM_AXES, PLATFORM_SLOWEST)
+                ..params_with(&AXES, PLATFORM_SLOWEST)
             })
             .map(|taken| taken.rotate_to_heading_min_angle_rad)
         };
@@ -971,16 +971,25 @@ mod tests {
 
     // The refusal of a turn floor past Nav2's default goal yaw tolerance gives
     // the fastest floor whose overshoot bound lies within it, to type in its
-    // place, and names each other way to shorten the bound. On the rig's turn,
-    // slowed by 0.2 rad/s a step, a floor of 1.5 rad/s steps 0.075 rad and stops
-    // in 0.245 rad, 0.32 rad. The fastest floor within 0.25 rad, 1.3142857 rad/s,
-    // shows as 1.31428571, which is taken.
+    // place, and names each other way to shorten the bound. On a turn of up to
+    // 1.5 rad/s slowed by 0.2 rad/s a step, a floor of 1.5 rad/s steps 0.075 rad
+    // and stops in 0.245 rad, 0.32 rad. The fastest floor within 0.25 rad,
+    // 1.3142857 rad/s, shows as 1.31428571, which is taken.
     #[test]
     fn a_turn_floor_past_nav2s_goal_yaw_tolerance_is_refused_naming_the_fastest_taken() {
+        // Past botshare's 0.5 rad/s turn, which comes to rest within 0.25 rad from any floor.
+        let turn = AxisLimitsParams {
+            min_velocity: -1.5,
+            max_velocity: 1.5,
+            max_deceleration: 4.0,
+            ..AXES.angular
+        };
         let turning_at = |min_turn_rate: f64| {
-            let mut params = parameters();
-            params.min_turn_rate_rad_s = min_turn_rate;
-            BaseParameters::parse(&params)
+            BaseParameters::parse(&BaseParams {
+                angular: turn,
+                min_turn_rate_rad_s: min_turn_rate,
+                ..parameters()
+            })
         };
         assert_eq!(
             turning_at(1.5).expect_err("past 0.25 rad").to_string(),
@@ -1001,19 +1010,32 @@ mod tests {
     // give.
     #[test]
     fn a_way_whose_speed_lies_within_its_deadband_is_refused_by_name() {
-        assert_refused(
+        // Deadbands above botshare's 0, within which a way's speed can lie.
+        let deadbands = || BaseParams {
+            linear: AxisLimitsParams {
+                deadband: 0.005,
+                ..AXES.linear
+            },
+            angular: AxisLimitsParams {
+                deadband: 0.01,
+                ..AXES.angular
+            },
+            ..parameters()
+        };
+        assert_refused_from(
+            deadbands,
             &[
                 ("linear_limits.max_velocity", |p| {
                     p.linear.max_velocity = 0.004
                 }),
                 ("linear_limits.max_velocity", |p| {
-                    p.linear.max_velocity = LINEAR_DEADBAND_M_S
+                    p.linear.max_velocity = p.linear.deadband
                 }),
                 ("linear_limits.min_velocity", |p| {
                     p.linear.min_velocity = -0.004
                 }),
                 ("angular_limits.max_rate", |p| {
-                    p.angular.max_velocity = ANGULAR_DEADBAND_RAD_S
+                    p.angular.max_velocity = p.angular.deadband
                 }),
                 ("angular_limits.min_rate", |p| {
                     p.angular.min_velocity = -0.005
@@ -1021,7 +1043,7 @@ mod tests {
             ],
             |error, field| matches!(error, ConfigError::DeadWay { way, .. } if way.parameter() == field),
         );
-        let mut slow_back = parameters();
+        let mut slow_back = deadbands();
         slow_back.linear.min_velocity = -0.004;
         assert_eq!(
             BaseParameters::parse(&slow_back)
@@ -1031,7 +1053,7 @@ mod tests {
              in magnitude, which base_state's limiter executes as 0 within the deadband of 0.005, so \
              give a min_velocity below -0.005, or 0 for a base that does not drive backward"
         );
-        let mut slow_clockwise = parameters();
+        let mut slow_clockwise = deadbands();
         slow_clockwise.angular.min_velocity = -0.005;
         assert!(
             BaseParameters::parse(&slow_clockwise)
@@ -1132,7 +1154,10 @@ mod tests {
         ahead_only.linear.min_velocity = 0.0;
         let taken = BaseParameters::parse(&ahead_only).expect("a base that drives ahead alone");
         let profile = taken.move_axes.linear;
-        assert_eq!((profile.positive.speed, profile.negative.speed), (0.5, 0.0));
+        assert_eq!(
+            (profile.positive.speed, profile.negative.speed),
+            (MAX_LINEAR_SPEED_M_S, 0.0)
+        );
     }
 
     // The limiter steps at a whole number of hertz from 20 to 1000 whose period

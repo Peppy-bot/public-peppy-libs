@@ -1502,8 +1502,8 @@ mod tests {
 
     // While the wheels are silent, each step hands the limiter a zero setpoint
     // past drive_link's 0.5 s after any leader's setpoint: the base slows at the
-    // deceleration limit, 0.1 m/s a step here, and once at rest the limiter gives
-    // nothing.
+    // deceleration limit, 0.125 m/s a step here, and once at rest the limiter
+    // gives nothing.
     #[test]
     fn a_zero_setpoint_past_its_hold_brings_the_base_to_rest_then_gives_nothing() {
         let step_ns = 50_000_000;
@@ -1524,7 +1524,7 @@ mod tests {
             matches!(
                 speeds.as_slice(),
                 [Some(slower), Some(rest), None, None]
-                    if (slower - 0.1).abs() < 1e-12 && *rest == 0.0
+                    if (slower - 0.075).abs() < 1e-12 && *rest == 0.0
             ),
             "{speeds:?}"
         );
