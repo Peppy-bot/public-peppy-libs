@@ -19,8 +19,7 @@
 
 use node_test_support::generated::{BOUND_CORE_NODE, BOUND_INSTANCE_ID, Decisions};
 pub use node_test_support::generated::{
-    CancelCause, CancellationToken, Error, GoalDecision, GoalRequest, QueuedGoals, Record, Result,
-    Seen, Subscription,
+    CancelCause, Error, GoalDecision, GoalRequest, QueuedGoals, Record, Result, Seen, Subscription,
 };
 
 use std::fmt;
@@ -771,10 +770,6 @@ pub mod get_limb_names {
         );
         Ok(())
     }
-}
-
-pub mod runtime {
-    pub use super::CancellationToken;
 }
 
 /// A node's generated parameters: the fields arm_params! reads.
@@ -1951,7 +1946,6 @@ impl Rig {
     async fn serve_plan_checks(&self, runner: &Arc<NodeRunner>) {
         actions::run_check_arm_move(
             Arc::clone(runner),
-            runner.cancellation_token().clone(),
             Arc::new(placer_on_a_moving_mount()),
             self.requests.clone(),
             self.readiness.clone(),

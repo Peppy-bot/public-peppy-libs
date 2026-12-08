@@ -379,14 +379,15 @@ pub fn check_arm_move(
 /// failure kinds, and hands an admitted goal to its arm's planner
 /// ([`start_joint_move`], [`start_move_arm`]) or answers the plan check; an
 /// action's handler returns once its handle stops or the coordinator's
-/// channel closes, and the service serves until its token cancels.
+/// channel closes, and the service serves until the node stops.
 ///
 /// Needs: in each action's module, the generated `ActionHandle`,
 /// `GoalContext`, `GoalDecision`, `FailureKind` and `GoalRequestData`, and in
 /// `move_arm`'s, `MoveArmResultFinalPose`; in the service's,
-/// `handle_requests`, `RequestData`, `Response` and `Failure`; the node's
-/// dependencies `peppygen` and `peppylib` under those names, as the paths
-/// `::peppygen` and `::peppylib` name them where the macro expands.
+/// `handle_requests`, `RequestData`, `Response` and `Failure`; peppygen's
+/// `NodeRunner`, whose `cancellation_token()` stops the node; the node's
+/// dependency `peppygen` under that name, as the path `::peppygen` names it
+/// where the macro expands.
 #[macro_export]
 macro_rules! arm_move_handlers {
     (
@@ -610,10 +611,9 @@ macro_rules! arm_move_handlers {
         /// planner for a plan from the held setpoint and moves nothing. The
         /// answer is whether a plan exists: the time the move would take, or
         /// the words of the `move_arm` failure. A coordinator that does not
-        /// answer gives `attempt_failed`. Serves until `token` cancels.
+        /// answer gives `attempt_failed`. Serves until the node stops.
         pub(crate) async fn run_check_arm_move(
             runner: ::std::sync::Arc<::peppygen::NodeRunner>,
-            token: ::peppylib::runtime::CancellationToken,
             placer: ::std::sync::Arc<$crate::__private::control_core::robot_tree::Placer>,
             requests: $crate::__private::tokio::sync::mpsc::Sender<
                 $crate::coordinator::CoordinatorRequest,
@@ -621,6 +621,7 @@ macro_rules! arm_move_handlers {
             readiness: $crate::liveness::ArmReadiness,
             activity: $crate::streams::Activity,
         ) {
+            let token = runner.cancellation_token().clone();
             $crate::__private::control_core::serving::serve(
                 "check_arm_move",
                 token.cancelled(),

@@ -87,7 +87,7 @@ extern crate self as peppygen;
 #[cfg(test)]
 extern crate self as peppylib;
 #[cfg(test)]
-use node_macros_tests::{Error, NodeRunner, Parameters, Payload, Result, TopicPublisher, runtime};
+use node_macros_tests::{Error, NodeRunner, Parameters, Payload, Result, TopicPublisher};
 
 pub mod actions;
 mod arm_order;
