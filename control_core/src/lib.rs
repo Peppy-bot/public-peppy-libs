@@ -100,6 +100,8 @@
 //!   stop and the reason of the stop request.
 //! - [`stream_window`]: whether a leader's stream of commands is live, its
 //!   newest command within the window its link's contract states.
+//! - [`release_burst`]: the release burst that ends a leader's stream toward a
+//!   robot, its release setpoint sent for a quarter second and at least three times.
 //! - [`drive_link`]: drive_link's window of the leader's stream and the
 //!   follow_state of each drive_states, shared by its leaders and its follower.
 //! - [`requested_arms`]: the arms a request names, their places among the robot's arms in
@@ -132,6 +134,7 @@ pub mod path_timing;
 pub mod planar_pose;
 pub mod positive_finite;
 pub mod receiving;
+pub mod release_burst;
 pub mod report_once;
 pub mod requested_arms;
 pub mod robot_tree;
