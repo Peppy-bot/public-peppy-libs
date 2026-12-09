@@ -1,11 +1,7 @@
 //! robot_leases' terms that its lease holders share: the events of the
-//! `lease` goal's feedback, and the failure kind of a refusal during a halt.
+//! `lease` goal's feedback, and the failure kinds of a `check_move` refusal.
 
 use thiserror::Error;
-
-/// The failure kind that the daemon gives a `take` and a `check_move`
-/// while the stack is halted.
-pub const HALTED: &str = "halted";
 
 /// The event of a `lease` goal's feedback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +47,47 @@ impl LeaseEventKind {
     }
 }
 
+/// The failure kind of a `check_move` refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveRefusalKind {
+    /// The stack is halted: the daemon refuses every move.
+    Halted,
+    /// Another client holds the lease of the robot and has not opened it.
+    Leased,
+    /// The sender is a lease holder and holds no lease of the robot.
+    NotLeased,
+}
+
+/// A failure kind that names none of `check_move`'s refusal kinds.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error(
+    "check_move refusal kind '{0}' is none of robot_leases': {values}",
+    values = MoveRefusalKind::ALL.map(MoveRefusalKind::as_str).join(", ")
+)]
+pub struct UnknownMoveRefusalKind(pub String);
+
+impl MoveRefusalKind {
+    /// Every kind, in robot_leases' order.
+    const ALL: [Self; 3] = [Self::Halted, Self::Leased, Self::NotLeased];
+
+    /// The value robot_leases names it by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Halted => "halted",
+            Self::Leased => "leased",
+            Self::NotLeased => "not_leased",
+        }
+    }
+
+    /// The kind a `check_move` refusal names `value`.
+    pub fn parse(value: &str) -> Result<Self, UnknownMoveRefusalKind> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
+            .ok_or_else(|| UnknownMoveRefusalKind(value.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +111,26 @@ mod tests {
                 .to_string(),
             "lease event 'lease_start' is none of robot_leases': offer, offer_end, \
              lease_end, lease_back"
+        );
+    }
+
+    #[test]
+    fn the_refusal_kinds_are_check_moves_in_its_order() {
+        assert_eq!(
+            MoveRefusalKind::ALL.map(MoveRefusalKind::as_str),
+            ["halted", "leased", "not_leased"]
+        );
+    }
+
+    #[test]
+    fn each_refusal_kind_of_check_move_parses_and_no_other() {
+        for kind in MoveRefusalKind::ALL {
+            assert_eq!(MoveRefusalKind::parse(kind.as_str()), Ok(kind));
+        }
+        assert_eq!(
+            MoveRefusalKind::parse("rejected").unwrap_err().to_string(),
+            "check_move refusal kind 'rejected' is none of robot_leases': halted, leased, \
+             not_leased"
         );
     }
 }

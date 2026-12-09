@@ -7,9 +7,9 @@
 //! configured for, latched failure logging, a node's wall or simulation clock,
 //! a robot's tree of frames with the lookups that wait on that clock, waiting
 //! and locking from synchronous code, the reason a robot stop gives each move
-//! it ends, drive_link's window and follow_state, robot_leases' lease events,
-//! and the arms a request names, for robot nodes and the kinematics crates
-//! that plan their moves.
+//! it ends, drive_link's window and follow_state, robot_leases' lease events
+//! and move refusals, and the arms a request names, for robot nodes and the
+//! kinematics crates that plan their moves.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
@@ -108,7 +108,7 @@
 //! - `test_support` (feature `test_support`): the log of a node a test binary
 //!   runs in process, kept for its tests to read.
 //! - [`robot_leases`]: the events of a `lease` goal's feedback and the
-//!   failure kind of a refusal during a halt, shared by robot_leases' lease
+//!   failure kinds of a `check_move` refusal, shared by robot_leases' lease
 //!   holders.
 //! - [`requested_arms`]: the arms a request names, their places among the robot's arms in
 //!   the request's order, the place of an arm or a gripper it names by name, the limb a
