@@ -20,7 +20,8 @@
 //!   same voxels occupied, the map seen from above as [`Columns`], with
 //!   `clear_columns`, which clears every voxel of a column, and the map
 //!   `recentered` over other bounds, keeping the voxels both hold.
-//! - [`depth_points`]: the points a z16 depth frame reads, from its stream's
+//! - [`depth_points`]: the points a z16 depth frame reads, from the rays of
+//!   its stream's pixels, which the caller makes one time from the stream's
 //!   pinhole model.
 //! - [`DistanceField`]: the distances of a map as it stands, and their
 //!   gradient capped as a propagation field caps it ([`DistanceGradient`]).

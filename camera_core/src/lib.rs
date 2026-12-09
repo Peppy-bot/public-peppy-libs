@@ -19,7 +19,9 @@
 //!   back the intrinsics a camera node answers, what its depth samples
 //!   measure, and the arithmetic between its pixels and the points of its
 //!   optical frame: the ray of a pixel, the pixel that shows a point, the
-//!   point of a depth reading and the reading of a point.
+//!   point of a depth reading and the reading of a point; and the rays of
+//!   all the pixels of a camera, computed one time, which a caller keeps to
+//!   deproject each depth frame of the camera.
 //! - [`depth_camera`]: a depth camera read from camera_geometry:v1's
 //!   `get_depth_intrinsics` and `get_depth_to_color_extrinsics` answers, which
 //!   a node fills from its generated responses: its lens and depth model, the

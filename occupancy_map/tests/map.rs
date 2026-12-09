@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
+use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
 use collision_geometry::chain::{BodyGeometry, Padding};
 use collision_geometry::gjk::Vertex;
 use collision_geometry::shapes::{PlacedShape, Shape};
@@ -237,17 +237,19 @@ fn z16(samples: &[u16]) -> Vec<u8> {
 fn an_empty_sample_makes_no_point_and_changes_nothing(tc: TestCase) {
     let width: u32 = tc.draw(gs::integers().min_value(1).max_value(12));
     let height: u32 = tc.draw(gs::integers().min_value(1).max_value(8));
-    let camera = Pinhole::parse(&Intrinsics {
-        width,
-        height,
-        fx: 6.0,
-        fy: 6.0,
-        cx: f64::from(width - 1) / 2.0,
-        cy: f64::from(height - 1) / 2.0,
-        distortion_model: "none",
-        distortion: &[],
-    })
-    .expect("a valid model");
+    let camera = PixelRays::of(
+        &Pinhole::parse(&Intrinsics {
+            width,
+            height,
+            fx: 6.0,
+            fy: 6.0,
+            cx: f64::from(width - 1) / 2.0,
+            cy: f64::from(height - 1) / 2.0,
+            distortion_model: "none",
+            distortion: &[],
+        })
+        .expect("a valid model"),
+    );
     let pixels = (width * height) as usize;
     let read = |samples: &[u16]| {
         depth_points(&z16(samples), &camera, 0.001, DepthModel::Z).expect("a valid frame")
@@ -1306,7 +1308,7 @@ fn a_rendered_box_marks_the_faces_the_camera_sees() {
         })
         .collect();
 
-    let camera = Pinhole::parse(&BOX_CAMERA).expect("a valid model");
+    let camera = PixelRays::of(&Pinhole::parse(&BOX_CAMERA).expect("a valid model"));
     let points = depth_points(&frame, &camera, BOX_UNIT, DepthModel::Z).expect("a valid frame");
     let sensor = Transform::try_from(&color_in_map)
         .expect("a finite pose")
