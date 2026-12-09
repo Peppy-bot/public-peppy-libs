@@ -104,6 +104,8 @@
 //!   robot, its release setpoint sent for a quarter second and at least three times.
 //! - [`drive_link`]: drive_link's window of the leader's stream and the
 //!   follow_state of each drive_states, shared by its leaders and its follower.
+//! - `test_support` (feature `test_support`): the log of a node a test binary
+//!   runs in process, kept for its tests to read.
 //! - [`requested_arms`]: the arms a request names, their places among the robot's arms in
 //!   the request's order, the place of an arm or a gripper it names by name, the limb a
 //!   node's parameter names by its place, and the waypoints every arm of a joint path
@@ -143,8 +145,8 @@ pub mod setpoint_stream;
 pub mod stop_reason;
 pub mod stream_window;
 pub mod sync;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test_support"))]
+pub mod test_support;
 pub mod throttle;
 pub mod time;
 pub mod timing;
