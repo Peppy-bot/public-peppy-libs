@@ -1,11 +1,14 @@
 //! The Hegel generators of the mask and filter suites: polygons on a grid's cells, masks of
-//! drawn values, and the ray rule a cell's center is judged inside a polygon by.
+//! drawn values, and the ray rule a cell's center is judged inside a polygon by; and the
+//! masks of the parity scenarios.
 
+use super::clouds::geometry_of;
 use hegel::TestCase;
 use hegel::generators as gs;
 use navigation_core::grid::GridGeometry;
 use navigation_core::mask::{Mask, OccupancyValue};
 use navigation_core::zones::ZonePolygon;
+use ros_reference::Grid;
 
 /// Whether `point` lies inside the polygon of `points`: a ray from it along +X crosses the
 /// polygon's edges an odd number of times, an edge counted when the point's y lies at or
@@ -61,4 +64,15 @@ pub fn occupancy_masks(tc: &TestCase, geometry: GridGeometry) -> Mask<OccupancyV
     let cells = geometry.cell_count();
     let values = tc.draw(gs::vecs(occupancy_values()).min_size(cells).max_size(cells));
     Mask::from_values(geometry, values).expect("a value a cell")
+}
+
+/// The occupancy mask of a scenario's `grid` and `rows`, one row of values a member from the
+/// first row.
+pub fn occupancy_mask(grid: &Grid, rows: &[Vec<i8>]) -> Mask<OccupancyValue> {
+    let values = rows
+        .iter()
+        .flatten()
+        .map(|&value| OccupancyValue::parse(value).expect("an occupancy grid's value"))
+        .collect();
+    Mask::from_values(geometry_of(grid), values).expect("a value a cell")
 }

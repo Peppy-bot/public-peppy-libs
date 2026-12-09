@@ -450,8 +450,9 @@ amd64 build, so it runs with no ROS on the machine.
 - `tests/ros_reference_pure_pursuit.rs`: for the same plan, pose, speed and cost grid,
   the plan in the cost grid's own frame and pruned by the controller server's path
   handler from the pose it found (`GlobalPlan::closest_index`), the command equals
-  Nav2's regulated pure pursuit's within 1e-9, and the goal and progress checkers decide
-  as Nav2's.
+  Nav2's regulated pure pursuit's within 1e-9, under each speed limit `set_speed_limit`
+  takes before a step as RPP's `setSpeedLimit` does, and the goal and progress checkers
+  decide as Nav2's.
 - `tests/ros_reference_controller_server.rs`: for the same plan, poses, speeds, times, cost
   grid and failure tolerance, each cycle of `Follow::step` gives the command of Nav2's
   controller server within 1e-9, no command where the server sends zero velocity within
@@ -459,6 +460,17 @@ amd64 build, so it runs with no ROS on the machine.
   (`Follow::closest_index`), and at the step where the server ends the follow, the same
   ending: the goal reached, no progress, no valid command, or patience exceeded. On route
   (a), out 1.5 m and back, both take the way back 0.3 m out.
+- `tests/ros_reference_vector_object_mask.rs`: for the same polygons, values, default
+  value and overlay on the map Nav2's vector object server grows to them, `Mask::put_fill`
+  draws the server's map, cell for cell, on coordinates that are whole numbers of 2^-6 m,
+  where the server's single precision arithmetic is exact. It runs on amd64.
+- `tests/ros_reference_keepout_filter.rs`: for the same costs, mask, placement of the
+  grid's frame in the mask's, window, base and parameters, `KeepoutFilter` finds the base
+  on a lethal mask cell where Nav2's keepout filter does and filters the grid to Nav2's
+  costs, cell for cell. It runs on amd64.
+- `tests/ros_reference_speed_filter.rs`: for the same mask, absolute limit, parameters,
+  paths, base poses and measured speeds, `SpeedFilter` gives after each update the limit
+  of Nav2's speed filter, bit for bit. It runs on amd64.
 - `tests/ros_reference_collision_monitor.rs`: for the same points, read as a source's
   newest points on a free grid that holds every pose of the projection, padded footprint,
   velocity and clock, the source's readings stamped at their arrival, the stop slows and

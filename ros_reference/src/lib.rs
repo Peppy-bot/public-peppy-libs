@@ -35,6 +35,7 @@ pub mod forward_kinematics;
 pub mod global_costmap;
 pub mod goal_nearby;
 pub mod inflation;
+pub mod keepout_filter;
 pub mod laser_projection;
 pub mod map_export;
 pub mod metrics;
@@ -51,7 +52,9 @@ pub mod pure_pursuit;
 pub mod room_dataset;
 pub mod self_distance;
 pub mod smac_2d;
+pub mod speed_filter;
 pub mod transform_lookup;
+pub mod vector_object_mask;
 pub mod velocity_smoother;
 
 #[cfg(test)]
@@ -93,6 +96,7 @@ enum Kind {
     GlobalCostmap,
     GoalNearby,
     Inflation,
+    KeepoutFilter,
     LaserProjection,
     MapExport,
     ObstacleProjection,
@@ -109,7 +113,9 @@ enum Kind {
     SelfDistance,
     #[serde(rename = "smac_2d")]
     Smac2d,
+    SpeedFilter,
     TransformLookup,
+    VectorObjectMask,
     VelocitySmoother,
 }
 
@@ -407,6 +413,14 @@ fn read_reference_in<T: DeserializeOwned>(directory: &Path, name: &str) -> T {
     parse(&path, &bytes)
 }
 
+/// The SHA-256 digest of `bytes`, 64 lowercase hexadecimal digits, as `sha256sum` writes it.
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The SHA-256 digest of each file of a digest file that `sha256sum` wrote, by the name
 /// that it gives the file.
 struct Digests {
@@ -455,10 +469,7 @@ impl Digests {
                 self.path.display()
             )
         });
-        let actual: String = Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let actual = sha256_hex(bytes);
         assert_eq!(
             &actual,
             expected,

@@ -156,7 +156,8 @@ let localization = loop {
 `tests/ros_reference_laser_projection.rs` projects the clouds of the ROS reference
 harness and compares every scan with the one pointcloud_to_laserscan wrote, bit for bit on
 amd64. `tests/ros_reference_map_export.rs` exports the grids of the harness and compares
-each image and description with those Nav2's map saver wrote, byte for byte.
+each image and description with those Nav2's map saver wrote, byte for byte, and the
+grid that map_server's loader reads back from them with the saved grid, cell for cell.
 `tests/ros_reference_amcl_global_localization.rs` searches the maps of the drawn rooms of
 the harness, whose grids are karto's of the same scans cell for cell, and compares each
 answer with the `amcl_pose` that Nav2's AMCL published after the same scan, within the
