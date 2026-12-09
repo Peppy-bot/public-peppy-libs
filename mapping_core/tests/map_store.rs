@@ -3,11 +3,15 @@
 //! description reads, sorted by name, each with the summary of the map it loads as; a save
 //! of a name a saved map has is refused, and of racing saves of one name one saves; a
 //! removed map lists and loads no more, and its name is free again, a delete that fails
-//! after the rename included; and what a crashed save left is no saved map.
+//! after the rename included; and what a crashed save left is no saved map. A map's zones
+//! read back in their order from a store opened again, a replacement gives the whole new
+//! zones, no zones removes their file, and the zones go with the map.
 
 use hegel::TestCase;
 use hegel::generators::{self as gs, Generator};
-use mapping_core::{MapName, MapNameError, MapStore, RoomMap, SavedMap, StoreError};
+use mapping_core::{
+    MapName, MapNameError, MapStore, RoomMap, SavedMap, SavedZone, SavedZoneKind, StoreError,
+};
 use std::sync::LazyLock;
 
 mod common;
@@ -325,4 +329,175 @@ fn a_store_opened_again_on_its_directory_lists_the_same_maps() {
     let reopened = MapStore::open(&directory).expect("the store opens again");
     assert_eq!(reopened.list().expect("the maps list"), listed);
     assert_eq!(reopened.load(&name("lab")).expect("the map loads"), *MAP);
+}
+
+fn keepout(name: &str, polygon: &[[f64; 2]]) -> SavedZone {
+    SavedZone {
+        name: name.into(),
+        kind: SavedZoneKind::Keepout,
+        polygon: polygon.to_vec(),
+    }
+}
+
+fn speed(name: &str, max_speed_m_s: f64, polygon: &[[f64; 2]]) -> SavedZone {
+    SavedZone {
+        name: name.into(),
+        kind: SavedZoneKind::Speed { max_speed_m_s },
+        polygon: polygon.to_vec(),
+    }
+}
+
+const TRIANGLE: [[f64; 2]; 3] = [[0.1, 0.1], [0.9, 0.1], [0.5, 0.7]];
+const SQUARE: [[f64; 2]; 4] = [[1.0, 1.0], [1.5, 1.0], [1.5, 1.5], [1.0, 1.5]];
+
+/// The names of the entries of `directory` that start with `.`.
+fn hidden_entries(directory: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .expect("the directory reads")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with('.'))
+        .collect()
+}
+
+#[test]
+fn a_map_saved_without_zones_has_none() {
+    let store = empty_store("zones_none");
+    store.save(&name("lab"), &MAP).expect("the map saves");
+    assert_eq!(store.zones(&name("lab")).expect("the zones read"), []);
+}
+
+// A replacement gives the new zones whole, in their order, and a store opened again on the
+// directory reads them; no temporary file stays in the map's directory.
+#[test]
+fn the_zones_of_a_map_are_replaced_whole_and_read_after_a_restart() {
+    let directory = scratch_directory("zones_replace");
+    let store = MapStore::open(&directory).expect("the store opens");
+    store.save(&name("lab"), &MAP).expect("the map saves");
+    store.save(&name("kitchen"), &MAP).expect("the map saves");
+    let first = [keepout("stairs", &TRIANGLE), speed("dock", 0.1, &SQUARE)];
+    store
+        .replace_zones(&name("lab"), &first)
+        .expect("the zones are written");
+    assert_eq!(store.zones(&name("lab")).expect("the zones read"), first);
+    let second = [speed("dock", 0.25, &SQUARE), keepout("rug", &TRIANGLE)];
+    store
+        .replace_zones(&name("lab"), &second)
+        .expect("the zones are replaced");
+    assert_eq!(store.zones(&name("lab")).expect("the zones read"), second);
+    assert_eq!(store.zones(&name("kitchen")).expect("the zones read"), []);
+    assert_eq!(hidden_entries(&directory.join("lab")), Vec::<String>::new());
+    drop(store);
+    let reopened = MapStore::open(&directory).expect("the store opens again");
+    assert_eq!(
+        reopened.zones(&name("lab")).expect("the zones read"),
+        second
+    );
+    assert_eq!(reopened.load(&name("lab")).expect("the map loads"), *MAP);
+}
+
+#[test]
+fn no_zones_removes_the_zones_file() {
+    let directory = scratch_directory("zones_cleared");
+    let store = MapStore::open(&directory).expect("the store opens");
+    store.save(&name("lab"), &MAP).expect("the map saves");
+    store
+        .replace_zones(&name("lab"), &[keepout("stairs", &TRIANGLE)])
+        .expect("the zones are written");
+    assert!(directory.join("lab").join("zones.json").is_file());
+    store
+        .replace_zones(&name("lab"), &[])
+        .expect("the zones are cleared");
+    assert!(!directory.join("lab").join("zones.json").exists());
+    assert_eq!(store.zones(&name("lab")).expect("the zones read"), []);
+    store
+        .replace_zones(&name("lab"), &[])
+        .expect("a map with no zones takes no zones");
+}
+
+// The zones go with their map, and a map saved again under the name has none.
+#[test]
+fn a_removed_map_takes_its_zones_with_it() {
+    let store = empty_store("zones_removed");
+    store.save(&name("lab"), &MAP).expect("the map saves");
+    store
+        .replace_zones(&name("lab"), &[keepout("stairs", &TRIANGLE)])
+        .expect("the zones are written");
+    store.remove(&name("lab")).expect("the map is removed");
+    let not_found = |error: StoreError| matches!(error, StoreError::NotFound { name } if name.as_str() == "lab");
+    assert!(not_found(store.zones(&name("lab")).expect_err("no map")));
+    assert!(not_found(
+        store.replace_zones(&name("lab"), &[]).expect_err("no map")
+    ));
+    store
+        .save(&name("lab"), &MAP)
+        .expect("the name is free again");
+    assert_eq!(store.zones(&name("lab")).expect("the zones read"), []);
+}
+
+// A temporary file a crashed write left in a map's directory lists no map, and the map
+// lists, loads and reads its zones as before.
+#[test]
+fn a_temporary_zones_file_is_no_map_and_leaves_the_map_whole() {
+    let directory = scratch_directory("zones_leftover");
+    let store = MapStore::open(&directory).expect("the store opens");
+    store.save(&name("lab"), &MAP).expect("the map saves");
+    let zones = [speed("dock", 0.1, &SQUARE)];
+    store
+        .replace_zones(&name("lab"), &zones)
+        .expect("the zones are written");
+    std::fs::write(directory.join("lab").join(".4242-0.tmp"), "{").expect("a torn file");
+    assert_eq!(names(&store.list().expect("the maps list")), ["lab"]);
+    assert_eq!(store.load(&name("lab")).expect("the map loads"), *MAP);
+    assert_eq!(store.zones(&name("lab")).expect("the zones read"), zones);
+}
+
+#[test]
+fn a_zones_file_that_does_not_parse_is_refused_by_its_path() {
+    let directory = scratch_directory("zones_torn");
+    let store = MapStore::open(&directory).expect("the store opens");
+    store.save(&name("lab"), &MAP).expect("the map saves");
+    let file = directory.join("lab").join("zones.json");
+    std::fs::write(&file, "{\"zones\": [").expect("a torn file");
+    let error = store.zones(&name("lab")).expect_err("refused");
+    assert!(
+        matches!(&error, StoreError::Zones { name, path, .. } if name.as_str() == "lab" && *path == file),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(text.contains(&file.display().to_string()), "{text}");
+    assert!(text.contains("remove that file"), "{text}");
+    store
+        .replace_zones(&name("lab"), &[keepout("stairs", &TRIANGLE)])
+        .expect("a replacement writes over the file");
+    assert_eq!(
+        store.zones(&name("lab")).expect("the zones read"),
+        [keepout("stairs", &TRIANGLE)]
+    );
+}
+
+// A map whose description does not read takes no zones, the empty directory of a crashed
+// save among them; a zone with a number that is not finite is refused and writes nothing.
+#[test]
+fn zones_are_refused_for_a_map_that_does_not_load_and_when_not_finite() {
+    let directory = scratch_directory("zones_refused");
+    let store = MapStore::open(&directory).expect("the store opens");
+    std::fs::create_dir(directory.join("kitchen")).expect("a claimed name");
+    assert!(matches!(
+        store.replace_zones(&name("kitchen"), &[keepout("stairs", &TRIANGLE)]),
+        Err(StoreError::Load { .. })
+    ));
+    assert!(!directory.join("kitchen").join("zones.json").exists());
+    store.save(&name("lab"), &MAP).expect("the map saves");
+    let error = store
+        .replace_zones(&name("lab"), &[speed("dock", f64::NAN, &SQUARE)])
+        .expect_err("refused");
+    assert!(matches!(error, StoreError::NotFiniteZone(_)), "{error}");
+    assert_eq!(store.zones(&name("lab")).expect("the zones read"), []);
+    assert_eq!(hidden_entries(&directory.join("lab")), Vec::<String>::new());
 }
