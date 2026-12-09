@@ -75,7 +75,7 @@ mod tests {
 
     use std::cell::Cell;
 
-    use crate::test_support::Logged;
+    use crate::test_support::unit::Logged;
 
     #[derive(Debug, thiserror::Error)]
     #[error("the robot's initializer serves so101")]
