@@ -12,13 +12,14 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
   or touches, gives its voxels seen from above as `Columns` and clears every voxel of a
   column (`clear_columns`), and gives the map `recentered` over other bounds, each voxel
   both bounds hold keeping what it held. `Scan::readings` gives each point of a scan in
-  the map's frame as the map inserts it (`Reading`), and `insert_clearing` inserts a scan
-  with more points that clear and mark nothing.
+  the map's frame as the map inserts it (`Reading`), and `insert_clearing` inserts the
+  readings of a scan with more readings that clear and mark nothing.
 - `RobotCutout` is the robot's body to cut out: its chains placed and the body fixed
   around them, grown by `collision_geometry`, where the robot's URDF root stands in the
   map's frame; a `ShapeCutout` is a collision object's shape to cut out.
-- `depth_points` reads a z16 depth frame as the points of its valid samples, from its
-  stream's pinhole model (`camera_core::pinhole`).
+- `depth_points` reads a z16 depth frame as the points of its valid samples, through
+  the rays of its stream's pixels (`camera_core::pinhole::PixelRays`), which the caller
+  makes one time from the stream's pinhole model and keeps.
 - `DistanceField` holds, for a map as it stands, the distance from each voxel's center
   to the center of the nearest occupied voxel, and gives its gradient capped as a
   propagation field caps it.
@@ -26,7 +27,7 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
 ## Quick start
 
 ```rust
-use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
+use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
 use collision_geometry::chain::Padding;
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::{FrameName, Transform, UnitQuaternion};
@@ -51,7 +52,9 @@ let depth = Pinhole::parse(&Intrinsics {
     distortion: &intrinsics.distortion,
 })?;
 let depth_model = DepthModel::parse(&intrinsics.depth_model)?;
-let points = depth_points(&frame, &depth, depth_unit, depth_model)?;
+// The rays of the stream's pixels, made one time and kept for each frame.
+let rays = PixelRays::of(&depth);
+let points = depth_points(&frame, &rays, depth_unit, depth_model)?;
 
 // The depth stream stands where the color camera's pose in the map's frame, composed
 // with depth_to_color of get_depth_to_color_extrinsics, the depth optical frame's pose in
@@ -128,13 +131,14 @@ first insert.
 `max_range_m` along the ray of a point beyond it. A navigator reads a frame's rays from
 it as the map does (`navigation_core`).
 
-`insert_clearing` inserts a scan with no shape cut out, together with more points in the
-scan's sensor frame that clear and mark nothing: each voxel the ray of such a point within
-`max_range_m` crosses up to the center of its voxel is a miss, as a hit's ray is, and its
-own voxel takes nothing from it; one beyond `max_range_m` clears to the range as any
-point beyond it does. Each voxel still takes one update: a hit voxel is a hit, else a
-crossed voxel is a miss. A navigator inserts the returns of a robot's own body so
-(`navigation_core`).
+`insert_clearing` inserts a scan with no shape cut out, from the readings of its points
+(`Scan::readings`) and the origin of its sensor in the map's frame, together with more
+readings of the same sensor that clear and mark nothing: each voxel the ray of such a
+return crosses up to the center of its voxel is a miss, as a hit's ray is, and its own
+voxel takes nothing from it; a `Reading::NoReturn` clears to the range as any does. Each
+voxel still takes one update: a hit voxel is a hit, else a crossed voxel is a miss. A
+navigator reads the points of a frame one time, and inserts the returns of a robot's own
+body so (`navigation_core`).
 
 A cut-out shape is any `Cutout`. A `RobotCutout` is the robot's body: a `PlacedMask`
 from `collision_geometry` for each of its chains, the chain's links at the frame's joint
@@ -236,3 +240,7 @@ OpenArm v2 takes to deproject, and to insert at 2 cm voxels with both arms cut o
 with nothing cut out, and the time the map's distance field takes after it. The chest
 camera sees both forearms, and the test prints how many of the frame's points the arms'
 mask holds.
+
+`cargo test --release --test depth_points_time -- --ignored --nocapture` prints the time
+`depth_points` takes for one frame of 640x360 and of 1280x720, for each lens model and
+each depth model.
