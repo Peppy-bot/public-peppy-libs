@@ -92,7 +92,9 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
 - `progress_checker` judges whether the base makes progress, as Nav2's simple progress
   checker judges it.
 - `controller` is Nav2's regulated pure pursuit (`PurePursuit::compute`): the forward
-  speed and turn rate that follow the pruned plan.
+  speed and turn rate that follow the pruned plan. `PurePursuit::set_speed_limit` is its
+  `setSpeedLimit` with an absolute limit, which replaces `max_linear_vel_m_s` until none
+  restores it; `Follow::set_speed_limit` hands a follow's controller the limit.
 - `controller_server` runs a follow of a plan cycle by cycle (`Follow::step`), as Nav2's
   controller server runs one over the four above: the plan pruned, the goal judged, which
   ends the cycle when it is reached, the progress judged, and the command computed. With a

@@ -6,7 +6,8 @@
 //! command starts that time over; a new plan is followed from its own
 //! poses, an empty one is refused, and the progress check runs on across the
 //! plans; and a plan or a base off the grid ends the follow with the path
-//! handler's or the controller's error.
+//! handler's or the controller's error. A follow's speed limit holds across its plans
+//! until none restores the full speed.
 
 mod common;
 
@@ -15,7 +16,7 @@ use std::f64::consts::FRAC_PI_2;
 use common::controllers::{
     free_grid, goal_checker, inflation, moving, origin, params, path_handler, straight, with_block,
 };
-use common::finite::non_negative;
+use common::finite::{non_negative, positive};
 use common::poses::planar;
 use control_core::planar_pose::PlanarPose;
 use control_core::twist::PlanarTwist;
@@ -333,4 +334,22 @@ fn a_plan_or_a_base_off_the_grid_ends_the_follow() {
         ),
         Err(FollowError::Controller(ControlError::BaseOffGrid))
     );
+}
+
+#[test]
+fn a_follows_speed_limit_holds_across_its_plans_until_none_restores_it() {
+    let free = free_grid();
+    let mut follow = follow(straight(3.0), 0.0);
+    let speed = |followed: Result<Followed, FollowError>| match followed {
+        Ok(Followed::Command(command)) => command.linear_x(),
+        other => panic!("no command: {other:?}"),
+    };
+    let full = speed(cycle(&mut follow, &free, 0.0));
+    follow.set_speed_limit(Some(positive(0.2)));
+    assert_eq!(speed(cycle(&mut follow, &free, 0.05)), 0.2);
+    follow.take_plan(straight(3.0)).expect("a plan");
+    assert_eq!(speed(cycle(&mut follow, &free, 0.1)), 0.2);
+    follow.set_speed_limit(None);
+    assert_eq!(speed(cycle(&mut follow, &free, 0.15)), full);
+    assert!(full > 0.2, "{full}");
 }
