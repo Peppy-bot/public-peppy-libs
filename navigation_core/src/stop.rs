@@ -316,9 +316,14 @@ impl Stop {
             return StopDecision::Stop(cause);
         }
         let footprint = live.padded_footprint();
+        let near = points_within_reach(
+            footprint.points(),
+            &occupied.points,
+            self.projection(velocity),
+        );
         let Some(collision_time_s) = self
             .projection(velocity)
-            .find(|&pose| in_contact(footprint, occupied, pose))
+            .find(|&pose| in_contact(footprint, &near, occupied, pose))
             .map(|pose| pose.time)
         else {
             return StopDecision::Continue { velocity };
@@ -379,12 +384,17 @@ impl Stop {
     }
 }
 
-/// Whether `pose` of the projection is a contact: a point of `occupied` inside
-/// the footprint there ([`holds_a_point`]), or the footprint there meeting
-/// `occupied`'s grid ([`meets_the_grid`]).
-fn in_contact(footprint: &PaddedFootprint, occupied: &Occupied, pose: ProjectedPose) -> bool {
-    holds_a_point(footprint.points(), &occupied.points, pose)
-        || meets_the_grid(footprint, occupied, pose)
+/// Whether `pose` of the projection is a contact: a point of `points`, the
+/// points of `occupied` within the footprint's reach of the projection
+/// ([`points_within_reach`]), inside the footprint there ([`holds_a_point`]),
+/// or the footprint there meeting `occupied`'s grid ([`meets_the_grid`]).
+fn in_contact(
+    footprint: &PaddedFootprint,
+    points: &[[f64; 2]],
+    occupied: &Occupied,
+    pose: ProjectedPose,
+) -> bool {
+    holds_a_point(footprint.points(), points, pose) || meets_the_grid(footprint, occupied, pose)
 }
 
 /// `footprintCostAtPose` at `pose` of the projection, placed in the grid's
@@ -412,6 +422,54 @@ fn holds_a_point(polygon: &[[f64; 2]], points: &[[f64; 2]], pose: ProjectedPose)
         let y = -mul_x * sin_theta + mul_y * cos_theta;
         is_point_inside_polygon(x, y, polygon)
     })
+}
+
+/// How far past the polygon's reach [`points_within_reach`] keeps a point: a
+/// billionth of the reach, and a nanometer. The rounding of [`holds_a_point`]
+/// puts a point it holds at most some dozens of units in the last place of
+/// the reach past it, and the least doubles' rounding, for lengths that
+/// underflow, at most some units of the least normal double.
+const REACH_MARGIN: f64 = 1e-9;
+
+/// The points of `points` that [`holds_a_point`] can hold at a pose of
+/// `projection`, in their order: those within the box that holds the
+/// projection's positions, widened on each side by the polygon's reach. The
+/// reach is the length from the center to the corner of the box that holds
+/// `polygon` and is centered on the base, and [`REACH_MARGIN`] past it.
+///
+/// A point the polygon holds lies within that box: its crossing test
+/// (`isPointInsidePolygon`) holds a point only between the least and the
+/// greatest crossing of the polygon's edges, each a vertex's coordinate to
+/// within its rounding, and the point's turn into the pose's frame keeps its
+/// length to within its rounding. So [`holds_a_point`] gives the same answer
+/// at each pose of `projection` for the points this keeps as for every point
+/// of `points`. A projection with a position that is not finite keeps every
+/// point.
+fn points_within_reach(
+    polygon: &[[f64; 2]],
+    points: &[[f64; 2]],
+    projection: Projection,
+) -> Vec<[f64; 2]> {
+    let [x_reach, y_reach] = polygon.iter().fold([0.0_f64; 2], |[x, y], vertex| {
+        [x.max(vertex[0].abs()), y.max(vertex[1].abs())]
+    });
+    let reach = x_reach.hypot(y_reach) * (1.0 + REACH_MARGIN) + REACH_MARGIN;
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    for pose in projection {
+        if !(pose.x.is_finite() && pose.y.is_finite()) {
+            return points.to_vec();
+        }
+        low = [low[0].min(pose.x), low[1].min(pose.y)];
+        high = [high[0].max(pose.x), high[1].max(pose.y)];
+    }
+    let low = low.map(|position| (position - reach).next_down());
+    let high = high.map(|position| (position + reach).next_up());
+    points
+        .iter()
+        .filter(|point| (0..2).all(|axis| (low[axis]..=high[axis]).contains(&point[axis])))
+        .copied()
+        .collect()
 }
 
 /// A pose of the projection in the frame the base stands in now, and the
@@ -494,6 +552,8 @@ mod tests {
     use crate::grid::{FREE, GridGeometry};
     use control_core::footprint::Footprint;
     use control_core::non_negative_finite::NonNegativeFinite;
+    use hegel::TestCase;
+    use hegel::generators as gs;
 
     // A pose of the projection whose place in the grid's frame is not finite puts the
     // footprint's vertices off the grid, so it meets the grid; the footprint at the grid's
@@ -592,6 +652,83 @@ mod tests {
                 };
                 let poses = projection.take(12).count();
                 assert!(poses < 12, "{horizon_s} from {from}: {poses} poses");
+            }
+        }
+    }
+
+    /// A projection from where the base stands at `velocity`, a tenth of a
+    /// second a step up to a second.
+    fn projection_at(velocity: [f64; 3]) -> Projection {
+        Projection {
+            pose: ProjectedPose::default(),
+            velocity,
+            time: 0.0,
+            step: 0.1,
+            horizon: 1.0,
+            started: false,
+        }
+    }
+
+    // A unit square at rest reaches the corner of its box, half the root of 2
+    // from its center: a point a hair within that length of the base on an
+    // axis is kept, one past it is not, and a projection with a position that
+    // is not finite keeps every point.
+    #[test]
+    fn the_points_beyond_the_footprints_reach_are_dropped() {
+        let square = [[0.5, 0.5], [-0.5, 0.5], [-0.5, -0.5], [0.5, -0.5]];
+        let points = [[0.707, 0.0], [0.0, -0.707], [0.708, 0.0], [0.0, -0.708]];
+        assert_eq!(
+            points_within_reach(&square, &points, projection_at([0.0; 3])),
+            [[0.707, 0.0], [0.0, -0.707]]
+        );
+        assert_eq!(
+            points_within_reach(&square, &points, projection_at([f64::MAX, 0.0, 0.0])),
+            points
+        );
+    }
+
+    // On a drawn polygon and a drawn velocity, each point that `holds_a_point`
+    // holds at a pose of the projection is one `points_within_reach` keeps:
+    // the polygon's vertices placed at a pose and moved some units in the last
+    // place, and points drawn around a pose, out to thrice the reach.
+    #[hegel::test]
+    fn each_point_the_footprint_holds_at_a_pose_is_within_reach(tc: TestCase) {
+        let corners: usize = tc.draw(gs::integers().min_value(3).max_value(8));
+        let polygon: Vec<[f64; 2]> = (0..corners)
+            .map(|_| tc.draw(gs::arrays(gs::floats().min_value(-1.0).max_value(1.0))))
+            .collect();
+        let [vx, vy]: [f64; 2] = tc.draw(gs::arrays(gs::floats().min_value(-1.0).max_value(1.0)));
+        let turn: f64 = tc.draw(gs::floats().min_value(-3.0).max_value(3.0));
+        let velocity = [vx, vy, turn];
+        let poses: Vec<ProjectedPose> = projection_at(velocity).collect();
+        let points: Vec<[f64; 2]> = (0..tc.draw(gs::integers::<usize>().max_value(40)))
+            .map(|_| {
+                let pose = poses[tc.draw(gs::integers().max_value(poses.len() - 1))];
+                let (sin, cos) = pose.theta.sin_cos();
+                let [x, y] = if tc.draw(gs::booleans()) {
+                    polygon[tc.draw(gs::integers().max_value(corners - 1))]
+                } else {
+                    tc.draw(gs::arrays(gs::floats().min_value(-6.0).max_value(6.0)))
+                };
+                let placed = [pose.x + x * cos - y * sin, pose.y + x * sin + y * cos];
+                placed.map(|coordinate| {
+                    let ulps: i8 = tc.draw(gs::integers().min_value(-4).max_value(4));
+                    (0..ulps.unsigned_abs()).fold(coordinate, |c, _| {
+                        if ulps < 0 { c.next_down() } else { c.next_up() }
+                    })
+                })
+            })
+            .collect();
+        let near = points_within_reach(&polygon, &points, projection_at(velocity));
+        for point in &points {
+            if poses
+                .iter()
+                .any(|&pose| holds_a_point(&polygon, &[*point], pose))
+            {
+                assert!(
+                    near.contains(point),
+                    "{point:?} of {polygon:?} at {velocity:?}"
+                );
             }
         }
     }

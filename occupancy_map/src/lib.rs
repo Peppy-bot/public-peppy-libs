@@ -12,8 +12,8 @@
 //!   [`RobotCutout`] is the robot's body as `collision_geometry` places it,
 //!   and a [`ShapeCutout`] a collision object's shape grown by a padding),
 //!   each point of a scan read in the map's frame as the map inserts it
-//!   ([`Reading`]), a scan inserted with points that clear and mark nothing
-//!   (`insert_clearing`),
+//!   ([`Reading`]), the readings of a scan inserted with readings that clear
+//!   and mark nothing (`insert_clearing`),
 //!   the occupied voxels inside a box, `clear`, `clear_intersecting`,
 //!   which clears the voxels a collision object's shape intersects or
 //!   comes within [`TOUCH_M`] of, `occupy_intersecting`, which marks the

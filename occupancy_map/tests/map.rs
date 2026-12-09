@@ -387,6 +387,23 @@ fn a_scan_reads_each_point_as_a_return_or_no_return_at_the_range(tc: TestCase) {
 }
 
 /// The scan of `points` a sensor at `sensor` reads out to `max_range_m`.
+/// Inserts `scan` into `map` together with `clearing`, more points in the scan's sensor
+/// frame that clear and mark nothing, from the readings of both.
+fn insert_clearing(
+    map: &mut VoxelMap,
+    scan: &Scan,
+    clearing: &[[f32; 3]],
+) -> Result<(), InsertError> {
+    let readings: Vec<Reading> = scan.readings().collect();
+    let clearing: Vec<Reading> = Scan {
+        points: clearing,
+        ..*scan
+    }
+    .readings()
+    .collect();
+    map.insert_clearing(scan.frame, scan.sensor.position(), &readings, &clearing)
+}
+
 fn scan_of<'a>(
     frame: &'a FrameName,
     sensor: Transform,
@@ -432,9 +449,12 @@ fn points_that_clear_free_their_rays_and_mark_nothing(tc: TestCase) {
         .insert(&scan_of(&frame, sensor, &clearing, max_range), &[])
         .expect("a scan in the map's frame");
     let mut with_clearing = map();
-    with_clearing
-        .insert_clearing(&scan_of(&frame, sensor, &points, max_range), &clearing)
-        .expect("a scan in the map's frame");
+    insert_clearing(
+        &mut with_clearing,
+        &scan_of(&frame, sensor, &points, max_range),
+        &clearing,
+    )
+    .expect("a scan in the map's frame");
 
     for key in alone.known() {
         assert_eq!(with_clearing.voxel(key), alone.voxel(key), "{key:?}");
@@ -466,8 +486,12 @@ fn a_point_that_clears_frees_its_ray_up_to_its_voxel_and_marks_nothing() {
     let (hit, clearing) = ([0.5_f32, 0.0, 0.0], [1.0_f32, 0.0, 0.0]);
     let frame = frame();
     let mut map = map();
-    map.insert_clearing(&scan_of(&frame, sensor, &[hit], RANGE_M), &[clearing])
-        .expect("a scan in the map's frame");
+    insert_clearing(
+        &mut map,
+        &scan_of(&frame, sensor, &[hit], RANGE_M),
+        &[clearing],
+    )
+    .expect("a scan in the map's frame");
     let along_the_ray: BTreeSet<Key> = (0..20)
         .map(|i| {
             map.key([0.025 + VOXEL_M * f64::from(i), 0.012, 0.012])
@@ -485,7 +509,11 @@ fn a_point_that_clears_frees_its_ray_up_to_its_voxel_and_marks_nothing() {
     let before = voxels(&map);
     let elsewhere = FrameName::parse("elsewhere").expect("a frame name");
     assert!(matches!(
-        map.insert_clearing(&scan_of(&elsewhere, sensor, &[hit], RANGE_M), &[clearing]),
+        insert_clearing(
+            &mut map,
+            &scan_of(&elsewhere, sensor, &[hit], RANGE_M),
+            &[clearing]
+        ),
         Err(InsertError::ScanFrame { .. })
     ));
     assert_eq!(voxels(&map), before);
@@ -631,7 +659,7 @@ fn each_voxel_takes_the_strongest_update_of_a_scan_once(tc: TestCase) {
     };
     let scan = scan_of(&frame, sensor, &seen, max_range_m);
     if clears {
-        map.insert_clearing(&scan, &clearing)
+        insert_clearing(&mut map, &scan, &clearing)
     } else {
         map.insert(&scan, &[&cut])
     }

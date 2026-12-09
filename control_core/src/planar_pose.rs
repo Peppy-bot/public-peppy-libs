@@ -2,7 +2,8 @@
 //! mobile base and of the frames it drives in, composed with another as tf2 composes their
 //! transforms, and seen from another planar frame with its heading read as Nav2's controller
 //! reads a plan's pose in its base's frame, through tf2's lookup, KDL's rotation and tf2's
-//! `getYaw`, in [-pi, pi], each in frame_tree's arithmetic.
+//! `getYaw`, in [-pi, pi], each in frame_tree's arithmetic; and a pose with the sine and the
+//! cosine of its heading computed one time, which places many points.
 
 use std::fmt;
 
@@ -17,6 +18,39 @@ pub struct PlanarPose {
     x: f64,
     y: f64,
     yaw: f64,
+}
+
+/// A planar pose read for placing points: its position, and the sine and
+/// the cosine of its heading ([`PlanarPose::placement`]). It places each point
+/// as its pose does, to the bit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanarPlacement {
+    x: f64,
+    y: f64,
+    sin: f64,
+    cos: f64,
+}
+
+impl PlanarPlacement {
+    /// A point of the placed frame in the frame the pose places it in: turned
+    /// by the heading, then moved by the position.
+    pub fn apply(&self, point: [f64; 2]) -> [f64; 2] {
+        let Self { x, y, sin, cos } = *self;
+        [
+            x + cos * point[0] - sin * point[1],
+            y + sin * point[0] + cos * point[1],
+        ]
+    }
+
+    /// A point of the frame the pose places a frame in, in the placed frame:
+    /// moved back by the position, then turned back by the heading, as
+    /// [`PlanarPlacement::apply`] undone.
+    pub fn apply_inverse(&self, point: [f64; 2]) -> [f64; 2] {
+        let Self { x, y, sin, cos } = *self;
+        let dx = point[0] - x;
+        let dy = point[1] - y;
+        [cos * dx + sin * dy, -sin * dx + cos * dy]
+    }
 }
 
 /// A position and a heading that make no planar pose: a value that is not
@@ -96,23 +130,28 @@ impl PlanarPose {
     }
 
     /// A point of the placed frame in the frame the pose places it in: turned
-    /// by the heading, then moved by the position.
+    /// by the heading, then moved by the position ([`PlanarPlacement::apply`]).
     pub fn apply(&self, point: [f64; 2]) -> [f64; 2] {
-        let (sin, cos) = self.yaw.sin_cos();
-        [
-            self.x + cos * point[0] - sin * point[1],
-            self.y + sin * point[0] + cos * point[1],
-        ]
+        self.placement().apply(point)
     }
 
     /// A point of the frame the pose places a frame in, in the placed frame:
     /// moved back by the position, then turned back by the heading, as
-    /// [`PlanarPose::apply`] undone.
+    /// [`PlanarPose::apply`] undone ([`PlanarPlacement::apply_inverse`]).
     pub fn apply_inverse(&self, point: [f64; 2]) -> [f64; 2] {
+        self.placement().apply_inverse(point)
+    }
+
+    /// This pose with the sine and the cosine of its heading computed one
+    /// time, for a caller that places many points by it.
+    pub fn placement(&self) -> PlanarPlacement {
         let (sin, cos) = self.yaw.sin_cos();
-        let dx = point[0] - self.x;
-        let dy = point[1] - self.y;
-        [cos * dx + sin * dy, -sin * dx + cos * dy]
+        PlanarPlacement {
+            x: self.x,
+            y: self.y,
+            sin,
+            cos,
+        }
     }
 
     /// This pose in the frame that `frame` places: its position turned back
