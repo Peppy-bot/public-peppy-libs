@@ -29,13 +29,30 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
 - `inflation` inflates a grid around its lethal cells, as Nav2's inflation layer does.
 - `costmap` composes an obstacle layer, over a saved grid when one is loaded, and inflates
   them, as Nav2's layered cost map composes its layers.
+- `zones` holds a map's zones (`Zone`): a name, keepout or speed with its `max_speed_m_s`,
+  and a polygon (`ZonePolygon`) of three finite points or more in the map's frame.
+- `mask` holds a value a cell over a `GridGeometry` (`Mask`) and draws a polygon on it as
+  Nav2's vector object server draws a shape (`Mask::put_fill`, `Shape::putFill`): the cells
+  whose centers lie inside the polygon, each run of them overlaid by `Overlay`'s sequence,
+  maximum or minimum, and nothing for a polygon that reaches off the cells.
+  `keepout_mask` draws a map's keepout zones, occupied in a zone and unknown elsewhere, and
+  `speed_mask` its speed zones, the zone's speed in a zone and no limit elsewhere, each zone
+  over the ones before it.
+- `filters` holds Nav2's keepout filter (`filters::keepout::KeepoutFilter`), which raises
+  each cell of a cost grid's window to its mask cell's cost, the mask in the grid's frame or
+  placed in another, and gives raised cells `lethal_override_cost` while
+  `override_lethal_cost` holds and the base stands on a lethal mask cell; and its speed
+  filter (`filters::speed::SpeedFilter`), which gives the speed limit of the mask cell
+  under the base, or the least one along the path ahead within the base's stopping
+  distance, keeping its limit on an unknown cell or off the mask.
 - `goals` holds the poses a plan passes through, in their order, and drops the ones a base
   has passed as Nav2's RemovePassedGoals drops them.
 - `path_geometry` measures a path as nav2_util measures it: `min_by`, the index of the
   least value, the last of equally low ones; `first_after_integrated_distance`, the end of
   the stretch of a path within a distance along it; `calculate_path_length`, a path's
-  length from one of its poses; and `distance_to_path_segment`, a point's distance to a
-  segment.
+  length from one of its poses; `distance_to_path_segment`, a point's distance to a
+  segment; and `closest_segment`, `distance_from_path`'s segment nearest a point, searched
+  forward from a segment within a distance along the path.
 - `kept_path` decides whether a navigation keeps its path, as the branch of Nav2's default
   trees decides it. `GoalNearby` is IsGoalNearby on one plan: each tick finds the plan's
   pose nearest the base among those within `max_robot_pose_search_dist_m` along the plan
@@ -454,4 +471,5 @@ amd64 build, so it runs with no ROS on the machine.
 drawn grids, maps, scenes and plans (`tests/planner.rs`, `tests/goals.rs`,
 `tests/inflation.rs`, `tests/obstacles.rs`, `tests/controller.rs`, `tests/controller_server.rs`,
 `tests/goal_checker.rs`, `tests/progress_checker.rs`, `tests/stop.rs`, `tests/behaviors.rs`,
-`tests/path_geometry.rs`, `tests/kept_path.rs`, `tests/path_progress.rs`).
+`tests/path_geometry.rs`, `tests/kept_path.rs`, `tests/path_progress.rs`, `tests/mask.rs`,
+`tests/keepout_filter.rs`, `tests/speed_filter.rs`).

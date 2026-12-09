@@ -9,6 +9,7 @@ pub mod controllers;
 pub mod finite;
 pub mod footprints;
 pub mod layers;
+pub mod masks;
 pub mod paths;
 pub mod placements;
 pub mod planners;

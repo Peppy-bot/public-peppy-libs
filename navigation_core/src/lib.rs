@@ -19,6 +19,14 @@
 //!   inflation layer inflates one.
 //! - [`costmap`]: an obstacle layer, over a saved grid when one is loaded,
 //!   composed and inflated as Nav2's layered cost map composes its layers.
+//! - [`zones`]: a map's keepout and speed zones, each a polygon in the map's
+//!   frame.
+//! - [`mask`]: masks over a grid's cells with polygons drawn on them, as
+//!   Nav2's vector object server draws its shapes, and the keepout and speed
+//!   masks of a map's zones.
+//! - [`filters`]: Nav2's keepout filter, which raises a cost grid's cells to
+//!   its mask's cost, and its speed filter, which gives the speed limit under
+//!   the base or the least one along the path ahead of it.
 //! - [`goals`]: the poses a plan passes through, in their order, and the
 //!   poses a base has passed dropped from them as Nav2's RemovePassedGoals
 //!   drops them.
@@ -78,12 +86,14 @@ pub mod behaviors;
 pub mod controller;
 pub mod controller_server;
 pub mod costmap;
+pub mod filters;
 mod footprint;
 pub mod goal_checker;
 pub mod goals;
 pub mod grid;
 pub mod inflation;
 pub mod kept_path;
+pub mod mask;
 pub mod obstacles;
 pub mod path_geometry;
 pub mod path_handler;
@@ -94,5 +104,6 @@ pub mod progress_checker;
 mod raster;
 pub mod saved_grid;
 pub mod stop;
+pub mod zones;
 
 pub use footprint::{PaddedFootprint, PaddingError};
