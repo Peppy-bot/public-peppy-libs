@@ -14,7 +14,10 @@
 //! the feed ([`ScriptedFleet::hold_feed`]) keeps the steps made under it
 //! from every follow until its release, and `check_move` answers from the
 //! newest step: a test holds the feed to make a change the node has not
-//! heard.
+//! heard. A silent fleet ([`ScriptedFleet::silence`]) gives each follow it
+//! starts nothing, until it answers again
+//! ([`ScriptedFleet::answer_again`]) and ends each such follow as lost.
+//! `check_move` keeps each request it answers ([`ScriptedFleet::asked`]).
 
 use tokio::sync::watch;
 
@@ -69,6 +72,13 @@ pub struct ScriptedRefusal {
     pub message: String,
 }
 
+/// A request of `check_move`: the instance and the robot it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveAsk {
+    pub instance: Option<String>,
+    pub robot: Option<String>,
+}
+
 /// An answer of `check_move`: its refusal, `None` when it allows the move,
 /// and the revision it reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +99,12 @@ struct Script {
     losses: u64,
     /// The follows the node started so far.
     follows: u64,
+    /// Whether the fleet gives the follows it starts nothing.
+    silent: bool,
+    /// The times the fleet answered again after a silence.
+    answers: u64,
+    /// Each request of `check_move` so far, in order.
+    asks: Vec<MoveAsk>,
 }
 
 impl Script {
@@ -129,6 +145,9 @@ impl ScriptedFleet {
             held_from: None,
             losses: 0,
             follows: 0,
+            silent: false,
+            answers: 0,
+            asks: Vec::new(),
         }))
     }
 
@@ -222,27 +241,45 @@ impl ScriptedFleet {
         self.0.send_modify(|script| script.losses += 1);
     }
 
+    /// The fleet falls silent: each follow it starts from now on gives
+    /// nothing until [`ScriptedFleet::answer_again`]. The follows that run
+    /// give on.
+    pub fn silence(&self) {
+        self.0.send_modify(|script| script.silent = true);
+    }
+
+    /// The fleet answers again: each follow it started while silent ends as
+    /// lost, and each later follow gives its listing.
+    pub fn answer_again(&self) {
+        self.0.send_modify(|script| {
+            script.silent = false;
+            script.answers += 1;
+        });
+    }
+
     /// Starts a follow of the node: its listing reads the newest step the
-    /// feed lets through.
+    /// feed lets through. A silent fleet starts a follow that gives
+    /// nothing.
     pub fn follow(&self) -> Follow {
         let mut opened = None;
         self.0.send_modify(|script| {
             script.follows += 1;
             let next_step = script.let_through();
-            let listing = FleetStep {
+            let listing = (!script.silent).then(|| FleetStep {
                 change: ChangeKind::Listing,
                 robot: String::new(),
                 state: script.steps[next_step - 1].state.clone(),
-            };
-            opened = Some((listing, next_step, script.losses));
+            });
+            let silent_since = script.silent.then_some(script.answers);
+            opened = Some(Follow {
+                fleet: self.clone(),
+                listing,
+                next_step,
+                losses: script.losses,
+                silent_since,
+            });
         });
-        let (listing, next_step, losses) = opened.expect("the follow opens in the step above");
-        Follow {
-            fleet: self.clone(),
-            listing,
-            next_step,
-            losses,
-        }
+        opened.expect("the follow opens in the step above")
     }
 
     /// Resolves once the node has started `count` follows.
@@ -255,11 +292,13 @@ impl ScriptedFleet {
             .expect("the fleet holds the sender of the receiver it waits on");
     }
 
-    /// The answer of `check_move` now, for the robot of the fleet: refused
-    /// with `halted` during a halt, with `leased` while another client
-    /// holds the lease of the robot, in the daemon's words, and allowed
-    /// otherwise, at the newest revision.
-    pub fn check_move(&self) -> MoveAnswer {
+    /// Keeps `ask` and gives the answer of `check_move` now, for the robot
+    /// of the fleet whatever `ask` names: refused with `halted` during a
+    /// halt, with `leased` while another client holds the lease of the
+    /// robot, in the daemon's words, and allowed otherwise, at the newest
+    /// revision.
+    pub fn check_move(&self, ask: MoveAsk) -> MoveAnswer {
+        self.0.send_modify(|script| script.asks.push(ask));
         let script = self.0.borrow();
         let now = script.newest();
         let refusal = match (&now.halted_by, &now.lease) {
@@ -284,6 +323,11 @@ impl ScriptedFleet {
         }
     }
 
+    /// Each request of `check_move` so far, in order.
+    pub fn asked(&self) -> Vec<MoveAsk> {
+        self.0.borrow().asks.clone()
+    }
+
     /// Makes the step of `change` that `after` gives from the newest state,
     /// at the next revision.
     fn step(&self, change: ChangeKind, after: impl FnOnce(FleetState) -> FleetState) {
@@ -306,34 +350,45 @@ impl ScriptedFleet {
 }
 
 /// One follow of `changes`: its listing, then each later step the feed lets
-/// through, until a loss.
+/// through, until a loss; or, started by a silent fleet, nothing until the
+/// fleet answers again or a loss.
 #[derive(Debug)]
 pub struct Follow {
     fleet: ScriptedFleet,
-    listing: FleetStep,
+    /// The listing the follow gives first; none once given, and none for a
+    /// silent follow.
+    listing: Option<FleetStep>,
     /// The step this follow gives next.
     next_step: usize,
     /// The losses before this follow started.
     losses: u64,
+    /// For a follow a silent fleet started, the times it answered again
+    /// before.
+    silent_since: Option<u64>,
 }
 
 impl Follow {
-    /// The listing that starts the follow.
-    pub fn listing(&self) -> &FleetStep {
-        &self.listing
-    }
-
-    /// The next step the feed lets through, once there is one; the loss
-    /// once the fleet lost the follow and every step the feed lets through
-    /// is given.
+    /// The listing first, then the next step the feed lets through, once
+    /// there is one; the loss once the fleet lost the follow and every step
+    /// the feed lets through is given. A silent follow gives the loss once
+    /// the fleet answers again or loses it, and nothing before.
     pub async fn next(&mut self) -> FollowStep {
-        let (next_step, losses) = (self.next_step, self.losses);
+        if let Some(listing) = self.listing.take() {
+            return FollowStep::Change(listing);
+        }
+        let (next_step, losses, silent_since) = (self.next_step, self.losses, self.silent_since);
         let mut script = self.fleet.0.subscribe();
         let script = script
-            .wait_for(|script| script.let_through() > next_step || script.losses > losses)
+            .wait_for(|script| {
+                script.losses > losses
+                    || match silent_since {
+                        Some(answers) => script.answers > answers,
+                        None => script.let_through() > next_step,
+                    }
+            })
             .await
             .expect("the follow holds the sender of the receiver it waits on");
-        if script.let_through() <= next_step {
+        if silent_since.is_some() || script.let_through() <= next_step {
             return FollowStep::Lost;
         }
         let step = script.steps[next_step].clone();
@@ -347,11 +402,11 @@ impl Follow {
 /// action of the fleet mock of the harness of the node that expands it
 /// (`peppygen::mock::deps::fleet::Mock::changes`), until the mock stops.
 /// Each goal of the node starts a follow ([`ScriptedFleet::follow`]), whose
-/// feedback is its listing, then each step it gives: a listing lists the
+/// feedback is each step it gives, its listing first: a listing lists the
 /// robot with no instance and its lease, held by a client on no machine. A
-/// loss fails the goal with `resource_unavailable` and [`FOLLOW_LOST`]; a
-/// cancel of the node ends it cancelled for [`FOLLOW_CANCELLED`]. Gives the
-/// task that serves.
+/// silent fleet accepts the goal and gives it nothing. A loss fails the goal
+/// with `resource_unavailable` and [`FOLLOW_LOST`]; a cancel of the node
+/// ends it cancelled for [`FOLLOW_CANCELLED`]. Gives the task that serves.
 ///
 /// ```ignore
 /// let fleet = ScriptedFleet::open("alpha");
@@ -421,13 +476,6 @@ macro_rules! serve_fleet_changes {
                     continue;
                 };
                 let mut follow = fleet.follow();
-                if goal
-                    .publish_feedback(&feedback(follow.listing()))
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
                 loop {
                     let next = ::tokio::select! {
                         () = goal.cancel_signal() => {
@@ -454,8 +502,8 @@ macro_rules! serve_fleet_changes {
 /// Serves the `check_move` of the [`ScriptedFleet`] `fleet` on
 /// `check_move`, the service of the fleet mock of the harness of the node
 /// that expands it (`peppygen::mock::deps::fleet::Mock::check_move`), until
-/// the mock stops: each request, for an instance or a robot, gets
-/// [`ScriptedFleet::check_move`]. Gives the task that serves.
+/// the mock stops: each request gets [`ScriptedFleet::check_move`] of the
+/// instance and the robot it names. Gives the task that serves.
 ///
 /// ```ignore
 /// control_core::serve_fleet_check_move!(mocks.deps.fleet.check_move, &fleet);
@@ -464,13 +512,16 @@ macro_rules! serve_fleet_changes {
 macro_rules! serve_fleet_check_move {
     ($check_move:expr, $fleet:expr $(,)?) => {{
         use peppygen::consumed_services::fleet::check_move::{ResponseData, ResponseDataRefusal};
-        use $crate::test_support::fleet::{IDLE, ScriptedFleet};
+        use $crate::test_support::fleet::{IDLE, MoveAsk, ScriptedFleet};
 
         let check_move = $check_move;
         let fleet: ScriptedFleet = ::std::clone::Clone::clone($fleet);
         ::tokio::spawn(async move {
-            while let Ok((_request, responder)) = check_move.next_request(IDLE).await {
-                let answer = fleet.check_move();
+            while let Ok((request, responder)) = check_move.next_request(IDLE).await {
+                let answer = fleet.check_move(MoveAsk {
+                    instance: request.instance,
+                    robot: request.robot,
+                });
                 let refusal = answer.refusal.map(|refusal| ResponseDataRefusal {
                     failure_kind: refusal.kind.as_str().to_owned(),
                     message: refusal.message,
@@ -577,11 +628,19 @@ mod tests {
         fleet.start_lease("mcp_inst", "run 8");
     }
 
+    /// A request of `check_move` that names the instance `instance`.
+    fn ask_of(instance: &str) -> MoveAsk {
+        MoveAsk {
+            instance: Some(instance.to_owned()),
+            robot: None,
+        }
+    }
+
     #[test]
     fn a_check_answers_from_the_newest_step_in_the_daemons_words() {
         let fleet = ScriptedFleet::open(ROBOT);
         assert_eq!(
-            fleet.check_move(),
+            fleet.check_move(ask_of("backbone_inst")),
             MoveAnswer {
                 refusal: None,
                 revision: 1
@@ -589,7 +648,7 @@ mod tests {
         );
         fleet.start_lease("director_inst", "run 7");
         assert_eq!(
-            fleet.check_move(),
+            fleet.check_move(ask_of("backbone_inst")),
             MoveAnswer {
                 refusal: Some(ScriptedRefusal {
                     kind: MoveRefusalKind::Leased,
@@ -602,7 +661,7 @@ mod tests {
         fleet.hold_feed();
         fleet.halt(BY);
         assert_eq!(
-            fleet.check_move(),
+            fleet.check_move(ask_of("backbone_inst")),
             MoveAnswer {
                 refusal: Some(halted_refusal()),
                 revision: 4
@@ -611,14 +670,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn each_check_is_kept_with_what_it_names_in_order() {
+        let fleet = ScriptedFleet::open(ROBOT);
+        assert_eq!(fleet.asked(), []);
+        let by_robot = MoveAsk {
+            instance: None,
+            robot: Some(ROBOT.to_owned()),
+        };
+        fleet.check_move(ask_of("backbone_inst"));
+        fleet.check_move(by_robot.clone());
+        assert_eq!(fleet.asked(), [ask_of("backbone_inst"), by_robot]);
+    }
+
     #[tokio::test]
     async fn a_follow_gives_its_listing_then_each_step_in_order() {
         let fleet = ScriptedFleet::open(ROBOT);
         fleet.halt(BY);
         let mut follow = fleet.follow();
         assert_eq!(
-            follow.listing(),
-            &FleetStep {
+            next_now(&mut follow).await,
+            Some(FollowStep::Change(FleetStep {
                 change: ChangeKind::Listing,
                 robot: String::new(),
                 state: FleetState {
@@ -626,7 +698,7 @@ mod tests {
                     halted_by: Some(BY.to_owned()),
                     lease: None
                 }
-            }
+            }))
         );
         assert_eq!(given(&mut follow).await, []);
         fleet.clear_halt();
@@ -655,11 +727,11 @@ mod tests {
         fleet.halt(BY);
         fleet.hold_feed();
         fleet.clear_halt();
-        assert_eq!(given(&mut follow).await, []);
-        let held = fleet.follow();
+        assert_eq!(given(&mut follow).await, [Some((ChangeKind::Listing, 1))]);
+        let mut held = fleet.follow();
         assert_eq!(
-            held.listing().state.revision,
-            1,
+            given(&mut held).await,
+            [Some((ChangeKind::Listing, 1))],
             "a follow's listing reads the newest step the feed lets through"
         );
         fleet.release_feed();
@@ -682,13 +754,58 @@ mod tests {
         fleet.lose_follow();
         assert_eq!(
             given(&mut follow).await,
-            [Some((ChangeKind::HaltStart, 2)), None],
+            [
+                Some((ChangeKind::Listing, 1)),
+                Some((ChangeKind::HaltStart, 2)),
+                None
+            ],
             "the held step is not given"
         );
         fleet.release_feed();
         let mut next = fleet.follow();
-        assert_eq!(next.listing().state.revision, 3);
-        assert_eq!(given(&mut next).await, [], "a later follow runs on");
+        assert_eq!(
+            given(&mut next).await,
+            [Some((ChangeKind::Listing, 3))],
+            "a later follow runs on"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_fleet_gives_its_follows_nothing_until_it_answers_again() {
+        let fleet = ScriptedFleet::open(ROBOT);
+        let mut running = fleet.follow();
+        fleet.silence();
+        fleet.halt(BY);
+        let mut silent = fleet.follow();
+        assert_eq!(given(&mut silent).await, [], "no listing and no step");
+        assert_eq!(
+            given(&mut running).await,
+            [
+                Some((ChangeKind::Listing, 1)),
+                Some((ChangeKind::HaltStart, 2))
+            ],
+            "a follow that runs gives on"
+        );
+        fleet.answer_again();
+        assert_eq!(given(&mut silent).await, [None]);
+        assert_eq!(given(&mut running).await, [], "the running follow runs on");
+        let mut answered = fleet.follow();
+        assert_eq!(given(&mut answered).await, [Some((ChangeKind::Listing, 2))]);
+        fleet.answer_again();
+        assert_eq!(
+            given(&mut answered).await,
+            [],
+            "an answer of a fleet that is not silent ends no follow"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_loss_ends_a_silent_follow() {
+        let fleet = ScriptedFleet::open(ROBOT);
+        fleet.silence();
+        let mut silent = fleet.follow();
+        fleet.lose_follow();
+        assert_eq!(given(&mut silent).await, [None]);
     }
 
     #[tokio::test]

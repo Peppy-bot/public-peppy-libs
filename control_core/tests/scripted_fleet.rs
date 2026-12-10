@@ -8,7 +8,7 @@
 
 use control_core::halt::{FeedEvent, HaltGate, HaltState, MoveCheck};
 use control_core::robot_leases::{ChangeKind, MoveRefusalKind};
-use control_core::test_support::fleet::{FOLLOW_CANCELLED, FOLLOW_LOST, ScriptedFleet};
+use control_core::test_support::fleet::{FOLLOW_CANCELLED, FOLLOW_LOST, MoveAsk, ScriptedFleet};
 use peppygen::consumed_actions::fleet::changes::FeedbackMessage;
 use peppygen::consumed_services::fleet::check_move::{Request, ResponseData};
 use peppygen::mock::deps::fleet::changes::{FailureKind, GoalEvent};
@@ -435,6 +435,11 @@ async fn a_lease_shows_in_the_listing_and_answers_the_check() {
             refusal: Some(MoveRefusalKind::Halted)
         }
     );
+    let asked_by_the_node = MoveAsk {
+        instance: Some("backbone_inst".to_owned()),
+        robot: None,
+    };
+    assert_eq!(fleet.asked(), vec![asked_by_the_node; 3]);
 }
 
 // Behind a held feed, the node's check reads a clear the node has not
@@ -505,4 +510,29 @@ async fn a_cancelled_follow_ends_and_the_server_takes_the_next_goal() {
     );
     let mut second = node.follow();
     assert_eq!(second.heard(&gate).await.change, "listing");
+}
+
+// A silent fleet accepts the node's goal and gives it nothing; once it
+// answers again, the goal fails as a lost follow and the node's next goal
+// gets the listing.
+#[tokio::test]
+async fn a_silent_fleet_accepts_a_follow_and_ends_it_lost_when_it_answers_again() {
+    let fleet = ScriptedFleet::open(ROBOT);
+    fleet.silence();
+    let node = Node::served(&fleet);
+    let gate = HaltGate::default();
+    let mut silent = node.follow();
+    within_wait(fleet.followed(1)).await;
+    assert!(silent.is_quiet().await, "the silent fleet gives nothing");
+    fleet.halt(BY);
+    assert!(silent.is_quiet().await, "nor a step");
+    fleet.answer_again();
+    assert_eq!(
+        silent.next().await,
+        GoalEvent::Failed(FailureKind::ResourceUnavailable, FOLLOW_LOST.to_owned())
+    );
+    let mut answered = node.follow();
+    let listing = answered.heard(&gate).await;
+    assert_eq!((listing.change.as_str(), listing.revision), ("listing", 2));
+    assert_eq!(gate.state(), HaltState::Halted { by: BY.to_owned() });
 }
