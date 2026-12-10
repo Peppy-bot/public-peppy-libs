@@ -12,6 +12,7 @@ control_core = { path = "../control_core" }
 frame_tree = { path = "../frame_tree" }
 libstdcxx_heap = { path = "../libstdcxx_heap" }
 occupancy_map = { path = "../occupancy_map" }
+rustc-hash = "2.1"
 thiserror = "2"
 
 [dev-dependencies]

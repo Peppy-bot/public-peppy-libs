@@ -166,7 +166,7 @@
 //! them, as the monitor reads its sources' newest points from their topics,
 //! which a clear of the cost map leaves as they are.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 
@@ -176,6 +176,7 @@ use control_core::positive_finite::PositiveFinite;
 use frame_tree::FrameName;
 use frame_tree::Transform;
 use occupancy_map::{Bounds, MapError, Reading, Scan, VoxelMap};
+use rustc_hash::FxHashMap;
 
 use crate::footprint::PaddedFootprint;
 use crate::grid::{Cell, CostGrid, FREE, GridError, GridGeometry, LETHAL, MAX_AXIS_CELLS, UNKNOWN};
@@ -730,7 +731,13 @@ impl LiveObstacles {
         let origin = sensor.position();
         let step_z = self.heights.step_plane_z();
         let (mut marking, mut clearing, mut newest_points) = (Vec::new(), Vec::new(), Vec::new());
-        let mut votes = HashMap::new();
+        // The map hashes with FxHash, not with SipHash, the hasher of std:
+        // SipHash resists keys that an attacker selects to collide, but it is
+        // slow for small keys. These keys are the columns of the map where a
+        // sensor's readings stand or cross the floor, which the bounds of the
+        // map hold: neighbor readings give neighbor columns, not keys selected
+        // to collide.
+        let mut votes = FxHashMap::default();
         for (reading, &on_base) in scan.readings().zip(points_on_base) {
             let within_range = self.within_obstacle_range(origin, reading);
             if within_range {
@@ -785,7 +792,7 @@ impl LiveObstacles {
     /// frame's readings.
     fn vote_for_drops(
         &self,
-        votes: &mut HashMap<Cell, FloorVotes>,
+        votes: &mut FxHashMap<Cell, FloorVotes>,
         origin: [f64; 3],
         reading: Reading,
         step_z: f64,
@@ -998,10 +1005,14 @@ impl ObstacleLayer {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use control_core::footprint::Footprint;
     use control_core::non_negative_finite::NonNegativeFinite;
     use frame_tree::UnitQuaternion;
+    use hegel::TestCase;
+    use hegel::generators as gs;
 
     fn odom() -> FrameName {
         FrameName::parse("odom").unwrap()
@@ -1699,5 +1710,116 @@ mod tests {
             lethal_columns(&seen_within(1.0 - 1e-9, sensor, &lower_floor)),
             Vec::new()
         );
+    }
+
+    /// The drops that `readings` of a sensor at `origin` show in `live`, their votes
+    /// counted in an ordered map: the columns through whose floor at least three readings
+    /// within the obstacle range read past the step's plane, more than read short of it and
+    /// stand in it.
+    fn drops_by_ordered_votes(
+        live: &LiveObstacles,
+        origin: [f64; 3],
+        readings: &[Reading],
+    ) -> BTreeSet<Cell> {
+        let step_z = live.heights.step_plane_z();
+        let mut votes: BTreeMap<Cell, FloorVotes> = BTreeMap::new();
+        let within_range = readings
+            .iter()
+            .filter(|&&reading| live.within_obstacle_range(origin, reading));
+        for &reading in within_range {
+            if let Some(cell) = surface_at(reading, step_z).and_then(|at| live.columns.cell_of(at))
+            {
+                votes.entry(cell).or_default().surfaces += 1;
+            }
+            if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
+                && let Some(cell) = live.columns.cell_of(crossing)
+            {
+                votes.entry(cell).or_default().count(read);
+            }
+        }
+        votes
+            .into_iter()
+            .filter(|(_, votes)| votes.show_a_drop())
+            .map(|(cell, _)| cell)
+            .collect()
+    }
+
+    /// Each coordinate of `points` as its bits.
+    fn bits(points: &[[f64; 2]]) -> Vec<[u64; 2]> {
+        points.iter().map(|point| point.map(f64::to_bits)).collect()
+    }
+
+    // Drawn frames of a sensor on a base over the map, at a drawn obstacle range, whose
+    // points stand on the floor, in the band, above it, below the step's plane and past the
+    // map, inside the base's outline and outside it, each repeated a drawn number of times,
+    // as the neighbor pixels of a depth frame read one surface. Each frame gives the drops
+    // that its votes, counted in an ordered map, give, and keeps as the source's newest
+    // points its returns in the band outside the outline and then the center of each drop
+    // outside it, in the order of the cells, bit for bit, whatever the order in which the
+    // map of the votes gives its columns.
+    #[hegel::test(test_cases = 50)]
+    fn a_frame_gives_the_drops_of_its_votes_counted_in_order(tc: TestCase) {
+        let obstacle_max_range_m: f64 = tc.draw(gs::floats().min_value(0.5).max_value(3.0));
+        let mut live = LiveObstacles::new(
+            odom(),
+            bounds(),
+            heights(),
+            PositiveFinite::parse(obstacle_max_range_m).unwrap(),
+            square(),
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+        let [x, y]: [f64; 2] = tc.draw(gs::arrays(gs::floats().min_value(-0.5).max_value(0.5)));
+        let yaw: f64 = tc.draw(gs::floats().min_value(-3.1).max_value(3.1));
+        let base = PlanarPose::new(x, y, yaw).unwrap();
+        let [x, y]: [f64; 2] = tc.draw(gs::arrays(gs::floats().min_value(-0.2).max_value(0.2)));
+        let z: f64 = tc.draw(gs::floats().min_value(0.2).max_value(0.9));
+        let sensor_on_base = Transform::new([x, y, z], UnitQuaternion::IDENTITY).unwrap();
+        let sensor = base.to_transform().compose(&sensor_on_base);
+        let to_sensor = sensor.inverse();
+        let mut points = Vec::new();
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(25)) {
+            let [x, y]: [f64; 2] = tc.draw(gs::arrays(gs::floats().min_value(-1.3).max_value(1.3)));
+            let z: f64 = tc.draw(gs::floats().min_value(-0.5).max_value(0.8));
+            let point = to_sensor.apply([x, y, z]);
+            for _ in 0..tc.draw(gs::integers::<usize>().min_value(1).max_value(4)) {
+                let nudge: [f64; 3] =
+                    tc.draw(gs::arrays(gs::floats().min_value(-0.001).max_value(0.001)));
+                points.push(std::array::from_fn(|i| (point[i] + nudge[i]) as f32));
+            }
+        }
+        let on_base: Vec<[f64; 2]> = points
+            .iter()
+            .map(|point| on_the_floor(sensor_on_base.apply(point.map(f64::from))))
+            .collect();
+        let max_range_m = PositiveFinite::parse(2.0).unwrap();
+        let frame = odom();
+        let readings: Vec<Reading> = Scan {
+            frame: &frame,
+            sensor,
+            points: &points,
+            max_range_m,
+        }
+        .readings()
+        .collect();
+        let drops = drops_by_ordered_votes(&live, sensor.position(), &readings);
+        let mut newest_points: Vec<[f64; 2]> = readings
+            .iter()
+            .zip(&on_base)
+            .filter(|(_, on_base)| !live.footprint.outline_holds(**on_base))
+            .filter_map(|(reading, _)| match *reading {
+                Reading::Return([x, y, z]) if live.heights.is_obstacle(z) => Some([x, y]),
+                _ => None,
+            })
+            .collect();
+        newest_points.extend(
+            drops
+                .iter()
+                .map(|&column| live.columns.center_of(column))
+                .filter(|&center| !live.footprint.outline_holds(base.apply_inverse(center))),
+        );
+        live.insert(0, &points, &on_base, sensor, base, max_range_m);
+        assert_eq!(live.drops, drops);
+        assert_eq!(bits(&live.newest_points[0]), bits(&newest_points));
     }
 }
