@@ -1,7 +1,8 @@
 //! The halt of the stack as a robot's backbone reads it: the gate that holds
 //! the robot while the stack is halted and while the backbone has no fleet
 //! listing, fed by the backbone's follow of robot_leases' `changes` and by
-//! its `check_move` answers, and the reason each hold gives.
+//! its `check_move` answers, the reason and the refusal each hold gives, and
+//! the follow of `changes` itself.
 //!
 //! Each feedback of `changes` gives the listing after its change, and the
 //! listing says whether the stack is halted and which client halted it. The
@@ -13,7 +14,12 @@
 //! that revision or earlier changes nothing: the daemon refuses every move
 //! with `halted` during a halt, and a `leased` or `not_leased` refusal
 //! answers for the robot's lease. A `halted` refusal names no client, and the
-//! feed gives the halt and the client that made it.
+//! feed gives the halt and the client that made it. A check counts only
+//! under the follow it was asked under ([`HaltGate::ticket`]): the revisions
+//! of a daemon start again at its boot (peppy
+//! `crates/core-node-internal/src/services/fleet/book.rs:173-174`), and
+//! peppy's MCP server drops a clearance whose follow changed
+//! (`crates/mcp-server-internal/src/moves.rs:140-143`).
 //!
 //! The gate holds the robot while the newest reading says the stack is
 //! halted, and while it has no reading: from its start until the first
@@ -21,17 +27,40 @@
 //! follow, as a lock of ROS twist_mux counts as locked before its first
 //! message and once its topic is silent for its timeout (twist_mux a8225e2
 //! `include/twist_mux/topic_handle.hpp:85, 109-113, 285-288`). Each write
-//! that starts or ends the hold gives its [`HoldEdge`], so the backbone acts
-//! once at each, and [`HaltGate::first_listing`] resolves at the first
-//! listing, for a backbone that serves nothing before it.
+//! that starts or ends the hold gives its [`HoldEdge`], the start with the
+//! state it holds in, so the backbone acts once at each, and
+//! [`HaltGate::first_listing`] resolves at the first listing, for a backbone
+//! that serves nothing before it.
+//!
+//! [`follow_changes`] follows `changes` into the gate, again
+//! [`FOLLOW_RETRY`] after a start that failed and after each follow that
+//! ended; [`follow_fleet_changes!`](crate::follow_fleet_changes) runs it on a
+//! node's generated `fleet` types.
+
+use std::future::Future;
+use std::time::Duration;
 
 use tokio::sync::watch;
+use tracing::{info, warn};
 
+use crate::latched_log::LatchedLog;
 use crate::robot_leases::{ChangeKind, MoveRefusalKind, UnknownChangeKind, UnknownMoveRefusalKind};
 
-/// Why a backbone holds its robot while it has no fleet listing.
-pub const NO_LISTING_REASON: &str =
-    "the backbone has no fleet listing: it holds the robot until the daemon answers";
+/// Why a backbone holds its robot while it has no fleet listing: the
+/// message of the `resource_unavailable` refusal that limb_motion, postures
+/// and base_motion state.
+pub const NO_LISTING_REASON: &str = "the backbone has no fleet listing: it holds the robot until \
+     the daemon answers; `peppy fleet list` tells whether the stack is halted or the backbone has \
+     no fleet listing";
+
+/// How long a follow of `changes` waits for the daemon to answer its start
+/// and its cancel: the 2 s of waldo_commander's and xr_commander's calls of
+/// the fleet.
+pub const FOLLOW_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a follow of `changes` waits after a start that failed, and after
+/// a follow that ended, before it starts again.
+pub const FOLLOW_RETRY: Duration = Duration::from_secs(1);
 
 /// How a halt of the stack by the client `by` is said:
 /// `the stack is halted by <by> until peppy fleet clear-halt`, and
@@ -115,6 +144,13 @@ impl MoveCheck {
     }
 }
 
+/// The follow of `changes` a `check_move` is asked under, read from the gate
+/// before the ask ([`HaltGate::ticket`]): the gate's count of the listings of
+/// its feed, each the start of a follow. A loss needs no count of its own: the
+/// gate has no reading after it until the listing of the next follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FollowTicket(u64);
+
 /// Whether the gate holds the robot, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HaltState {
@@ -129,38 +165,74 @@ pub enum HaltState {
 }
 
 impl HaltState {
-    /// Whether the gate holds the robot: in every state but
-    /// [`HaltState::Clear`].
-    pub fn holds(&self) -> bool {
-        *self != Self::Clear
+    /// The refusal of a goal while the gate holds in this state: `halted`
+    /// while the stack is halted and `resource_unavailable` with
+    /// [`NO_LISTING_REASON`] while the gate has no listing, as limb_motion,
+    /// postures and base_motion state; `None` while the stack is clear.
+    pub fn refusal(&self) -> Option<HoldRefusal> {
+        match self {
+            Self::Clear => None,
+            Self::Halted { by } => Some(HoldRefusal {
+                kind: HoldRefusalKind::Halted,
+                message: halt_reason(by),
+            }),
+            Self::NoListing => Some(HoldRefusal {
+                kind: HoldRefusalKind::ResourceUnavailable,
+                message: NO_LISTING_REASON.to_string(),
+            }),
+        }
     }
 
     /// Why the gate holds the robot, as a refusal of a goal or a stop of a
     /// move says it; `None` while the stack is clear.
     pub fn hold_reason(&self) -> Option<String> {
+        self.refusal().map(|refusal| refusal.message)
+    }
+}
+
+/// The failure kind a goal is refused with while the gate holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldRefusalKind {
+    /// The stack is halted.
+    Halted,
+    /// The gate has no fleet listing.
+    ResourceUnavailable,
+}
+
+impl HoldRefusalKind {
+    /// The value the contracts name the failure kind by.
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::Clear => None,
-            Self::Halted { by } => Some(halt_reason(by)),
-            Self::NoListing => Some(NO_LISTING_REASON.to_string()),
+            Self::Halted => "halted",
+            Self::ResourceUnavailable => "resource_unavailable",
         }
     }
 }
 
+/// The refusal of a goal while the gate holds: its failure kind and its
+/// message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoldRefusal {
+    pub kind: HoldRefusalKind,
+    pub message: String,
+}
+
 /// A start or an end of the gate's hold of the robot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HoldEdge {
-    /// The hold starts: the robot stops moving.
-    Entered,
+    /// The hold starts, in the state it holds in, `Halted` or `NoListing`:
+    /// the robot stops moving.
+    Entered(HaltState),
     /// The hold ends: the robot may move again.
     Cleared,
 }
 
 impl HoldEdge {
-    /// The edge from a gate that `held` to one that `holds`, `None` when the
-    /// hold did not change.
-    fn between(held: bool, holds: bool) -> Option<Self> {
-        match (held, holds) {
-            (false, true) => Some(Self::Entered),
+    /// The edge from a gate that `held` to `feed`, `None` when the hold did
+    /// not change.
+    fn between(held: bool, feed: &Feed) -> Option<Self> {
+        match (held, feed.holds()) {
+            (false, true) => Some(Self::Entered(feed.state())),
             (true, false) => Some(Self::Cleared),
             _ => None,
         }
@@ -176,18 +248,35 @@ struct Feed {
     newest: Option<HaltReading>,
     /// Whether a listing came since the gate's start.
     listed: bool,
+    /// The listings since the gate's start: the follow a check is asked
+    /// under.
+    generation: u64,
 }
 
 impl Feed {
     /// The feed after `event`.
     fn after(self, event: FeedEvent) -> Self {
-        let listed = self.listed || matches!(event, FeedEvent::Listing(_));
+        let a_listing = matches!(event, FeedEvent::Listing(_));
+        let listed = self.listed || a_listing;
         let newest = match event {
             FeedEvent::Listing(listing) => Some(listing),
             FeedEvent::Change(change) => self.newest.map(|newest| newer(newest, change)),
             FeedEvent::Lost => None,
         };
-        Self { newest, listed }
+        Self {
+            newest,
+            listed,
+            generation: self.generation + u64::from(a_listing),
+        }
+    }
+
+    /// The feed after `check`, asked under `ticket`: a check asked under an
+    /// earlier follow changes nothing.
+    fn confirmed(self, ticket: FollowTicket, check: MoveCheck) -> Self {
+        match check.reading() {
+            Some(reading) if ticket.0 == self.generation => self.after(FeedEvent::Change(reading)),
+            _ => self,
+        }
     }
 
     fn state(&self) -> HaltState {
@@ -243,14 +332,19 @@ impl HaltGate {
         self.step(|feed| feed.after(event))
     }
 
-    /// Counts a `check_move` answer as a change at its revision when it
-    /// reads the stack clear, and gives the edge of the hold it crosses: a
+    /// The follow a `check_move` asked now is asked under, for
+    /// [`HaltGate::confirm`].
+    pub fn ticket(&self) -> FollowTicket {
+        FollowTicket(self.0.borrow().generation)
+    }
+
+    /// Counts a `check_move` answer, asked under `ticket`, as a change at its
+    /// revision when it reads the stack clear and the gate still follows as
+    /// it did at the ticket, and gives the edge of the hold it crosses: a
     /// clear later than the newest reading ends the hold.
     #[must_use = "a node acts once at each edge of its hold"]
-    pub fn confirm(&self, check: MoveCheck) -> Option<HoldEdge> {
-        check
-            .reading()
-            .and_then(|reading| self.follow(FeedEvent::Change(reading)))
+    pub fn confirm(&self, ticket: FollowTicket, check: MoveCheck) -> Option<HoldEdge> {
+        self.step(|feed| feed.confirmed(ticket, check))
     }
 
     /// Whether the gate holds the robot now, and why.
@@ -275,24 +369,218 @@ impl HaltGate {
     }
 
     /// Steps the feed to `after` it, and gives the edge of the hold it
-    /// crosses.
+    /// crosses, with the state after it.
     fn step(&self, after: impl FnOnce(Feed) -> Feed) -> Option<HoldEdge> {
         let mut edge = None;
         self.0.send_modify(|feed| {
             let held = feed.holds();
             *feed = after(std::mem::take(feed));
-            edge = HoldEdge::between(held, feed.holds());
+            edge = HoldEdge::between(held, feed);
         });
         edge
     }
+}
+
+/// A `changes` feedback, as a follow reads it: its change, its revision, and
+/// the halt of the listing after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeFeedback {
+    pub change: String,
+    pub revision: u64,
+    pub halted: bool,
+    pub halted_by: String,
+}
+
+/// The daemon's `changes`, as a node's generated code reaches it, for
+/// [`follow_changes`]: [`follow_fleet_changes!`](crate::follow_fleet_changes)
+/// gives it over the node's `fleet` types.
+pub trait ChangesSource: Send + Sync {
+    type Follow: ChangesFollow;
+
+    /// Starts a follow: the goal the daemon accepted, or why it did not
+    /// start.
+    fn start(&self) -> impl Future<Output = Result<Self::Follow, String>> + Send;
+}
+
+/// A follow of `changes` that the daemon accepted.
+pub trait ChangesFollow: Send {
+    /// The next feedback, or why the follow ended.
+    fn next(&mut self) -> impl Future<Output = Result<ChangeFeedback, String>> + Send;
+
+    /// Cancels the follow, which a follow that ended answers with nothing to
+    /// cancel.
+    fn cancel(self) -> impl Future<Output = ()> + Send;
+}
+
+/// Follows `source` into `gate` until it is dropped: each feedback of a
+/// follow, then the loss of the feed and the cancel of the follow when it
+/// ends, and a new follow [`FOLLOW_RETRY`] after a follow that ended or a
+/// start that failed. A feedback whose change robot_leases does not name is
+/// logged and skipped. `after_each` runs after each feedback and each loss
+/// the gate counts, with the edge of the hold it crossed, which is logged
+/// once; a start that fails and a follow that ends are logged once per run.
+pub async fn follow_changes<S, F>(
+    source: S,
+    gate: HaltGate,
+    mut after_each: impl FnMut(Option<HoldEdge>) -> F + Send,
+) where
+    S: ChangesSource,
+    F: Future<Output = ()> + Send,
+{
+    let failing = LatchedLog::warn("the follow of the fleet's changes");
+    loop {
+        match source.start().await {
+            Ok(mut follow) => {
+                let ended = loop {
+                    let feedback = match follow.next().await {
+                        Ok(feedback) => feedback,
+                        Err(why) => break why,
+                    };
+                    failing.success();
+                    match FeedEvent::parse(
+                        &feedback.change,
+                        feedback.revision,
+                        feedback.halted,
+                        &feedback.halted_by,
+                    ) {
+                        Ok(event) => after_each(logged(gate.follow(event))).await,
+                        Err(unknown) => warn!("the follow of the fleet's changes: {unknown}"),
+                    }
+                };
+                failing.failure(format_args!("the follow ended: {ended}"));
+                after_each(logged(gate.follow(FeedEvent::Lost))).await;
+                follow.cancel().await;
+            }
+            Err(why) => failing.failure(format_args!("the daemon did not start it: {why}")),
+        }
+        tokio::time::sleep(FOLLOW_RETRY).await;
+    }
+}
+
+/// `edge`, once logged: the start of the hold with its reason, and its end.
+fn logged(edge: Option<HoldEdge>) -> Option<HoldEdge> {
+    match &edge {
+        Some(HoldEdge::Entered(state)) => {
+            let reason = state.hold_reason().expect("an entered hold holds");
+            warn!("the fleet hold starts: {reason}");
+        }
+        Some(HoldEdge::Cleared) => info!("the fleet hold ends"),
+        None => {}
+    }
+    edge
+}
+
+/// Follows the daemon's `changes` into the [`HaltGate`] `gate` until the node
+/// stops ([`follow_changes`]), on the daemon target `fleet` of the node that
+/// expands it, through its generated `peppygen::consumed_actions::fleet::changes`;
+/// `runner` is the node's `Arc<peppygen::NodeRunner>`, and `after_each` runs
+/// after each feedback and each loss the gate counts, with the edge of the
+/// hold it crossed. Gives the future that follows.
+///
+/// ```ignore
+/// tokio::spawn(control_core::follow_fleet_changes!(runner.clone(), gate.clone(), |edge| async move {
+///     if let Some(HoldEdge::Entered(state)) = edge { /* end every move */ }
+/// }));
+/// ```
+#[macro_export]
+macro_rules! follow_fleet_changes {
+    ($runner:expr, $gate:expr, $after_each:expr $(,)?) => {{
+        use peppygen::consumed_actions::fleet::changes;
+        use $crate::halt::{ChangeFeedback, ChangesFollow, ChangesSource, FOLLOW_CALL_TIMEOUT};
+
+        struct Source {
+            runner: ::std::sync::Arc<peppygen::NodeRunner>,
+            daemon: peppygen::ProducerRef,
+        }
+
+        struct Follow(changes::ActionHandle);
+
+        impl ChangesSource for Source {
+            type Follow = Follow;
+
+            fn start(
+                &self,
+            ) -> impl ::std::future::Future<
+                Output = ::std::result::Result<Follow, ::std::string::String>,
+            > + Send {
+                let runner = ::std::sync::Arc::clone(&self.runner);
+                let daemon = ::std::clone::Clone::clone(&self.daemon);
+                async move {
+                    let goal = changes::ActionHandle::fire_goal(
+                        &runner,
+                        &daemon,
+                        FOLLOW_CALL_TIMEOUT,
+                        peppygen::DEFAULT_FEEDBACK_BOUND,
+                    )
+                    .await
+                    .map_err(|e| ::std::string::ToString::to_string(&e))?;
+                    match &goal.refusal {
+                        ::std::option::Option::Some(refusal) => ::std::result::Result::Err(
+                            ::std::format!("the daemon refused it: {refusal}"),
+                        ),
+                        ::std::option::Option::None => ::std::result::Result::Ok(Follow(goal)),
+                    }
+                }
+            }
+        }
+
+        impl ChangesFollow for Follow {
+            fn next(
+                &mut self,
+            ) -> impl ::std::future::Future<
+                Output = ::std::result::Result<ChangeFeedback, ::std::string::String>,
+            > + Send {
+                async move {
+                    let feedback = self
+                        .0
+                        .on_next_feedback_message()
+                        .await
+                        .map_err(|e| ::std::string::ToString::to_string(&e))?;
+                    ::std::result::Result::Ok(ChangeFeedback {
+                        change: feedback.change,
+                        revision: feedback.revision,
+                        halted: feedback.listing.halted,
+                        halted_by: feedback.listing.halted_by,
+                    })
+                }
+            }
+
+            fn cancel(self) -> impl ::std::future::Future<Output = ()> + Send {
+                async move {
+                    let _ = self.0.cancel_goal(FOLLOW_CALL_TIMEOUT).await;
+                }
+            }
+        }
+
+        let runner: ::std::sync::Arc<peppygen::NodeRunner> = $runner;
+        let source = Source {
+            daemon: ::std::clone::Clone::clone(changes::bound_producer(&runner)),
+            runner: ::std::sync::Arc::clone(&runner),
+        };
+        let stopping = ::std::clone::Clone::clone(runner.cancellation_token());
+        let follow = $crate::halt::follow_changes(source, $gate, $after_each);
+        async move {
+            ::tokio::select! {
+                () = stopping.cancelled() => {}
+                () = follow => {}
+            }
+        }
+    }};
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
     use hegel::TestCase;
     use hegel::generators as gs;
+    use tokio::time::Instant;
+
+    use crate::sync::lock_ignoring_poison;
+    use crate::test_support::unit::Logged;
 
     const BY: &str = "mcp_inst";
 
@@ -319,11 +607,20 @@ mod tests {
         HaltState::Halted { by: BY.to_string() }
     }
 
+    fn entered_halted() -> Option<HoldEdge> {
+        Some(HoldEdge::Entered(halted()))
+    }
+
     /// A gate that follows a listing of `halted_by` at `revision`.
     fn listed(revision: u64, halted_by: Option<&str>) -> HaltGate {
         let gate = HaltGate::default();
         let _ = gate.follow(listing(revision, halted_by));
         gate
+    }
+
+    /// Counts `check` in `gate` as asked now.
+    fn confirm_now(gate: &HaltGate, check: MoveCheck) -> Option<HoldEdge> {
+        gate.confirm(gate.ticket(), check)
     }
 
     /// Whether `gate` has had its first listing: its wait resolves at the
@@ -349,28 +646,57 @@ mod tests {
     }
 
     #[test]
-    fn a_new_gate_holds_for_want_of_a_listing() {
-        let gate = HaltGate::default();
-        assert_eq!(gate.state(), HaltState::NoListing);
-        assert!(gate.holds());
-        assert!(gate.state().holds());
+    fn each_holding_state_gives_the_refusal_the_contracts_state() {
+        assert_eq!(HaltState::Clear.refusal(), None);
+        assert_eq!(HaltState::Clear.hold_reason(), None);
         assert_eq!(
-            gate.state().hold_reason().as_deref(),
-            Some("the backbone has no fleet listing: it holds the robot until the daemon answers")
+            halted().refusal(),
+            Some(HoldRefusal {
+                kind: HoldRefusalKind::Halted,
+                message: halt_reason(BY)
+            })
+        );
+        assert_eq!(halted().hold_reason(), Some(halt_reason(BY)));
+        let no_listing = "the backbone has no fleet listing: it holds the robot until the daemon \
+                          answers; `peppy fleet list` tells whether the stack is halted or the \
+                          backbone has no fleet listing";
+        assert_eq!(
+            HaltState::NoListing.refusal(),
+            Some(HoldRefusal {
+                kind: HoldRefusalKind::ResourceUnavailable,
+                message: no_listing.to_string()
+            })
+        );
+        assert_eq!(
+            HaltState::NoListing.hold_reason().as_deref(),
+            Some(no_listing)
+        );
+        assert_eq!(
+            [
+                HoldRefusalKind::Halted,
+                HoldRefusalKind::ResourceUnavailable
+            ]
+            .map(HoldRefusalKind::as_str),
+            ["halted", "resource_unavailable"]
         );
     }
 
     #[test]
-    fn a_clear_listing_ends_the_hold_and_a_halt_starts_it() {
+    fn a_new_gate_holds_for_want_of_a_listing() {
+        let gate = HaltGate::default();
+        assert_eq!(gate.state(), HaltState::NoListing);
+        assert!(gate.holds());
+    }
+
+    #[test]
+    fn a_clear_listing_ends_the_hold_and_a_halt_starts_it_in_its_state() {
         let gate = HaltGate::default();
         assert_eq!(gate.follow(listing(1, None)), Some(HoldEdge::Cleared));
         assert_eq!(gate.state(), HaltState::Clear);
         assert!(!gate.holds());
-        assert_eq!(gate.state().hold_reason(), None);
-        assert_eq!(gate.follow(change(2, Some(BY))), Some(HoldEdge::Entered));
+        assert_eq!(gate.follow(change(2, Some(BY))), entered_halted());
         assert_eq!(gate.state(), halted());
         assert!(gate.holds());
-        assert_eq!(gate.state().hold_reason(), Some(halt_reason(BY)));
         assert_eq!(gate.follow(change(3, None)), Some(HoldEdge::Cleared));
     }
 
@@ -400,7 +726,7 @@ mod tests {
         assert_eq!(gate.follow(change(5, Some(BY))), None);
         assert_eq!(gate.follow(change(4, Some(BY))), None);
         assert_eq!(gate.state(), HaltState::Clear);
-        assert_eq!(gate.follow(change(6, Some(BY))), Some(HoldEdge::Entered));
+        assert_eq!(gate.follow(change(6, Some(BY))), entered_halted());
     }
 
     #[test]
@@ -415,14 +741,13 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_feed_holds_until_the_listing_of_the_next_follow() {
+    fn a_lost_feed_holds_in_no_listing_until_the_listing_of_the_next_follow() {
         let gate = listed(1, None);
-        assert_eq!(gate.follow(FeedEvent::Lost), Some(HoldEdge::Entered));
-        assert_eq!(gate.state(), HaltState::NoListing);
         assert_eq!(
-            gate.state().hold_reason().as_deref(),
-            Some(NO_LISTING_REASON)
+            gate.follow(FeedEvent::Lost),
+            Some(HoldEdge::Entered(HaltState::NoListing))
         );
+        assert_eq!(gate.state(), HaltState::NoListing);
         assert_eq!(gate.follow(listing(2, None)), Some(HoldEdge::Cleared));
         assert_eq!(gate.state(), HaltState::Clear);
     }
@@ -437,7 +762,7 @@ mod tests {
         );
         assert_eq!(
             gate.follow(change(3, Some(BY))),
-            Some(HoldEdge::Entered),
+            entered_halted(),
             "a change after the listing of revision 2 counts"
         );
     }
@@ -451,7 +776,7 @@ mod tests {
         ] {
             let gate = listed(3, Some(BY));
             assert_eq!(
-                gate.confirm(check(5, refusal)),
+                confirm_now(&gate, check(5, refusal)),
                 Some(HoldEdge::Cleared),
                 "{refusal:?}"
             );
@@ -468,7 +793,7 @@ mod tests {
             );
             assert_eq!(
                 gate.follow(change(6, Some(BY))),
-                Some(HoldEdge::Entered),
+                entered_halted(),
                 "{refusal:?}"
             );
         }
@@ -477,16 +802,19 @@ mod tests {
     #[test]
     fn a_check_refused_halted_changes_nothing() {
         let clear = listed(3, None);
-        assert_eq!(clear.confirm(check(5, Some(MoveRefusalKind::Halted))), None);
+        assert_eq!(
+            confirm_now(&clear, check(5, Some(MoveRefusalKind::Halted))),
+            None
+        );
         assert_eq!(clear.state(), HaltState::Clear);
         assert_eq!(
             clear.follow(change(4, Some(BY))),
-            Some(HoldEdge::Entered),
+            entered_halted(),
             "the newest reading stays at revision 3"
         );
         let halted_gate = listed(3, Some(BY));
         assert_eq!(
-            halted_gate.confirm(check(5, Some(MoveRefusalKind::Halted))),
+            confirm_now(&halted_gate, check(5, Some(MoveRefusalKind::Halted))),
             None
         );
         assert_eq!(halted_gate.state(), halted());
@@ -500,16 +828,42 @@ mod tests {
     #[test]
     fn a_check_no_later_than_the_newest_reading_changes_nothing() {
         let gate = listed(5, Some(BY));
-        assert_eq!(gate.confirm(check(5, None)), None);
-        assert_eq!(gate.confirm(check(4, None)), None);
+        assert_eq!(confirm_now(&gate, check(5, None)), None);
+        assert_eq!(confirm_now(&gate, check(4, None)), None);
         assert_eq!(gate.state(), halted());
     }
 
     #[test]
     fn a_check_with_no_listing_changes_nothing() {
         let gate = HaltGate::default();
-        assert_eq!(gate.confirm(check(5, None)), None);
+        assert_eq!(confirm_now(&gate, check(5, None)), None);
         assert_eq!(gate.state(), HaltState::NoListing);
+    }
+
+    #[test]
+    fn a_check_asked_under_an_earlier_follow_changes_nothing() {
+        for restart in [listing(1, Some(BY)), FeedEvent::Lost] {
+            let gate = listed(7, Some(BY));
+            let ticket = gate.ticket();
+            let _ = gate.follow(restart.clone());
+            let _ = gate.follow(listing(1, Some(BY)));
+            assert_eq!(
+                gate.confirm(ticket, check(9, None)),
+                None,
+                "a check of the follow before {restart:?}, which a restarted daemon's revisions \
+                 pass"
+            );
+            assert_eq!(gate.state(), halted());
+            assert_eq!(confirm_now(&gate, check(9, None)), Some(HoldEdge::Cleared));
+        }
+        let gate = listed(7, Some(BY));
+        let ticket = gate.ticket();
+        let _ = gate.follow(change(8, Some(BY)));
+        assert_eq!(
+            gate.confirm(ticket, check(9, None)),
+            Some(HoldEdge::Cleared),
+            "a change keeps the follow"
+        );
     }
 
     #[test]
@@ -570,21 +924,170 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished());
         let _ = gate.follow(listing(2, Some(BY)));
-        waiting
-            .await
-            .expect("the wait ends at the first listing, halted or not");
+        tokio::task::yield_now().await;
+        assert!(
+            waiting.is_finished(),
+            "the wait ends at the first listing, halted or not"
+        );
         let _ = gate.follow(FeedEvent::Lost);
         assert!(has_first_listing(&gate).await);
     }
 
-    /// One write of the property test: an event of the feed, or a check.
+    /// A feedback of `change` at `revision`, halted by `halted_by`.
+    fn feedback(change: &str, revision: u64, halted_by: Option<&str>) -> ChangeFeedback {
+        ChangeFeedback {
+            change: change.to_string(),
+            revision,
+            halted: halted_by.is_some(),
+            halted_by: halted_by.unwrap_or_default().to_string(),
+        }
+    }
+
+    /// What a scripted follow gives: each feedback, then the end that ends it;
+    /// a follow with no end waits on after its last feedback.
+    type Script = (Vec<ChangeFeedback>, Option<&'static str>);
+
+    /// A daemon's `changes` whose starts take, in turn, each of `starts`: a
+    /// follow of its script, or the reason a start fails. A start past the
+    /// last waits. Each start's time is kept, and each cancel counted.
+    #[derive(Clone, Default)]
+    struct ScriptedChanges {
+        starts: Arc<Mutex<VecDeque<Result<Script, &'static str>>>>,
+        started_at: Arc<Mutex<Vec<Instant>>>,
+        cancels: Arc<Mutex<usize>>,
+    }
+
+    struct ScriptedFollow {
+        feedback: VecDeque<ChangeFeedback>,
+        end: Option<&'static str>,
+        cancels: Arc<Mutex<usize>>,
+    }
+
+    impl ChangesSource for ScriptedChanges {
+        type Follow = ScriptedFollow;
+
+        async fn start(&self) -> Result<ScriptedFollow, String> {
+            lock_ignoring_poison(&self.started_at).push(Instant::now());
+            let next = lock_ignoring_poison(&self.starts).pop_front();
+            let Some(start) = next else {
+                return std::future::pending().await;
+            };
+            let (feedback, end) = start.map_err(str::to_string)?;
+            Ok(ScriptedFollow {
+                feedback: feedback.into(),
+                end,
+                cancels: Arc::clone(&self.cancels),
+            })
+        }
+    }
+
+    impl ChangesFollow for ScriptedFollow {
+        async fn next(&mut self) -> Result<ChangeFeedback, String> {
+            if let Some(feedback) = self.feedback.pop_front() {
+                return Ok(feedback);
+            }
+            match self.end {
+                Some(end) => Err(end.to_string()),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn cancel(self) {
+            *lock_ignoring_poison(&self.cancels) += 1;
+        }
+    }
+
+    #[test]
+    fn the_follow_waits_a_second_before_it_follows_again() {
+        assert_eq!(FOLLOW_RETRY, Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_follow_counts_each_feedback_and_follows_again_a_second_after_an_end_or_a_failed_start()
+     {
+        let (logged, _capture) = Logged::capture();
+        let changes = ScriptedChanges::default();
+        lock_ignoring_poison(&changes.starts).extend([
+            Ok((
+                vec![
+                    feedback("listing", 1, None),
+                    feedback("halt", 2, Some(BY)),
+                    feedback("halt_start", 3, Some(BY)),
+                ],
+                Some("the daemon ended it"),
+            )),
+            Err("the daemon is gone"),
+            Ok((
+                vec![feedback("listing", 4, None)],
+                Some("the daemon ended it again"),
+            )),
+        ]);
+        let gate = HaltGate::default();
+        let edges = Arc::new(Mutex::new(Vec::new()));
+        let following = tokio::spawn(follow_changes(changes.clone(), gate.clone(), {
+            let edges = Arc::clone(&edges);
+            move |edge| {
+                lock_ignoring_poison(&edges).push(edge);
+                std::future::ready(())
+            }
+        }));
+        tokio::time::sleep(FOLLOW_RETRY * 5).await;
+        let started_at = lock_ignoring_poison(&changes.started_at).clone();
+        let waits: Vec<Duration> = started_at
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect();
+        assert_eq!(
+            waits,
+            [FOLLOW_RETRY, FOLLOW_RETRY, FOLLOW_RETRY],
+            "after the end of the first follow, after the failed start, and after the end of \
+             the second follow"
+        );
+        assert_eq!(
+            *lock_ignoring_poison(&edges),
+            [
+                Some(HoldEdge::Cleared),
+                entered_halted(),
+                None,
+                Some(HoldEdge::Cleared),
+                Some(HoldEdge::Entered(HaltState::NoListing))
+            ],
+            "the listing, the halt, the loss of the halted feed, the next listing and its loss; \
+             the unknown change is skipped"
+        );
+        assert_eq!(gate.state(), HaltState::NoListing);
+        assert_eq!(*lock_ignoring_poison(&changes.cancels), 2);
+        assert_eq!(
+            logged.lines_holding("fleet change 'halt' is none of robot_leases'"),
+            1
+        );
+        assert_eq!(
+            logged.lines_holding(&format!("the fleet hold starts: {}", halt_reason(BY))),
+            1
+        );
+        assert_eq!(
+            logged.lines_holding(&format!("the fleet hold starts: {NO_LISTING_REASON}")),
+            1
+        );
+        assert_eq!(logged.lines_holding("the fleet hold ends"), 2);
+        assert_eq!(
+            logged.lines_holding("the follow of the fleet's changes failing"),
+            2,
+            "the end and the failed start after it are one run, and the second follow's \
+             feedback starts the next"
+        );
+        following.abort();
+    }
+
+    /// One write of the property test: an event of the feed, or a check with
+    /// the write before which its ticket was read.
     #[derive(Clone, Debug)]
     enum Write {
         Feed(FeedEvent),
-        Check(MoveCheck),
+        Check { check: MoveCheck, asked_at: usize },
     }
 
-    fn draw_write(tc: &TestCase) -> Write {
+    fn draw_write(tc: &TestCase, at: usize) -> Write {
         let revision = tc.draw(gs::integers::<u64>().max_value(8));
         let draw_reading = || HaltReading {
             revision,
@@ -596,28 +1099,33 @@ mod tests {
             0 => Write::Feed(FeedEvent::Listing(draw_reading())),
             1 => Write::Feed(FeedEvent::Change(draw_reading())),
             2 => Write::Feed(FeedEvent::Lost),
-            _ => Write::Check(MoveCheck {
-                revision,
-                refusal: tc.draw(gs::optional(gs::sampled_from(
-                    &[
-                        MoveRefusalKind::Halted,
-                        MoveRefusalKind::Leased,
-                        MoveRefusalKind::NotLeased,
-                    ][..],
-                ))),
-            }),
+            _ => Write::Check {
+                check: MoveCheck {
+                    revision,
+                    refusal: tc.draw(gs::optional(gs::sampled_from(
+                        &[
+                            MoveRefusalKind::Halted,
+                            MoveRefusalKind::Leased,
+                            MoveRefusalKind::NotLeased,
+                        ][..],
+                    ))),
+                },
+                asked_at: tc.draw(gs::integers::<usize>().max_value(at)),
+            },
         }
+    }
+
+    fn restarts(write: &Write) -> bool {
+        matches!(write, Write::Feed(FeedEvent::Listing(_) | FeedEvent::Lost))
     }
 
     /// The state the writes give, read off them whole: no listing when the
     /// last listing or loss is a loss or there is none; else the reading of
     /// the latest revision among that listing, the changes after it and the
-    /// checks after it not refused `halted`, each check a clear, and the
-    /// first of them at that revision.
+    /// checks after it not refused `halted` whose ticket was read after it,
+    /// each check a clear, and the first of them at that revision.
     fn state_of_writes(writes: &[Write]) -> HaltState {
-        let Some(restart) = writes.iter().rposition(|write| {
-            matches!(write, Write::Feed(FeedEvent::Listing(_) | FeedEvent::Lost))
-        }) else {
+        let Some(restart) = writes.iter().rposition(restarts) else {
             return HaltState::NoListing;
         };
         let Write::Feed(FeedEvent::Listing(first)) = &writes[restart] else {
@@ -627,10 +1135,12 @@ mod tests {
             .iter()
             .filter_map(|write| match write {
                 Write::Feed(FeedEvent::Change(read)) => Some(read.clone()),
-                Write::Check(check) if check.refusal != Some(MoveRefusalKind::Halted) => {
+                Write::Check { check, asked_at }
+                    if check.refusal != Some(MoveRefusalKind::Halted) && *asked_at > restart =>
+                {
                     Some(reading(check.revision, None))
                 }
-                Write::Feed(_) | Write::Check(_) => None,
+                Write::Feed(_) | Write::Check { .. } => None,
             });
         let newest = later.fold(first.clone(), |newest, read| {
             if read.revision > newest.revision {
@@ -646,26 +1156,28 @@ mod tests {
     }
 
     // Over any writes, the gate's state is the newest reading since the last
-    // listing, each write gives the edge of the change of the hold it makes
-    // and no other, and the first listing's wait resolves once a listing
-    // came.
+    // listing, a check counting only when its ticket was read since then,
+    // each write gives the edge of the change of the hold it makes, with the
+    // state it holds in, and no other, and the first listing's wait resolves
+    // once a listing came.
     #[hegel::test]
     fn the_gate_keeps_the_newest_reading_and_marks_each_change_of_its_hold(tc: TestCase) {
         let count = tc.draw(gs::integers::<usize>().max_value(40));
-        let writes: Vec<Write> = (0..count).map(|_| draw_write(&tc)).collect();
+        let writes: Vec<Write> = (0..count).map(|at| draw_write(&tc, at)).collect();
         let gate = HaltGate::default();
+        let mut tickets = Vec::new();
         for (at, write) in writes.iter().enumerate() {
+            tickets.push(gate.ticket());
             let held = gate.holds();
             let edge = match write.clone() {
                 Write::Feed(event) => gate.follow(event),
-                Write::Check(check) => gate.confirm(check),
+                Write::Check { check, asked_at } => gate.confirm(tickets[asked_at], check),
             };
             let state = state_of_writes(&writes[..=at]);
             assert_eq!(gate.state(), state);
             assert_eq!(gate.holds(), state != HaltState::Clear);
-            assert_eq!(gate.state().holds(), gate.holds());
             let expected_edge = match (held, gate.holds()) {
-                (false, true) => Some(HoldEdge::Entered),
+                (false, true) => Some(HoldEdge::Entered(state)),
                 (true, false) => Some(HoldEdge::Cleared),
                 _ => None,
             };
