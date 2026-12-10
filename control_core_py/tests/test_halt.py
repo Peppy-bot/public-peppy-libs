@@ -325,6 +325,46 @@ async def test_the_follow_counts_each_feedback_and_follows_again_after_an_end_or
     )
 
 
+async def answered(revision: int, failure_kind: str | None) -> tuple[int, str | None]:
+    return revision, failure_kind
+
+
+async def test_a_confirm_counts_the_answer_under_the_ticket_read_before_the_ask(capsys):
+    gate = listed(3, BY)
+    assert await halt._confirm(gate, lambda: answered(5, None)) == Cleared()
+    assert gate.state() == Clear()
+    assert sum("the fleet hold ends" in line for line in capsys.readouterr().out.splitlines()) == 1
+    leased = listed(3, BY)
+    assert await halt._confirm(leased, lambda: answered(5, "leased")) == Cleared(), (
+        "a leased refusal answers for the lease"
+    )
+    refollowed = listed(3, BY)
+
+    def ask_through_a_refollow():
+        refollowed.follow(listing(1, BY))
+        return answered(5, None)
+
+    assert await halt._confirm(refollowed, ask_through_a_refollow) is None, (
+        "a follow that starts during the ask makes its answer stale"
+    )
+    assert refollowed.state() == HALTED
+
+
+async def test_a_confirm_with_no_answer_or_an_unknown_kind_leaves_the_gate_as_it_is(capsys):
+    gate = listed(3, BY)
+
+    async def unanswered() -> tuple[int, str | None]:
+        raise TimeoutError("the daemon is gone")
+
+    assert await halt._confirm(gate, unanswered) is None
+    assert await halt._confirm(gate, lambda: answered(5, "rejected")) is None
+    assert await halt._confirm(gate, lambda: answered(5, "halted")) is None
+    assert gate.state() == HALTED
+    logged = capsys.readouterr().out
+    assert logged.count("the fleet's check_move gave no answer: the daemon is gone") == 1
+    assert logged.count("check_move refusal kind 'rejected' is none of robot_leases'") == 1
+
+
 def test_the_follow_waits_a_second_before_it_follows_again():
     assert FOLLOW_RETRY_S == 1.0
 

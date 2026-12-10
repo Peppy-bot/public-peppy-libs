@@ -26,7 +26,9 @@ each, and `HaltGate.first_listing` returns at the first listing, for a backbone 
 nothing before it.
 
 `follow_fleet_changes` follows `changes` into the gate, again FOLLOW_RETRY_S after a start that
-failed and after each follow that ended, through the node's generated package.
+failed and after each follow that ended, and `confirm_fleet_halt` asks `check_move` by the node's
+own instance and counts the answer under the ticket read before the ask, each through the node's
+generated package.
 """
 
 from __future__ import annotations
@@ -38,7 +40,12 @@ from enum import StrEnum
 from types import ModuleType
 from typing import Any
 
-from control_core_py.robot_leases import ChangeKind, MoveRefusalKind, UnknownChangeKind
+from control_core_py.robot_leases import (
+    ChangeKind,
+    MoveRefusalKind,
+    UnknownChangeKind,
+    UnknownMoveRefusalKind,
+)
 from control_core_py.runtime import Latch, _unless_cancelled, log
 
 # Why a backbone holds its robot while it has no fleet listing: the message of the
@@ -395,3 +402,42 @@ async def follow_fleet_changes(
         lambda: _follow_changes(start, gate, after_each, lambda: asyncio.sleep(FOLLOW_RETRY_S)),
         node_runner.cancellation_token(),
     )
+
+
+async def _confirm(
+    gate: HaltGate, ask: Callable[[], Awaitable[tuple[int, str | None]]]
+) -> HoldEdge | None:
+    """Counts in `gate` the `check_move` answer that `ask` gives, as the revision it reads and the
+    failure kind of its refusal, under the ticket read before the ask, and gives the edge of the
+    hold it crosses, which is logged once. An ask with no answer, or an answer whose failure kind
+    robot_leases does not name, is logged and leaves the gate as it is."""
+    ticket = gate.ticket()
+    try:
+        revision, failure_kind = await ask()
+    except Exception as e:
+        log(f"the fleet's check_move gave no answer: {e}")
+        return None
+    try:
+        check = MoveCheck.parse(revision, failure_kind)
+    except UnknownMoveRefusalKind as unknown:
+        log(f"the fleet's check_move: {unknown}")
+        return None
+    return _logged(gate.confirm(ticket, check))
+
+
+async def confirm_fleet_halt(peppygen: ModuleType, node_runner: Any, gate: HaltGate) -> HoldEdge | None:
+    """Asks the daemon's `check_move` whether the robot of the node whose generated package is
+    `peppygen` may move, by the node's own instance, within FOLLOW_CALL_TIMEOUT_S, and counts the
+    answer in `gate` under the ticket read before the ask: the edge of the hold it crosses. A call
+    with no answer leaves the gate as it is."""
+    check_move = peppygen.consumed_services.fleet.check_move
+
+    async def ask() -> tuple[int, str | None]:
+        request = check_move.Request(instance=node_runner.bound_instance_id(), robot=None)
+        answer = await check_move.poll(
+            node_runner, check_move.bound_producer(node_runner), request, FOLLOW_CALL_TIMEOUT_S
+        )
+        refused = answer.data.refusal
+        return answer.data.revision, None if refused is None else refused.failure_kind
+
+    return await _confirm(gate, ask)
