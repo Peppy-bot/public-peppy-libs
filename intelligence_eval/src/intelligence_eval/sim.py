@@ -14,12 +14,10 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
-from intelligence_brain.mcp import McpClient, McpToolError
-
+from .mcp import McpClient, McpToolError
 from .snapshot import ObjectState, Snapshot
 
 SIM_ENDPOINT = "http://127.0.0.1:8902/simulation/v1/mcp"
-CLIENT_INFO = {"name": "intelligence-eval", "version": "0.1.0"}
 CATALOGUE_PATTERN = re.compile(r'catalogue:\s*"([0-9a-f]+)"')
 # world.apply waits up to 660 s for the robots' brains to start.
 APPLY_DEADLINE_S = 900.0
@@ -71,7 +69,7 @@ class Sim:
 
     def __init__(self, endpoint: str = SIM_ENDPOINT, *, client: McpClient | None = None, started_by: str = "intelligence-eval"):
         self.endpoint = endpoint
-        self.client = client or McpClient(endpoint, timeout_s=60.0, client_info=CLIENT_INFO)
+        self.client = client or McpClient(endpoint, timeout_s=60.0)
         self.started_by = started_by
         self._catalogue: str | None = None
         self._ids: dict[str, str] = {}

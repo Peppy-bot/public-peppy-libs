@@ -29,8 +29,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from intelligence_brain.mcp import McpClient
-
 from .baseline import StudioConfig, run_studio, scenario_id_of, studio_result, studio_scenario
 from .cleanup import clear_leftovers
 from .brain_client import TERMINAL_KIND, BrainClient, BrainError
@@ -39,6 +37,7 @@ from .disruption import run_disruption
 from .reach import ReachProbe, required_places
 from .lock import episode_lock
 from .judge import UPRIGHT_DEG, has_upright_pose, judge, on_table
+from .mcp import McpClient
 from .sim import Sim, SimError
 from .snapshot import ObjectState, Snapshot
 from .tasks import Scenario, generate
@@ -625,6 +624,4 @@ async def run_suite(
 
 
 def open_clients(sim_endpoint: str, robot_endpoint: str = ROBOT_ENDPOINT) -> tuple[Sim, McpClient]:
-    from .sim import CLIENT_INFO
-
-    return Sim(sim_endpoint), McpClient(robot_endpoint, timeout_s=60.0, client_info=CLIENT_INFO)
+    return Sim(sim_endpoint), McpClient(robot_endpoint, timeout_s=60.0)

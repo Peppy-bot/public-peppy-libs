@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from intelligence_brain.mcp import McpClient, McpToolError
+from .mcp import McpClient, McpToolError
 
 LEFTOVER_PREFIXES = ("brainlib/", "brain/", "intelligence_eval/")
 CLOSED_OPENING = 0.05

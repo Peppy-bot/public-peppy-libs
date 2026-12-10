@@ -14,7 +14,8 @@ dependencies = [
     "numpy>=2.0",
     # The chest picture of the record and the visibility check of T5.
     "opencv-python-headless>=4.10",
-    # The async MCP client of the simulation and robot endpoints.
+    # brainlib (its geometry and the RobotError convention), which the
+    # intelligence_brain project holds.
     "intelligence-brain",
 ]
 

@@ -117,7 +117,7 @@ def read_secrets(path: Path) -> dict:
 
 async def list_runs(endpoint: str) -> list[dict]:
     """The director's runs (`workflow.runs`); empty when it does not answer."""
-    from intelligence_brain.mcp import McpClient
+    from .mcp import McpClient
 
     try:
         listing = await McpClient(endpoint, timeout_s=30.0).run_tool("workflow.runs", {}, deadline_s=30.0)
@@ -135,7 +135,7 @@ async def abort_own_runs(endpoint: str, before: set[str]) -> list[dict]:
     """Abort each run of the director that has not ended and that the
     episode started (not in `before`, the run ids listed before the eval
     program started); other clients' runs are never touched."""
-    from intelligence_brain.mcp import McpClient
+    from .mcp import McpClient
 
     client = McpClient(endpoint, timeout_s=30.0)
     answers = []

@@ -15,9 +15,9 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from intelligence_brain.mcp import McpClient, McpToolError
 
 from .geometry import transform_matrix
+from .mcp import McpClient, McpToolError
 from .snapshot import ObjectState
 
 ROBOT_ENDPOINT = "http://127.0.0.1:8900/robot_control/v1/mcp"

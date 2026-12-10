@@ -26,14 +26,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from intelligence_brain.mcp import McpClient
-
 from .assets import asset_by_id
 from .cleanup import clear_leftovers
 from .camera import capture_chest, save_picture, visible_pixels
 from .disruption import inject
 from .lock import episode_lock
 from .judge import UPRIGHT_DEG, Judgement, has_upright_pose, judge, on_table, table_top_z
+from .mcp import McpClient
 from .reach import ReachProbe
 from .runner import STOP, Prepared, judged_state, now_iso, prepare
 from .sim import Sim
