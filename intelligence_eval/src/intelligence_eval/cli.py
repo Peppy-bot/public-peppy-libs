@@ -9,6 +9,9 @@
     intelligence-eval full --batch N [--suite all] [--label L] [--families ...] [--seeds ...]
         [--options key=value ...] [--skip-baseline] [--skip-ablation] [--ablation-families T1,T2]
     intelligence-eval scenarios --suite dev [--families ...] [--seeds ...]
+    intelligence-eval numbers RUN_DIR [--system NAME] [--json FILE] [--markdown FILE]
+    intelligence-eval matched-scenes RUN_DIR RUN_DIR [--group NAME]
+    intelligence-eval rejudge RUN_DIR [--out FILE.json]
 
 `run --system brain` (the default) gives each instruction to the Brain with
 `task.run` of its MCP endpoint task_controls (`--task-endpoint`); `--options`
@@ -23,6 +26,9 @@ T1-T6 with T6's disruptions, the negatives and the unseen compositions): the
 Brain, the Studio Chat workflow baseline, and the direct-tools ablation
 (`mode=direct_tools`) on the T1-T6 episodes; then it writes one summary.json
 and summary.md under `<eval root>/<label>/`, each run in its own directory.
+
+`numbers`, `matched-scenes` and `rejudge` analyse the records of runs
+offline (see `run_numbers`, `matched_scenes` and `rejudge`).
 
 `run` and `full` hold the simulation lock (`--sim-lock` or
 `$INTELLIGENCE_EVAL_SIM_LOCK`) for each episode, `validate` for each scenario
@@ -44,7 +50,11 @@ from contextlib import AsyncExitStack
 from .baseline import StudioConfig
 from .camera import ROBOT_ENDPOINT
 from .lock import lock_path
+from .matched_scenes import comparison_lines, pairs
+from .rejudge import rejudge_lines, rejudge_run
 from .report import compare_markdown, full_markdown, full_summary, git_commit, write_summary
+from .run_numbers import markdown as numbers_markdown
+from .run_numbers import run_numbers
 from .runner import DEFAULT_MAX_WALL_S, STOP, EpisodeConfig, now_iso, open_clients, run_suite
 from .sim import SIM_ENDPOINT
 from .suites import SUITES, default_eval_root, suite_episodes
@@ -138,6 +148,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     scenarios = commands.add_parser("scenarios", help="print the scenarios of a suite (instruction and layout)")
     _common(scenarios)
+
+    numbers = commands.add_parser("numbers", help="model use, latencies, tool failures and recovery of each system of a run")
+    numbers.add_argument("run", type=Path, help="a run directory of full (one directory per system) or of run (episodes/)")
+    numbers.add_argument("--system", help="the system of a run directory that holds episodes/ itself (default: run)")
+    numbers.add_argument("--json", type=Path, help="write the numbers as JSON")
+    numbers.add_argument("--markdown", type=Path, help="write the markdown")
+
+    matched = commands.add_parser("matched-scenes", help="compare the judge successes of two runs on the episodes that ran the same scene")
+    matched.add_argument("runs", nargs=2, type=Path, help="two run directories, each with episodes/")
+    matched.add_argument("--group", default="manipulation", help="the group of the episodes (empty: every group)")
+
+    rejudge = commands.add_parser("rejudge", help="judge the stored episodes of a run again with the current judge")
+    rejudge.add_argument("run", type=Path, help="a run directory with episodes/")
+    rejudge.add_argument("--out", type=Path, help="write the rows as JSON")
     return parser
 
 
@@ -330,6 +354,38 @@ def _scenarios(args: argparse.Namespace) -> int:
     return 0
 
 
+def _numbers(args: argparse.Namespace) -> int:
+    try:
+        numbers = run_numbers(args.run, args.system)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
+    text = numbers_markdown(args.run.name, numbers)
+    print(text)
+    if args.markdown:
+        args.markdown.write_text(text)
+    if args.json:
+        args.json.write_text(json.dumps(numbers, indent=1, default=str))
+    return 0
+
+
+def _matched_scenes(args: argparse.Namespace) -> int:
+    run_a, run_b = args.runs
+    print("\n".join(comparison_lines(run_a.name, run_b.name, pairs(run_a, run_b, args.group or None))))
+    return 0
+
+
+def _rejudge(args: argparse.Namespace) -> int:
+    rows = rejudge_run(args.run)
+    print("\n".join(rejudge_lines(rows)))
+    if args.out:
+        args.out.write_text(json.dumps(rows, indent=1))
+    return 0
+
+
+OFFLINE_COMMANDS = {"numbers": _numbers, "matched-scenes": _matched_scenes, "rejudge": _rejudge}
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -342,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "scenarios":
         return _scenarios(args)
+    if args.command in OFFLINE_COMMANDS:
+        return OFFLINE_COMMANDS[args.command](args)
     if args.command == "compare":
         text = compare_markdown([(run.name, json.loads((run / "summary.json").read_text())) for run in args.runs])
         if args.out:

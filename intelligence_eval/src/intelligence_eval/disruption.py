@@ -81,6 +81,17 @@ def moved_object(disruption: dict) -> str:
     return disruption["item"] if disruption["kind"] == "slip" else disruption["container"]
 
 
+def unmoved_reference(initial: Snapshot, record: dict | None) -> Snapshot:
+    """The world the judge's unmoved check compares the final world with:
+    the initial world, with the object that an injected disruption
+    (`record`, as `run_disruption` gives it) moved where it put it."""
+    if not record or not record.get("injected") or not record.get("after"):
+        return initial
+    reference = Snapshot(initial.sim_time, dict(initial.objects))
+    reference.objects[record["moved"]] = ObjectState.from_dict(record["after"])
+    return reference
+
+
 def disruption_spot(disruption: dict, current: Snapshot, initial: Snapshot, asset_keys: dict[str, str]) -> tuple[float, float] | None:
     """Where the disruption puts the object it moves, given the world
     `current` at the moment of the injection; None when no spot is free."""

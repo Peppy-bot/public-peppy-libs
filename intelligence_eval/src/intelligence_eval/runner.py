@@ -33,13 +33,13 @@ from typing import Any, Awaitable, Callable
 from .baseline import StudioConfig, run_studio, scenario_id_of, studio_result, studio_scenario
 from .cleanup import clear_leftovers
 from .camera import ROBOT_ENDPOINT, capture_chest, save_picture, visible_pixels
-from .disruption import run_disruption
+from .disruption import run_disruption, unmoved_reference
 from .reach import ReachProbe, required_places
 from .lock import episode_lock
 from .judge import UPRIGHT_DEG, has_upright_pose, judge, on_table
 from .mcp import McpClient
 from .sim import Sim, SimError
-from .snapshot import ObjectState, Snapshot
+from .snapshot import Snapshot
 from .task_client import TERMINAL_EVENT, RunAnswer, TaskClient, TaskError, json_object
 from .tasks import Scenario, generate
 from .worlds import TABLE_TOP_Z, LayoutError
@@ -556,13 +556,7 @@ async def run_episode(sim: Sim, robot: McpClient, brain: TaskClient | None, fami
         stage = "judge"
         judge_started = time.monotonic()
         earlier, final, settle = await judged_state(sim)
-        reference = prepared.initial
-        disruption = record.get("disruption") or {}
-        if disruption.get("injected") and disruption.get("after"):
-            reference = Snapshot(prepared.initial.sim_time, dict(prepared.initial.objects))
-            moved = ObjectState.from_dict(disruption["after"])
-            reference.objects[disruption["moved"]] = moved
-        judgement = judge(scenario.check, prepared.initial, final, earlier, reference)
+        judgement = judge(scenario.check, prepared.initial, final, earlier, unmoved_reference(prepared.initial, record.get("disruption")))
         record.update(final_settle=settle, final_earlier=earlier.to_dict(), final=final.to_dict(), judgement=judgement.to_dict())
         record["timings"]["judge_s"] = round(time.monotonic() - judge_started, 2)
         record["chest_final"] = await chest_record(sim, robot, episode_dir / f"{episode_id}.final.jpg", None, final)
