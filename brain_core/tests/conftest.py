@@ -16,6 +16,7 @@ import pytest
 from hypothesis import settings
 
 from control_core_py.geometry import Placement, PoseTarget, Stamped, UnitQuaternion
+from control_core_py.halt import halt_reason
 
 from brain_core.brain import Brain
 from brain_core.manipulators.none import NoneManipulator
@@ -174,7 +175,7 @@ QUIET_CARRY = CarryReports(not_followed, "cup")
 PLACE_MEASURED_AT = 2.5
 
 # What a backbone's refusal `halted` of a move says while the stack is halted.
-HALT = "the stack is halted until peppy fleet clear-halt"
+HALT = halt_reason("")
 
 
 class FakeManipulator:

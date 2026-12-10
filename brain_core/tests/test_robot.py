@@ -6,6 +6,7 @@ from dataclasses import fields
 from types import SimpleNamespace
 
 import pytest
+from control_core_py.halt import NO_LISTING_REASON
 from conftest import HALT
 from fake_peppygen import CollisionShape as CollisionShapeRequest
 from fake_peppygen import (
@@ -632,7 +633,7 @@ async def test_an_arm_move_a_gripper_move_and_a_run_the_backbone_refuses_halted_
     (Moved(MoveEnd.REFUSED, HALT, "halted"), True),
     (Moved(MoveEnd.COMPLETED), False),
     (Moved(MoveEnd.REFUSED, "a leader streams left_arm", "leader_streaming"), False),
-    (Moved(MoveEnd.REFUSED, "the backbone has no fleet listing: it holds the robot until the daemon answers", "resource_unavailable"), False),
+    (Moved(MoveEnd.REFUSED, NO_LISTING_REASON, "resource_unavailable"), False),
     (Moved(MoveEnd.FAILED, "no plan reaches the target", "unreachable"), False),
     (Moved(MoveEnd.LOST, "move_arm gave no result"), False),
 ])
