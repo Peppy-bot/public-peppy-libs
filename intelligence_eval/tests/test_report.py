@@ -95,3 +95,21 @@ def test_operation_latencies_are_aggregated(tmp_path):
     stats = summary["families"]["T1"]["op_latency_s"]["robot.capture"]
     assert stats["n"] == 2 and stats["median"] == 1.0
     assert "| robot.capture | 2 |" in markdown(summary)
+
+
+def test_failed_attempts_from_the_feedback_of_a_task():
+    from fakes import cell_ends
+
+    events = [
+        {"task": "t-1", "event": "task_starts", "message": "", "details": "{}"},
+        cell_ends({"op": "robot.move_arm", "outcome": "failed", "failure_kind": "collision", "elapsed_s": 1.5}, {"op": "robot.capture", "outcome": "ok", "failure_kind": "", "elapsed_s": 0.2}),
+        cell_ends({"op": "robot.move_gripper", "outcome": "ok", "failure_kind": "", "elapsed_s": 0.4}, ok=False, error="RobotError: skills.place_on: failed (no_target): no free spot"),
+        {"task": "t-1", "event": "task_ends", "message": "", "details": "{}"},
+    ]
+    found = failed_attempts(events)
+    assert [item["what"] for item in found] == ["failed_motion", "skill_failed"]
+    assert found[0] == {"what": "failed_motion", "op": "robot.move_arm", "failure_kind": "collision"} and found[1]["skill"] == "skills.place_on"
+
+    from intelligence_eval.report import op_latencies
+
+    assert op_latencies(events) == {"robot.move_arm": [1.5], "robot.capture": [0.2], "robot.move_gripper": [0.4]}

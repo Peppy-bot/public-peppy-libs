@@ -1,35 +1,14 @@
+import asyncio
 import json
 
 import pytest
-from fakes import FakeBrain, FakeRobot, FakeSim, sse
+from fakes import FakeDirector, FakeRobot, FakeSim, cell_ends
 from helpers import TOP
 
-from intelligence_eval.brain_client import BrainClient, BrainError, parse_sse
 from intelligence_eval.report import write_summary
 from intelligence_eval.runner import MAX_LAYOUT_ATTEMPTS, EpisodeConfig, feasibility, run_episode
 from intelligence_eval.tasks import generate
 from intelligence_eval.worlds import planned_snapshot
-
-
-def test_sse_parser():
-    lines = sse([{"kind": "op", "op": "robot.capture"}]).decode().splitlines() + [": keepalive", "", "event: progress", 'data: {"message": "a"}', "", "data: not json", ""]
-    events = parse_sse(lines)
-    assert [event["kind"] for event in events] == ["op", "progress", "message"]
-    assert events[1]["message"] == "a"
-    assert events[2]["text"] == "not json"
-
-
-async def test_brain_client_start_and_events():
-    brain = FakeBrain(events=[{"kind": "task_start"}, {"kind": "op", "op": "robot.move_arm", "outcome": "ok"}])
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
-        answer = await client.start("Put the apple on the plate.", options={"max_wall_s": 60})
-        assert answer["task_id"] == "task-1"
-        assert brain.started[0] == {"robot": "alpha", "task": "Put the apple on the plate.", "origin": "evaluation", "options": {"max_wall_s": 60}}
-        kinds = [event["kind"] async for event in client.events("task-1")]
-        assert kinds == ["task_start", "op", "task_end"]
-        with pytest.raises(BrainError) as error:
-            await client.get("missing")
-        assert error.value.status == 404
 
 
 def config(tmp_path, **options):
@@ -50,19 +29,22 @@ def finish_t1(sim: FakeSim, scenario_family="T1", seed=0):
 
 async def test_episode_success_is_judged_and_recorded(tmp_path):
     sim = FakeSim()
-    events = [{"kind": "op", "op": "robot.move_gripper", "outcome": "ok", "args": {"opening": 0.0}, "result": {"final_opening": 0.4}}]
-    brain = FakeBrain(events=events, on_start=finish_t1(sim))
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    events = [cell_ends({"op": "robot.move_gripper", "outcome": "ok", "failure_kind": "", "elapsed_s": 0.5})]
+    brain = FakeDirector(events=events, on_start=finish_t1(sim))
+    async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["status"] == "completed", record["infrastructure_failure"]
     assert record["judgement"]["success"], record["judgement"]
     assert record["brain"]["result"]["outcome"] == "success"
     assert record["brain"]["saw_task_end"] and not record["brain"]["stopped_by_evaluator"]
+    assert record["brain"]["task_id"] == FakeDirector.TASK and record["brain"]["status"] == "finished"
+    assert record["brain_url"] == "http://director/task_controls/v1/mcp"
     assert "error" in record["chest_initial"]
     assert "check" not in json.dumps(brain.started)
     saved = json.loads((tmp_path / "episodes" / "T1-s0.json").read_text())
     assert saved["scenario"]["check"]["kind"] == "place"
-    assert (tmp_path / "episodes" / "T1-s0.events.jsonl").read_text().count("\n") == 2
+    lines = (tmp_path / "episodes" / "T1-s0.events.jsonl").read_text().splitlines()
+    assert [json.loads(line)["event"] for line in lines] == ["task_starts", "cell_ends", "task_ends"]
     summary = write_summary(tmp_path, {"label": "test"})
     assert summary["families"]["T1"]["judged_success"] == 1
     assert summary["families"]["T1"]["first_attempt_success"] == 1
@@ -70,8 +52,8 @@ async def test_episode_success_is_judged_and_recorded(tmp_path):
 
 async def test_false_success_when_nothing_moved(tmp_path):
     sim = FakeSim()
-    brain = FakeBrain(outcome="success")
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    brain = FakeDirector(outcome="success")
+    async with brain.client() as client:
         await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
     summary = write_summary(tmp_path, {"label": "test"})
     assert summary["families"]["T1"]["false_success"] == 1
@@ -80,11 +62,11 @@ async def test_false_success_when_nothing_moved(tmp_path):
 
 async def test_evaluator_stops_a_task_past_its_time(tmp_path):
     sim = FakeSim()
-    brain = FakeBrain(hold=True)
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    brain = FakeDirector(hold=True)
+    async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=0))
-    assert record["brain"]["stopped_by_evaluator"]
-    assert brain.stops and "time limit" in brain.stops[0]["reason"]
+    assert record["brain"]["stopped_by_evaluator"] and record["brain"]["stop_answer"] == {"stopped": True, "state": "ended"}
+    assert brain.stops == [{"task": FakeDirector.TASK, "reason": "the evaluator's time limit of 0 s passed"}]
     assert record["brain"]["result"]["outcome"] == "cancelled"
     assert record["status"] == "completed"
     summary = write_summary(tmp_path, {"label": "test"})
@@ -93,8 +75,8 @@ async def test_evaluator_stops_a_task_past_its_time(tmp_path):
 
 async def test_rejected_layouts_are_recorded_and_the_next_attempt_runs(tmp_path):
     sim = FakeSim(refuse_applies=1)
-    brain = FakeBrain(outcome="failed")
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    brain = FakeDirector(outcome="failed")
+    async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["layout_rejections"][0]["stage"] == "apply"
     assert record["scenario"]["attempt"] == 1
@@ -103,8 +85,8 @@ async def test_rejected_layouts_are_recorded_and_the_next_attempt_runs(tmp_path)
 
 async def test_every_layout_rejected_is_an_infrastructure_failure(tmp_path):
     sim = FakeSim(refuse_applies=MAX_LAYOUT_ATTEMPTS)
-    brain = FakeBrain()
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    brain = FakeDirector()
+    async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["status"] == "infrastructure_failure"
     assert record["infrastructure_failure"]["stage"] == "world"
@@ -115,14 +97,34 @@ async def test_every_layout_rejected_is_an_infrastructure_failure(tmp_path):
 async def test_unreachable_brain_is_an_infrastructure_failure(tmp_path):
     import httpx
 
+    from intelligence_eval.task_client import TaskClient
+
     def refuse(request):
         raise httpx.ConnectError("refused")
 
     sim = FakeSim()
-    async with BrainClient("http://brain", transport=httpx.MockTransport(refuse)) as client:
+    async with TaskClient("http://director/task_controls/v1/mcp", transport=httpx.MockTransport(refuse)) as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["status"] == "infrastructure_failure"
     assert record["infrastructure_failure"]["stage"] == "brain_start"
+    assert "cannot reach" in record["infrastructure_failure"]["message"]
+
+
+async def test_a_task_that_gives_no_event_is_closed_and_never_judged(tmp_path, monkeypatch):
+    from intelligence_eval import runner
+
+    monkeypatch.setattr(runner, "START_WAIT_S", 0.0)
+    brain = FakeDirector()
+
+    async def silent(request_id, token):
+        await asyncio.Event().wait()
+        yield b""
+
+    brain._run = silent
+    async with brain.client() as client:
+        record = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
+    assert record["infrastructure_failure"]["stage"] == "brain_start"
+    assert "no event" in record["infrastructure_failure"]["message"] and "judgement" not in record
 
 
 async def test_t6_slip_is_injected_once_the_item_is_lifted(tmp_path):
@@ -130,7 +132,7 @@ async def test_t6_slip_is_injected_once_the_item_is_lifted(tmp_path):
     scenario = generate("T6", seed)
     item = scenario.check["item"]
     sim = FakeSim()
-    brain = FakeBrain(hold=True)
+    brain = FakeDirector(hold=True)
     lifted = {"done": False}
 
     def lift_on_first_poll(fake, name):
@@ -147,7 +149,7 @@ async def test_t6_slip_is_injected_once_the_item_is_lifted(tmp_path):
         brain.release.set()
 
     sim.move_object = move_and_release
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T6", seed, config(tmp_path, max_wall_s=600))
     disruption = record["disruption"]
     assert disruption["triggered"] and disruption["injected"], disruption
@@ -177,64 +179,116 @@ def test_feasibility_flags_drift_and_toppling():
     assert "did not settle" in text and "planned spot" in text and "tilted" in text
 
 
-async def test_broken_event_stream_waits_for_the_task_to_finish(tmp_path, monkeypatch):
+async def test_a_broken_call_reads_the_task_status_until_it_ended(tmp_path, monkeypatch):
     import httpx
 
     from intelligence_eval import runner
 
     monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
     sim = FakeSim()
-    brain = FakeBrain(on_start=finish_t1(sim))
-    polls = {"count": 0}
-    inner = brain.handler
+    brain = FakeDirector(on_start=finish_t1(sim))
+    brain.running_reads = 2
+    inner = brain._run
 
-    def handler(request):
-        if request.url.path.endswith("/events"):
-            return httpx.Response(500, text="boom")
-        if request.url.path == "/v1/tasks/task-1":
-            polls["count"] += 1
-            if polls["count"] < 3:
-                return httpx.Response(200, json={"task_id": "task-1", "status": "running"})
-        return inner(request)
+    async def broken(request_id, token):
+        stream = inner(request_id, token)
+        yield await anext(stream)
+        raise httpx.ReadError("the connection broke")
 
-    async with BrainClient("http://brain", transport=httpx.MockTransport(handler)) as client:
+    brain._run = broken
+    async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=600))
-    assert "HTTP 500" in record["brain"]["stream_error"]
-    assert polls["count"] == 3
+    assert "the connection broke" in record["brain"]["stream_error"]
+    assert brain.status_reads == 3 and not brain.stops
+    assert record["brain"]["status"] == "finished" and record["brain"]["result"]["outcome"] == "success"
     assert record["status"] == "completed"
     assert record["judgement"]["success"]
 
 
-async def test_lease_refusal_is_an_infrastructure_failure(tmp_path):
+async def test_a_broken_call_of_a_task_that_runs_on_is_stopped_at_the_time_limit(tmp_path, monkeypatch):
+    import httpx
+
+    from intelligence_eval import runner
+
+    monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
+    brain = FakeDirector(hold=True)
+    brain.running_reads = 10**6
+    inner = brain._run
+
+    async def broken(request_id, token):
+        stream = inner(request_id, token)
+        yield await anext(stream)
+        raise httpx.ReadError("the connection broke")
+
+    brain._run = broken
+    async with brain.client() as client:
+        record = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=0))
+    assert record["brain"]["stopped_by_evaluator"] and brain.stops[0]["reason"] == "the evaluator's time limit passed"
+    assert record["brain"]["status"] == "finished" and record["brain"]["result"]["outcome"] == "cancelled"
+    assert record["status"] == "completed"
+
+
+async def test_a_task_that_does_not_end_after_its_stop_is_an_infrastructure_failure(tmp_path, monkeypatch):
+    import httpx
+
+    from intelligence_eval import runner
+
+    monkeypatch.setattr(runner, "STOP_WAIT_S", 0.0)
+    brain = FakeDirector(hold=True)
+    inner = brain._run
+
+    async def broken(request_id, token):
+        stream = inner(request_id, token)
+        yield await anext(stream)
+        raise httpx.ReadError("the connection broke")
+
+    brain._run = broken
+    original = brain.tool
+
+    def never_ends(name, args):
+        answer = original(name, args)
+        return {"state": "stopping", "details": "{}"} if name == "task.status" else answer
+
+    brain.tool = never_ends
+    async with brain.client() as client:
+        record = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=0))
+    assert record["brain"]["status"] == "stopping" and record["brain"]["result"] is None
+    assert record["status"] == "infrastructure_failure" and record["infrastructure_failure"]["stage"] == "brain_task"
+
+
+async def test_a_refused_task_is_an_infrastructure_failure(tmp_path):
     sim = FakeSim()
-    brain = FakeBrain(outcome="refused")
-    original = brain.result
-
-    def refused():
-        result = original()
-        result["lease"] = {"refusal": {"code": "refused", "kind": "leased", "message": "robot alpha is leased by sim_harness_inst"}}
-        return result
-
-    brain.result = refused
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    brain = FakeDirector(failure="task_refused")
+    async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["status"] == "infrastructure_failure"
-    assert record["infrastructure_failure"]["stage"] == "robot_lease"
+    assert record["infrastructure_failure"] == {"stage": "task_refused", "message": "task_refused: robot alpha is leased by another client"}
+    assert record["brain"]["failure"]["failure_kind"] == "task_refused"
+    # The result.json of a failed goal comes from its task_ends event.
+    assert record["brain"]["result"]["task_id"] == FakeDirector.TASK
     summary = write_summary(tmp_path, {"label": "test"})
-    assert summary["families"]["T1"]["infrastructure_by_stage"] == {"robot_lease": 1}
+    assert summary["families"]["T1"]["infrastructure_by_stage"] == {"task_refused": 1}
+
+
+async def test_a_stopped_task_is_the_brains_result(tmp_path):
+    brain = FakeDirector(outcome="failed", failure="task_stopped")
+    async with brain.client() as client:
+        record = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
+    assert record["status"] == "completed" and record["infrastructure_failure"] is None
+    assert record["brain"]["failure"]["failure_kind"] == "task_stopped" and record["brain"]["result"]["outcome"] == "failed"
 
 
 async def test_a_stop_request_ends_the_suite_between_episodes(tmp_path, monkeypatch):
     from intelligence_eval import runner
 
     sim = FakeSim()
-    brain = FakeBrain()
+    brain = FakeDirector()
     monkeypatch.setattr(runner.STOP, "requested", False)
 
     async def stop_after_first(record):
         runner.STOP.requested = True
 
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    async with brain.client() as client:
         records = await runner.run_suite([("T1", 0), ("T1", 1)], config(tmp_path), sim=sim, robot=FakeRobot(), brain=client, on_episode=stop_after_first)
     assert [record["episode_id"] for record in records] == ["T1-s0"]
 
@@ -246,8 +300,8 @@ async def test_a_held_setup_stops_the_layout_attempts(tmp_path):
         async def apply_world(self, text):
             raise SimError("world.apply", "failed", "claimed", "the applier holds the setup claim for the run of 'Set up a tabletop'")
 
-    brain = FakeBrain()
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    brain = FakeDirector()
+    async with brain.client() as client:
         record = await run_episode(ClaimedSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["infrastructure_failure"]["stage"] == "setup_claimed"
     assert len(record["layout_rejections"]) == 1 and not brain.started
@@ -295,9 +349,9 @@ async def test_layout_from_runs_the_scene_of_another_run_without_redrawing(tmp_p
     source, scenario = _source_run(tmp_path, "T3", 0, 2)
     monkeypatch.setattr(runner, "ReachProbe", RejectingProbe)
     sim = PosedSim()
-    brain = FakeBrain(outcome="failed")
+    brain = FakeDirector(outcome="failed")
     cfg = EpisodeConfig(out=tmp_path / "out", options={}, label="matched", grace_s=0.0, layout_from=source)
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T3", 0, cfg)
     assert record["status"] == "completed", record["infrastructure_failure"]
     assert record["scenario"]["attempt"] == 2 and record["instruction"] == scenario.instruction

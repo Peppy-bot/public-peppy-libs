@@ -1,9 +1,10 @@
 """Episodes: stand a scenario's world up, give the system under test its
 instruction, judge the outcome from ground truth, keep a record.
 
-The system is the Brain, through its task service (`system` "brain"), or the
-Studio Chat workflow baseline, through the platform's eval program
-(`system` "studio_workflow", see `baseline`).
+The system is the Brain, through `task.run` of its MCP endpoint
+task_controls (`system` "brain", see `task_client`), or the Studio Chat
+workflow baseline, through the platform's eval program (`system`
+"studio_workflow", see `baseline`).
 
 One rollout per scenario. A world whose layout the simulation does not stand
 up as planned (the apply fails, or objects do not settle upright on the table
@@ -31,7 +32,6 @@ from typing import Any, Awaitable, Callable
 
 from .baseline import StudioConfig, run_studio, scenario_id_of, studio_result, studio_scenario
 from .cleanup import clear_leftovers
-from .brain_client import TERMINAL_KIND, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT, capture_chest, save_picture, visible_pixels
 from .disruption import run_disruption
 from .reach import ReachProbe, required_places
@@ -40,6 +40,7 @@ from .judge import UPRIGHT_DEG, has_upright_pose, judge, on_table
 from .mcp import McpClient
 from .sim import Sim, SimError
 from .snapshot import ObjectState, Snapshot
+from .task_client import TERMINAL_EVENT, RunAnswer, TaskClient, TaskError, json_object
 from .tasks import Scenario, generate
 from .worlds import TABLE_TOP_Z, LayoutError
 
@@ -58,6 +59,8 @@ FEASIBLE_TILT_DEG = 10.0
 # after the budget the task was given.
 DEFAULT_MAX_WALL_S = 900.0
 OUTER_GRACE_S = 120.0
+# The first event of a task (task_starts) comes as soon as its run started.
+START_WAIT_S = 60.0
 STOP_WAIT_S = 90.0
 SETTLE_AFTER_END_S = 2.0
 STABILITY_WINDOW_S = 1.0
@@ -326,69 +329,100 @@ class EpisodeConfig:
         return float(self.options.get("max_wall_s", DEFAULT_MAX_WALL_S)) + self.grace_s
 
 
-async def follow_task(brain: BrainClient, task_id: str, events_path: Path, timeout_s: float) -> dict:
-    """Store the task's events until `task_end`; stop the task through the
-    API when `timeout_s` passes first."""
-    record: dict = {"event_count": 0, "stopped_by_evaluator": False, "stream_error": None, "saw_task_end": False}
-    events_path.parent.mkdir(parents=True, exist_ok=True)
-
-    async def consume() -> None:
-        with events_path.open("w") as sink:
-            async for event in brain.events(task_id):
-                sink.write(json.dumps(event, default=str) + "\n")
-                sink.flush()
-                record["event_count"] += 1
-                if event.get("kind") == TERMINAL_KIND:
-                    record["saw_task_end"] = True
-
-    consumer = asyncio.create_task(consume())
+async def follow_call(brain: TaskClient, call: asyncio.Task, started: asyncio.Event, record: dict, timeout_s: float) -> RunAnswer | None:
+    """Wait for a `task.run` call: for its first event at most
+    START_WAIT_S, then for its end at most `timeout_s`, and stop the task
+    with `task.stop` when that passes. The call's answer, or None when the
+    call broke or did not end (`record["stream_error"]` says why)."""
+    waiter = asyncio.create_task(started.wait())
     try:
-        await asyncio.wait_for(asyncio.shield(consumer), timeout=timeout_s)
+        await asyncio.wait({call, waiter}, timeout=START_WAIT_S, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        waiter.cancel()
+    if not call.done() and not started.is_set():
+        # Closing the call cancels its goal on the endpoint.
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        record["stream_error"] = f"the task gave no event within {START_WAIT_S:.0f} s; the evaluator closed the call"
+        return None
+    try:
+        return await asyncio.wait_for(asyncio.shield(call), timeout=timeout_s)
     except asyncio.TimeoutError:
-        record["stopped_by_evaluator"] = True
-        try:
-            record["stop_answer"] = await brain.stop(task_id, f"the evaluator's time limit of {timeout_s:.0f} s passed")
-        except BrainError as error:
-            record["stop_error"] = str(error)
-        try:
-            await asyncio.wait_for(consumer, timeout=STOP_WAIT_S)
-        except asyncio.TimeoutError:
-            consumer.cancel()
-            record["stream_error"] = f"no task_end within {STOP_WAIT_S} s of the stop"
-        except BrainError as error:
-            record["stream_error"] = str(error)
-    except BrainError as error:
+        pass
+    except TaskError as error:
         record["stream_error"] = str(error)
-    return record
+        return None
+    await stop_task(brain, record, f"the evaluator's time limit of {timeout_s:.0f} s passed")
+    try:
+        return await asyncio.wait_for(call, timeout=STOP_WAIT_S)
+    except asyncio.TimeoutError:
+        record["stream_error"] = f"the call did not end within {STOP_WAIT_S:.0f} s of the stop"
+    except TaskError as error:
+        record["stream_error"] = str(error)
+    return None
 
 
-async def wait_result(brain: BrainClient, task_id: str, timeout_s: float) -> dict:
-    """The task's record once it finished, or as it stands after `timeout_s`."""
+async def stop_task(brain: TaskClient, record: dict, reason: str) -> None:
+    """Stop the task with `task.stop`; the answer or the error goes to the record."""
+    record["stopped_by_evaluator"] = True
+    try:
+        record["stop_answer"] = await brain.stop(record["task_id"], reason)
+    except TaskError as error:
+        record["stop_error"] = str(error)
+
+
+async def run_task(brain: TaskClient, instruction: str, config: EpisodeConfig, events_path: Path) -> tuple[dict, RunAnswer | None]:
+    """Run the task through `task.run` and store each of its events in
+    `events_path`, one JSON feedback message per line. The record of the
+    call (`task_id` from its first event) and the call's answer, None when
+    it broke or did not end."""
+    record: dict = {"task_id": None, "event_count": 0, "saw_task_end": False, "stopped_by_evaluator": False, "stream_error": None, "task_ends": None}
+    started = asyncio.Event()
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    with events_path.open("w") as sink:
+
+        def on_event(event: dict) -> None:
+            sink.write(json.dumps(event, default=str) + "\n")
+            sink.flush()
+            record["event_count"] += 1
+            if record["task_id"] is None and event.get("task"):
+                record["task_id"] = str(event["task"])
+                started.set()
+            if event.get("event") == TERMINAL_EVENT:
+                record["saw_task_end"] = True
+                record["task_ends"] = json_object(event.get("details"))
+
+        call = asyncio.create_task(brain.run(instruction, robot=config.robot, options=config.options, on_event=on_event))
+        try:
+            answer = await follow_call(brain, call, started, record, config.outer_timeout_s)
+        finally:
+            if not call.done():
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+    return record, answer
+
+
+async def wait_ended(brain: TaskClient, task_id: str, timeout_s: float) -> dict:
+    """The task's `task.status` once it ended, or as it stands after `timeout_s`."""
     deadline = time.monotonic() + max(0.0, timeout_s)
     while True:
-        answer = await brain.get(task_id)
-        if answer.get("status") == "finished" and "result" in answer:
-            return answer
-        if time.monotonic() > deadline:
-            return answer
+        status = await brain.status(task_id)
+        if status["state"] == "ended" or time.monotonic() > deadline:
+            return status
         await asyncio.sleep(RESULT_POLL_S)
 
 
-async def finished_task(brain: BrainClient, task_id: str, follow: dict, remaining_s: float) -> dict:
-    """The task's final record. When the event stream ended without
-    `task_end`, the task may still run: wait for it until the evaluator's
-    time limit and stop it then, so the world is never judged mid-task."""
-    if follow["saw_task_end"] or follow["stopped_by_evaluator"]:
-        return await wait_result(brain, task_id, STOP_WAIT_S)
-    answer = await wait_result(brain, task_id, remaining_s)
-    if answer.get("status") == "finished":
-        return answer
-    follow["stopped_by_evaluator"] = True
-    try:
-        follow["stop_answer"] = await brain.stop(task_id, "the evaluator's time limit passed")
-    except BrainError as error:
-        follow["stop_error"] = str(error)
-    return await wait_result(brain, task_id, STOP_WAIT_S)
+async def ended_result(brain: TaskClient, follow: dict, remaining_s: float) -> dict | None:
+    """The result.json of a task whose call broke, from `task.status`: the
+    task may still run, so wait for it until the evaluator's time limit and
+    stop it then, so the world is never judged mid-task."""
+    task_id = follow["task_id"]
+    status = await wait_ended(brain, task_id, STOP_WAIT_S if follow["stopped_by_evaluator"] else remaining_s)
+    if status["state"] != "ended" and not follow["stopped_by_evaluator"]:
+        await stop_task(brain, follow, "the evaluator's time limit passed")
+        status = await wait_ended(brain, task_id, STOP_WAIT_S)
+    follow["status"] = status["state"]
+    return status["details"] if status["state"] == "ended" else None
 
 
 async def run_studio_task(sim: Sim, scenario: Scenario, world_text: str, episode_id: str, config: EpisodeConfig, record: dict) -> bool:
@@ -413,7 +447,7 @@ async def run_studio_task(sim: Sim, scenario: Scenario, world_text: str, episode
     return not studio["timed_out"]
 
 
-async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, family: str, seed: int, config: EpisodeConfig) -> dict:
+async def run_episode(sim: Sim, robot: McpClient, brain: TaskClient | None, family: str, seed: int, config: EpisodeConfig) -> dict:
     episode_id = f"{family}-s{seed}"
     episode_dir = config.out / "episodes"
     record: dict = {
@@ -422,7 +456,7 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, fam
         "seed": seed,
         "label": config.label,
         "system": config.system,
-        "brain_url": brain.base_url if brain is not None else None,
+        "brain_url": brain.endpoint if brain is not None else None,
         "options": config.options,
         "started_at": now_iso(),
         "status": "running",
@@ -552,51 +586,43 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, fam
     return record
 
 
-def lease_refusal(result: dict | None) -> str | None:
-    """Why the Brain could not hold the robot's lease, when its task ended
-    `refused` for that; else None."""
-    if not result or result.get("outcome") != "refused":
-        return None
-    refusal = (result.get("lease") or {}).get("refusal")
-    if refusal:
-        return f"{refusal.get('kind') or refusal.get('code')}: {refusal.get('message', '')}"[:400]
-    return None
+# Failures of a goal that never reached the robot: the Brain was not tried.
+# `task_refused`: another client leases the robot, the stack is halted, the
+# fleet lists no such robot, or the director has no model.
+NOT_STARTED_KINDS = {"task_refused": "task_refused", "rejected": "brain_start"}
 
 
-async def run_brain_task(sim: Sim, brain: BrainClient, scenario: Scenario, episode_id: str, config: EpisodeConfig, record: dict, stop_watch: asyncio.Event, disruption_task, brain_started: float, sim_started: float) -> bool | None:
-    """Run the episode through the Brain's task service; fills
+async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episode_id: str, config: EpisodeConfig, record: dict, stop_watch: asyncio.Event, disruption_task, brain_started: float, sim_started: float) -> bool | None:
+    """Run the episode through the Brain's `task.run`; fills
     `record["brain"]`. Returns whether the task did not finish, or None when
     it could not start (the record then holds the infrastructure failure)."""
-    episode_dir = config.out / "episodes"
-    try:
-        answer = await brain.start(scenario.instruction, robot=config.robot, options=config.options)
-    except BrainError as error:
-        stop_watch.set()
-        if disruption_task is not None:
-            disruption_task.cancel()
-        record["status"] = "infrastructure_failure"
-        record["infrastructure_failure"] = {"stage": "brain_start", "message": str(error), "status": error.status, "body": error.body}
-        return None
-    task_id = str(answer.get("task_id"))
-    record["brain"] = {"task_id": task_id, "start_answer": answer}
-    follow = await follow_task(brain, task_id, episode_dir / f"{episode_id}.events.jsonl", config.outer_timeout_s)
+    events_path = config.out / "episodes" / f"{episode_id}.events.jsonl"
+    follow, answer = await run_task(brain, scenario.instruction, config, events_path)
     stop_watch.set()
-    record["brain"].update(follow)
-    record["brain"]["events_file"] = str(episode_dir / f"{episode_id}.events.jsonl")
+    task_ends = follow.pop("task_ends")
+    record["brain"] = {**follow, "events_file": str(events_path), "failure": answer.failure if answer is not None else None}
     record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
     record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
     if disruption_task is not None:
         record["disruption"] = await disruption_task
-    task_record = await finished_task(brain, task_id, follow, config.outer_timeout_s - (time.monotonic() - brain_started))
-    record["brain"]["result"] = task_record.get("result")
-    record["brain"]["status"] = task_record.get("status")
-    refusal = lease_refusal(task_record.get("result"))
-    if refusal is not None:
-        # The robot's lease was held by another client: the Brain never
-        # moved the robot. An infrastructure failure, not the Brain's.
+    if answer is None and follow["task_id"] is None:
         record["status"] = "infrastructure_failure"
-        record["infrastructure_failure"] = {"stage": "robot_lease", "message": refusal}
-    return task_record.get("status") != "finished"
+        record["infrastructure_failure"] = {"stage": "brain_start", "message": follow["stream_error"]}
+        return None
+    # A failed goal gives its result.json in its last event alone.
+    result = (answer.result if answer is not None else None) or task_ends
+    if answer is None and result is None:
+        result = await ended_result(brain, record["brain"], config.outer_timeout_s - (time.monotonic() - brain_started))
+    record["brain"]["result"] = result
+    if answer is not None or result is not None:
+        record["brain"]["status"] = "finished"
+    failure = record["brain"]["failure"] or {}
+    stage = NOT_STARTED_KINDS.get(failure.get("failure_kind"))
+    if stage is not None:
+        # The Brain never moved the robot: an infrastructure failure, not the Brain's.
+        record["status"] = "infrastructure_failure"
+        record["infrastructure_failure"] = {"stage": stage, "message": str(failure.get("message"))[:400]}
+    return record["brain"]["status"] != "finished"
 
 
 async def run_suite(
@@ -605,7 +631,7 @@ async def run_suite(
     *,
     sim: Sim,
     robot: McpClient,
-    brain: BrainClient | None,
+    brain: TaskClient | None,
     on_episode: Callable[[dict], Awaitable[None] | None] | None = None,
 ) -> list[dict]:
     records = []

@@ -2,11 +2,10 @@
 never stay in the scene the system under test reads: a refused removal is
 recorded, and a box that stays ends the episode before the task starts."""
 
-from fakes import FakeBrain, FakeRobot, FakeSim
+from fakes import FakeDirector, FakeRobot, FakeSim
 
 from brainlib.errors import FAILED
 from intelligence_eval import runner
-from intelligence_eval.brain_client import BrainClient
 from intelligence_eval.mcp import McpToolError
 from intelligence_eval.reach import SCENE_PREFIX, ReachProbe
 from intelligence_eval.runner import EpisodeConfig, run_episode
@@ -85,9 +84,9 @@ async def test_clear_scene_removes_probe_boxes_only_and_reports_one_that_stays()
 async def test_a_probe_box_that_stays_ends_the_episode_before_the_task(tmp_path, monkeypatch):
     endpoint = PlannerEndpoint(fail_removals=1000)
     monkeypatch.setattr(runner, "ReachProbe", probe_with(endpoint))
-    brain = FakeBrain()
+    brain = FakeDirector()
     config = EpisodeConfig(out=tmp_path, options={}, label="test", grace_s=0.0)
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    async with brain.client() as client:
         record = await run_episode(PosedSim(), FakeRobot(), client, "T1", 0, config)
     assert record["status"] == "infrastructure_failure"
     assert record["infrastructure_failure"]["stage"] == "reach_probe_scene"
@@ -103,9 +102,9 @@ async def test_a_probe_box_removed_before_the_task_lets_the_episode_run(tmp_path
     endpoint = PlannerEndpoint(fail_removals=1)
     monkeypatch.setattr(runner, "ReachProbe", probe_with(endpoint))
     seen_at_start = []
-    brain = FakeBrain(on_start=lambda _body: seen_at_start.append(list(endpoint.objects)))
+    brain = FakeDirector(on_start=lambda _body: seen_at_start.append(list(endpoint.objects)))
     config = EpisodeConfig(out=tmp_path, options={}, label="test", grace_s=0.0)
-    async with BrainClient("http://brain", transport=brain.transport()) as client:
+    async with brain.client() as client:
         record = await run_episode(PosedSim(), FakeRobot(), client, "T1", 0, config)
     assert record["status"] == "completed", record["infrastructure_failure"]
     assert seen_at_start == [[]]

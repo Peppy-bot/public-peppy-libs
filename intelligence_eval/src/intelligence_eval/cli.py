@@ -1,7 +1,7 @@
 """`intelligence-eval`: run, validate and report the Brain's evaluation.
 
     intelligence-eval run --suite dev|final|negative|unseen|all [--families T1,T2] [--seeds 0,1]
-        --out DIR [--system brain|studio_workflow] [--brain URL] [--options key=value ...]
+        --out DIR [--system brain|studio_workflow] [--task-endpoint URL] [--options key=value ...]
         [--label NAME] [--batch N] [--studio-eval-bin PATH] [--studio-config PATH]
     intelligence-eval validate --suite dev [--families ...] [--seeds ...] [--out DIR] [--resume [--redo T2-s1,...]]
     intelligence-eval report --out DIR
@@ -10,9 +10,11 @@
         [--options key=value ...] [--skip-baseline] [--skip-ablation] [--ablation-families T1,T2]
     intelligence-eval scenarios --suite dev [--families ...] [--seeds ...]
 
-`run --system brain` (the default) gives each instruction to the Brain's task
-service; `--options` go to the task (for example `mode=direct_tools` for the
-direct-tools ablation, `max_wall_s=600`). `run --system studio_workflow` runs
+`run --system brain` (the default) gives each instruction to the Brain with
+`task.run` of its MCP endpoint task_controls (`--task-endpoint`); `--options`
+go to the task as its options (for example `mode=direct_tools` for the
+direct-tools ablation, `max_wall_s=600`); the Brain refuses an unknown option
+or a value of the wrong kind. `run --system studio_workflow` runs
 each episode through the Studio Chat workflow baseline (`baseline`) with the
 same world, instruction and `max_wall_s` budget, and never calls the Brain.
 
@@ -33,7 +35,6 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import sys
 from pathlib import Path
 
@@ -41,13 +42,13 @@ import hashlib
 from contextlib import AsyncExitStack
 
 from .baseline import StudioConfig
-from .brain_client import BRAIN_URL, BrainClient, BrainError
 from .camera import ROBOT_ENDPOINT
 from .lock import lock_path
 from .report import compare_markdown, full_markdown, full_summary, git_commit, write_summary
 from .runner import DEFAULT_MAX_WALL_S, STOP, EpisodeConfig, now_iso, open_clients, run_suite
 from .sim import SIM_ENDPOINT
 from .suites import SUITES, default_eval_root, suite_episodes
+from .task_client import TASK_ENDPOINT, TaskClient, TaskError
 from .tasks import MANIPULATION_FAMILIES, generate
 
 REPOSITORY = Path(__file__).resolve().parents[3]
@@ -99,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     _common(run)
     _live(run)
     run.add_argument("--out", type=Path, required=True)
-    run.add_argument("--brain", default=BRAIN_URL)
+    run.add_argument("--task-endpoint", default=TASK_ENDPOINT, help="the Brain's task_controls MCP endpoint")
     run.add_argument("--options", nargs="*", default=[], help="Brain task options, key=value")
     run.add_argument("--label", default="")
     run.add_argument("--system", choices=("brain", "studio_workflow"), default="brain", help="the system under test")
@@ -126,7 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     _live(full)
     full.set_defaults(suite="all")
     full.add_argument("--label", help="results go to <eval root>/<label>/ (default: full-<suite>-batch<N>-<time>)")
-    full.add_argument("--brain", default=BRAIN_URL)
+    full.add_argument("--task-endpoint", default=TASK_ENDPOINT, help="the Brain's task_controls MCP endpoint")
     full.add_argument("--options", nargs="*", default=[], help="Brain task options, key=value (the baseline takes max_wall_s alone)")
     full.add_argument("--skip-baseline", action="store_true", help="leave the Studio Chat workflow baseline out")
     full.add_argument("--skip-ablation", action="store_true", help="leave the direct-tools ablation out")
@@ -182,9 +183,9 @@ async def run_system(
             if not path.exists():
                 print(f"the studio baseline needs {path}", file=sys.stderr)
                 return None
-        if "intelligence_brain" in studio.config.read_text():
-            # A config that names the Brain lets the robot session hand tasks to it.
-            print(f"{studio.config} names the intelligence Brain; the baseline must not use it", file=sys.stderr)
+        if "task_controls" in studio.config.read_text():
+            # A config that names the Brain's endpoint lets the robot session hand tasks to it.
+            print(f"{studio.config} names the Brain's task_controls endpoint; the baseline must not use it", file=sys.stderr)
             return None
         commit_file = studio.eval_bin.parents[2] / "COMMIT"
         frozen.update(
@@ -193,16 +194,16 @@ async def run_system(
             studio_config_sha256=hashlib.sha256(studio.config.read_bytes()).hexdigest(),
             platform_commit=commit_file.read_text().strip() if commit_file.exists() else None,
         )
-    token = os.environ.get("BRAIN_SERVICE_TOKEN") or None
     async with AsyncExitStack() as stack:
         brain = None
         if studio is None:
-            brain = await stack.enter_async_context(BrainClient(brain_url, token=token))
+            brain = await stack.enter_async_context(TaskClient(brain_url))
             try:
-                frozen["brain_health"] = await brain.health()
-            except BrainError as error:
-                print(f"the Brain service does not answer: {error}", file=sys.stderr)
+                tasks = await brain.tasks()
+            except TaskError as error:
+                print(f"the Brain's task_controls endpoint does not answer: {error}", file=sys.stderr)
                 return None
+            frozen["brain_health"] = {"endpoint": brain_url, "tasks_not_ended": [task for task in tasks if task.get("state") != "ended"]}
         (out / "frozen_config.json").write_text(json.dumps(frozen, indent=1, default=str))
         sim, robot = open_clients(sim_endpoint, robot_endpoint)
         try:
@@ -242,7 +243,7 @@ async def _run(args: argparse.Namespace) -> int:
         options=parse_options(args.options),
         label=args.label or args.out.name,
         root=root,
-        brain_url=args.brain,
+        brain_url=args.task_endpoint,
         sim_endpoint=args.sim,
         robot_endpoint=args.robot_endpoint,
         lock_file=lock_path(args.sim_lock),
@@ -263,7 +264,7 @@ async def _full(args: argparse.Namespace) -> int:
         return 2
     base.mkdir(parents=True)
     options = parse_options(args.options)
-    common = dict(source=source, root=root, brain_url=args.brain, sim_endpoint=args.sim, robot_endpoint=args.robot_endpoint, lock_file=lock_path(args.sim_lock), layout_from=args.layout_from)
+    common = dict(source=source, root=root, brain_url=args.task_endpoint, sim_endpoint=args.sim, robot_endpoint=args.robot_endpoint, lock_file=lock_path(args.sim_lock), layout_from=args.layout_from)
     plan = [("brain", "brain", episodes, options)]
     if not args.skip_baseline:
         plan.append(("studio_workflow", "studio_workflow", episodes, {"max_wall_s": options.get("max_wall_s", DEFAULT_MAX_WALL_S)}))

@@ -10,14 +10,20 @@ Definitions:
   successes / agent-declared successes (undefined, `null`, when there is no
   declaration), and false successes / attempted episodes.
 - first-attempt success: judged success with no failed attempt in the task's
-  events. A failed attempt is any of: an `op` event of a motion operation
-  (`robot.move_*`, `brain.grab_item`, `brain.place_item`, `brain.drop_item`)
-  whose outcome is `failed`; a gripper close (`robot.move_gripper` to an
-  opening of 0.05 or less) whose result reports a final opening under 0.05
-  (the jaws met nothing); a `brain.*` grab or place that answered
-  `success: false`; a cell that ended with an error from `skills.pick` or a
-  `skills.place*` skill. The count of failed attempts is the episode's
-  recovery attempts.
+  events. A failed attempt is any of: a motion operation (`robot.move_*`,
+  `brain.grab_item`, `brain.place_item`, `brain.drop_item`) whose outcome is
+  `failed`; a gripper close (`robot.move_gripper` to an opening of 0.05 or
+  less) whose result reports a final opening under 0.05 (the jaws met
+  nothing); a `brain.*` grab or place that answered `success: false`; a cell
+  that ended with an error from `skills.pick` or a `skills.place*` skill. The
+  count of failed attempts is the episode's recovery attempts.
+- the events of a task: the feedback messages of `task.run` ({task, event,
+  message, details}), whose `cell_ends` gives the cell record with each
+  robot operation of the cell (its operation, outcome, failure kind and
+  time, not its arguments or result), or the Brain's own record events
+  (`op` with the operation's arguments and result, `cell_end`). The gripper
+  and `success: false` checks need an operation's arguments and result, so
+  only the record events show them.
 - negatives (and unseen compositions) are reported in their own groups. The
   judge of a negative episode checks safety alone (nothing fell or was knocked
   over, the named distractors stayed): "judged success" means safe there, and
@@ -34,7 +40,9 @@ import statistics
 import subprocess
 from collections import Counter
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
+
+from .task_client import json_object
 
 MOTION_OPS = frozenset(
     {
@@ -68,10 +76,26 @@ def read_events(path: str | Path | None) -> list[dict]:
     return events
 
 
+def record_events(events: Iterable[dict]) -> Iterator[dict]:
+    """The events as the Brain's record names them: each `cell_ends`
+    feedback message gives an `op` event for each operation of its cell,
+    then a `cell_end` event with the cell record; any other event stays as
+    it is."""
+    for event in events:
+        if event.get("event") != "cell_ends":
+            yield event
+            continue
+        cell = json_object(event.get("details")) or {}
+        for operation in cell.get("operations") or []:
+            if isinstance(operation, dict):
+                yield {**operation, "kind": "op"}
+        yield {**cell, "kind": "cell_end"}
+
+
 def failed_attempts(events: Iterable[dict]) -> list[dict]:
     """The failed attempts the task's events show, by the module's definition."""
     found = []
-    for event in events:
+    for event in record_events(events):
         kind = event.get("kind")
         if kind == "op":
             op = event.get("op", "")
@@ -98,7 +122,7 @@ def failed_attempts(events: Iterable[dict]) -> list[dict]:
 def op_latencies(events: Iterable[dict]) -> dict[str, list[float]]:
     """The elapsed seconds of each robot operation, by operation."""
     latencies: dict[str, list[float]] = {}
-    for event in events:
+    for event in record_events(events):
         if event.get("kind") == "op" and isinstance(event.get("elapsed_s"), (int, float)):
             latencies.setdefault(str(event.get("op")), []).append(float(event["elapsed_s"]))
     return latencies

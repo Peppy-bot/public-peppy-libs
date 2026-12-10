@@ -1,4 +1,4 @@
-"""In-process fakes of the simulation and the Brain's task service."""
+"""In-process fakes of the simulation and the Brain's task_controls endpoint."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from intelligence_eval.assets import asset_by_id
 from intelligence_eval.geometry import yaw_quaternion
 from intelligence_eval.snapshot import ObjectState, Snapshot
 from intelligence_eval.sim import SimError
+from intelligence_eval.task_client import TaskClient
 
 from helpers import TOP, table
 
@@ -104,31 +105,43 @@ class FakeRobot:
         raise ConnectionError("no robot in the fake")
 
 
-def sse(events: list[dict]) -> bytes:
-    return "".join(f"event: {event['kind']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+def cell_ends(*operations: dict, ok: bool = True, error: str | None = None) -> dict:
+    """A `cell_ends` feedback message whose cell ran `operations`."""
+    cell = {"cell_id": 1, "label": "director", "ok": ok, "error": error, "operations": list(operations)}
+    return {"event": "cell_ends", "message": "", "details": json.dumps(cell)}
 
 
-class FakeBrain:
-    """The Brain's task service over httpx.MockTransport.
+class FakeDirector:
+    """The Brain's task_controls endpoint over httpx.MockTransport.
 
-    `on_start` runs when a task starts (a test uses it to act on the fake
-    world as the robot would). The event stream sends `events`, then waits
-    for `release` (set by a test, or by a stop) and sends `task_end`."""
+    `task.run` answers on a stream: the progress of `task_starts` and of
+    `events` (feedback messages without their task id), then it waits for
+    `release` (set by a test, or by `task.stop`), gives `task_ends` with the
+    result.json and answers: the result message, a cancelled one after a
+    stop, or with `failure` (a failure kind) the tool error of a failed
+    goal. `on_start` runs when a task starts (a test uses it to act on the
+    fake world as the robot would)."""
 
-    def __init__(self, outcome: str = "success", events: list[dict] | None = None, on_start=None, hold: bool = False):
+    TASK = "t-1"
+
+    def __init__(self, outcome: str = "success", events: list[dict] | None = None, on_start=None, hold: bool = False, failure: str | None = None):
         self.outcome = outcome
         self.events = events or []
         self.on_start = on_start
+        self.failure = failure
         self.release = asyncio.Event()
         if not hold:
             self.release.set()
         self.started: list[dict] = []
         self.stops: list[dict] = []
+        self.status_reads = 0
+        # How many reads of task.status answer `running` before a stop.
+        self.running_reads = 0
 
     def result(self) -> dict:
         outcome = "cancelled" if self.stops else self.outcome
         return {
-            "task_id": "task-1",
+            "task_id": self.TASK,
             "outcome": outcome,
             "reason": "done" if not self.stops else "stopped: " + self.stops[0]["reason"],
             "summary": "s",
@@ -138,30 +151,56 @@ class FakeBrain:
             "gateway": {"robot_actions": 3, "failures": {}},
         }
 
-    async def _stream(self):
-        yield sse(self.events)
+    def answer(self) -> dict:
+        result = self.result()
+        if self.failure is not None:
+            failure = {"outcome": "failed", "failure_kind": self.failure, "message": f"{self.failure}: robot alpha is leased by another client"}
+            return {"resultType": "complete", "content": [{"type": "text", "text": failure["message"]}], "structuredContent": failure, "isError": True}
+        message = {"task": self.TASK, "outcome": result["outcome"], "summary": result["summary"], "result": json.dumps(result)}
+        return {"resultType": "complete", "content": [{"type": "text", "text": json.dumps(message)}], "structuredContent": message, "isError": bool(self.stops)}
+
+    async def _run(self, request_id: int, token: str):
+        def progress(feedback: dict) -> bytes:
+            note = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": 1, "message": json.dumps({"task": self.TASK, **feedback})}}
+            return ("event: message\ndata: " + json.dumps(note) + "\n\n").encode()
+
+        yield progress({"event": "task_starts", "message": "", "details": "{}"})
+        for event in self.events:
+            yield progress(event)
         await self.release.wait()
-        yield sse([{"kind": "task_end", "outcome": self.result()["outcome"]}])
+        yield progress({"event": "task_ends", "message": "", "details": json.dumps(self.result())})
+        yield ("event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": request_id, "result": self.answer()}) + "\n\n").encode()
+
+    def tool(self, name: str, args: dict) -> dict:
+        if name == "task.stop":
+            self.stops.append(args)
+            self.release.set()
+            return {"stopped": True, "state": "ended"}
+        if name == "task.status":
+            self.status_reads += 1
+            if self.running_reads > 0 and not self.stops:
+                self.running_reads -= 1
+                return {"state": "running", "details": "{}"}
+            return {"state": "ended", "details": json.dumps(self.result())}
+        if name == "task.tasks":
+            return {"tasks": [{"task": self.TASK, "state": "ended"}]}
+        raise AssertionError(f"no tool {name}")
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path == "/v1/health":
-            return httpx.Response(200, json={"ok": True, "running": {}})
-        if path == "/v1/tasks" and request.method == "POST":
-            body = json.loads(request.content)
-            self.started.append(body)
+        body = json.loads(request.content)
+        params = body["params"]
+        assert body["method"] == "tools/call"
+        name, args = params["name"], params["arguments"]
+        if name == "task.run":
+            self.started.append(args)
             if self.on_start is not None:
-                self.on_start(body)
-            return httpx.Response(202, json={"task_id": "task-1", "status": "running"})
-        if path == "/v1/tasks/task-1/events":
-            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=self._stream())
-        if path == "/v1/tasks/task-1/stop":
-            self.stops.append(json.loads(request.content))
-            self.release.set()
-            return httpx.Response(200, json={"task_id": "task-1", "status": "running", "stopped": True})
-        if path == "/v1/tasks/task-1":
-            return httpx.Response(200, json={"task_id": "task-1", "status": "finished", "result": self.result()})
-        return httpx.Response(404, json={"error": "no such route"})
+                self.on_start(args)
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=self._run(body["id"], params["_meta"]["progressToken"]))
+        result = self.tool(name, args)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"resultType": "complete", "content": [], "structuredContent": result, "isError": False}})
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handler)
+
+    def client(self) -> TaskClient:
+        return TaskClient("http://director/task_controls/v1/mcp", transport=self.transport())
