@@ -40,14 +40,21 @@ struct Scenario {
 }
 
 /// The files the map saver wrote for a grid, and the grid the loader read back from them.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Export {
     /// The bytes of the image (`map.pgm`).
     pub image: Vec<u8>,
     /// The text of the description (`map.yaml`).
     pub description: String,
     pub loaded: Loaded,
+}
+
+/// The files the map saver wrote for a grid, as the reference output records them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    image: Vec<u8>,
+    description: String,
 }
 
 /// The grid map_server's loader read from a map's files: its size in cells, the side of a
@@ -75,7 +82,10 @@ pub fn cells_digest(cells: &[i8]) -> String {
 #[serde(deny_unknown_fields)]
 struct Reference {
     kind: ThisKind,
-    maps: Vec<Export>,
+    /// The files of each grid, in the grids' order.
+    maps: Vec<Saved>,
+    /// The grid the loader read from each grid's files, in the grids' order.
+    loaded: Vec<Loaded>,
 }
 
 /// A map export scenario paired with its reference output.
@@ -104,17 +114,31 @@ impl Cases {
                 let Reference {
                     kind: ThisKind::MapExport,
                     maps,
+                    loaded,
                 } = read_reference(&name);
                 assert_eq!(
                     grids.len(),
                     maps.len(),
                     "{name}: the map saver wrote every grid"
                 );
+                assert_eq!(
+                    grids.len(),
+                    loaded.len(),
+                    "{name}: the loader read every map"
+                );
+                let exports =
+                    maps.into_iter()
+                        .zip(loaded)
+                        .map(|(Saved { image, description }, loaded)| Export {
+                            image,
+                            description,
+                            loaded,
+                        });
                 Cases {
                     name,
                     free_thresh,
                     occupied_thresh,
-                    maps: grids.into_iter().zip(maps).collect(),
+                    maps: grids.into_iter().zip(exports).collect(),
                 }
             })
             .collect()

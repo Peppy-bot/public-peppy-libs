@@ -104,6 +104,7 @@ nlohmann::json map_export(const nlohmann::json& scenario, Inputs&) {
   parameters.occupied_thresh = scenario.at("occupied_thresh").get<double>();
   parameters.mode = nav2_map_server::MapMode::Trinary;
   auto maps = nlohmann::json::array();
+  auto loaded = nlohmann::json::array();
   for (const auto& grid : scenario.at("grids")) {
     if (!nav2_map_server::saveMapToFile(grid_of(grid), parameters)) {
       throw std::runtime_error("the map saver refused a grid");
@@ -113,12 +114,11 @@ nlohmann::json map_export(const nlohmann::json& scenario, Inputs&) {
     for (const unsigned char byte : image) {
       bytes.push_back(static_cast<int>(byte));
     }
-    maps.push_back({{"image", bytes},
-                    {"description", file_text(directory / "map.yaml")},
-                    {"loaded", loaded_from(directory / "map.yaml")}});
+    maps.push_back({{"image", bytes}, {"description", file_text(directory / "map.yaml")}});
+    loaded.push_back(loaded_from(directory / "map.yaml"));
   }
   std::filesystem::remove_all(directory);
-  return {{"kind", "map_export"}, {"maps", maps}};
+  return {{"kind", "map_export"}, {"maps", maps}, {"loaded", loaded}};
 }
 
 }  // namespace ros_reference
