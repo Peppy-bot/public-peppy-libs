@@ -207,7 +207,7 @@ mod tests {
 
     use std::cell::Cell;
 
-    use crate::test_support::Logged;
+    use crate::test_support::unit::Logged;
 
     #[test]
     fn a_time_of_the_clock_goes_on_the_wire_as_its_nanoseconds() {
