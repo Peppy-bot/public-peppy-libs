@@ -110,7 +110,9 @@
 //! - [`drive_link`]: drive_link's window of the leader's stream and the
 //!   follow_state of each drive_states, shared by its leaders and its follower.
 //! - `test_support` (feature `test_support`): the log of a node a test binary
-//!   runs in process, kept for its tests to read.
+//!   runs in process, kept for its tests to read, and the fleet that a node's
+//!   harness tests script, which `serve_fleet_changes!` and
+//!   `serve_fleet_check_move!` serve on the node's fleet mock.
 //! - [`robot_leases`]: the events of a `lease` goal's feedback, the changes
 //!   of a `changes` goal's feedback and the failure kinds of a `check_move`
 //!   refusal, shared by robot_leases' clients.
