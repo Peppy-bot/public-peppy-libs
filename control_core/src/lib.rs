@@ -7,8 +7,9 @@
 //! configured for, latched failure logging, a node's wall or simulation clock,
 //! a robot's tree of frames with the lookups that wait on that clock, waiting
 //! and locking from synchronous code, the reason a robot stop gives each move
-//! it ends, drive_link's window and follow_state, robot_leases' lease events
-//! and move refusals, and the arms a request names, for robot nodes and the
+//! it ends, drive_link's window and follow_state, robot_leases' lease events,
+//! fleet changes and move refusals, the gate that holds a robot while the
+//! stack is halted, and the arms a request names, for robot nodes and the
 //! kinematics crates that plan their moves.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
@@ -110,9 +111,14 @@
 //!   follow_state of each drive_states, shared by its leaders and its follower.
 //! - `test_support` (feature `test_support`): the log of a node a test binary
 //!   runs in process, kept for its tests to read.
-//! - [`robot_leases`]: the events of a `lease` goal's feedback and the
-//!   failure kinds of a `check_move` refusal, shared by robot_leases' lease
-//!   holders.
+//! - [`robot_leases`]: the events of a `lease` goal's feedback, the changes
+//!   of a `changes` goal's feedback and the failure kinds of a `check_move`
+//!   refusal, shared by robot_leases' clients.
+//! - [`halt`]: the gate that holds a robot while the stack is halted and
+//!   while its backbone has no fleet listing, fed by the follow of
+//!   robot_leases' `changes` and by `check_move` answers, the edges of its
+//!   hold, the wait for its first listing, and the reason each hold gives
+//!   ([`halt_reason`](halt::halt_reason)).
 //! - [`requested_arms`]: the arms a request names, their places among the robot's arms in
 //!   the request's order, the place of an arm or a gripper it names by name, the limb a
 //!   node's parameter names by its place, and the waypoints every arm of a joint path
@@ -130,6 +136,7 @@ pub mod fault;
 pub mod filters;
 pub mod footprint;
 pub mod geometry;
+pub mod halt;
 pub mod latched_log;
 pub mod limiter;
 pub mod minimum_jerk;
