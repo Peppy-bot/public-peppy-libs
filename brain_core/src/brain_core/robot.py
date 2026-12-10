@@ -42,6 +42,8 @@ CANCEL_TIMEOUT_S = 3.0
 CHECK_TIMEOUT_S = 5.0
 # The time each service of the planner gets to answer.
 PLANNER_SERVICE_TIMEOUT_S = 5.0
+# The kind limb_motion refuses a move with while the stack is halted.
+HALTED = "halted"
 
 
 class MoveEnd(StrEnum):
@@ -49,9 +51,9 @@ class MoveEnd(StrEnum):
 
     # The move ran to its end: the result says where the limb stands.
     COMPLETED = "completed"
-    # A cancel ended it, the brain's own or one of the stop service of the
-    # backbone: the message is the reason of the cancel, and the result
-    # says where the limb stopped.
+    # A cancel ended it, the brain's own or one of the stop service or the
+    # fleet hold of the backbone: the message is the reason of the cancel,
+    # and the result says where the limb stopped.
     CANCELLED = "cancelled"
     # The backbone refused the goal: the failure kind and the message say
     # why.
@@ -82,8 +84,15 @@ class Moved:
     @property
     def cancelled(self) -> bool:
         """A cancel ended the move: the brain's stop, or the backbone's stop
-        service."""
+        service or fleet hold."""
         return self.end is MoveEnd.CANCELLED
+
+    @property
+    def stopped(self) -> bool:
+        """A stop or a halt of the stack ended the move: a cancel ended it,
+        or the backbone refused it with `halted` while the stack is
+        halted."""
+        return self.cancelled or self.failure_kind == HALTED
 
     @property
     def words(self) -> str:

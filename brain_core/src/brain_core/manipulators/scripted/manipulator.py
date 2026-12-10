@@ -280,8 +280,8 @@ NOT_STARTED = "the scripted manipulator has not been started"
 
 class _Failed(Exception):
     """A step of a sequence that did not go through: `message` ends the
-    sequence's outcome. `stopped` when the step's goal ended as cancelled,
-    by a stop, so nothing more moves."""
+    sequence's outcome. `stopped` when a stop or a halt of the stack ended
+    the step's goal (`Moved.stopped`), so nothing more moves."""
 
     def __init__(self, message: str, *, stopped: bool = False) -> None:
         super().__init__(message)
@@ -376,7 +376,7 @@ class StepFailure(StrEnum):
     MOVE = "move"
     # The aligner gave up, ran out of steps or could not observe.
     ALIGNMENT = "alignment"
-    # A stop ended the goal of the step.
+    # A stop or a halt of the stack ended the goal of the step.
     STOPPED = "stopped"
 
 
@@ -1284,7 +1284,7 @@ class ScriptedManipulator:
         )
         cancel.check()
         if not ran.completed:
-            raise _Failed(ran.message or "execute_joint_path failed", stopped=ran.cancelled)
+            raise _Failed(ran.message or "execute_joint_path failed", stopped=ran.stopped)
         end = plan.waypoints[-1]
         logger.info(
             "planned transit of arm '%s' ran: %d waypoint%s to the grasp point %s", arm, len(plan.waypoints),
@@ -1363,7 +1363,7 @@ class ScriptedManipulator:
         moved = await self._move_arm(arm, point, orientation, duration_s=duration_s, contact_gap_m=contact_gap_m)
         cancel.check()
         if not moved.completed:
-            raise _Failed(moved.message or "move_arm failed", stopped=moved.cancelled)
+            raise _Failed(moved.message or "move_arm failed", stopped=moved.stopped)
         return moved
 
     async def _descend(self, arm: str, start: Vec3, end: Vec3, orientation: Quat, cancel: CancelToken) -> StepRecord[Landed]:
@@ -1403,7 +1403,7 @@ class ScriptedManipulator:
         gripped = await self._robot.set_gripper(gripper, opening, max_effort=max_effort, settle_timeout_s=self.grip_settle_timeout_s)
         cancel.check()
         if not gripped.completed:
-            raise _Failed(gripped.message or "move_gripper failed", stopped=gripped.cancelled)
+            raise _Failed(gripped.message or "move_gripper failed", stopped=gripped.stopped)
         if gripped.final_opening is None:
             raise _Failed(f"move_gripper gave no final opening for gripper '{gripper}'")
         return gripped.final_opening

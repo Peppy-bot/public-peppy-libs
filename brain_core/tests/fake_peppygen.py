@@ -277,10 +277,10 @@ class MoveGripperRequest:
 # The kinds of limb_motion:v1 and motion_planning:v1 that each consumed
 # member lists beside the kinds of peppy.
 CONSUMED_KINDS = {
-    "move_arm": ("unreachable", "leader_streaming", *LOOKUP_KINDS),
-    "move_gripper": ("leader_streaming",),
-    "check_arm_move": ("leader_streaming", *LOOKUP_KINDS),
-    "execute_joint_path": ("unreachable", "leader_streaming"),
+    "move_arm": ("unreachable", "halted", "leader_streaming", *LOOKUP_KINDS),
+    "move_gripper": ("halted", "leader_streaming"),
+    "check_arm_move": ("halted", "leader_streaming", *LOOKUP_KINDS),
+    "execute_joint_path": ("unreachable", "halted", "leader_streaming"),
     "plan_joint_path": ("unreachable", "no_path", "start_in_collision", *LOOKUP_KINDS),
     "plan_cartesian_path": ("start_in_collision", *LOOKUP_KINDS),
     "describe_arms": (),

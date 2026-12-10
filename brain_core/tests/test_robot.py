@@ -6,6 +6,7 @@ from dataclasses import fields
 from types import SimpleNamespace
 
 import pytest
+from conftest import HALT
 from fake_peppygen import CollisionShape as CollisionShapeRequest
 from fake_peppygen import (
     ApplyAttachedCollisionObjectRequest,
@@ -43,6 +44,7 @@ from brain_core.robot import (
     GripResult,
     JointPlan,
     MoveCheck,
+    Moved,
     MoveEnd,
     MoveResult,
     ObjectOperation,
@@ -606,6 +608,36 @@ async def test_a_refused_run_says_why():
     assert await robot.execute_joint_path("left_arm", A_PLAN, **RUN_BARS) == PathResult(
         MoveEnd.REFUSED, "a leader streams left_arm", "leader_streaming"
     )
+
+
+async def test_an_arm_move_a_gripper_move_and_a_run_the_backbone_refuses_halted_are_stopped():
+    """While the stack is halted the backbone refuses each move with
+    `halted`."""
+    planner = fake_planner()
+    robot, move_arm, move_gripper = backbone(planner=planner)
+    for client in (move_arm, move_gripper, planner.execute_joint_path):
+        client.refuse_next("halted", HALT)
+    ends = [
+        await robot.move_arm("left_arm", POSITION, ORIENTATION, duration_s=0.0, **BARS),
+        await robot.set_gripper("left_gripper", 0.5, max_effort=0.0, settle_timeout_s=0.8),
+        await robot.execute_joint_path("left_arm", A_PLAN, **RUN_BARS),
+    ]
+    assert [(end.end, end.message, end.failure_kind, end.stopped) for end in ends] == [
+        (MoveEnd.REFUSED, HALT, "halted", True)
+    ] * 3
+
+
+@pytest.mark.parametrize("moved, stopped", [
+    (Moved(MoveEnd.CANCELLED, "aborted: operator"), True),
+    (Moved(MoveEnd.REFUSED, HALT, "halted"), True),
+    (Moved(MoveEnd.COMPLETED), False),
+    (Moved(MoveEnd.REFUSED, "a leader streams left_arm", "leader_streaming"), False),
+    (Moved(MoveEnd.REFUSED, "the backbone has no fleet listing: it holds the robot until the daemon answers", "resource_unavailable"), False),
+    (Moved(MoveEnd.FAILED, "no plan reaches the target", "unreachable"), False),
+    (Moved(MoveEnd.LOST, "move_arm gave no result"), False),
+])
+def test_a_cancel_and_a_refusal_halted_stop_a_move_and_no_other_end_does(moved, stopped):
+    assert moved.stopped is stopped
 
 
 # The planner's two services that give an answer: the arms and the scene.

@@ -173,6 +173,9 @@ QUIET_CARRY = CarryReports(not_followed, "cup")
 # When the fake manipulator's backbone measured the grasp point of a place.
 PLACE_MEASURED_AT = 2.5
 
+# What a backbone's refusal `halted` of a move says while the stack is halted.
+HALT = "the stack is halted until peppy fleet clear-halt"
+
 
 class FakeManipulator:
     """Succeeds at once unless told to fail, to wait for a stop or to wait
