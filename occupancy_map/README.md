@@ -9,9 +9,10 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
 - `VoxelMap` holds the voxels in its frame, a `frame_tree::FrameName`, inserts a `Scan`
   with the shapes it cuts out, answers each voxel's state, its box and the occupied
   voxels inside a box, `clear`s, clears the voxels a collision object's shape intersects
-  or touches, gives its voxels seen from above as `Columns` and clears every voxel of a
-  column (`clear_columns`), and gives the map `recentered` over other bounds, each voxel
-  both bounds hold keeping what it held. `Scan::readings` gives each point of a scan in
+  or touches, gives its voxels seen from above as `Columns`, gives the columns that hold
+  a known voxel (`known_columns`) and clears every voxel of a column (`clear_columns`),
+  and gives the map `recentered` over other bounds, each voxel both bounds hold keeping
+  what it held. `Scan::readings` gives each point of a scan in
   the map's frame as the map inserts it (`Reading`), and `insert_clearing` inserts the
   readings of a scan with more readings that clear and mark nothing.
 - `RobotCutout` is the robot's body to cut out: its chains placed and the body fixed
@@ -162,10 +163,13 @@ seeing the object.
 `columns` gives the map seen from above: a grid of square columns of the voxel's side, one
 column for each pair of x and y keys the map holds, the first with its corner at the
 lowest x and y the map holds, each from the map's bottom, the lowest z the map holds, to
-its top. `clear_columns` clears every voxel of each column it is given, from the
-map's bottom to its top: each takes one miss's log-odds, so it reads free and the next hit
-marks it occupied again. A navigator clears the columns under a mobile base's footprint
-with it (`navigation_core`).
+its top. `known_columns` gives each column that holds a voxel a ray has reached, and
+whether it holds an occupied voxel whose center's z a test of the caller takes: the map
+keeps the voxels of a column together, so it reads the map one time, column by column. A
+navigator projects its obstacles onto a grid with it (`navigation_core`). `clear_columns`
+clears every voxel of each column it is given, from the map's bottom to its top: each
+takes one miss's log-odds, so it reads free and the next hit marks it occupied again. A
+navigator clears the columns under a mobile base's footprint with it (`navigation_core`).
 
 ## Collision objects
 

@@ -168,14 +168,14 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::ops::RangeInclusive;
+use std::ops::Range;
 
 use camera_core::laser_scan::{LaserScan, Sweep};
-use control_core::planar_pose::PlanarPose;
+use control_core::planar_pose::{PlanarPlacement, PlanarPose};
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::FrameName;
 use frame_tree::Transform;
-use occupancy_map::{Bounds, MapError, Reading, Scan, VoxelMap};
+use occupancy_map::{Bounds, KnownColumn, MapError, Reading, Scan, VoxelMap};
 use rustc_hash::FxHashMap;
 
 use crate::footprint::PaddedFootprint;
@@ -647,50 +647,72 @@ impl LiveObstacles {
     /// share the floor, so the pose is planar and the heights read the map's
     /// z. A placement that puts a corner of a column's square at a point that
     /// is not finite is refused.
+    ///
+    /// It reads the map one time, column by column
+    /// ([`VoxelMap::known_columns`]), places each known column's square and
+    /// each drop's, and marks the cells under it: a lethal cell stays lethal
+    /// whatever other column's square overlaps it. On the grid of the map's
+    /// columns at the identity, the grid the navigator's occupancy takes, a
+    /// column's square overlaps the column's own cell alone, so it marks that
+    /// cell and places no square: the identity places each corner with no
+    /// rounding, and the rounding of a corner's offset on the lattice, under
+    /// 1e-10 of a cell for the farthest column a map holds, lies far inside
+    /// the square's inset ([`COLUMN_SQUARE_INSET`]).
     pub fn project(
         &self,
         grid_from_map: PlanarPose,
         geometry: GridGeometry,
     ) -> Result<ObstacleLayer, PlacementNotFinite> {
-        let mut known_columns = BTreeSet::new();
-        let mut marked_columns = self.drops.clone();
-        for key in self.map.known() {
-            let [x, y, z] = self.map.center(key);
+        let on_the_columns = grid_from_map == PlanarPose::IDENTITY && geometry == self.columns;
+        let to_grid = grid_from_map.placement();
+        let mut grid = CostGrid::filled(geometry, UNKNOWN);
+        let costs = grid.costs_mut();
+        let mut mark = |column: Cell, cost: u8| -> Result<(), PlacementNotFinite> {
+            if on_the_columns {
+                cover(&mut costs[geometry.index(column)], cost);
+                return Ok(());
+            }
+            let cells = self
+                .cells_under_column(column, &to_grid, &geometry)
+                .ok_or(PlacementNotFinite { grid_from_map })?;
+            for cell in cells {
+                cover(&mut costs[geometry.index(cell)], cost);
+            }
+            Ok(())
+        };
+        let known = self.map.known_columns(|z| self.heights.is_obstacle(z));
+        for KnownColumn {
+            column: [x, y],
+            occupied,
+        } in known
+        {
             let column = self
                 .columns
-                .cell_of([x, y])
-                .expect("a voxel's center lies over its column");
-            known_columns.insert(column);
-            if self.map.is_occupied(key) && self.heights.is_obstacle(z) {
-                marked_columns.insert(column);
-            }
+                .cell(x, y)
+                .expect("a column of the map is a cell of the grid of its columns");
+            mark(column, if occupied { LETHAL } else { FREE })?;
         }
-        let mut grid = CostGrid::filled(geometry, UNKNOWN);
-        for (columns, cost) in [(&known_columns, FREE), (&marked_columns, LETHAL)] {
-            for &column in columns {
-                for cell in self.cells_under_column(column, grid_from_map, &geometry)? {
-                    grid.costs_mut()[geometry.index(cell)] = cost;
-                }
-            }
+        for &drop in &self.drops {
+            mark(drop, LETHAL)?;
         }
         Ok(ObstacleLayer { grid })
     }
 
     /// The cells of a grid of `geometry` whose squares overlap the square of
-    /// the map's column `column`, placed in the grid's frame at
-    /// `grid_from_map`, its corners [`COLUMN_SQUARE_INSET`] in from the
-    /// column's sides.
+    /// the map's column `column`, placed in the grid's frame by `to_grid`,
+    /// its corners [`COLUMN_SQUARE_INSET`] in from the column's sides; none
+    /// when a corner is not finite ([`cells_overlapping`]).
     fn cells_under_column(
         &self,
         column: Cell,
-        grid_from_map: PlanarPose,
+        to_grid: &PlanarPlacement,
         geometry: &GridGeometry,
-    ) -> Result<Vec<Cell>, PlacementNotFinite> {
+    ) -> Option<impl Iterator<Item = Cell> + use<>> {
         let [x, y] = self.columns.center_of(column);
         let half = self.columns.resolution_m() * (0.5 - COLUMN_SQUARE_INSET);
         let square = [[-half, -half], [half, -half], [half, half], [-half, half]]
-            .map(|[dx, dy]| grid_from_map.apply([x + dx, y + dy]));
-        cells_overlapping(geometry, square).ok_or(PlacementNotFinite { grid_from_map })
+            .map(|[dx, dy]| to_grid.apply([x + dx, y + dy]));
+        cells_overlapping(geometry, square)
     }
 
     /// Inserts `points` of `source`'s frame as a scan in the map's own frame,
@@ -907,47 +929,62 @@ impl FloorVotes {
 /// grid's lattice, its corners' offsets from the origin over the resolution,
 /// is not finite, the cells of the grid that it overlaps among them, as the
 /// separating axes decide the overlap on that extent.
-fn cells_overlapping(geometry: &GridGeometry, corners: [[f64; 2]; 4]) -> Option<Vec<Cell>> {
+fn cells_overlapping(
+    geometry: &GridGeometry,
+    corners: [[f64; 2]; 4],
+) -> Option<impl Iterator<Item = Cell> + use<>> {
     if !all_finite(&corners) {
         return None;
     }
     let origin = geometry.origin();
     let resolution = geometry.resolution_m();
     let lattice = corners.map(|corner| [0, 1].map(|i| (corner[i] - origin[i]) / resolution));
-    if !all_finite(&lattice) {
-        return Some(Vec::new());
-    }
-    let cells_along = |axis: [f64; 2], size: u32| -> Option<RangeInclusive<u32>> {
+    let cells_along = |axis: [f64; 2], size: u32| -> Range<u32> {
         let [low, high] = extent_along(axis, &lattice);
         let first = low.floor().max(0.0);
         let last = (high.ceil() - 1.0).min(f64::from(size) - 1.0);
-        (first <= last).then_some(first as u32..=last as u32)
+        if first <= last {
+            first as u32..last as u32 + 1
+        } else {
+            0..0
+        }
     };
-    let (Some(xs), Some(ys)) = (
-        cells_along([1.0, 0.0], geometry.size_x()),
-        cells_along([0.0, 1.0], geometry.size_y()),
-    ) else {
-        return Some(Vec::new());
+    let (xs, ys) = if all_finite(&lattice) {
+        (
+            cells_along([1.0, 0.0], geometry.size_x()),
+            cells_along([0.0, 1.0], geometry.size_y()),
+        )
+    } else {
+        (0..0, 0..0)
     };
     let normals = [[0, 1], [1, 2]].map(|[from, to]| {
         let [dx, dy] = [0, 1].map(|i| lattice[to][i] - lattice[from][i]);
         [-dy, dx]
     });
-    let overlaps = |x: u32, y: u32| {
+    let extents = normals.map(|normal| extent_along(normal, &lattice));
+    let overlaps = move |x: u32, y: u32| {
         let (x, y) = (f64::from(x), f64::from(y));
         let cell = [[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]];
-        normals.iter().all(|&normal| {
+        normals.iter().zip(extents).all(|(&normal, [low, high])| {
             let [cell_low, cell_high] = extent_along(normal, &cell);
-            let [low, high] = extent_along(normal, &lattice);
             cell_low < high && low < cell_high
         })
     };
+    let geometry = *geometry;
     Some(
-        xs.flat_map(|x| ys.clone().map(move |y| (x, y)))
-            .filter(|&(x, y)| overlaps(x, y))
-            .map(|(x, y)| geometry.cell(x, y).expect("an extent clamped to the grid"))
-            .collect(),
+        xs.flat_map(move |x| ys.clone().map(move |y| (x, y)))
+            .filter(move |&(x, y)| overlaps(x, y))
+            .map(move |(x, y)| geometry.cell(x, y).expect("an extent clamped to the grid")),
     )
+}
+
+/// Gives `cost`, the cost of a column over a cell, to `at`, the cell's cost,
+/// unless the cell is lethal: a cell under a column that holds an obstacle or
+/// is a drop stays lethal whatever other column covers it.
+fn cover(at: &mut u8, cost: u8) {
+    if *at != LETHAL {
+        *at = cost;
+    }
 }
 
 /// Whether every coordinate of `points` is finite.
@@ -1013,6 +1050,8 @@ mod tests {
     use frame_tree::UnitQuaternion;
     use hegel::TestCase;
     use hegel::generators as gs;
+    use std::f64::consts::PI;
+    use std::ops::RangeInclusive;
 
     fn odom() -> FrameName {
         FrameName::parse("odom").unwrap()
@@ -1150,7 +1189,6 @@ mod tests {
         let cells = |corners| -> BTreeSet<(u32, u32)> {
             cells_overlapping(&geometry, corners)
                 .unwrap()
-                .into_iter()
                 .map(|cell| (cell.x(), cell.y()))
                 .collect()
         };
@@ -1181,7 +1219,7 @@ mod tests {
         let geometry = GridGeometry::new(40, 40, twentieth(), [-1.0, -1.0]).unwrap();
         for corner in [[f64::NAN, 0.0], [0.0, f64::INFINITY]] {
             let square = [corner, [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-            assert_eq!(cells_overlapping(&geometry, square), None, "{corner:?}");
+            assert!(cells_overlapping(&geometry, square).is_none(), "{corner:?}");
         }
         let far = PlanarPose::new(f64::MAX, 0.0, 0.0).unwrap();
         let two_meters =
@@ -1201,7 +1239,10 @@ mod tests {
         )
         .unwrap();
         let standing = [[-2.0, 2.0], [0.0, 0.0], [2.0, 2.0], [0.0, 4.0]];
-        assert_eq!(cells_overlapping(&finest, standing), Some(Vec::new()));
+        assert_eq!(
+            cells_overlapping(&finest, standing).map(Iterator::count),
+            Some(0)
+        );
         let empty = LiveObstacles::new(
             odom(),
             bounds(),
@@ -1213,6 +1254,217 @@ mod tests {
         .unwrap();
         let layer = empty.project(far, geometry).unwrap();
         assert!(layer.grid().costs().iter().all(|&cost| cost == UNKNOWN));
+    }
+
+    /// The obstacle layer of `live` over a grid of `geometry`, the map placed at
+    /// `grid_from_map`, by the plainest reading of the module's rule: each known voxel
+    /// read on its own, its column gathered into a set of the known columns and, for an
+    /// occupied voxel in the band, into a set of the marked columns with the drops; then
+    /// each known column's cells free and each marked column's lethal, each column's square
+    /// placed corner by corner through the pose, its cells collected
+    /// ([`cells_overlapping_collected`]).
+    fn layer_voxel_by_voxel(
+        live: &LiveObstacles,
+        grid_from_map: PlanarPose,
+        geometry: GridGeometry,
+    ) -> Result<CostGrid, PlacementNotFinite> {
+        let mut known_columns = BTreeSet::new();
+        let mut marked_columns = live.drops.clone();
+        for key in live.map.known() {
+            let [x, y, z] = live.map.center(key);
+            let column = live
+                .columns
+                .cell_of([x, y])
+                .expect("a voxel's center lies over its column");
+            known_columns.insert(column);
+            if live.map.is_occupied(key) && live.heights.is_obstacle(z) {
+                marked_columns.insert(column);
+            }
+        }
+        let mut grid = CostGrid::filled(geometry, UNKNOWN);
+        for (columns, cost) in [(&known_columns, FREE), (&marked_columns, LETHAL)] {
+            for &column in columns {
+                let [x, y] = live.columns.center_of(column);
+                let half = live.columns.resolution_m() * (0.5 - COLUMN_SQUARE_INSET);
+                let square = [[-half, -half], [half, -half], [half, half], [-half, half]]
+                    .map(|[dx, dy]| grid_from_map.apply([x + dx, y + dy]));
+                let cells = cells_overlapping_collected(&geometry, square)
+                    .ok_or(PlacementNotFinite { grid_from_map })?;
+                for cell in cells {
+                    grid.costs_mut()[geometry.index(cell)] = cost;
+                }
+            }
+        }
+        Ok(grid)
+    }
+
+    /// The cells of `geometry` whose squares overlap the parallelogram of `corners` by more
+    /// than a line or a point, as [`cells_overlapping`] gives them, collected, each cell's
+    /// overlap decided with the parallelogram's extent along each normal taken again.
+    fn cells_overlapping_collected(
+        geometry: &GridGeometry,
+        corners: [[f64; 2]; 4],
+    ) -> Option<Vec<Cell>> {
+        if !all_finite(&corners) {
+            return None;
+        }
+        let origin = geometry.origin();
+        let resolution = geometry.resolution_m();
+        let lattice = corners.map(|corner| [0, 1].map(|i| (corner[i] - origin[i]) / resolution));
+        if !all_finite(&lattice) {
+            return Some(Vec::new());
+        }
+        let cells_along = |axis: [f64; 2], size: u32| -> Option<RangeInclusive<u32>> {
+            let [low, high] = extent_along(axis, &lattice);
+            let first = low.floor().max(0.0);
+            let last = (high.ceil() - 1.0).min(f64::from(size) - 1.0);
+            (first <= last).then_some(first as u32..=last as u32)
+        };
+        let (Some(xs), Some(ys)) = (
+            cells_along([1.0, 0.0], geometry.size_x()),
+            cells_along([0.0, 1.0], geometry.size_y()),
+        ) else {
+            return Some(Vec::new());
+        };
+        let normals = [[0, 1], [1, 2]].map(|[from, to]| {
+            let [dx, dy] = [0, 1].map(|i| lattice[to][i] - lattice[from][i]);
+            [-dy, dx]
+        });
+        let overlaps = |x: u32, y: u32| {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let cell = [[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]];
+            normals.iter().all(|&normal| {
+                let [cell_low, cell_high] = extent_along(normal, &cell);
+                let [low, high] = extent_along(normal, &lattice);
+                cell_low < high && low < cell_high
+            })
+        };
+        Some(
+            xs.flat_map(|x| ys.clone().map(move |y| (x, y)))
+                .filter(|&(x, y)| overlaps(x, y))
+                .map(|(x, y)| geometry.cell(x, y).expect("an extent clamped to the grid"))
+                .collect(),
+        )
+    }
+
+    /// A drawn number from `low` to `high`.
+    fn between(tc: &TestCase, low: f64, high: f64) -> f64 {
+        tc.draw(gs::floats().min_value(low).max_value(high))
+    }
+
+    /// Live obstacles of drawn bounds, voxels and band, after drawn frames of drawn points
+    /// from drawn sensors on drawn base poses, the points of a frame about a drawn spot, at
+    /// heights in the band or anywhere from below the step to above the band, with drawn
+    /// drops beside the drops the frames show, some in columns the map knows no voxel of.
+    fn drawn_live_obstacles(tc: &TestCase) -> LiveObstacles {
+        let voxel_m = tc.draw(gs::sampled_from([0.03, 0.05, 0.1].as_slice()));
+        let voxels =
+            |most: u8| f64::from(tc.draw(gs::integers::<u8>().min_value(1).max_value(most)));
+        let min_obstacle_height_m = voxels(3) * voxel_m;
+        let heights = ObstacleHeights::parse(ObstacleHeightsParams {
+            min_obstacle_height_m,
+            max_obstacle_height_m: min_obstacle_height_m + voxels(6) * voxel_m,
+            max_step_down_m: voxels(4) * voxel_m,
+            voxel_m: PositiveFinite::parse(voxel_m).unwrap(),
+        })
+        .unwrap();
+        let low = [between(tc, -1.5, 0.0), between(tc, -1.5, 0.0)];
+        let high = low.map(|at| at + between(tc, 0.0, 2.0));
+        let bounds = Bounds {
+            min: [low[0], low[1], between(tc, -0.6, -0.05)],
+            max: [high[0], high[1], between(tc, 0.05, 0.8)],
+        };
+        let range = PositiveFinite::parse(between(tc, 0.5, 5.0)).unwrap();
+        let mut live =
+            LiveObstacles::new(odom(), bounds, heights, range, square(), NonZeroUsize::MIN)
+                .unwrap();
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(6)) {
+            let base = PlanarPose::new(
+                between(tc, low[0] - 0.5, high[0] + 0.5),
+                between(tc, low[1] - 0.5, high[1] + 0.5),
+                between(tc, -PI, PI),
+            )
+            .unwrap();
+            let sensor_z = between(tc, 0.05, 1.0);
+            let sensor_on_base = Transform::new(
+                [between(tc, -0.3, 0.3), between(tc, -0.3, 0.3), sensor_z],
+                UnitQuaternion::IDENTITY,
+            )
+            .unwrap();
+            let (lowest, highest) = if tc.draw(gs::booleans()) {
+                (heights.min_obstacle_height_m, heights.max_obstacle_height_m)
+            } else {
+                (-1.0, 0.8)
+            };
+            let spot = [
+                between(tc, -1.5, 1.5),
+                between(tc, -1.5, 1.5),
+                between(tc, lowest, highest) - sensor_z,
+            ];
+            let spread = between(tc, 0.01, 1.0);
+            let points: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().max_value(120)))
+                .map(|_| spot.map(|at| (at + between(tc, -spread, spread)) as f32))
+                .collect();
+            live.insert_depth_frame(0, &points, base, sensor_on_base, past_the_map())
+                .unwrap();
+        }
+        let columns = live.columns();
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(6)) {
+            let x = tc.draw(gs::integers::<u32>().max_value(columns.size_x() - 1));
+            let y = tc.draw(gs::integers::<u32>().max_value(columns.size_y() - 1));
+            live.drops.insert(columns.cell(x, y).unwrap());
+        }
+        live
+    }
+
+    /// A drawn projection of `live`'s map: the grid of its columns at the identity, the
+    /// navigator's occupancy, in a quarter of the draws; else that grid or a grid of a drawn
+    /// size, side and origin, at the identity, at a small move and turn, or at a move by
+    /// any finite distance.
+    fn drawn_projection(tc: &TestCase, live: &LiveObstacles) -> (PlanarPose, GridGeometry) {
+        if tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
+            return (PlanarPose::IDENTITY, live.columns());
+        }
+        let geometry = if tc.draw(gs::booleans()) {
+            live.columns()
+        } else {
+            let size = || tc.draw(gs::integers::<u32>().min_value(1).max_value(80));
+            GridGeometry::new(
+                size(),
+                size(),
+                PositiveFinite::parse(between(tc, 0.01, 0.3)).unwrap(),
+                [between(tc, -2.5, 1.0), between(tc, -2.5, 1.0)],
+            )
+            .unwrap()
+        };
+        let reach = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => return (PlanarPose::IDENTITY, geometry),
+            1 | 2 => 1.0,
+            _ => f64::MAX,
+        };
+        let grid_from_map = PlanarPose::new(
+            between(tc, -reach, reach),
+            between(tc, -reach, reach),
+            between(tc, -PI, PI),
+        )
+        .unwrap();
+        (grid_from_map, geometry)
+    }
+
+    // The layer of a projection is the plainest reading of the module's rule
+    // (`layer_voxel_by_voxel`), cell for cell, and a placement is refused by both or by
+    // neither: on drawn maps, voxels and bands after drawn frames and with drawn drops, on
+    // the grid of the map's columns or a drawn grid, at the identity or at a drawn
+    // placement.
+    #[hegel::test(test_cases = 1000)]
+    fn a_projection_is_the_plain_projection_cell_for_cell(tc: TestCase) {
+        let live = drawn_live_obstacles(&tc);
+        let (grid_from_map, geometry) = drawn_projection(&tc, &live);
+        assert_eq!(
+            live.project(grid_from_map, geometry)
+                .map(|layer| layer.grid),
+            layer_voxel_by_voxel(&live, grid_from_map, geometry),
+        );
     }
 
     // The stop's points of the newest frame are its returns placed in the grid's frame and

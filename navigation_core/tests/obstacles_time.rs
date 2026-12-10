@@ -7,6 +7,14 @@
 //! sees the floor, a box from 1 m ahead and a wall 2.2 m ahead, in frames of 640x360 and
 //! 1280x720. The base drives at 0.2 m/s, so the projection reaches neither the box nor the
 //! wall, and each of its poses tests each point.
+//!
+//! It also times one projection of the live obstacles ([`LiveObstacles::project`]) after a
+//! drive: the base drives around a square of 2 m, as the driver of the profiles of the
+//! navigator drives it, in a room of 4.8 m with a box in its middle, and its camera inserts
+//! a 640x360 frame every 0.25 m. The projection goes onto the grid of the map's columns,
+//! as the navigator's occupancy takes it, and onto a grid of 5 cm cells turned and moved
+//! against the map, as a plan in map takes it.
+//!
 //! `cargo test --release --test obstacles_time -- --ignored --nocapture` prints the
 //! median of the runs.
 
@@ -21,6 +29,7 @@ use common::footprints::padded;
 use control_core::planar_pose::PlanarPose;
 use control_core::twist::PlanarTwist;
 use frame_tree::{FrameName, Transform, UnitQuaternion};
+use navigation_core::grid::{FREE, GridGeometry, LETHAL};
 use navigation_core::obstacles::{
     GridPoses, LiveObstacles, ObstacleHeights, ObstacleHeightsParams,
 };
@@ -42,12 +51,32 @@ const PITCH: f64 = 20.0 * std::f64::consts::PI / 180.0;
 /// The time now of each decision, in nanoseconds.
 const NOW_NS: i64 = 10_000_000_000;
 
+/// A box of its lowest and its highest corner, in meters.
+type Box3 = ([f64; 3], [f64; 3]);
+
 /// The scene the camera sees, in the base's frame: the floor's plane, a box from 1 m
-/// ahead and a wall 2.2 m ahead, each a box of its lowest and its highest corner.
-const BOXES: [([f64; 3], [f64; 3]); 2] = [
+/// ahead and a wall 2.2 m ahead.
+const BOXES: [Box3; 2] = [
     ([1.0, -0.5, 0.0], [1.4, 0.5, 0.25]),
     ([2.2, -3.0, 0.0], [2.4, 3.0, 1.0]),
 ];
+
+/// The room of the drive, in the map's frame: the floor's plane, four walls 1 m high
+/// inside the map's bounds, and a box in the room's middle, inside the square of the
+/// drive.
+const ROOM: [Box3; 5] = [
+    ([2.2, -2.4, 0.0], [2.4, 2.4, 1.0]),
+    ([-2.4, -2.4, 0.0], [-2.2, 2.4, 1.0]),
+    ([-2.4, 2.2, 0.0], [2.4, 2.4, 1.0]),
+    ([-2.4, -2.4, 0.0], [2.4, -2.2, 1.0]),
+    ([-0.3, -0.3, 0.0], [0.3, 0.3, 0.25]),
+];
+
+/// Half the side of the square the base drives around, in meters.
+const DRIVE_HALF_SIDE_M: f64 = 1.0;
+
+/// How far the base drives between two frames, in meters.
+const DRIVE_STEP_M: f64 = 0.25;
 
 /// The camera on the base: 25 cm ahead of its center and 30 cm up, its optical frame
 /// pitched [`PITCH`] down from the base's +X.
@@ -95,19 +124,20 @@ fn box_entry(origin: [f64; 3], direction: [f64; 3], min: [f64; 3], max: [f64; 3]
     (near <= far).then_some(near)
 }
 
-/// The z16 frame the camera at `on_base` reads of the scene, through `rays`.
-fn render(camera: &Pinhole, on_base: &Transform) -> Vec<u8> {
-    let origin = on_base.position();
+/// The z16 frame the camera at `pose` reads of the floor's plane and `scene`, both in the
+/// frame that `pose` places the camera in.
+fn render(camera: &Pinhole, pose: &Transform, scene: &[Box3]) -> Vec<u8> {
+    let origin = pose.position();
     (0..camera.height())
         .flat_map(|v| (0..camera.width()).map(move |u| (u, v)))
         .flat_map(|(u, v)| {
             // The pixel's ray at unit depth: the distance along it is the depth along
             // the axis.
             let (x, y) = camera.ray(f64::from(u), f64::from(v));
-            let tip = on_base.apply([x, y, 1.0]);
+            let tip = pose.apply([x, y, 1.0]);
             let direction = [0, 1, 2].map(|axis| tip[axis] - origin[axis]);
             let floor = (direction[2] < 0.0).then(|| -origin[2] / direction[2]);
-            let depth = BOXES
+            let depth = scene
                 .iter()
                 .filter_map(|(min, max)| box_entry(origin, direction, *min, *max))
                 .chain(floor)
@@ -165,7 +195,7 @@ fn time_one_depth_frame_and_one_stop_decision() {
     let base = PlanarPose::IDENTITY;
     for (width, height) in SIZES {
         let camera = camera(width, height);
-        let frame = render(&camera, &on_base);
+        let frame = render(&camera, &on_base, &BOXES);
         let points = depth_points(&frame, &PixelRays::of(&camera), DEPTH_UNIT, DepthModel::Z)
             .expect("a frame of the camera's size");
         let empty = live_obstacles();
@@ -202,4 +232,70 @@ fn time_one_depth_frame_and_one_stop_decision() {
             occupied.points.len(),
         );
     }
+}
+
+/// The poses of the base around the square of the drive, counterclockwise from its corner
+/// at the lowest x and y, one every [`DRIVE_STEP_M`], each heading along its side.
+fn drive() -> Vec<PlanarPose> {
+    let half = DRIVE_HALF_SIDE_M;
+    let steps = (2.0 * half / DRIVE_STEP_M).round() as u32;
+    let sides = [
+        ([-half, -half], [1.0, 0.0]),
+        ([half, -half], [0.0, 1.0]),
+        ([half, half], [-1.0, 0.0]),
+        ([-half, half], [0.0, -1.0]),
+    ];
+    sides
+        .into_iter()
+        .flat_map(|(start, along)| {
+            (0..steps).map(move |step| {
+                let driven = f64::from(step) * DRIVE_STEP_M;
+                PlanarPose::new(
+                    start[0] + along[0] * driven,
+                    start[1] + along[1] * driven,
+                    along[1].atan2(along[0]),
+                )
+                .expect("a finite pose")
+            })
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "a measurement: it prints the times on the machine that runs it"]
+fn time_one_projection_after_a_drive() {
+    let on_base = camera_on_base();
+    let camera = camera(640, 360);
+    let rays = PixelRays::of(&camera);
+    let mut live = live_obstacles();
+    let poses = drive();
+    for &base in &poses {
+        let frame = render(&camera, &base.to_transform().compose(&on_base), &ROOM);
+        let points = depth_points(&frame, &rays, DEPTH_UNIT, DepthModel::Z)
+            .expect("a frame of the camera's size");
+        live.insert_depth_frame(0, &points, base, on_base, positive(5.0))
+            .expect("a source of the live obstacles");
+    }
+    let columns = live.columns();
+    let (on_columns, layer) = median(|| {
+        live.project(PlanarPose::IDENTITY, columns)
+            .expect("a finite placement")
+    });
+    let count = |cost: u8| layer.grid().costs().iter().filter(|&&c| c == cost).count();
+    let map_grid = GridGeometry::new(200, 200, positive(0.05), [-5.0, -5.0]).expect("a grid");
+    let map_from_odom = PlanarPose::new(0.3, -0.2, 0.5).expect("a finite pose");
+    let (on_map, _) = median(|| {
+        live.project(map_from_odom, map_grid)
+            .expect("a finite placement")
+    });
+    println!(
+        "{} frames of 640x360 around a square of {} m: {} of the {} columns known, {} of \
+         them lethal; projected onto the grid of the columns in {on_columns:?}, onto a turned \
+         grid of 200x200 cells of 5 cm in {on_map:?}; median of {RUNS}",
+        poses.len(),
+        2.0 * DRIVE_HALF_SIDE_M,
+        count(FREE) + count(LETHAL),
+        columns.cell_count(),
+        count(LETHAL),
+    );
 }
