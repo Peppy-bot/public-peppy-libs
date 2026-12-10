@@ -110,7 +110,9 @@ A robot's node and a replay of its recorded frames, such as the example
 
 - `DepthCamera` holds the depth stream of a camera the robot carries: its depth optical
   frame in the robot frame, the color optical frame's pose there composed with the depth
-  frame's offset in it (`DepthCamera::new`), its lens, depth model and meters per count.
+  frame's offset in it (`DepthCamera::new`), the rays of its lens's pixels, which its
+  caller makes one time (`camera_core::pinhole::PixelRays`), its depth model and meters per
+  count.
   `DepthCamera::points` reads a z16 frame's points in the depth optical frame, a sample
   of 0 making none (`occupancy_map::depth_points`).
 - `JointHistory` keeps the robot's measured positions over a span longer than the

@@ -149,6 +149,16 @@ impl<T: Copy + Default> Grid<T> {
             .then(|| self.data[self.index(cell) as usize])
     }
 
+    /// The cells of the rows, at their aligned width, by index.
+    pub fn cells(&self) -> &[T] {
+        &self.data
+    }
+
+    /// The cells of the rows, at their aligned width, by index, to change.
+    pub fn cells_mut(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
     /// A mutable reference to the value at `index`, which lies inside the rows.
     pub fn at_index_mut(&mut self, index: i32) -> Option<&mut T> {
         usize::try_from(index)

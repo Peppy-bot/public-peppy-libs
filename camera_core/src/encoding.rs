@@ -110,17 +110,11 @@ impl<'a> DepthFrame<'a> {
         Some(u16::from_le_bytes([self.bytes[at], self.bytes[at + 1]]))
     }
 
-    /// Each pixel's column, row and sample, row by row from the top left.
-    pub fn samples(&self) -> impl Iterator<Item = (u32, u32, u16)> + '_ {
-        let width = self.width as usize;
+    /// Each pixel's sample, row by row from the top left: the order of the
+    /// rays of [`PixelRays::rays`](crate::pinhole::PixelRays::rays).
+    pub fn samples(&self) -> impl Iterator<Item = u16> + '_ {
         let (samples, _) = self.bytes.as_chunks::<2>();
-        samples.iter().enumerate().map(move |(index, sample)| {
-            (
-                (index % width) as u32,
-                (index / width) as u32,
-                u16::from_le_bytes(*sample),
-            )
-        })
+        samples.iter().map(|sample| u16::from_le_bytes(*sample))
     }
 }
 
@@ -155,17 +149,7 @@ mod tests {
         assert_eq!(frame.sample(1, 1), Some(500));
         assert_eq!(frame.sample(3, 0), None);
         assert_eq!(frame.sample(0, 2), None);
-        assert_eq!(
-            frame.samples().collect::<Vec<_>>(),
-            [
-                (0, 0, 1),
-                (1, 0, 2),
-                (2, 0, 3),
-                (0, 1, 400),
-                (1, 1, 500),
-                (2, 1, 600)
-            ]
-        );
+        assert_eq!(frame.samples().collect::<Vec<_>>(), samples);
         assert_eq!(
             DepthFrame::parse(&bytes, 2, 2).unwrap_err().to_string(),
             "the depth frame is 12 bytes, a 2x2 z16 frame is 8"

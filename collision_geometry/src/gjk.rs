@@ -129,15 +129,47 @@ fn support(a: &impl Support, b: &impl Support, dir: &Vector3<f64>) -> SupportPoi
     }
 }
 
+/// The one to four points of a GJK simplex, held in place: a step of GJK
+/// allocates nothing.
+#[derive(Debug, Clone, Copy)]
+struct Simplex {
+    /// The points, the first `len` of them in use.
+    points: [SupportPoint; 4],
+    len: usize,
+}
+
+impl Simplex {
+    /// The simplex of `points`, one to four of them.
+    fn of(points: &[SupportPoint]) -> Simplex {
+        let mut simplex = Simplex {
+            points: [points[0]; 4],
+            len: points.len(),
+        };
+        simplex.points[..points.len()].copy_from_slice(points);
+        simplex
+    }
+
+    /// The points in use.
+    fn points(&self) -> &[SupportPoint] {
+        &self.points[..self.len]
+    }
+
+    /// `point` added after the points in use, of which there are at most three.
+    fn push(&mut self, point: SupportPoint) {
+        self.points[self.len] = point;
+        self.len += 1;
+    }
+}
+
 /// The point of a (sub-)simplex closest to the origin, reduced to the vertices
 /// that actually carry it: `closest` as a vector from the origin, the carrying
-/// `simplex`, and the barycentric `weights` that locate it. Each GJK step
-/// reduces the working simplex to one of these; the weights later blend the two
-/// surface witnesses.
+/// `simplex`, and the barycentric `weights` that locate it, one for each point
+/// of the simplex in order. Each GJK step reduces the working simplex to one
+/// of these; the weights later blend the two surface witnesses.
 struct SubSimplex {
     closest: Vector3<f64>,
-    simplex: Vec<SupportPoint>,
-    weights: Vec<f64>,
+    simplex: Simplex,
+    weights: [f64; 4],
 }
 
 impl SubSimplex {
@@ -145,8 +177,8 @@ impl SubSimplex {
     fn vertex(p: SupportPoint) -> SubSimplex {
         SubSimplex {
             closest: p.v,
-            simplex: vec![p],
-            weights: vec![1.0],
+            simplex: Simplex::of(&[p]),
+            weights: [1.0, 0.0, 0.0, 0.0],
         }
     }
 
@@ -154,8 +186,8 @@ impl SubSimplex {
     fn edge(closest: Vector3<f64>, a: SupportPoint, b: SupportPoint, t: f64) -> SubSimplex {
         SubSimplex {
             closest,
-            simplex: vec![a, b],
-            weights: vec![1.0 - t, t],
+            simplex: Simplex::of(&[a, b]),
+            weights: [1.0 - t, t, 0.0, 0.0],
         }
     }
 }
@@ -354,9 +386,9 @@ pub fn separation_along(a: &impl Support, b: &impl Support, toward_b: &Unit<Vect
 pub fn distance(a: &impl Support, b: &impl Support) -> GjkDistance {
     let (ra, rb) = (a.radius(), b.radius());
 
-    let mut simplex = vec![support(a, b, &Vector3::x())];
-    let mut weights = vec![1.0];
-    let mut v = simplex[0].v;
+    let mut simplex = Simplex::of(&[support(a, b, &Vector3::x())]);
+    let mut weights = [1.0, 0.0, 0.0, 0.0];
+    let mut v = simplex.points()[0].v;
     let mut iterations = 0;
 
     while v.norm_squared() > ORIGIN_EPS2 {
@@ -370,17 +402,18 @@ pub fn distance(a: &impl Support, b: &impl Support) -> GjkDistance {
         }
         // A repeated support direction means no new vertex is reachable.
         if simplex
+            .points()
             .iter()
             .any(|s| (s.v - w.v).norm_squared() <= ORIGIN_EPS2)
         {
             break;
         }
         simplex.push(w);
-        let reduced = closest_to_origin(&simplex);
+        let reduced = closest_to_origin(simplex.points());
         // Origin reached: the cores overlap (or just touch). Hand the carrying
         // simplex to EPA for the penetration depth and direction.
         if reduced.closest.norm_squared() <= ORIGIN_EPS2 {
-            return epa(a, b, &reduced.simplex, ra, rb);
+            return epa(a, b, reduced.simplex.points(), ra, rb);
         }
         v = reduced.closest;
         simplex = reduced.simplex;
@@ -391,8 +424,8 @@ pub fn distance(a: &impl Support, b: &impl Support) -> GjkDistance {
         }
     }
 
-    let core_a = weighted_point(&simplex, &weights, |s| s.a);
-    let core_b = weighted_point(&simplex, &weights, |s| s.b);
+    let core_a = weighted_point(simplex.points(), &weights, |s| s.a);
+    let core_b = weighted_point(simplex.points(), &weights, |s| s.b);
     let core_dist = v.norm();
     // `v` points from b's core witness toward a's: the separating direction,
     // whether the rounded surfaces are clear or in shallow overlap.
@@ -645,7 +678,8 @@ fn barycentric(p: Vector3<f64>, a: Vector3<f64>, b: Vector3<f64>, c: Vector3<f64
     [1.0 - v - w, v, w]
 }
 
-/// Barycentric blend of a chosen core point over the simplex.
+/// Barycentric blend of a chosen core point over the simplex, by the weight
+/// of each of its points in order.
 fn weighted_point(
     simplex: &[SupportPoint],
     weights: &[f64],
@@ -760,8 +794,8 @@ fn closest_triangle(a: SupportPoint, b: SupportPoint, c: SupportPoint) -> SubSim
     let w = vc * denom;
     SubSimplex {
         closest: n * (n.dot(&pa) / area2),
-        simplex: vec![a, b, c],
-        weights: vec![1.0 - v - w, v, w],
+        simplex: Simplex::of(&[a, b, c]),
+        weights: [1.0 - v - w, v, w, 0.0],
     }
 }
 
@@ -820,8 +854,8 @@ fn closest_tetrahedron(
     // Inside all faces: the origin is enclosed, the cores overlap.
     best.unwrap_or(SubSimplex {
         closest: Vector3::zeros(),
-        simplex: vec![a, b, c, d],
-        weights: vec![0.25; 4],
+        simplex: Simplex::of(&[a, b, c, d]),
+        weights: [0.25; 4],
     })
 }
 

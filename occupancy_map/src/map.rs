@@ -618,42 +618,61 @@ impl VoxelMap {
     /// MoveIt's updater marks them beyond range only while its shape mask
     /// holds a body.
     pub fn insert(&mut self, scan: &Scan, cutouts: &[&dyn Cutout]) -> Result<(), InsertError> {
-        self.insert_points(scan, cutouts, &[])
+        self.insert_readings(
+            scan.frame,
+            scan.sensor.position(),
+            scan.readings(),
+            cutouts,
+            std::iter::empty(),
+        )
     }
 
     /// Insert one scan as [`VoxelMap::insert`] inserts it with no cutout,
-    /// together with `clearing`, more points in the scan's sensor frame, read
-    /// as the scan reads its points, that clear and mark nothing: the voxels
-    /// the ray of a point of `clearing` within the range crosses up to the
+    /// from the readings of its points, as [`Scan::readings`] gives them, of
+    /// a sensor whose origin stands at `origin` in `frame`, together with
+    /// `clearing`, more readings of the same sensor, that clear and mark
+    /// nothing: the voxels the ray of a return of `clearing` crosses up to the
     /// center of its voxel are misses, as a hit's are, and its voxel takes
-    /// nothing from it; a point beyond the range clears to the range as any
+    /// nothing from it; a reading with no return clears to the range as any
     /// does. Each voxel takes one update: a hit is a hit, else a crossed
     /// voxel is a miss. A navigator inserts the returns of a robot's own body
-    /// so (`navigation_core`).
+    /// so (`navigation_core`), from the readings that it reads one time for
+    /// each frame.
     pub fn insert_clearing(
         &mut self,
-        scan: &Scan,
-        clearing: &[[f32; 3]],
+        frame: &FrameName,
+        origin: [f64; 3],
+        readings: &[Reading],
+        clearing: &[Reading],
     ) -> Result<(), InsertError> {
-        self.insert_points(scan, &[], clearing)
+        self.insert_readings(
+            frame,
+            origin,
+            readings.iter().copied(),
+            &[],
+            clearing.iter().copied(),
+        )
     }
 
-    /// The insert of `scan` with `cutouts` and with the points `clearing`
-    /// that clear and mark nothing, as [`VoxelMap::insert`] and
+    /// The insert of `readings` of a sensor whose origin stands at `origin`
+    /// in `frame`, with `cutouts` and with the readings `clearing` that clear
+    /// and mark nothing, as [`VoxelMap::insert`] and
     /// [`VoxelMap::insert_clearing`] give it. It walks each ray voxel by
     /// voxel, gathers the strongest update of each voxel at the voxel's index
     /// (`ScanUpdates`), and then gives each voxel that holds an update that one
     /// update: its work follows the voxels that its rays cross, not the voxels
     /// of the map.
-    fn insert_points(
+    fn insert_readings(
         &mut self,
-        scan: &Scan,
+        frame: &FrameName,
+        origin: [f64; 3],
+        readings: impl Iterator<Item = Reading>,
         cutouts: &[&dyn Cutout],
-        clearing: &[[f32; 3]],
+        clearing: impl Iterator<Item = Reading>,
     ) -> Result<(), InsertError> {
-        if *scan.frame != self.frame {
+        if *frame != self.frame {
             return Err(InsertError::ScanFrame {
-                scan: scan.frame.clone(),
+                scan: frame.clone(),
                 map: self.frame.clone(),
             });
         }
@@ -663,13 +682,12 @@ impl VoxelMap {
                 map: self.frame.clone(),
             });
         }
-        let sensor = scan.sensor;
         let size = self.grid.size;
-        let origin = sensor.position().map(|c| c as f32);
+        let origin = origin.map(|c| c as f32);
         let mut hits = HashSet::new();
         let mut cut_out = HashSet::new();
         let mut beyond_range = HashSet::new();
-        for reading in scan.readings() {
+        for reading in readings {
             let in_map = match reading {
                 Reading::Return(in_map) => in_map,
                 Reading::NoReturn(at_range) => {
@@ -686,12 +704,8 @@ impl VoxelMap {
                 hits.insert(key);
             }
         }
-        let clearing_scan = Scan {
-            points: clearing,
-            ..*scan
-        };
         let mut cleared = HashSet::new();
-        for reading in clearing_scan.readings() {
+        for reading in clearing {
             match reading {
                 Reading::Return(in_map) => cleared.extend(size.key(in_map)),
                 Reading::NoReturn(at_range) => beyond_range.extend(size.key(at_range)),

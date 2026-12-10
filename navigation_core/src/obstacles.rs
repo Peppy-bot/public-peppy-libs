@@ -616,11 +616,12 @@ impl LiveObstacles {
             grid_from_map,
             base,
         } = poses;
+        let (to_grid, to_base) = (grid_from_map.placement(), base.placement());
         let points = self
             .newest_points
             .iter()
             .flatten()
-            .map(|&point| base.apply_inverse(grid_from_map.apply(point)))
+            .map(|&point| to_base.apply_inverse(to_grid.apply(point)))
             .collect();
         Occupied { points, grid, base }
     }
@@ -693,14 +694,18 @@ impl LiveObstacles {
 
     /// Inserts `points` of `source`'s frame as a scan in the map's own frame,
     /// the one scan occupancy_map's insert takes without a refusal, each point
-    /// of the robot's own body ([`LiveObstacles::split_off_the_body`]) and
-    /// each return beyond the obstacle range
-    /// ([`LiveObstacles::split_off_beyond_range`]) clearing its ray and
-    /// marking nothing; marks the drops the frame's rays show; and keeps as
-    /// the source's newest points the place of each of its returns but the
-    /// body's whose height lies in the band, and the center of each drop's
-    /// column that, seen from the base at `base`, lies outside the unpadded
-    /// outline.
+    /// read one time ([`Scan::readings`]): each point of the robot's own body,
+    /// whose place in the base's frame at its own time, `points_on_base` in
+    /// the order of the points, lies inside the unpadded outline, and each
+    /// reading beyond the obstacle range
+    /// ([`LiveObstacles::within_obstacle_range`]) clearing its ray and marking
+    /// nothing; marks the drops the frame's rays show
+    /// ([`LiveObstacles::vote_for_drops`]); and keeps as the source's newest
+    /// points the place on the floor's plane of each of its returns but the
+    /// body's whose height lies in the band, as the collision monitor keeps a
+    /// point of its source (src/pointcloud.cpp:174), and the center of each
+    /// drop's column that, seen from the base at `base`, lies outside the
+    /// unpadded outline.
     fn insert(
         &mut self,
         source: usize,
@@ -710,66 +715,58 @@ impl LiveObstacles {
         base: PlanarPose,
         max_range_m: PositiveFinite,
     ) {
-        let (body, seen_points) = self.split_off_the_body(points, points_on_base);
-        let frame = self.map.frame().clone();
-        let seen = Scan {
-            frame: &frame,
-            sensor,
-            points: &seen_points,
-            max_range_m,
-        };
-        let (within_range, beyond_range) = self.split_off_beyond_range(&seen);
-        let marking = Scan {
-            points: &within_range,
-            ..seen
-        };
-        self.map
-            .insert_clearing(&marking, &[body, beyond_range].concat())
-            .expect("a scan in the map's own frame inserts");
-        let drops = self.drops_shown(&Scan { points, ..seen });
-        let off_the_base_drops = drops
-            .iter()
-            .map(|&column| self.columns.center_of(column))
-            .filter(|&center| !self.footprint.outline_holds(base.apply_inverse(center)));
-        self.newest_points[source] = self
-            .obstacle_points(&seen)
-            .chain(off_the_base_drops)
-            .collect();
-        self.drops.extend(drops);
-    }
-
-    /// `points` split into the robot's own body, each point whose place in
-    /// the base's frame at its own time, `points_on_base` in the order of the
-    /// points, lies inside the unpadded outline, and the points the sensor
-    /// sees of everything else, each in its order.
-    fn split_off_the_body(
-        &self,
-        points: &[[f32; 3]],
-        points_on_base: &[[f64; 2]],
-    ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
         assert_eq!(
             points.len(),
             points_on_base.len(),
             "each point of a frame has its place on the base"
         );
-        split_points(
+        let frame = self.map.frame().clone();
+        let scan = Scan {
+            frame: &frame,
+            sensor,
             points,
-            points_on_base
+            max_range_m,
+        };
+        let origin = sensor.position();
+        let step_z = self.heights.step_plane_z();
+        let (mut marking, mut clearing, mut newest_points) = (Vec::new(), Vec::new(), Vec::new());
+        let mut votes = HashMap::new();
+        for (reading, &on_base) in scan.readings().zip(points_on_base) {
+            let within_range = self.within_obstacle_range(origin, reading);
+            if within_range {
+                self.vote_for_drops(&mut votes, origin, reading, step_z);
+            }
+            if self.footprint.outline_holds(on_base) {
+                clearing.push(reading);
+                continue;
+            }
+            if let Reading::Return([x, y, z]) = reading
+                && self.heights.is_obstacle(z)
+            {
+                newest_points.push([x, y]);
+            }
+            if within_range {
+                marking.push(reading);
+            } else {
+                clearing.push(reading);
+            }
+        }
+        self.map
+            .insert_clearing(&frame, origin, &marking, &clearing)
+            .expect("readings in the map's own frame insert");
+        let drops: BTreeSet<Cell> = votes
+            .into_iter()
+            .filter(|(_, votes)| votes.show_a_drop())
+            .map(|(cell, _)| cell)
+            .collect();
+        newest_points.extend(
+            drops
                 .iter()
-                .map(|&on_base| self.footprint.outline_holds(on_base)),
-        )
-    }
-
-    /// The points of `scan` split into those whose readings lie within the
-    /// obstacle range ([`LiveObstacles::within_obstacle_range`]) and the
-    /// others, each in its order.
-    fn split_off_beyond_range(&self, scan: &Scan) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
-        let origin = scan.sensor.position();
-        split_points(
-            scan.points,
-            scan.readings()
-                .map(|reading| self.within_obstacle_range(origin, reading)),
-        )
+                .map(|&column| self.columns.center_of(column))
+                .filter(|&center| !self.footprint.outline_holds(base.apply_inverse(center))),
+        );
+        self.newest_points[source] = newest_points;
+        self.drops.extend(drops);
     }
 
     /// Whether `reading` lies within the obstacle range of the sensor at
@@ -781,41 +778,26 @@ impl LiveObstacles {
         (at[0] - origin[0]).hypot(at[1] - origin[1]) <= self.obstacle_max_range_m.get()
     }
 
-    /// The place on the floor's plane of each return of `scan` whose height
-    /// lies in the band, as the collision monitor keeps a point of its source
-    /// (src/pointcloud.cpp:174).
-    fn obstacle_points<'s>(&'s self, scan: &'s Scan) -> impl Iterator<Item = [f64; 2]> + 's {
-        scan.readings().filter_map(|reading| match reading {
-            Reading::Return([x, y, z]) if self.heights.is_obstacle(z) => Some([x, y]),
-            _ => None,
-        })
-    }
-
-    /// The columns the votes of `scan`'s readings within the obstacle range
-    /// show a drop in ([`FloorVotes`]).
-    fn drops_shown(&self, scan: &Scan) -> BTreeSet<Cell> {
-        let origin = scan.sensor.position();
-        let step_z = self.heights.step_plane_z();
-        let mut votes: HashMap<Cell, FloorVotes> = HashMap::new();
-        let within_range = scan
-            .readings()
-            .filter(|&reading| self.within_obstacle_range(origin, reading));
-        for reading in within_range {
-            if let Some(cell) = surface_at(reading, step_z).and_then(|at| self.columns.cell_of(at))
-            {
-                votes.entry(cell).or_default().surfaces += 1;
-            }
-            if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
-                && let Some(cell) = self.columns.cell_of(crossing)
-            {
-                votes.entry(cell).or_default().count(read);
-            }
+    /// Adds to `votes` the votes ([`FloorVotes`]) of `reading`, of the sensor
+    /// at `origin` and within the obstacle range, for the column it stands in
+    /// at or above the step's plane at `step_z` and for the column where its
+    /// ray crosses the floor's plane: a column shows a drop by the votes of a
+    /// frame's readings.
+    fn vote_for_drops(
+        &self,
+        votes: &mut HashMap<Cell, FloorVotes>,
+        origin: [f64; 3],
+        reading: Reading,
+        step_z: f64,
+    ) {
+        if let Some(cell) = surface_at(reading, step_z).and_then(|at| self.columns.cell_of(at)) {
+            votes.entry(cell).or_default().surfaces += 1;
         }
-        votes
-            .into_iter()
-            .filter(|(_, votes)| votes.show_a_drop())
-            .map(|(cell, _)| cell)
-            .collect()
+        if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
+            && let Some(cell) = self.columns.cell_of(crossing)
+        {
+            votes.entry(cell).or_default().count(read);
+        }
     }
 
     /// Clears every voxel of the columns under the footprint at `base`, and
@@ -836,19 +818,6 @@ impl LiveObstacles {
 /// `point` on the floor's plane: its x and y.
 fn on_the_floor([x, y, _]: [f64; 3]) -> [f64; 2] {
     [x, y]
-}
-
-/// `points` split by `holds`, one flag a point in the order of the points:
-/// the points it holds, then the others, each in its order.
-fn split_points(
-    points: &[[f32; 3]],
-    holds: impl Iterator<Item = bool>,
-) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
-    let (held, others): (Vec<_>, Vec<_>) = points.iter().zip(holds).partition(|&(_, holds)| holds);
-    let points_of = |pairs: Vec<(&[f32; 3], bool)>| -> Vec<[f32; 3]> {
-        pairs.into_iter().map(|(&point, _)| point).collect()
-    };
-    (points_of(held), points_of(others))
 }
 
 /// Where a return stands at or above the step's plane, on x and y: a surface

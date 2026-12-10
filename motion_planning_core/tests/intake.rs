@@ -12,7 +12,7 @@ mod openarm_v2;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
-use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
+use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
 use collision_geometry::chain::{BodyMask, Padding, PlacedMask, Rider, RiderBody};
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::Transform;
@@ -97,24 +97,30 @@ fn camera_pose() -> Isometry3<f64> {
     Isometry3::from_parts(Translation3::from(eye), rotation)
 }
 
+/// The rays of the camera's depth pixels.
+static RAYS: LazyLock<PixelRays> = LazyLock::new(|| {
+    PixelRays::of(
+        &Pinhole::parse(&Intrinsics {
+            width: WIDTH,
+            height: HEIGHT,
+            fx: FOCAL_PX,
+            fy: FOCAL_PX,
+            cx: f64::from(WIDTH) / 2.0,
+            cy: f64::from(HEIGHT) / 2.0,
+            distortion_model: "none",
+            distortion: &[],
+        })
+        .expect("a pinhole model"),
+    )
+});
+
 /// The camera: its color optical frame at `camera_pose`, its depth frame there too.
-fn depth_camera() -> DepthCamera {
-    let lens = Pinhole::parse(&Intrinsics {
-        width: WIDTH,
-        height: HEIGHT,
-        fx: FOCAL_PX,
-        fy: FOCAL_PX,
-        cx: f64::from(WIDTH) / 2.0,
-        cy: f64::from(HEIGHT) / 2.0,
-        distortion_model: "none",
-        distortion: &[],
-    })
-    .expect("a pinhole model");
+fn depth_camera() -> DepthCamera<'static> {
     let identity = Transform::IDENTITY;
     DepthCamera::new(
         &Transform::try_from(&camera_pose()).expect("a finite pose"),
         &identity,
-        lens,
+        &RAYS,
         DepthModel::Z,
         DEPTH_UNIT,
     )
