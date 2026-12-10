@@ -173,3 +173,129 @@ async def test_a_partial_line_grasps_higher_when_the_object_allows():
     result = await _probe(plan, line)._pick_tries("apple", grasp, pre, {"top": 0.41, "highest": 0.374}, True)
     assert result["ok"] and result["last_resort"] and result["grasp_z"] == pytest.approx(0.388)
     assert len(result["tries"]) == 6
+
+
+ARMS_ANSWER = {"arms": [{"name": "left_arm", "grasp_link": "left_tcp", "gripper_links": ["left_jaw"]}, {"name": "right_arm", "grasp_link": "right_tcp", "gripper_links": ["right_jaw"]}]}
+
+
+class ScriptedRobot:
+    """A robot_control endpoint whose tools answer from `answers`: a value,
+    an exception to raise, or a list of them in turn. Records each call."""
+
+    def __init__(self, **answers):
+        self.answers = {"planner.describe_arms": ARMS_ANSWER, **{name.replace("__", "."): value for name, value in answers.items()}}
+        self.calls: list[tuple[str, dict, float | None]] = []
+
+    async def run_tool(self, name, args, *, deadline_s=None):
+        self.calls.append((name, args, deadline_s))
+        answer = self.answers[name]
+        if isinstance(answer, list):
+            answer = answer.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def named(self, name):
+        return [(args, deadline) for called, args, deadline in self.calls if called == name]
+
+
+async def test_a_plan_asks_the_planner_as_the_brains_dry_run_does():
+    from brainlib.geometry import gripper_down_quaternion
+
+    from intelligence_eval.reach import ReachProbe
+
+    waypoint = {"position": [0.3, 0.0, 0.4], "orientation": [1.0, 0.0, 0.0, 0.0], "joint_positions": [0.1] * 7}
+    robot = ScriptedRobot(planner__plan_joint_path={"frame": "base", "arms": [{"arm_name": "left_arm", "waypoints": [waypoint]}]})
+    probe = ReachProbe(robot, "alpha")
+    planned = await probe.plan("left_arm", [0.3, 0.0, 0.4])
+    assert planned["reachable"] and planned["final_joint_positions"] == [0.1] * 7
+    assert planned["final_pose"] == {"frame": "base", "position": [0.3, 0.0, 0.4], "orientation": [1.0, 0.0, 0.0, 0.0]}
+    await probe.plan("left_arm", [0.3, 0.0, 0.4], heading=0.5, planning_time_s=1.5)
+    (free, deadline), (fixed, _) = robot.named("planner.plan_joint_path")
+    assert deadline == 120.0
+    assert free == {
+        "arms": [{"arm_name": "left_arm", "start_joint_positions": []}],
+        "goal_joint_constraints": [],
+        "goal_position_constraints": [{"link_name": "left_tcp", "position": [0.3, 0.0, 0.4], "tolerance_m": 0.005}],
+        "goal_orientation_constraints": [{"link_name": "left_tcp", "orientation": list(gripper_down_quaternion(0.0)), "tolerance_rad": 0.05, "free_axis": "z"}],
+        "path_orientation_constraints": [],
+        "planner": "rrt_connect",
+        "refiner": "none",
+        "allowed_planning_time_s": 3.0,
+        "robot": "alpha",
+    }
+    assert fixed["goal_orientation_constraints"][0]["free_axis"] == "none" and fixed["allowed_planning_time_s"] == 1.5
+    assert fixed["goal_orientation_constraints"][0]["orientation"] == list(gripper_down_quaternion(0.5))
+    # The arms are described once.
+    assert len(robot.named("planner.describe_arms")) == 1
+
+
+async def test_a_plan_the_planner_could_not_make_is_an_answer_and_a_refusal_is_an_error(monkeypatch):
+    from brainlib.errors import FAILED, REFUSED
+
+    from intelligence_eval import reach
+    from intelligence_eval.mcp import McpToolError
+
+    monkeypatch.setattr(reach, "MAP_FILL_WAIT_S", 0.0)
+    filling = McpToolError("planner.plan_joint_path", REFUSED, "precondition_failed", "no depth frame yet")
+    robot = ScriptedRobot(
+        planner__plan_joint_path=[
+            McpToolError("planner.plan_joint_path", FAILED, "no_solution", "no path found"),
+            filling,
+            {"arms": []},
+            McpToolError("planner.plan_joint_path", REFUSED, "rejected", "bad request"),
+        ]
+    )
+    probe = reach.ReachProbe(robot)
+    failed = await probe.plan("right_arm", [0.3, -0.2, 0.4])
+    assert failed["reachable"] is False and failed["failure_kind"] == "no_solution" and "error" not in failed
+    # A filling depth map is asked again; an empty plan is no path.
+    assert (await probe.plan("right_arm", [0.3, -0.2, 0.4]))["failure_kind"] == "no_path"
+    refused = await probe.plan("right_arm", [0.3, -0.2, 0.4])
+    assert refused == {"reachable": False, "error": True, "failure_kind": "rejected", "message": "bad request"}
+    assert len(robot.named("planner.plan_joint_path")) == 4
+
+
+async def test_a_line_asks_for_the_straight_path_down_without_collisions():
+    from intelligence_eval.reach import ReachProbe
+
+    robot = ScriptedRobot(planner__plan_cartesian_path={"fraction": 0.5, "waypoints": [{"position": [0.3, 0.0, 0.4]}, {"position": [0.3, 0.0, 0.361]}]})
+    line = await ReachProbe(robot).line("right_arm", [0.2] * 7, [0.3, 0.0, 0.33], [1.0, 0.0, 0.0, 0.0])
+    assert line == {"reachable": False, "fraction": 0.5, "end_z": 0.361}
+    ((request, deadline),) = robot.named("planner.plan_cartesian_path")
+    assert deadline == 30.0
+    assert request == {
+        "arm_name": "right_arm",
+        "start_joint_positions": [0.2] * 7,
+        "link_name": "right_tcp",
+        "waypoints": [{"position": [0.3, 0.0, 0.33], "orientation": [1.0, 0.0, 0.0, 0.0]}],
+        "avoid_collisions": False,
+        "robot": "alpha",
+    }
+
+
+async def test_a_pick_boxes_its_object_for_the_grippers_and_removes_the_box():
+    from helpers import obj, snap
+
+    from intelligence_eval.reach import SCENE_PREFIX, ReachProbe
+
+    robot = ScriptedRobot(planner__get_planning_scene={"objects": []}, planner__apply_collision_objects={}, planner__set_allowed_collision={}, planner__clear_occupancy_map={})
+
+    class Probe(ReachProbe):
+        async def _pick_tries(self, name, grasp, pre, heights, boxed, numbers=None, base_yaw=0.0):
+            return {"object": name, "ok": True, "scene_box": boxed}
+
+    probe = Probe(robot)
+    apple = obj("apple", "apple", 1.2, 0.1)
+    result = await probe.pick(snap(apple), "apple", [0.89775, 0.0, 0.47], [0.0, 0.0, 0.0, 1.0])
+    assert result["scene_box"] and "scene_box_removal_failed" not in result
+    (added, _), (removed, _) = robot.named("planner.apply_collision_objects")
+    (box,) = added["objects"]
+    assert box["id"].startswith(SCENE_PREFIX) and box["id"].endswith("-apple") and box["operation"] == "add"
+    centre = tuple((low + high) / 2 for low, high in zip(apple.bounds_min, apple.bounds_max))
+    assert box["position"] == pytest.approx(to_base(centre, [0.89775, 0.0, 0.47], [0, 0, 0, 1]))
+    assert removed == {"objects": [{"id": box["id"], "operation": "remove", "shapes": []}], "robot": "alpha"}
+    allowed = [args for args, _ in robot.named("planner.set_allowed_collision")]
+    assert allowed == [{"name": box["id"], "other_names": ["left_jaw"], "allowed": True, "robot": "alpha"}, {"name": box["id"], "other_names": ["right_jaw"], "allowed": True, "robot": "alpha"}]
+    await probe.refresh_map()
+    assert robot.named("planner.clear_occupancy_map") == [({"robot": "alpha"}, 120.0)]

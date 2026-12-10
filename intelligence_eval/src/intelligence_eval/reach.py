@@ -3,7 +3,9 @@ must pick, and reach above each place target?
 
 Each pick is probed the way the Brain's `skills.pick` (brainlib.skills,
 `_grasp_heights`, `_grasp_yaws`, `_configuration_for_line` and `pick`)
-tries it: a box for the object in the planner's scene (which clears the
+tries it, with the planner tools of robot_control that the Brain's dry runs
+call (`planner.plan_joint_path` with the settings of `robot.plan_arm_move`,
+`planner.plan_cartesian_path`) and its scene tools: a box for the object in the planner's scene (which clears the
 object's cubes from the planner's depth map) with the grippers allowed to
 touch it; the box is removed after the probe. The grasp point stands 2.5 cm
 under the top (at most half the height); a round object about as tall as it
@@ -43,17 +45,16 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 import uuid
 
 import numpy as np
-from brainlib.errors import RobotError
+from brainlib.errors import FAILED, REFUSED, UNAVAILABLE, RobotError
 from brainlib.geometry import gripper_down_quaternion, quat_rotate, wrap_angle
-from intelligence_brain.events import EventLog
-from intelligence_brain.gateway import RobotGateway
-from intelligence_brain.mcp import McpClient, McpToolError
 
 from .assets import asset_by_id
 from .geometry import rotation_matrix, yaw_of
+from .mcp import McpClient, McpTaskLost, McpToolError
 from .snapshot import Snapshot
 
 PRE_GRASP_M = 0.075
@@ -72,6 +73,13 @@ LINE_REACH_MARGIN_M = 0.005
 MIN_GRASP_DEPTH_M = 0.02
 PLACE_CLEARANCE_M = 0.12
 PLANNING_TIME_S = 3.0
+# The planner settings of the Brain's dry-run plan (`robot.plan_arm_move`).
+PLAN_POSITION_TOLERANCE_M = 0.005
+PLAN_ORIENTATION_TOLERANCE_RAD = 0.05
+PLANNER = "rrt_connect"
+REFINER = "none"
+# The longest one planner or scene call of the probe may take.
+OPERATION_DEADLINE_S = 120.0
 LINE_REACHED = 0.999
 ARMS = ("left_arm", "right_arm")
 # The tries of `skills.pick`: at most this many (arm, jaw heading) pairs, the
@@ -188,14 +196,27 @@ class ReachProbe:
     def __init__(self, robot: McpClient, robot_name: str = "alpha"):
         self.robot = robot
         self.robot_name = robot_name
-        self.gateway = RobotGateway(robot, robot_name, EventLog(None))
+        self._arms: dict[str, dict] | None = None
         self._cleared = False
         # Every box removal the planner refused: {id, failure_kind, message}.
         self.removal_failures: list[dict] = []
 
+    async def _tool(self, name: str, args: dict, deadline_s: float = OPERATION_DEADLINE_S) -> dict:
+        """A tool of the robot; every failure is an McpToolError (a RobotError)."""
+        return await self.robot.run_tool(name, {**args, "robot": self.robot_name}, deadline_s=deadline_s)
+
     async def _arm(self, arm: str) -> dict:
-        info = await self.gateway.info()
-        return next(item for item in info["arms"] if item["name"] == arm)
+        """The planner's description of `arm` (`planner.describe_arms`, read once)."""
+        if self._arms is None:
+            answer = await self._tool("planner.describe_arms", {})
+            self._arms = {str(item.get("name")): item for item in answer.get("arms") or []}
+        return self._arms[arm]
+
+    async def _get_planning_scene(self) -> dict:
+        return await self._tool("planner.get_planning_scene", {})
+
+    async def _apply_collision_objects(self, objects: list[dict]) -> dict:
+        return await self._tool("planner.apply_collision_objects", {"objects": objects})
 
     async def _grasp_link(self, arm: str) -> str:
         return (await self._arm(arm))["grasp_link"]
@@ -223,9 +244,10 @@ class ReachProbe:
             ],
         }
         try:
-            await self.gateway.apply_collision_objects([box])
+            await self._apply_collision_objects([box])
             for arm in ARMS:
-                await self.gateway.set_allowed_collision(object_id, list((await self._arm(arm)).get("gripper_links") or []), True)
+                other_names = list((await self._arm(arm)).get("gripper_links") or [])
+                await self._tool("planner.set_allowed_collision", {"name": object_id, "other_names": other_names, "allowed": True})
         except RobotError:
             await self._remove_box(object_id)
             return None
@@ -237,7 +259,7 @@ class ReachProbe:
         if object_id is None:
             return None
         try:
-            await self.gateway.apply_collision_objects([{"id": object_id, "operation": "remove", "shapes": []}])
+            await self._apply_collision_objects([{"id": object_id, "operation": "remove", "shapes": []}])
         except RobotError as error:
             failure = {"id": object_id, "failure_kind": error.failure_kind, "message": error.message[:300]}
             self.removal_failures.append(failure)
@@ -247,7 +269,7 @@ class ReachProbe:
     async def refresh_map(self) -> None:
         """Empty the planner's depth map so that it fills again from fresh
         depth frames (after the evaluator moved an object)."""
-        await self.gateway.clear_occupancy_map()
+        await self._tool("planner.clear_occupancy_map", {})
 
     async def plan(self, arm: str, position: list[float], heading: float | None = None, planning_time_s: float = PLANNING_TIME_S) -> dict:
         """A dry-run plan pointing down: any jaw heading (`heading` None, the
@@ -257,7 +279,7 @@ class ReachProbe:
         orientation = list(gripper_down_quaternion(0.0 if heading is None else heading))
         for _ in range(MAP_FILL_TRIES):
             try:
-                return await self.gateway.plan_arm_move(arm, position, orientation, free_axis="z" if heading is None else "none", planning_time_s=planning_time_s)
+                return await self._plan_arm_move(arm, position, orientation, "z" if heading is None else "none", planning_time_s)
             except RobotError as error:
                 if error.failure_kind == "precondition_failed":
                     await asyncio.sleep(MAP_FILL_WAIT_S)
@@ -265,9 +287,53 @@ class ReachProbe:
                 return {"reachable": False, "error": True, "failure_kind": error.failure_kind, "message": error.message[:300]}
         return {"reachable": False, "error": True, "failure_kind": "precondition_failed", "message": "the planner's depth map did not fill again"}
 
+    async def _plan_arm_move(self, arm: str, position: list[float], orientation: list[float], free_axis: str, planning_time_s: float) -> dict:
+        """The Brain's dry-run plan (`robot.plan_arm_move`): the collision-aware
+        path that brings the arm's grasp link to the pose
+        (`planner.plan_joint_path`), never executed. A plan the planner could
+        not make (outcome `failed`) is an answer, `reachable` false; a refusal
+        or an endpoint that does not answer raises RobotError."""
+        link = (await self._arm(arm))["grasp_link"]
+        if not link:
+            raise RobotError("robot.plan_arm_move", REFUSED, "rejected", f"arm {arm} has no grasp link to plan for")
+        request = {
+            "arms": [{"arm_name": arm, "start_joint_positions": []}],
+            "goal_joint_constraints": [],
+            "goal_position_constraints": [{"link_name": link, "position": list(position), "tolerance_m": PLAN_POSITION_TOLERANCE_M}],
+            "goal_orientation_constraints": [
+                {"link_name": link, "orientation": list(orientation), "tolerance_rad": PLAN_ORIENTATION_TOLERANCE_RAD, "free_axis": free_axis}
+            ],
+            "path_orientation_constraints": [],
+            "planner": PLANNER,
+            "refiner": REFINER,
+            "allowed_planning_time_s": planning_time_s,
+        }
+        started = time.monotonic()
+        try:
+            planned = await self._tool("planner.plan_joint_path", request)
+        except McpTaskLost as error:
+            raise RobotError("robot.plan_arm_move", UNAVAILABLE, "no_answer", error.message) from None
+        except McpToolError as error:
+            if error.outcome != FAILED:
+                raise
+            return {"reachable": False, "failure_kind": error.failure_kind, "message": error.message, "planning_s": round(time.monotonic() - started, 3)}
+        path = next((item for item in planned.get("arms") or [] if item.get("arm_name") == arm), None)
+        waypoints = (path or {}).get("waypoints") or []
+        planning_s = round(time.monotonic() - started, 3)
+        if not waypoints:
+            return {"reachable": False, "failure_kind": "no_path", "message": "the planner answered no waypoints", "planning_s": planning_s}
+        last = waypoints[-1]
+        return {
+            "reachable": True,
+            "failure_kind": "",
+            "message": "",
+            "planning_s": planning_s,
+            "final_pose": {"frame": planned.get("frame"), "position": last.get("position"), "orientation": last.get("orientation")},
+            "final_joint_positions": last.get("joint_positions"),
+        }
+
     async def line(self, arm: str, start_joints: list[float], position: list[float], orientation: list[float]) -> dict:
         request = {
-            "robot": self.robot_name,
             "arm_name": arm,
             "start_joint_positions": list(start_joints),
             "link_name": await self._grasp_link(arm),
@@ -275,7 +341,7 @@ class ReachProbe:
             "avoid_collisions": False,
         }
         try:
-            answer = await self.robot.run_tool("planner.plan_cartesian_path", request, deadline_s=30.0)
+            answer = await self._tool("planner.plan_cartesian_path", request, deadline_s=30.0)
         except McpToolError as error:
             return {"reachable": False, "fraction": 0.0, "failure_kind": error.failure_kind, "message": error.message[:300]}
         fraction = float(answer.get("fraction") or 0.0)
@@ -290,7 +356,7 @@ class ReachProbe:
         """Remove boxes that an earlier probe left in the planner's scene
         (a probe that was interrupted); their ids."""
         try:
-            scene = await self.gateway.get_planning_scene()
+            scene = await self._get_planning_scene()
         except RobotError:
             return []
         stale = [str(entry.get("id")) for entry in scene.get("objects") or [] if str(entry.get("id", "")).startswith(SCENE_PREFIX)]
@@ -306,12 +372,12 @@ class ReachProbe:
         earlier ones included; `clean`: the scene holds no probe box."""
         record: dict = {"removed": [], "remaining": [], "error": None}
         try:
-            found = probe_boxes(await self.gateway.get_planning_scene())
+            found = probe_boxes(await self._get_planning_scene())
             for object_id in found:
                 if await self._remove_box(object_id) is None:
                     record["removed"].append(object_id)
             if found:
-                record["remaining"] = probe_boxes(await self.gateway.get_planning_scene())
+                record["remaining"] = probe_boxes(await self._get_planning_scene())
         except RobotError as error:
             record["error"] = f"{error.operation}: {error.outcome} {error.failure_kind}: {error.message[:300]}"
         record["failed_removals"] = list(self.removal_failures)
