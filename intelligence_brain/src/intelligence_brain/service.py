@@ -56,6 +56,9 @@ log = logging.getLogger(__name__)
 TERMINAL_KIND = "task_end"
 MAX_TASK_CHARS = 4000
 MAX_CONTEXT_LINES = 20
+# How long a shutdown waits for its stopped tasks to end (lease released,
+# result.json and task_end written) before aiohttp cancels what is left.
+SHUTDOWN_WAIT_S = 30.0
 
 
 def is_loopback_host(value: str) -> bool:
@@ -135,8 +138,16 @@ class BrainService:
         return await handler(request)
 
     async def _shutdown(self, app: web.Application) -> None:
+        """Stop every running task, then wait for the tasks to end, at most
+        SHUTDOWN_WAIT_S: aiohttp cancels the tasks still running after the
+        shutdown, which would cut short a task's lease release and record."""
         for task_id in list(self.running.values()):
             await self.tasks[task_id].stop("the Brain service is shutting down")
+        pending = [task for task in self._background if not task.done()]
+        if pending:
+            _, still = await asyncio.wait(pending, timeout=SHUTDOWN_WAIT_S)
+            if still:
+                log.warning("%d task(s) did not end within %.0f s of the shutdown", len(still), SHUTDOWN_WAIT_S)
 
     def _spawn(self, coroutine) -> asyncio.Task:
         task = asyncio.create_task(coroutine)
