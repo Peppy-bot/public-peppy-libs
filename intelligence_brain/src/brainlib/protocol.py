@@ -107,11 +107,21 @@ def decode_value(value: Any) -> Any:
             if key == _BYTES:
                 return _b64decode(item, "bytes")
             if key == _FRAME:
-                return Frame.from_wire(decode_value(item))
+                return _from_wire(Frame, decode_value(item), "frame")
             if key == _INTRINSICS:
-                return Intrinsics.from_wire(item)
+                return _from_wire(Intrinsics, item, "intrinsics")
         return {key: decode_value(item) for key, item in value.items()}
     return value
+
+
+def _from_wire(kind: type, payload: Any, what: str) -> Any:
+    """`kind.from_wire(payload)`, with a payload that lacks a field or holds
+    one of the wrong type refused as a `ProtocolError`, as any other
+    malformed message is."""
+    try:
+        return kind.from_wire(payload)
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise ProtocolError(f"malformed {what} payload: {error!r}") from error
 
 
 def _array_to_base64(array: np.ndarray) -> str:

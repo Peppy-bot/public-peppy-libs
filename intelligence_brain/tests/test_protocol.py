@@ -180,3 +180,21 @@ def test_non_json_line():
         protocol.loads(b"{nope\n")
     with pytest.raises(protocol.ProtocolError, match="JSON object"):
         protocol.loads(b"[1]\n")
+
+
+@pytest.mark.parametrize(
+    ("tagged", "match"),
+    [
+        ({"__frame__": {}}, "malformed frame"),
+        ({"__frame__": {"camera": 3}}, "malformed frame"),
+        ({"__intrinsics__": {}}, "malformed intrinsics"),
+        ({"__intrinsics__": "not a mapping"}, "malformed intrinsics"),
+    ],
+)
+def test_a_malformed_tagged_value_is_a_protocol_error(tagged, match):
+    # A cell can send any JSON value as an argument: the host must refuse a
+    # frame or intrinsics form that lacks fields as it refuses any other
+    # malformed line, never with an error the worker host does not handle.
+    line = json.dumps({"type": "request", "id": 1, "op": "robot.capture", "args": {"camera": tagged}}).encode() + b"\n"
+    with pytest.raises(protocol.ProtocolError, match=match):
+        protocol.loads(line)
