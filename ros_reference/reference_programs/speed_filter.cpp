@@ -107,7 +107,7 @@ nlohmann::json limits_of(const nlohmann::json& scenario, const nlohmann::json& e
   std::int64_t stamp_ns = 0;
   for (const auto& update : entry.at("updates")) {
     if (!update.at("path").is_null()) {
-      filter->take_path(path_of(update.at("path")));
+      filter->take_path(path_of(scenario.at("paths").at(update.at("path").get<std::size_t>())));
     }
     stamp_ns += odometry_gap_ns;
     if (filter->looks_along_path()) {

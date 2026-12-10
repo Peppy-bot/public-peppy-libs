@@ -1,7 +1,8 @@
 //! Speed filter. The reference is Nav2's speed filter (nav2_costmap_2d 1.5.2) with absolute
 //! limits: for each case of a scenario, configured with the case's parameters, on the
-//! scenario's mask, it runs the case's updates in order, each a new path or none, the base's
-//! pose and its measured speed, and gives the filter's limit after each update.
+//! scenario's mask, it runs the case's updates in order, each a new path, one of the
+//! scenario's paths named by its index, or none, the base's pose and its measured speed, and
+//! gives the filter's limit after each update.
 
 use crate::{Kind, OccupancyMask, read_reference, read_scenario, scenario_names};
 use serde::Deserialize;
@@ -30,13 +31,22 @@ pub struct FilterParameters {
     pub odom_topic: String,
 }
 
-/// An update: the path the filter takes before it, or none, the base's pose, x, y and a
-/// yaw, and its measured speed in m/s.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// An update as the scenario gives it, its path named by the path's index among the
+/// scenario's.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Update {
+struct UpdateInput {
     /// Null for no new path; the field is required.
     #[serde(deserialize_with = "Option::deserialize")]
+    path: Option<usize>,
+    pose: [f64; 3],
+    speed: f64,
+}
+
+/// An update: the path the filter takes before it, poses x, y and a yaw, or none, the
+/// base's pose, x, y and a yaw, and its measured speed in m/s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Update {
     pub path: Option<Vec<[f64; 3]>>,
     pub pose: [f64; 3],
     pub speed: f64,
@@ -50,7 +60,7 @@ struct CaseInput {
     /// message holds them.
     base: f64,
     multiplier: f64,
-    updates: Vec<Update>,
+    updates: Vec<UpdateInput>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +69,8 @@ struct Scenario {
     kind: ThisKind,
     /// The speed mask: -1 for unknown, 0 for no limit and 1 to 100 for a limit.
     mask: OccupancyMask,
+    /// The paths the cases' updates send, each poses x, y and a yaw.
+    paths: Vec<Vec<[f64; 3]>>,
     cases: Vec<CaseInput>,
 }
 
@@ -103,6 +115,7 @@ impl Cases {
                 let Scenario {
                     kind: ThisKind::SpeedFilter,
                     mask,
+                    paths,
                     cases,
                 } = read_scenario(&name);
                 let Reference {
@@ -124,17 +137,39 @@ impl Cases {
                             read.limits.len(),
                             "{name} case {index}: the reference gave a limit an update"
                         );
+                        let updates = input
+                            .updates
+                            .into_iter()
+                            .map(|update| update_of(&name, index, &paths, update))
+                            .zip(read.limits)
+                            .collect();
                         Case {
                             filter: input.filter,
                             base: input.base,
                             multiplier: input.multiplier,
-                            updates: input.updates.into_iter().zip(read.limits).collect(),
+                            updates,
                         }
                     })
                     .collect();
                 Cases { name, mask, cases }
             })
             .collect()
+    }
+}
+
+/// The update of `input`, an update of case `index` of scenario `name`, with the path of
+/// `paths` it names.
+fn update_of(name: &str, index: usize, paths: &[Vec<[f64; 3]>], input: UpdateInput) -> Update {
+    let path = input.path.map(|path| {
+        paths
+            .get(path)
+            .unwrap_or_else(|| panic!("{name} case {index}: no path {path}"))
+            .clone()
+    });
+    Update {
+        path,
+        pose: input.pose,
+        speed: input.speed,
     }
 }
 
@@ -146,7 +181,7 @@ mod tests {
     fn a_scenario_of_another_kind_is_refused() {
         let text = r#"{"kind": "keepout_filter", "mask": {"grid": {"size_x": 1,
             "size_y": 1, "resolution": 1.0, "origin": [0.0, 0.0]}, "values": [[0]]},
-            "cases": []}"#;
+            "paths": [], "cases": []}"#;
         assert!(serde_json::from_str::<Scenario>(text).is_err());
     }
 

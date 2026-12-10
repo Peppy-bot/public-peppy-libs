@@ -7,12 +7,14 @@
 # ///
 """Writes the speed filter scenario of the ROS reference harness.
 
-The scenario is a speed mask and the cases that run the speed filter on it. The mask is an
+The scenario is a speed mask, the paths its cases send, and the cases that run the speed
+filter on the mask. The mask is an
 occupancy grid of 0.1 m cells, its cell side in single precision, as an occupancy grid
 holds it: 0, no limit, outside its zones, a zone of 30 and one of 60 along a corridor, and
 a patch of unknown cells (-1). Each case is the filter's parameters, the absolute limit's
 base and multiplier, in single precision as the filter's info message holds them, and its
-updates, each a new path or null, the base's pose and its measured speed in m/s. A limit
+updates, each the index of the path it sends or null, the base's pose and its measured
+speed in m/s. A limit
 is `value * multiplier + base`. The filter's lookahead values are Nav2's defaults
 (speed_filter.cpp:75-82); the cases:
 
@@ -90,6 +92,10 @@ def corridor(x0, x1, y, spacing=0.1):
     return [[x0 + (x1 - x0) * i / count, y, 0.0] for i in range(count + 1)]
 
 
+# The one path the cases send: along the corridor, through both zones.
+CORRIDOR = 0
+
+
 def update(pose, speed, path=None):
     return {"path": path, "pose": pose, "speed": speed}
 
@@ -104,7 +110,7 @@ def case(lookahead, updates):
 
 
 def main():
-    path = corridor(0.25, 3.85, 0.55)
+    paths = [corridor(0.25, 3.85, 0.55)]
     cases = [
         case(False, [
             update([0.55, 0.55, 0.0], 0.0),
@@ -117,7 +123,7 @@ def main():
             update([3.65, 0.55, 0.0], 0.3),
         ]),
         case(True, [
-            update([0.35, 0.55, 0.0], 0.2, path),
+            update([0.35, 0.55, 0.0], 0.2, CORRIDOR),
             update([0.65, 0.57, 0.0], 0.7),
             update([0.65, 0.57, 0.0], 0.9),
             update([0.65, 0.57, 0.0], 3.0),
@@ -126,20 +132,20 @@ def main():
             update([3.75, 0.55, 0.0], 0.8),
         ]),
         case(True, [
-            update([0.65, 0.55, 0.0], 0.9, path),
+            update([0.65, 0.55, 0.0], 0.9, CORRIDOR),
             update([0.75, 0.55, 0.0], 0.4),
             update([0.95, 0.55, 0.0], 0.2),
             update([1.25, 0.55, 0.0], 0.1),
             update([1.55, 0.55, 0.0], 0.1),
         ]),
         case(True, [
-            update([2.55, 0.55, 0.0], 0.5, path),
+            update([2.55, 0.55, 0.0], 0.5, CORRIDOR),
             update([0.45, 0.55, 0.0], 0.5),
-            update([0.45, 0.55, 0.0], 0.5, corridor(0.25, 3.85, 0.55)),
+            update([0.45, 0.55, 0.0], 0.5, CORRIDOR),
             update([0.55, 0.55, 0.0], 0.9),
         ]),
     ]
-    write(NAME, {"kind": "speed_filter", "mask": speed_mask(), "cases": cases})
+    write(NAME, {"kind": "speed_filter", "mask": speed_mask(), "paths": paths, "cases": cases})
 
 
 if __name__ == "__main__":
