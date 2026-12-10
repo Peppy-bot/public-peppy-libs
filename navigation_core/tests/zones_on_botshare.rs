@@ -1,6 +1,6 @@
 //! What Nav2's keepout and speed filters give a follow of botshare's base, measured on the
 //! ports the ROS reference harness proves equal to Nav2 1.5.2 (the keepout filter, the speed
-//! filter and regulated pure pursuit with its speed limit). Each test drives a base that
+//! filter, Smac 2D and regulated pure pursuit with its speed limit). Each test drives a base that
 //! moves exactly as commanded, at the controller's 20 Hz, through a free map-frame grid
 //! filtered as the costmap filters run (after inflation), with botshare's footprint and the
 //! values its navigator ships (launchers-hub botshare/fragments/base_navigator.json5 and
@@ -8,6 +8,8 @@
 //!
 //! - a path past a keepout zone's edge: the closest path the base follows to its goal, and
 //!   the clearance of its padded footprint from the zone there;
+//! - Smac 2D's path around a keepout zone across the way to the goal: its distance from the
+//!   zone, and where the follow along it ends;
 //! - a base standing in a zone with the override on, driving out, and a base whose footprint
 //!   crosses a zone with its origin outside: where each follow ends;
 //! - a base driving into a speed zone with the filtered grid rebuilt every 1, 2 and 4
@@ -15,7 +17,9 @@
 
 mod common;
 
-use common::finite::{non_negative, positive};
+use std::num::NonZeroU32;
+
+use common::finite::{multiplier, non_negative, positive};
 use common::footprints::padded;
 use common::poses::{moved, planar};
 use control_core::planar_pose::PlanarPose;
@@ -28,10 +32,11 @@ use navigation_core::filters::keepout::{
 };
 use navigation_core::filters::speed::SpeedFilter;
 use navigation_core::goal_checker::GoalCheckerParams;
-use navigation_core::grid::{CostGrid, FREE, GridGeometry};
+use navigation_core::grid::{CostGrid, FREE, GridGeometry, LETHAL};
 use navigation_core::inflation::{Inflation, InflationParams};
 use navigation_core::mask::{keepout_mask, speed_mask};
 use navigation_core::path_handler::PathHandlerParams;
+use navigation_core::planner::{PlannerParams, SearchParams, SmootherParams, plan};
 use navigation_core::progress_checker::ProgressCheckerParams;
 use navigation_core::zones::{Zone, ZoneKind, ZonePolygon};
 
@@ -52,6 +57,27 @@ const MAX_CYCLES: usize = 1200;
 const ZONE_SPEED_M_S: f64 = 0.1;
 /// The cell side of the grids, the map's.
 const CELL_M: f64 = 0.05;
+
+/// Smac 2D's settings as the fragment ships them (`planner`), unknown cells passable as
+/// base_navigator sets them.
+fn planner_params() -> PlannerParams {
+    PlannerParams {
+        search: SearchParams {
+            cost_travel_multiplier: multiplier(1.0),
+            allow_unknown: true,
+            max_iterations: NonZeroU32::new(1_000_000).expect("a bound"),
+            terminal_checking_interval: NonZeroU32::new(5000).expect("an interval"),
+        },
+        use_final_approach_orientation: false,
+        smoother: Some(SmootherParams {
+            tolerance_m: non_negative(1e-10),
+            max_iterations: NonZeroU32::new(1000).expect("a bound"),
+            w_data: non_negative(0.2),
+            w_smooth: non_negative(0.3),
+            refinements: 2,
+        }),
+    }
+}
 
 fn footprint() -> PaddedFootprint {
     padded(&FOOTPRINT, FOOTPRINT_PADDING_M)
@@ -292,6 +318,97 @@ fn a_base_passes_a_keepout_zone_while_its_padded_footprint_keeps_off_it() {
             );
         }
     }
+}
+
+// M1b: Smac 2D at the navigator's shipped values plans on the map filtered after inflation,
+// a keepout zone of 1 m by 2 m across the straight line from start to goal, free floor
+// beside it; then the base follows that path through the filtered grid. The zone's cells
+// take the lethal cost after inflation, so no inflated cost surrounds them, and Smac 2D
+// tests a cell by the cost under the base's center alone (nav2_smac_planner
+// src/collision_checker.cpp:172-183, from Node2D::isNodeValid, src/node_2d.cpp:51-63): the
+// path's cells are the free cells beside the zone's, and Smac gives a cell's pose at its low
+// corner (include/nav2_smac_planner/utils.hpp:43-50), on the zone's edge. The follow along
+// it ends with no valid command: regulated pure pursuit's arc check finds the footprint over
+// the zone's cells ahead (nav2_regulated_pure_pursuit_controller src/collision_checker.cpp:
+// 139-142, regulated_pure_pursuit_controller.cpp:289-292). The measurement is the path's
+// least distance from the zone, and where the follow ends.
+#[test]
+fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
+    let low = [1.0, -1.0];
+    let high = [2.0, 1.0];
+    let zone = keepout("across", low, high);
+    let filters = Filters {
+        zones: vec![zone.clone()],
+        override_lethal_cost: true,
+        rebuild_every: 1,
+    };
+    let start = planar(-1.0, 0.0, 0.0);
+    let goal = planar(4.0, 0.0, 0.0);
+    let mut grid = free_map();
+    let geometry = grid.geometry();
+    KeepoutFilter::new(KeepoutParams {
+        override_lethal_cost: true,
+        lethal_override_cost: NonObstacleCost::parse(200).expect("bringup's override cost"),
+    })
+    .process(
+        &mut grid,
+        CellWindow::whole(&geometry),
+        &keepout_mask(geometry, &filters.zones).expect("zones on the map"),
+        &MaskFrame::Grid,
+        [start.x(), start.y()],
+    );
+    let path = plan(&grid, &footprint(), start, goal, &planner_params(), &|| {
+        false
+    })
+    .expect("a path around the zone");
+    let distance_to_zone = |pose: &PlanarPose| {
+        let dx = (low[0] - pose.x()).max(pose.x() - high[0]).max(0.0);
+        let dy = (low[1] - pose.y()).max(pose.y() - high[1]).max(0.0);
+        dx.hypot(dy)
+    };
+    let clearance = path
+        .iter()
+        .map(distance_to_zone)
+        .fold(f64::INFINITY, f64::min);
+    let zone_cells_under_path = path
+        .iter()
+        .filter_map(|pose| geometry.cell_of([pose.x(), pose.y()]))
+        .filter(|&cell| grid.cost(cell) == LETHAL)
+        .count();
+    let drive = drive(path.clone(), start, &filters);
+    let last = *drive.poses.last().expect("a cycle ran");
+    println!(
+        "M1b path of {} poses, least distance of its poses from the zone {clearance} m, \
+         {zone_cells_under_path} poses on zone cells; follow {:?} after {} cycles at ({:.4}, \
+         {:.4}), {:.4} m from the zone",
+        path.len(),
+        drive.ended,
+        drive.poses.len(),
+        last.x(),
+        last.y(),
+        distance_to_zone(&last)
+    );
+    assert_eq!(
+        zone_cells_under_path, 0,
+        "the path's center keeps off the zone's cells"
+    );
+    assert_eq!(
+        clearance, 0.0,
+        "the path's poses run along the zone's edge, its footprint over the zone"
+    );
+    assert!(
+        matches!(drive.ended, Ended::Failed(FollowError::NoValidControl(_))),
+        "no valid command ends the follow"
+    );
+    assert!(
+        !footprint().collides_at(&grid, last),
+        "the follow ends with the footprint clear of the zone: the arc check finds the zone \
+         ahead"
+    );
+    assert!(
+        distance_to_zone(&last) > 0.5,
+        "the follow ends more than 0.5 m short of the zone"
+    );
 }
 
 // M2: a base whose origin stands 0.3 m inside a keepout zone's edge, the override on, drives
