@@ -262,30 +262,36 @@ class TaskRun:
 
     async def stop(self, reason: str = "stopped by the user") -> None:
         """End the task now: no new robot operation, cancel those in flight,
-        kill the running cell, stop the robot, wait for still arms."""
+        kill the running cell, stop the robot, wait for still arms. An
+        unexpected exception on the way is recorded as a `stop_error` event;
+        the stop counts as done either way, so the task can end."""
         if self.stop_reason is not None:
             await self._stopped.wait()
             return
         self.stop_reason = reason
         self.status = "stopping"
-        self.events.emit("stop_requested", reason=reason)
-        self.cancel_event.set()
-        gateway = self._gateway
-        if gateway is not None:
-            gateway.cancel(reason)
-        if self._worker is not None:
-            await self._worker.interrupt(reason)
-        if gateway is not None:
-            try:
-                await gateway.stop_robot(reason)
-            except RobotError as error:
-                self.events.emit("stop_robot_failed", outcome=error.outcome, failure_kind=error.failure_kind, message=error.message)
-            try:
-                state = await gateway.reconcile()
-                self.events.emit("stopped", arms_still=True, state_timestamp=state.get("timestamp"))
-            except RobotError as error:
-                self.events.emit("stopped", arms_still=False, message=error.message)
-        self._stopped.set()
+        try:
+            self.events.emit("stop_requested", reason=reason)
+            self.cancel_event.set()
+            gateway = self._gateway
+            if gateway is not None:
+                gateway.cancel(reason)
+            if self._worker is not None:
+                await self._worker.interrupt(reason)
+            if gateway is not None:
+                try:
+                    await gateway.stop_robot(reason)
+                except RobotError as error:
+                    self.events.emit("stop_robot_failed", outcome=error.outcome, failure_kind=error.failure_kind, message=error.message)
+                try:
+                    state = await gateway.reconcile()
+                    self.events.emit("stopped", arms_still=True, state_timestamp=state.get("timestamp"))
+                except RobotError as error:
+                    self.events.emit("stopped", arms_still=False, message=error.message)
+        except Exception as error:
+            self.events.emit("stop_error", message=f"{type(error).__name__}: {error}")
+        finally:
+            self._stopped.set()
 
     async def wait(self) -> dict:
         await self._done.wait()
