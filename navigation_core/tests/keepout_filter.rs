@@ -10,7 +10,7 @@
 mod common;
 
 use common::finite::positive;
-use common::masks::occupancy_masks;
+use common::masks::{occupancy, occupancy_masks, row_of_four};
 use common::properties::grids;
 use frame_tree::{Transform, UnitQuaternion};
 use hegel::TestCase;
@@ -165,15 +165,6 @@ fn with_the_base_in_a_zone_the_override_cost_replaces_each_raised_cost(tc: TestC
         };
         assert_eq!(new, expected);
     }
-}
-
-fn occupancy(value: i8) -> OccupancyValue {
-    OccupancyValue::parse(value).unwrap()
-}
-
-/// A row of four cells of 1 m from the origin.
-fn row_of_four() -> GridGeometry {
-    GridGeometry::new(4, 1, positive(1.0), [0.0, 0.0]).unwrap()
 }
 
 // The pose test: with the override, a base on an occupied mask cell is in a zone; on a cell

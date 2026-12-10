@@ -8,8 +8,9 @@
 mod common;
 
 use common::finite::positive;
-use common::masks::{inside_by_ray, occupancy_masks, occupancy_values, polygons_on};
-use control_core::positive_finite::PositiveFinite;
+use common::masks::{
+    inside_by_ray, limit, occupancy, occupancy_masks, occupancy_values, polygons_on, row_of_four,
+};
 use hegel::TestCase;
 use hegel::generators as gs;
 use navigation_core::grid::GridGeometry;
@@ -38,10 +39,6 @@ fn centers_inside(geometry: GridGeometry, polygon: &ZonePolygon) -> Vec<bool> {
         .cells()
         .map(|cell| inside_by_ray(polygon.points(), geometry.center_of(cell)))
         .collect()
-}
-
-fn value(value: i8) -> OccupancyValue {
-    OccupancyValue::parse(value).expect("an occupancy value")
 }
 
 // The cells a polygon fills are those whose centers lie inside it by the ray rule, the
@@ -88,7 +85,7 @@ fn a_center_on_a_polygons_left_or_top_edge_lies_inside() {
     assert_eq!(filled, [9]);
     let mut mask = Mask::filled(geometry, OccupancyValue::FREE);
     let triangle = ZonePolygon::parse(&[[0.0, 0.0], [0.99, 0.0], [0.0, 0.74]]).unwrap();
-    assert!(mask.put_fill(&triangle, value(40)));
+    assert!(mask.put_fill(&triangle, occupancy(40)));
     let rows: Vec<Vec<i8>> = mask
         .values()
         .chunks(4)
@@ -131,8 +128,8 @@ fn a_mask_wants_a_value_a_cell() {
             size_y: 2
         })
     );
-    let mask = Mask::from_values(geometry, (0..6).map(|v| value(v * 10)).collect()).unwrap();
-    assert_eq!(mask.value_at([1.2, 0.7]), Some(value(50)));
+    let mask = Mask::from_values(geometry, (0..6).map(|v| occupancy(v * 10)).collect()).unwrap();
+    assert_eq!(mask.value_at([1.2, 0.7]), Some(occupancy(50)));
     assert_eq!(mask.value_at([1.5, 0.7]), None);
     assert_eq!(mask.value_at([-0.1, 0.7]), None);
 }
@@ -151,18 +148,10 @@ fn speed(max_speed_m_s: f64) -> ZoneKind {
     }
 }
 
-fn limit(max_speed_m_s: f64) -> SpeedMaskValue {
-    SpeedMaskValue::Limit(PositiveFinite::parse(max_speed_m_s).unwrap())
-}
-
 /// Two rectangles over the cells of a 4 by 1 row of 1 m cells: the first over cells 0 to 2,
 /// the second over cells 2 and 3.
 const FIRST: [[f64; 2]; 4] = [[0.0, 0.0], [3.0, 0.0], [3.0, 0.99], [0.0, 0.99]];
 const SECOND: [[f64; 2]; 4] = [[2.0, 0.0], [3.99, 0.0], [3.99, 0.99], [2.0, 0.99]];
-
-fn row_of_four() -> GridGeometry {
-    GridGeometry::new(4, 1, positive(1.0), [0.0, 0.0]).unwrap()
-}
 
 // A keepout mask is occupied in its keepout zones and unknown elsewhere, a speed zone
 // drawing nothing on it; a speed mask holds each speed zone's speed, the later zone over the

@@ -8,6 +8,7 @@
 mod common;
 
 use common::finite::positive;
+use common::masks::limit;
 use common::paths::{along_x, lattice_paths, there_and_back};
 use common::poses::planar;
 use control_core::planar_pose::PlanarPose;
@@ -25,10 +26,6 @@ const MAX_LOOKAHEAD: f64 = 5.0;
 
 fn lookahead() -> PathLookahead {
     PathLookahead::parse(MAX_DECEL, MIN_LOOKAHEAD, MAX_LOOKAHEAD).unwrap()
-}
-
-fn limit(m_s: f64) -> SpeedMaskValue {
-    SpeedMaskValue::Limit(positive(m_s))
 }
 
 fn limited(m_s: f64) -> Option<PositiveFinite> {

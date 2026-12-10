@@ -1,14 +1,31 @@
 //! The Hegel generators of the mask and filter suites: polygons on a grid's cells, masks of
-//! drawn values, and the ray rule a cell's center is judged inside a polygon by; and the
-//! masks of the parity scenarios.
+//! drawn values, and the ray rule a cell's center is judged inside a polygon by; the masks of
+//! the parity scenarios; and the values and the row of cells the mask and filter suites
+//! build their masks of.
 
 use super::clouds::geometry_of;
+use super::finite::positive;
 use hegel::TestCase;
 use hegel::generators as gs;
 use navigation_core::grid::GridGeometry;
-use navigation_core::mask::{Mask, OccupancyValue};
+use navigation_core::mask::{Mask, OccupancyValue, SpeedMaskValue};
 use navigation_core::zones::ZonePolygon;
 use ros_reference::OccupancyMask;
+
+/// The occupancy grid's value `value`, from -1 to 100.
+pub fn occupancy(value: i8) -> OccupancyValue {
+    OccupancyValue::parse(value).expect("an occupancy grid's value, from -1 to 100")
+}
+
+/// A speed mask's limit of `m_s`, in m/s.
+pub fn limit(m_s: f64) -> SpeedMaskValue {
+    SpeedMaskValue::Limit(positive(m_s))
+}
+
+/// A row of four cells of 1 m from the origin.
+pub fn row_of_four() -> GridGeometry {
+    GridGeometry::new(4, 1, positive(1.0), [0.0, 0.0]).unwrap()
+}
 
 /// Whether `point` lies inside the polygon of `points`: a ray from it along +X crosses the
 /// polygon's edges an odd number of times, an edge counted when the point's y lies at or
@@ -55,7 +72,7 @@ pub fn occupancy_values(tc: &TestCase) -> OccupancyValue {
         2 => 100,
         _ => tc.draw(gs::integers::<i8>().min_value(1).max_value(99)),
     };
-    OccupancyValue::parse(value).expect("a value from -1 to 100")
+    occupancy(value)
 }
 
 /// A mask over `geometry` of a value of [`occupancy_values`] a cell.
@@ -72,7 +89,7 @@ pub fn occupancy_mask(mask: &OccupancyMask) -> Mask<OccupancyValue> {
         .values
         .iter()
         .flatten()
-        .map(|&value| OccupancyValue::parse(value).expect("an occupancy grid's value"))
+        .map(|&value| occupancy(value))
         .collect();
     Mask::from_values(geometry_of(&mask.grid), values).expect("a value a cell")
 }

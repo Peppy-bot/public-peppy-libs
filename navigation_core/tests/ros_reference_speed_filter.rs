@@ -10,9 +10,10 @@
 mod common;
 
 use common::clouds::geometry_of;
+use common::masks::occupancy;
 use common::poses::{pose_of, poses_of};
 use navigation_core::filters::speed::{PathLookahead, SpeedFilter, speed_mask_value};
-use navigation_core::mask::{Mask, OccupancyValue, SpeedMaskValue};
+use navigation_core::mask::{Mask, SpeedMaskValue};
 use ros_reference::OccupancyMask;
 use ros_reference::speed_filter::{Case, Cases};
 
@@ -22,10 +23,7 @@ fn speed_mask(mask: &OccupancyMask, case: &Case) -> Mask<SpeedMaskValue> {
         .values
         .iter()
         .flatten()
-        .map(|&value| {
-            let value = OccupancyValue::parse(value).expect("an occupancy grid's value");
-            speed_mask_value(value, case.multiplier, case.base)
-        })
+        .map(|&value| speed_mask_value(occupancy(value), case.multiplier, case.base))
         .collect();
     Mask::from_values(geometry_of(&mask.grid), values).expect("a value a cell")
 }

@@ -13,13 +13,10 @@
 mod common;
 
 use common::clouds::geometry_of;
-use navigation_core::mask::{Mask, OccupancyValue};
+use common::masks::occupancy;
+use navigation_core::mask::Mask;
 use navigation_core::zones::ZonePolygon;
 use ros_reference::vector_object_mask::Cases;
-
-fn value(value: i8) -> OccupancyValue {
-    OccupancyValue::parse(value).expect("an occupancy grid's value")
-}
 
 // Each case's polygons draw the server's map, cell for cell.
 #[test]
@@ -32,11 +29,11 @@ fn each_mask_is_the_vector_object_servers() {
     for cases in &scenarios {
         for (index, case) in cases.cases.iter().enumerate() {
             let what = format!("{} case {index}", cases.name);
-            let mut mask = Mask::filled(geometry_of(&case.grid), value(case.default_value));
+            let mut mask = Mask::filled(geometry_of(&case.grid), occupancy(case.default_value));
             for (polygon_index, polygon) in case.polygons.iter().enumerate() {
                 let points = ZonePolygon::parse(&polygon.points).expect("a polygon");
                 // The server stops drawing at a polygon whose bounds reach off its map.
-                let drawn = mask.put_fill(&points, value(polygon.value));
+                let drawn = mask.put_fill(&points, occupancy(polygon.value));
                 assert!(
                     drawn,
                     "{what}: polygon {polygon_index} lies on the map the server grew to it"
