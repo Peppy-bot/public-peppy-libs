@@ -14,16 +14,15 @@ dependencies = [
     "numpy>=2.0",
     # The chest picture of the record and the visibility check of T5.
     "opencv-python-headless>=4.10",
-    # brainlib (its geometry and the RobotError convention), which the
-    # intelligence_brain project holds.
-    "intelligence-brain",
+    # brainlib: its geometry and its RobotError convention.
+    "brainlib",
 ]
 
 [project.scripts]
 intelligence-eval = "intelligence_eval.cli:main"
 
 [tool.uv.sources]
-intelligence-brain = { path = "../intelligence_brain", editable = true }
+brainlib = { path = "../brainlib", editable = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/intelligence_eval"]

@@ -274,15 +274,16 @@ def git_commit(path: Path) -> dict:
         except (OSError, subprocess.SubprocessError):
             return ""
 
-    # The Brain service runs intelligence_brain/src: its last commit names
-    # the code, whatever else the checkout's HEAD carries.
+    # The task director runs in a node of its own, which pins brainlib by
+    # commit; the last commit of brainlib/src in this checkout names the
+    # worker library the evaluator was run beside.
     return {
         "repository": str(path),
         "commit": run("rev-parse", "HEAD"),
         "branch": run("rev-parse", "--abbrev-ref", "HEAD"),
         "dirty": bool(run("status", "--porcelain")),
-        "brain_src_commit": run("log", "-1", "--format=%H", "--", "intelligence_brain/src"),
-        "brain_src_dirty": bool(run("status", "--porcelain", "--", "intelligence_brain/src")),
+        "brainlib_src_commit": run("log", "-1", "--format=%H", "--", "brainlib/src"),
+        "brainlib_src_dirty": bool(run("status", "--porcelain", "--", "brainlib/src")),
         "eval_commit": run("log", "-1", "--format=%H", "--", "intelligence_eval"),
     }
 
