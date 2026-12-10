@@ -90,3 +90,39 @@ async def test_a_stop_whose_reconcile_raises_still_ends_and_records_the_error(tm
     assert error["message"] == "ValueError: an unexpected bug"
     # A second stop and the end of run() wait for the first stop, which is done.
     await asyncio.wait_for(run.stop("again"), 5)
+
+
+async def test_a_cell_that_leaves_motion_locked_stops_the_robot_and_reconciles(tmp_path):
+    gateway = ControlGateway(motion_locked=True)
+    run = make_run(tmp_path, gateway, OneCellWorker(timed_out_cell()))
+    view = await run.run_cell("robot.move_arm('right_arm', [0.4, 0.0, 0.9])")
+    assert gateway.calls[:2] == ["robot.stop", "reconcile"]
+    assert not gateway.motion_locked
+    assert "motion is unlocked" in view.text
+    (event,) = run.events.recent("cell_left_motion_locked")
+    assert event["cell_id"] == 3 and event["reason"] == LOCK_REASON
+
+
+async def test_motion_stays_locked_when_the_arms_do_not_settle(tmp_path):
+    gateway = ControlGateway(motion_locked=True, reconcile_error=RobotError("reconcile", FAILED, "not_still", "the arms kept moving"))
+    run = make_run(tmp_path, gateway, OneCellWorker(timed_out_cell()))
+    view = await run.run_cell("robot.move_arm('right_arm', [0.4, 0.0, 0.9])")
+    assert gateway.calls[:2] == ["robot.stop", "reconcile"]
+    assert gateway.motion_locked
+    assert "did not settle: the arms kept moving" in view.text
+
+
+async def test_a_cell_ended_by_a_stop_leaves_the_robot_to_the_stop(tmp_path):
+    gateway = ControlGateway(motion_locked=True)
+    run = make_run(tmp_path, gateway, OneCellWorker(timed_out_cell()))
+    run.cancel_event.set()
+    await run.run_cell("robot.move_arm('right_arm', [0.4, 0.0, 0.9])")
+    assert "robot.stop" not in gateway.calls and "reconcile" not in gateway.calls
+    assert "cell_left_motion_locked" not in kinds(run)
+
+
+async def test_a_cell_without_a_motion_lock_sends_no_stop(tmp_path):
+    gateway = ControlGateway()
+    run = make_run(tmp_path, gateway, OneCellWorker(timed_out_cell()))
+    await run.run_cell("1 + 1")
+    assert "robot.stop" not in gateway.calls and "reconcile" not in gateway.calls

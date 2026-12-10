@@ -84,7 +84,8 @@ The `brain.*` operations and the `peppy_brain.pick_place` policy use the robot's
 
 - One task at a time per robot. A new task while one runs is refused.
 - Budgets per task: wall time, robot actions, model calls; deadlines per cell and per operation.
-- Stop: the runner stops issuing commands, cancels every in-flight MCP task, calls `robot.stop`, kills the worker, then reconciles: it reads the measured limb state until it holds still. Until that reconciliation succeeds no motion is accepted.
+- Stop: the runner blocks new robot operations and signals the operations in flight to cancel their MCP tasks, kills the worker (each gateway call still in flight is cancelled with it and sends `tasks/cancel` for its MCP task before it ends), calls `robot.stop`, then reconciles: it reads the measured limb state until it holds still. Until that reconciliation succeeds no motion is accepted.
+- A cell that ends while one of its motions runs (the cell's deadline passed, or the cell returned with a call in flight) cancels that call the same way, and the abandoned motion locks motion. The runner then sends `robot.stop` and reconciles, so the task's later motions run once the arms hold still; the cell's notes tell the Director.
 - A motion whose end the gateway cannot establish (the endpoint went away mid-move) locks motion until the same reconciliation.
 - Confirmations: an action whose MCP task asks for input (`input_required`, such as a person's confirmation of a safety-gated action) is cancelled and fails refused `confirmation_required`. The Brain never confirms on anyone's behalf.
 - Leases and halt: every motion goes through the endpoint's `check_move` (a robot leased by another client is refused `leased`, a halted stack `halted`); the gateway surfaces those refusals and does not retry them.

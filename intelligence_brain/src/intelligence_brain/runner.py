@@ -389,6 +389,7 @@ class TaskRun:
         self._cell_images = []
         self.events.emit("cell_start", label=label, code=code)
         result = await self._worker.run_cell(code)
+        await self._settle_after_cell(result)
         await self._refresh_grippers()
         view = self._view(result)
         record = {
@@ -410,6 +411,31 @@ class TaskRun:
         self.session["budgets"] = self._budget_text()
         self._write_session()
         return view
+
+    async def _settle_after_cell(self, result: CellResult) -> None:
+        """A cell that ended while a motion of it ran (its deadline, its end
+        with a call in flight) leaves the gateway's motion locked: the
+        abandoned MCP task got `tasks/cancel`, but the robot may still move.
+        Outside a stop (which does this itself), send `robot.stop` and
+        reconcile, so the task's later motions run once the arms hold still.
+        The cell's notes say what happened."""
+        gateway = self._gateway
+        if gateway is None or not getattr(gateway, "motion_locked", False):
+            return
+        if self.cancel_event.is_set() or getattr(gateway, "stopping", False):
+            return
+        lock_reason = getattr(gateway, "motion_lock_reason", "")
+        self.events.emit("cell_left_motion_locked", cell_id=result.cell_id, reason=lock_reason)
+        try:
+            await gateway.stop_robot(f"cell {result.cell_id} ended with motion locked")
+        except RobotError as error:
+            self.events.emit("stop_robot_failed", outcome=error.outcome, failure_kind=error.failure_kind, message=error.message)
+        try:
+            await gateway.reconcile()
+        except RobotError as error:
+            result.notes.append(f"motion is locked ({lock_reason}); the robot was sent robot.stop but the arms did not settle: {error.message}")
+            return
+        result.notes.append(f"a motion of this cell was abandoned ({lock_reason}); the robot was stopped and its arms hold still, so motion is unlocked")
 
     async def _refresh_grippers(self) -> None:
         """The measured gripper openings after a cell, for the session."""
