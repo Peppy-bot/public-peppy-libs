@@ -19,10 +19,10 @@
 //! (:320-321, :396-399).
 //!
 //! The base's position, the path and the mask lie in one frame, the mask's;
-//! the caller carries them there, where Nav2's filter transforms the base's
-//! pose and the path into the mask's frame (:258-261, :328-340). The measured
-//! speed is the caller's, which Nav2's filter reads from an odometry smoother
-//! that averages 0.3 s of odometry (:143-144).
+//! the caller carries them there, where Nav2's filter transforms the path into
+//! the cost map's frame (:329-342) and each pose into the mask's (:258-261).
+//! The measured speed is the caller's, which Nav2's filter reads from an
+//! odometry smoother that averages 0.3 s of odometry (:143-144).
 
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;

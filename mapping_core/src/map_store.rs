@@ -32,9 +32,9 @@
 //! each zone of the caller's type, which parses it as the store reads it; a
 //! map with no zones has no such file. A replacement of the zones writes them into a
 //! temporary file of the map's directory, flushes it to the disk and renames it over the
-//! file, so a read gives the whole old zones or the whole new ones; the temporary file's name
-//! starts with `.` as a temporary directory's does, and a listing reads only the store's
-//! directories. The zones go with the map's directory when the map is removed.
+//! file, so a read gives the whole old zones or the whole new ones. The temporary file lies in
+//! the map's directory, and a listing reads only the store's directories, so no listing names
+//! it. The zones go with the map's directory when the map is removed.
 
 use crate::saved_map::{LoadError, MapSummary, RoomMap, SaveError};
 use crate::saved_zones::{ZONES_FILE, parse_zones, zones_text};

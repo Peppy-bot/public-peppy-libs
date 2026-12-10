@@ -3,10 +3,10 @@
 //! (nav2_map_server/src/vo_server/vector_object_shapes.cpp). [`Mask::put_fill`]
 //! is `Shape::putFill` (:52-118) for a polygon: the cells whose centers lie
 //! inside it, as nav2_util's `isPointInsidePolygon` judges a point
-//! (include/nav2_util/geometry_utils.hpp:200-230), found row by row from the
+//! (include/nav2_util/geometry_utils.hpp:199-233), found row by row from the
 //! row's spans inside the polygon (`Polygon::getRowSpans`, :344-371) within the
 //! polygon's bounding cells (`Polygon::getBoundaries`, :324-337), and each run
-//! of them takes the polygon's value, as `Shape::processRun` (:120-145) puts a
+//! of them takes the polygon's value, as `Shape::processRun` (:120-146) puts a
 //! value by the server's default overlay, `OVERLAY_SEQ`
 //! (vector_object_utils.hpp:49-54, vector_object_server.cpp:152-154). A polygon
 //! whose bounding box reaches off the cells draws nothing, as `putFill` refuses
@@ -15,7 +15,7 @@
 //! in it (nav2_msgs/msg/PolygonObject.msg:3, vector_object_shapes.cpp:352-355).
 //!
 //! A mask's cells are a [`GridGeometry`]'s: a point's cell is nav2_util's
-//! `worldToMap` of an occupancy grid (include/nav2_util/occ_grid_utils.hpp:56-75)
+//! `worldToMap` of an occupancy grid (include/nav2_util/occ_grid_utils.hpp:56-77)
 //! and a cell's center its `mapToWorld` (:86-95), each in
 //! [`GridGeometry::cell_of`]'s and [`GridGeometry::center_of`]'s arithmetic.
 //!

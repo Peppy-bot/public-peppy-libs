@@ -266,11 +266,14 @@ fn clearance_m(drive: &Drive, footprint: &PaddedFootprint, span: [f64; 2]) -> f6
         .fold(f64::INFINITY, f64::min)
 }
 
-// M1: a keepout zone below y = 0, from x = 1 m to 3 m, and straight paths past it every
-// centimeter from 0.25 m to 0.35 m from its edge. A path whose padded footprint keeps off the
-// zone's cells takes the base to its goal; a closer one ends the follow with no valid
-// command before the footprint reaches the zone, the arc check finding the zone's cells
-// ahead.
+// M1: a keepout zone below y = 0, from x = 1 m to 3 m, its top edge on a cell boundary of
+// the map, and straight paths past it every centimeter from 0.25 m to 0.35 m from that edge.
+// M1 measures the threshold on a path whose zone edge falls on a cell boundary: a path at
+// half the padded width from the edge or farther takes the base to its goal, its padded
+// footprint off the zone's cells; a closer one ends the follow with no valid command before
+// the footprint reaches the zone, the arc check finding the zone's cells ahead. The bound
+// that Waldo measures on botshare's deployed stack is 0.40 m, two cells past half the padded
+// width.
 #[test]
 fn a_base_passes_a_keepout_zone_while_its_padded_footprint_keeps_off_it() {
     let zone = keepout("below", [1.0, -2.0], [3.0, 0.0]);

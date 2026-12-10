@@ -32,7 +32,8 @@ fn each_mask_is_the_vector_object_servers() {
             let mut mask = Mask::filled(geometry_of(&case.grid), occupancy(case.default_value));
             for (polygon_index, polygon) in case.polygons.iter().enumerate() {
                 let points = ZonePolygon::parse(&polygon.points).expect("a polygon");
-                // The server stops drawing at a polygon whose bounds reach off its map.
+                // Each polygon lies on the map the server grew to it, so put_fill draws it,
+                // as the server's putFill does.
                 let drawn = mask.put_fill(&points, occupancy(polygon.value));
                 assert!(
                     drawn,

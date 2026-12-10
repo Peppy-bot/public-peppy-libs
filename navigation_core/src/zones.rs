@@ -1,11 +1,12 @@
 //! The zones of a map as a navigation reads them: a keepout zone, which the
 //! base keeps out of, and a speed zone, in which it drives no faster than the
 //! zone's speed, each with its name and a polygon of points in meters in the
-//! map's frame. A polygon is three points or more, each finite, as Nav2
-//! 1.5.2's vector object server takes a polygon
-//! (nav2_map_server/src/vo_server/vector_object_shapes.cpp:406-413); its edges
-//! join the points in their order, the last back to the first. A zone's
-//! polygon lies inside its map's extent ([`ZonePolygon::refuse_outside`]).
+//! map's frame. A polygon is three points or more, as Nav2 1.5.2's vector
+//! object server takes a polygon (`Polygon::checkConsistency`,
+//! nav2_map_server/src/vo_server/vector_object_shapes.cpp:406-421), each point
+//! finite; its edges join the points in their order, the last back to the
+//! first. A zone's polygon lies inside its map's extent
+//! ([`ZonePolygon::refuse_outside`]).
 //! [`crate::mask`] draws zones on a grid's cells.
 //!
 //! A zone's record, as a map's zones file holds it and as [`Zone`] serializes, is an object
