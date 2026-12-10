@@ -8,8 +8,9 @@
 //!
 //! - a path past a keepout zone's edge: the closest path the base follows to its goal, and
 //!   the clearance of its padded footprint from the zone there;
-//! - Smac 2D's path around a keepout zone across the way to the goal: its distance from the
-//!   zone, and where the follow along it ends;
+//! - Smac 2D's path around a keepout zone across the way to the goal, the zone filtered
+//!   after inflation and inflated as an obstacle: its distance from the zone, and where the
+//!   follow along it ends;
 //! - a base standing in a zone with the override on, driving out, and a base whose footprint
 //!   crosses a zone with its origin outside: where each follow ends;
 //! - a base driving into a speed zone with the filtered grid rebuilt every 1, 2 and 4
@@ -34,7 +35,7 @@ use navigation_core::filters::speed::SpeedFilter;
 use navigation_core::goal_checker::GoalCheckerParams;
 use navigation_core::grid::{CostGrid, FREE, GridGeometry, LETHAL};
 use navigation_core::inflation::{Inflation, InflationParams};
-use navigation_core::mask::{keepout_mask, speed_mask};
+use navigation_core::mask::{OccupancyValue, keepout_mask, speed_mask};
 use navigation_core::path_handler::PathHandlerParams;
 use navigation_core::planner::{PlannerParams, SearchParams, SmootherParams, plan};
 use navigation_core::progress_checker::ProgressCheckerParams;
@@ -178,8 +179,10 @@ struct Drive {
     ended: Ended,
 }
 
-/// The zones a drive runs among and the filters' settings.
+/// The map a drive runs on, the zones it runs among and the filters' settings.
 struct Filters {
+    /// The composed map the filters run on.
+    map: CostGrid,
     zones: Vec<Zone>,
     override_lethal_cost: bool,
     /// The filtered grid and the speed limit are rebuilt every this many cycles, from the
@@ -187,12 +190,12 @@ struct Filters {
     rebuild_every: usize,
 }
 
-/// A base at `start` follows `plan` on the free map filtered by `filters`, the keepout
+/// A base at `start` follows `plan` on the map of `filters` filtered by them, the keepout
 /// filter in the map's own frame with bringup's override cost of 200 and the speed filter
 /// without its lookahead (its default), each rebuilt from the base's position as the
 /// filters say.
 fn drive(plan: Vec<PlanarPose>, start: PlanarPose, filters: &Filters) -> Drive {
-    let composed = free_map();
+    let composed = filters.map.clone();
     let geometry = composed.geometry();
     let keepout = keepout_mask(geometry, &filters.zones).expect("zones on the map");
     let speeds = speed_mask(geometry, &filters.zones).expect("zones on the map");
@@ -244,6 +247,13 @@ fn drive(plan: Vec<PlanarPose>, start: PlanarPose, filters: &Filters) -> Drive {
     drive
 }
 
+/// The distance from `pose` to the rectangle from `low` to `high`, 0 inside it.
+fn distance_to_rectangle(low: [f64; 2], high: [f64; 2], pose: PlanarPose) -> f64 {
+    let dx = (low[0] - pose.x()).max(pose.x() - high[0]).max(0.0);
+    let dy = (low[1] - pose.y()).max(pose.y() - high[1]).max(0.0);
+    dx.hypot(dy)
+}
+
 fn keepout(name: &str, low: [f64; 2], high: [f64; 2]) -> Zone {
     rectangle(name, ZoneKind::Keepout, low, high)
 }
@@ -282,6 +292,7 @@ fn a_base_passes_a_keepout_zone_while_its_padded_footprint_keeps_off_it() {
     for centimeters in 25..=35 {
         let offset_m = f64::from(centimeters) / 100.0;
         let filters = Filters {
+            map: free_map(),
             zones: vec![zone.clone()],
             override_lethal_cost: true,
             rebuild_every: 1,
@@ -338,6 +349,7 @@ fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
     let high = [2.0, 1.0];
     let zone = keepout("across", low, high);
     let filters = Filters {
+        map: free_map(),
         zones: vec![zone.clone()],
         override_lethal_cost: true,
         rebuild_every: 1,
@@ -361,11 +373,7 @@ fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
         false
     })
     .expect("a path around the zone");
-    let distance_to_zone = |pose: &PlanarPose| {
-        let dx = (low[0] - pose.x()).max(pose.x() - high[0]).max(0.0);
-        let dy = (low[1] - pose.y()).max(pose.y() - high[1]).max(0.0);
-        dx.hypot(dy)
-    };
+    let distance_to_zone = |pose: &PlanarPose| distance_to_rectangle(low, high, *pose);
     let clearance = path
         .iter()
         .map(distance_to_zone)
@@ -411,6 +419,72 @@ fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
     );
 }
 
+// M1c: M1b's scene with the zone's cells written into the map as lethal before inflation,
+// so the zone inflates as an obstacle does (inflation_radius_m 0.55, cost_scaling_factor 10),
+// and no keepout filter. Smac 2D's path keeps its center off the inscribed cells around the
+// zone and pays the inflated costs beyond them: its poses come no nearer the zone than
+// 0.49 m, past the padded footprint's half width of 0.30 m, and the base follows it on the
+// same map to the goal in 605 cycles.
+#[test]
+fn a_planned_path_around_an_inflated_zone_keeps_clear_and_its_follow_reaches_the_goal() {
+    let low = [1.0, -1.0];
+    let high = [2.0, 1.0];
+    let zone = keepout("across", low, high);
+    let geometry = free_map().geometry();
+    let zone_cells = keepout_mask(geometry, &[zone]).expect("a zone on the map");
+    let costs = geometry
+        .cells()
+        .map(|cell| {
+            if zone_cells.value(cell) == OccupancyValue::OCCUPIED {
+                LETHAL
+            } else {
+                FREE
+            }
+        })
+        .collect();
+    let mut map = CostGrid::from_costs(geometry, costs).expect("a cost a cell");
+    inflation().inflate(&mut map).expect("a grid to inflate");
+    let start = planar(-1.0, 0.0, 0.0);
+    let goal = planar(4.0, 0.0, 0.0);
+    let path = plan(&map, &footprint(), start, goal, &planner_params(), &|| {
+        false
+    })
+    .expect("a path around the zone");
+    let clearance = path
+        .iter()
+        .map(|pose| distance_to_rectangle(low, high, *pose))
+        .fold(f64::INFINITY, f64::min);
+    let filters = Filters {
+        map,
+        zones: Vec::new(),
+        override_lethal_cost: true,
+        rebuild_every: 1,
+    };
+    let drive = drive(path.clone(), start, &filters);
+    let last = *drive.poses.last().expect("a cycle ran");
+    println!(
+        "M1c path of {} poses, least distance of its poses from the zone {clearance:.4} m; \
+         follow {:?} after {} cycles at ({:.4}, {:.4}), {:.4} m from the zone",
+        path.len(),
+        drive.ended,
+        drive.poses.len(),
+        last.x(),
+        last.y(),
+        distance_to_rectangle(low, high, last)
+    );
+    assert_eq!(drive.ended, Ended::Reached, "the base reaches the goal");
+    let half_width = footprint()
+        .points()
+        .iter()
+        .map(|p| p[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        clearance > half_width && clearance < 0.55,
+        "the path keeps the padded footprint off the zone, within the inflation radius: \
+         {clearance} m"
+    );
+}
+
 // M2: a base whose origin stands 0.3 m inside a keepout zone's edge, the override on, drives
 // out along +x: it drives under the override cost until its origin leaves the zone's cells,
 // where the override ends, the footprint's rear still lies over the zone, and the check of
@@ -422,6 +496,7 @@ fn a_base_in_a_keepout_zone_stops_once_its_origin_leaves_it() {
     let zone = keepout("block", [0.0, -1.0], [2.0, 1.0]);
     for (what, start_x, cycles) in [("origin inside", 1.7, 31), ("origin outside", 2.2, 1)] {
         let filters = Filters {
+            map: free_map(),
             zones: vec![zone.clone()],
             override_lethal_cost: true,
             rebuild_every: 1,
@@ -470,6 +545,7 @@ fn a_base_slows_in_a_speed_zone_at_the_next_rebuild() {
             .map(|phase| {
                 let start_x = -(phase as f64) * MAX_SPEED_M_S * CYCLE_S;
                 let filters = Filters {
+                    map: free_map(),
                     zones: vec![zone.clone()],
                     override_lethal_cost: true,
                     rebuild_every,
