@@ -57,7 +57,8 @@ const ZONE_SPEED_M_S: f64 = 0.1;
 const CELL_M: f64 = 0.05;
 /// The side of the navigator's grid of the floor (launchers-hub
 /// botshare/fragments/base_navigator.json5:46, `side_m`); the navigator searches the path for
-/// the base's nearest pose within half of it (nodes-hub base_navigator/src/config.rs:289-294).
+/// the base's nearest pose within half of it (nodes-hub base_navigator/src/config.rs, the path
+/// handler's `max_robot_pose_search_dist_m`).
 const GRID_SIDE_M: f64 = 5.0;
 
 /// Smac 2D's settings as the fragment ships them (`planner`), unknown cells passable as
