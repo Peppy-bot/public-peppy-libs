@@ -24,7 +24,10 @@ fails, and the next cell starts a new worker whose result says the variables
 of the earlier cells are lost.
 
 The worker's stderr (and anything a cell's subprocess writes to fd 1 or 2)
-goes to `<run_dir>/worker.log`, with the host's own lines about the worker.
+is a pipe that the host reads to its end and copies to `<run_dir>/worker.log`,
+with the host's own lines about the worker. The log keeps at most the first
+`STDERR_HEAD_BYTES` and the last `STDERR_TAIL_BYTES` of each worker's stderr,
+and a host line says how many bytes between them were cut.
 """
 
 from __future__ import annotations
@@ -56,6 +59,12 @@ CELL_INTERRUPTED = "CellInterrupted"
 WORKER_EXITED = "WorkerExited"
 WORKER_START_FAILED = "WorkerStartFailed"
 PROTOCOL_ERROR = "ProtocolError"
+
+# What worker.log keeps of one worker's stderr: its first and its last bytes.
+STDERR_HEAD_BYTES = 8 * 1024 * 1024
+STDERR_TAIL_BYTES = 1024 * 1024
+# How long the end of a worker waits for the rest of its stderr.
+STDERR_DRAIN_TIMEOUT_S = 10.0
 
 
 @dataclass
@@ -143,6 +152,7 @@ class WorkerHost:
         self.ready_info: dict | None = None
 
         self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_pump: asyncio.Task | None = None
         self._log = None
         self._write_lock = asyncio.Lock()
         self._cell_lock = asyncio.Lock()
@@ -217,12 +227,13 @@ class WorkerHost:
             *self.command(self._sif, apptainer),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=self._log,
+            stderr=asyncio.subprocess.PIPE,
             env=minimal_env(),
             cwd=self.run_dir,
             start_new_session=True,
             limit=protocol.MAX_MESSAGE_BYTES + 1024,
         )
+        self._stderr_pump = asyncio.ensure_future(self._pump_stderr(self._proc.stderr))
         try:
             message = await asyncio.wait_for(self._read(), self.start_timeout_s)
         except (asyncio.TimeoutError, WorkerGone, protocol.ProtocolError) as error:
@@ -271,10 +282,19 @@ class WorkerHost:
                 proc.kill()
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(proc.wait(), 10.0)
+        pump = self._stderr_pump
+        if pump is not None:
+            # The rest of the worker's stderr reaches the log before the log's
+            # last line is read or the log is closed.
+            _, pending = await asyncio.wait({pump}, timeout=STDERR_DRAIN_TIMEOUT_S)
+            for task in pending:
+                task.cancel()
         if proc.stdin is not None:
             proc.stdin.close()
         if self._proc is proc:
             self._proc = None
+            if self._stderr_pump is pump:
+                self._stderr_pump = None
             if self._cells_in_worker:
                 self._lost_reason = reason
             self._note(f"worker ended: {reason} (exit {proc.returncode})")
@@ -495,6 +515,39 @@ class WorkerHost:
         return protocol.loads(line)
 
     # Log
+
+    async def _pump_stderr(self, stream: asyncio.StreamReader) -> None:
+        """Copy one worker's stderr to the log: its first STDERR_HEAD_BYTES as
+        they come, its last STDERR_TAIL_BYTES at its end, and a host line with
+        the count of the bytes cut between them. Reads to the end, so the
+        worker never blocks on a full pipe."""
+        kept = 0
+        cut = 0
+        tail = bytearray()
+        while True:
+            chunk = await stream.read(1 << 20)
+            if not chunk:
+                break
+            if kept < STDERR_HEAD_BYTES:
+                head = chunk[: STDERR_HEAD_BYTES - kept]
+                self._write_log(head)
+                kept += len(head)
+                chunk = chunk[len(head) :]
+            if chunk:
+                tail += chunk
+                if len(tail) > STDERR_TAIL_BYTES:
+                    cut += len(tail) - STDERR_TAIL_BYTES
+                    del tail[: len(tail) - STDERR_TAIL_BYTES]
+        if cut:
+            self._write_log(b"\n")
+            self._note(f"the worker's stderr was cut: {cut} bytes after its first {kept} bytes; its last {len(tail)} bytes follow")
+        if tail:
+            self._write_log(bytes(tail))
+
+    def _write_log(self, data: bytes) -> None:
+        if self._log is not None and data:
+            self._log.write(data)
+            self._log.flush()
 
     def _note(self, text: str) -> None:
         if self._log is not None:
