@@ -291,6 +291,16 @@ pub struct Columns {
     pub side_m: f64,
 }
 
+/// A column of the map that holds a voxel a ray has reached, as
+/// [`VoxelMap::known_columns`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownColumn {
+    /// The column, `[i, j]` of [`Columns`]: `i` along x and `j` along y.
+    pub column: [u32; 2],
+    /// Whether the column holds an occupied voxel whose center's z the caller counts.
+    pub occupied: bool,
+}
+
 /// What one voxel of the map holds.
 #[derive(Debug, PartialEq)]
 pub enum Voxel {
@@ -482,6 +492,34 @@ impl VoxelMap {
             size_y: count(1),
             side_m,
         }
+    }
+
+    /// Each column of [`VoxelMap::columns`] that holds a voxel a ray has reached, x slowest
+    /// and y fastest, with whether it holds an occupied voxel whose center's z `counts`
+    /// takes: the columns that [`VoxelMap::known`] gives the voxels of, each one time, read
+    /// column by column, as the map keeps a column's voxels together.
+    pub fn known_columns(
+        &self,
+        counts: impl Fn(f64) -> bool,
+    ) -> impl Iterator<Item = KnownColumn> + '_ {
+        let [_, size_y, size_z] = self.grid.dims;
+        let lo = self.grid.lo.0;
+        let counted: Vec<bool> = (lo[2]..)
+            .take(size_z)
+            .map(|z| counts(self.grid.size.axis_center(z)))
+            .collect();
+        self.log_odds
+            .chunks_exact(size_z)
+            .enumerate()
+            .filter(|(_, voxels)| voxels.iter().any(|value| !value.is_nan()))
+            .map(move |(index, voxels)| KnownColumn {
+                column: [index / size_y, index % size_y]
+                    .map(|i| u32::try_from(i).expect("a map holds fewer voxels an axis than u32")),
+                occupied: voxels
+                    .iter()
+                    .zip(&counted)
+                    .any(|(&value, &counts)| counts && occupied(value)),
+            })
     }
 
     /// Clears every voxel of each of `columns`, from the map's bottom to its top: each

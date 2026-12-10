@@ -8,7 +8,8 @@
 //! the voxels each one measured on its own finds, and cutting what the sensor sees of it,
 //! grown by a padding, out of a scan; points that clear their rays and mark nothing; one
 //! update for each voxel of a scan whose rays share voxels, the strongest; and the map's
-//! columns, each voxel's center inside its column, and the clear of a column.
+//! columns, each voxel's center inside its column, the columns that hold a known voxel,
+//! and the clear of a column.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,8 +24,8 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
 use occupancy_map::{
-    Bounds, Columns, Cutout, DistanceField, InsertError, Key, NotANumber, Reading, RobotCutout,
-    Scan, ShapeCutout, TOUCH_M, Voxel, VoxelMap, depth_points,
+    Bounds, Columns, Cutout, DistanceField, InsertError, Key, KnownColumn, NotANumber, Reading,
+    RobotCutout, Scan, ShapeCutout, TOUCH_M, Voxel, VoxelMap, depth_points,
 };
 
 #[path = "common/arms.rs"]
@@ -1817,6 +1818,43 @@ fn a_column_outside_the_map_is_refused() {
     let mut map = map();
     let columns = map.columns();
     map.clear_columns([[columns.size_x, 0]]);
+}
+
+// The known columns of a drawn scene, with drawn columns cleared, are the columns of the
+// voxels the map knows, each one time, x slowest and y fastest; and a column holds an
+// occupied voxel whose center's z the test counts exactly when one of its voxels is
+// occupied and its center's z lies in a drawn band.
+#[hegel::test(test_cases = 50)]
+fn the_known_columns_are_the_columns_of_the_known_voxels(tc: TestCase) {
+    let mut map = map();
+    let sensor = sensor(&tc);
+    let points: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().max_value(40)))
+        .map(|_| point(&tc, 0.2, 1.4))
+        .collect();
+    insert(&mut map, sensor, &points, &[]);
+    let columns = map.columns();
+    let cleared: Vec<[u32; 2]> = (0..tc.draw(gs::integers::<usize>().max_value(5)))
+        .map(|_| {
+            [
+                tc.draw(gs::integers::<u32>().max_value(columns.size_x - 1)),
+                tc.draw(gs::integers::<u32>().max_value(columns.size_y - 1)),
+            ]
+        })
+        .collect();
+    map.clear_columns(cleared);
+    let low: f64 = tc.draw(gs::floats().min_value(-EDGE_M).max_value(EDGE_M));
+    let band = low..=low + tc.draw(gs::floats().min_value(0.0).max_value(EDGE_M));
+    let counts = |z: f64| band.contains(&z);
+    let mut expected: BTreeMap<[u32; 2], bool> = BTreeMap::new();
+    for key in map.known() {
+        let occupied = map.is_occupied(key) && counts(map.center(key)[2]);
+        *expected.entry(column_of(&map, columns, key)).or_default() |= occupied;
+    }
+    let expected: Vec<KnownColumn> = expected
+        .into_iter()
+        .map(|(column, occupied)| KnownColumn { column, occupied })
+        .collect();
+    assert_eq!(map.known_columns(counts).collect::<Vec<_>>(), expected);
 }
 
 // A map recentered over bounds moved by a drawn offset keeps what it held of each voxel the
