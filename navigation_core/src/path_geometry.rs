@@ -93,7 +93,7 @@ pub fn distance_to_path_segment(point: [f64; 2], start: PlanarPose, end: PlanarP
 /// first of equally near ones (:66-69), or `start_index` where none lies
 /// nearer than the largest double (:34-35). A path of one pose has no
 /// segment, and its search starts at 0, the index :41-46 give it.
-pub fn closest_segment(
+pub(crate) fn closest_segment(
     path: &[PlanarPose],
     point: [f64; 2],
     start_index: usize,
