@@ -118,6 +118,12 @@ reads. It goes in by the rules of MoveIt's point cloud updater
 - In one scan each voxel takes one update: a cut-out voxel is free, else a hit voxel is
   a hit, else a crossed voxel is a miss.
 
+An insert walks one ray for each voxel where a reading lies: the rays of the readings of
+one voxel end at its center, so they cross the same voxels. It finds these voxels in a
+set that hashes with FxHash, not with SipHash, the hasher of std: SipHash resists keys
+that an attacker selects to collide, but it is slow for small keys, and the voxels of a
+sensor's readings are not keys selected to collide. A reading that gives the voxel of the
+reading before it the same update, as neighbor pixels often do, adds nothing to the set.
 An insert walks each ray voxel by voxel and keeps no list of its voxels. It gathers the
 strongest update of each voxel in one byte at the place of the voxel in the grid, with
 the list of the voxels that hold one, and then gives each of them its update. So its
