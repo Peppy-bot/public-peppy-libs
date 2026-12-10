@@ -16,9 +16,7 @@
 //! plan out of it: the pose test of `KeepoutFilter::updateBounds` (:202-224),
 //! with the base's position carried into the mask's frame as
 //! `CostmapFilter::transformPose` carries it (costmap_filter.cpp:150-183).
-//! The test runs at each call from the position given; Nav2's skip of the
-//! test in the update that takes a new mask (:186-199) belongs to its message
-//! handling.
+//! The test runs at every call, on the mask and the position the call gives.
 
 use frame_tree::Transform;
 
