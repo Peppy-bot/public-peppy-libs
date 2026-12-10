@@ -55,6 +55,10 @@ const MAX_CYCLES: usize = 1200;
 const ZONE_SPEED_M_S: f64 = 0.1;
 /// The cell side of the grids, the map's.
 const CELL_M: f64 = 0.05;
+/// The side of the navigator's grid of the floor (launchers-hub
+/// botshare/fragments/base_navigator.json5:46, `side_m`); the navigator searches the path for
+/// the base's nearest pose within half of it (nodes-hub base_navigator/src/config.rs:289-294).
+const GRID_SIDE_M: f64 = 5.0;
 
 /// Smac 2D's settings as the fragment ships them (`planner`), unknown cells passable as
 /// base_navigator sets them.
@@ -117,7 +121,7 @@ fn follow_params() -> FollowParams {
             controller_frequency_hz: positive(1.0 / CYCLE_S),
         },
         path_handler: PathHandlerParams {
-            max_robot_pose_search_dist_m: non_negative(5.0),
+            max_robot_pose_search_dist_m: non_negative(GRID_SIDE_M / 2.0),
             prune_distance_m: non_negative(2.0),
         },
         goal_checker: GoalCheckerParams {
@@ -295,13 +299,6 @@ fn a_base_passes_a_keepout_zone_while_its_padded_footprint_keeps_off_it() {
         );
         let clearance = clearance_m(&drive, &footprint, [1.0, 3.0]);
         let last = drive.poses.last().expect("a cycle ran");
-        println!(
-            "M1 path {offset_m} m from the edge: {:?} at x {:.4} m, padded footprint {:.4} m \
-             from the zone",
-            drive.ended,
-            last.x(),
-            clearance
-        );
         if offset_m >= half_width {
             assert_eq!(drive.ended, Ended::Reached, "{offset_m} m: the base passes");
             assert!(
@@ -375,17 +372,6 @@ fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
         .count();
     let drive = drive(path.clone(), start, &filters);
     let last = *drive.poses.last().expect("a cycle ran");
-    println!(
-        "M1b path of {} poses, least distance of its poses from the zone {clearance} m, \
-         {zone_cells_under_path} poses on zone cells; follow {:?} after {} cycles at ({:.4}, \
-         {:.4}), {:.4} m from the zone",
-        path.len(),
-        drive.ended,
-        drive.poses.len(),
-        last.x(),
-        last.y(),
-        distance_to_zone(&last)
-    );
     assert_eq!(
         zone_cells_under_path, 0,
         "the path's center keeps off the zone's cells"
@@ -414,7 +400,7 @@ fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
 // where the override ends, the footprint's rear still lies over the zone, and the check of
 // the footprint at the base's own pose ends the follow with no valid command. A base whose
 // footprint crosses the zone with its origin 0.2 m outside ends at the first cycle the same
-// way, the override off.
+// way, its origin outside the zone, so no override holds.
 #[test]
 fn a_base_in_a_keepout_zone_stops_once_its_origin_leaves_it() {
     let zone = keepout("block", [0.0, -1.0], [2.0, 1.0]);
@@ -431,12 +417,6 @@ fn a_base_in_a_keepout_zone_stops_once_its_origin_leaves_it() {
             &filters,
         );
         let last = drive.poses.last().expect("a cycle ran");
-        println!(
-            "M2 {what}: start x {start_x} m, {} cycles, last x {:.4} m, ended {:?}",
-            drive.poses.len(),
-            last.x(),
-            drive.ended
-        );
         assert!(
             matches!(drive.ended, Ended::Failed(FollowError::NoValidControl(_))),
             "{what}: no valid command ends the follow"
@@ -502,10 +482,6 @@ fn a_base_slows_in_a_speed_zone_at_the_next_rebuild() {
                 fast
             })
             .collect();
-        println!(
-            "M3 rebuilt every {rebuild_every} cycles: commands above {ZONE_SPEED_M_S} m/s after \
-             the origin enters, by the entry's phase: {fast_by_phase:?}"
-        );
         assert_eq!(
             fast_by_phase.iter().max(),
             Some(&(rebuild_every - 1)),
