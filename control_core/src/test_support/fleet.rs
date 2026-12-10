@@ -490,24 +490,28 @@ mod tests {
     const ROBOT: &str = "alpha";
     const BY: &str = "mcp_inst";
 
+    /// What `follow` gives at the first poll, `None` when it waits: a test
+    /// reads a follow with no wait, so a follow that gives nothing fails it.
+    async fn next_now(follow: &mut Follow) -> Option<FollowStep> {
+        tokio::select! {
+            biased;
+            next = follow.next() => Some(next),
+            () = std::future::ready(()) => None,
+        }
+    }
+
     /// The change and the revision of each step `follow` gives now, its
     /// loss as `None`, until it has none to give now.
     async fn given(follow: &mut Follow) -> Vec<Option<(ChangeKind, u64)>> {
         let mut given = Vec::new();
-        loop {
-            let next = tokio::select! {
-                biased;
-                next = follow.next() => next,
-                () = std::future::ready(()) => return given,
+        while let Some(next) = next_now(follow).await {
+            let FollowStep::Change(step) = next else {
+                given.push(None);
+                return given;
             };
-            match next {
-                FollowStep::Change(step) => given.push(Some((step.change, step.state.revision))),
-                FollowStep::Lost => {
-                    given.push(None);
-                    return given;
-                }
-            }
+            given.push(Some((step.change, step.state.revision)));
         }
+        given
     }
 
     fn halted_refusal() -> ScriptedRefusal {
@@ -629,8 +633,8 @@ mod tests {
         fleet.start_lease("director_inst", "run 7");
         let mut steps = Vec::new();
         for _ in 0..2 {
-            let FollowStep::Change(step) = follow.next().await else {
-                panic!("the follow gives a step");
+            let Some(FollowStep::Change(step)) = next_now(&mut follow).await else {
+                panic!("the follow gives a step now");
             };
             steps.push((step.change, step.robot));
         }
@@ -698,6 +702,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished());
         let _second = fleet.follow();
-        waiting.await.expect("the wait ends at the second follow");
+        tokio::task::yield_now().await;
+        assert!(waiting.is_finished(), "the wait ends at the second follow");
     }
 }

@@ -12,6 +12,7 @@ use control_core::test_support::fleet::{FOLLOW_CANCELLED, FOLLOW_LOST, ScriptedF
 use peppygen::consumed_actions::fleet::changes::FeedbackMessage;
 use peppygen::consumed_services::fleet::check_move::{Request, ResponseData};
 use peppygen::mock::deps::fleet::changes::{FailureKind, GoalEvent};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// The modules a node's generated peppygen gives for its fleet target, as
@@ -243,6 +244,17 @@ mod peppygen {
 const ROBOT: &str = "alpha";
 const BY: &str = "mcp_inst";
 
+/// How long the node waits for what the servers give it before the test
+/// fails: a bound on a hang, far past any answer.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// What `answer` gives, or a failure of the test once [`WAIT`] passes.
+async fn within_wait<T>(answer: impl Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the servers answer within the wait")
+}
+
 /// The node under test, as the fleet mock sees it: its goals of `changes`
 /// and its requests of `check_move`.
 struct Node {
@@ -299,7 +311,7 @@ impl Node {
         self.checks
             .send((request, responder))
             .expect("the server takes requests");
-        let answer: ResponseData = answered.await.expect("the server answers");
+        let answer: ResponseData = within_wait(answered).await.expect("the server answers");
         let failure_kind = answer
             .refusal
             .as_ref()
@@ -310,8 +322,7 @@ impl Node {
 
 impl NodeFollow {
     async fn next(&mut self) -> GoalEvent {
-        self.events
-            .recv()
+        within_wait(self.events.recv())
             .await
             .expect("the server ends the goal with an event")
     }
@@ -472,7 +483,7 @@ async fn a_lost_follow_fails_and_the_next_goal_starts_at_the_listing() {
     assert_eq!(gate.state(), HaltState::NoListing);
     fleet.halt(BY);
     let mut second = node.follow();
-    fleet.followed(2).await;
+    within_wait(fleet.followed(2)).await;
     let listing = second.heard(&gate).await;
     assert_eq!((listing.change.as_str(), listing.revision), ("listing", 2));
     assert_eq!(gate.state(), HaltState::Halted { by: BY.to_owned() });
