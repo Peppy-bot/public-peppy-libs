@@ -1,0 +1,11 @@
+{
+  "kind": "goal_nearby",
+  "ticks": [
+    {"checked":0,"closest":0,"local":0,"nearby":false},
+    {"checked":1,"closest":1,"local":1,"nearby":true},
+    {"checked":14,"closest":7,"local":14,"nearby":true},
+    {"checked":2,"closest":7,"local":2,"nearby":true},
+    {"checked":2,"closest":2,"local":2,"nearby":true},
+    {"checked":2,"closest":3,"local":2,"nearby":true}
+  ]
+}

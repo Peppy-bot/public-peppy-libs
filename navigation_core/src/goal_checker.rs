@@ -31,8 +31,8 @@
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::planar_pose::PlanarPose;
 
+use crate::path_geometry::calculate_path_length;
 use crate::path_handler::PrunedPlan;
-use crate::pose::path_length;
 
 /// The goal checker's settings, by Nav2's names.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,7 +78,7 @@ impl GoalChecker {
     /// `isGoalXYReached`: whether the base at `pose`, with `plan` ahead of
     /// it, has reached the position of the plan's goal.
     pub fn is_goal_xy_reached(&mut self, pose: PlanarPose, plan: &PrunedPlan) -> bool {
-        if path_length(plan.poses()) > self.params.path_length_tolerance_m.get() {
+        if calculate_path_length(plan.poses(), 0) > self.params.path_length_tolerance_m.get() {
             return false;
         }
         let goal = plan.goal();

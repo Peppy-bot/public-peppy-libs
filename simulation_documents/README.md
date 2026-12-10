@@ -224,7 +224,8 @@ seeds and its expected ending (`completed`, `degraded`, `failed` or
 `{ refused: <assumption> }`), the faults it injects (`{ push: { object, force,
 duration_s } }` or `{ remove_robot }` at `{ step_starts }` or `{ step_ends }`
 of a step `<role>.<id>`), its judges (`success`, `minimum`, one per assumption
-and the `unsafe` judges), its `watch` and `incidents` as in `run/v1`, and the
+and the `unsafe` judges), its `watch` and `incidents` as in the settings of a
+run (`RunConfig` of `workflow_documents`), and the
 thresholds of sign-off. `Sweep::new` checks it against its workflow and its
 world patterns, and names each misfit.
 

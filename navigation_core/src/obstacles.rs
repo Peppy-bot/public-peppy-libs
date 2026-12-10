@@ -101,19 +101,22 @@
 //! 516,867.
 //!
 //! [`LiveObstacles::project`] gives the obstacle layer over a grid, the voxel
-//! map placed in the grid's frame. A voxel stands for every point inside it,
-//! and the obstacle layer marks the cell of every point
-//! (obstacle_layer.cpp:525-581), so a column of the voxel map marks every
-//! cell whose square overlaps the column's square, on a grid turned against
-//! the map or finer than it too: a cell is lethal where its square overlaps
-//! the square of a column that holds an occupied voxel whose center lies
-//! between `min_obstacle_height_m` and `max_obstacle_height_m`, both included,
-//! as the observation buffer keeps a point, or of a drop's column; free where
-//! it overlaps the square of any other column the map knows a voxel of; and
-//! unknown otherwise. Two squares overlap when they share more than a line or
-//! a point, which the separating axes of convex polygons decide exactly: the
-//! two axes of the grid and the two of the turned square. Nav2 marks points,
-//! so the overlap of a column's square with a cell is the crate's own. Each
+//! map placed in the grid's frame, and departs there from the obstacle layer,
+//! which marks the cell of each point of an observation in its global frame
+//! (obstacle_layer.cpp:525-581). A voxel stands for every point inside it, so
+//! a column of the voxel map marks every cell of the grid whose square
+//! overlaps the column's square. On a grid of the map's own lattice that cell
+//! is the column's own, the cell of each point the column holds; on a grid
+//! turned against the map or finer than it, a column marks every cell a point
+//! of its square stands in, up to four cells and more, where the obstacle
+//! layer marks the cells of the points it saw alone. A cell is lethal where its
+//! square overlaps the square of a column that holds an occupied voxel whose
+//! center lies between `min_obstacle_height_m` and `max_obstacle_height_m`,
+//! both included, as the observation buffer keeps a point, or of a drop's
+//! column; free where it overlaps the square of any other column the map knows
+//! a voxel of; and unknown otherwise. Two squares overlap when they share more
+//! than a line or a point, which the separating axes of convex polygons decide
+//! exactly: the two axes of the grid and the two of the turned square. Each
 //! column's square stands a sliver in from the column's sides, so on a grid of
 //! the map's own lattice a column's square overlaps the column's cell alone.
 //! A placement that puts a corner of a column's square at a point that is not
@@ -163,16 +166,17 @@
 //! them, as the monitor reads its sources' newest points from their topics,
 //! which a clear of the cost map leaves as they are.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::ops::RangeInclusive;
+use std::ops::Range;
 
 use camera_core::laser_scan::{LaserScan, Sweep};
-use control_core::planar_pose::PlanarPose;
+use control_core::planar_pose::{PlanarPlacement, PlanarPose};
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::FrameName;
 use frame_tree::Transform;
-use occupancy_map::{Bounds, MapError, Reading, Scan, VoxelMap};
+use occupancy_map::{Bounds, KnownColumn, MapError, Reading, Scan, VoxelMap};
+use rustc_hash::FxHashMap;
 
 use crate::footprint::PaddedFootprint;
 use crate::grid::{Cell, CostGrid, FREE, GridError, GridGeometry, LETHAL, MAX_AXIS_CELLS, UNKNOWN};
@@ -613,11 +617,12 @@ impl LiveObstacles {
             grid_from_map,
             base,
         } = poses;
+        let (to_grid, to_base) = (grid_from_map.placement(), base.placement());
         let points = self
             .newest_points
             .iter()
             .flatten()
-            .map(|&point| base.apply_inverse(grid_from_map.apply(point)))
+            .map(|&point| to_base.apply_inverse(to_grid.apply(point)))
             .collect();
         Occupied { points, grid, base }
     }
@@ -642,62 +647,88 @@ impl LiveObstacles {
     /// share the floor, so the pose is planar and the heights read the map's
     /// z. A placement that puts a corner of a column's square at a point that
     /// is not finite is refused.
+    ///
+    /// It reads the map one time, column by column
+    /// ([`VoxelMap::known_columns`]), places each known column's square and
+    /// each drop's, and marks the cells under it: a lethal cell stays lethal
+    /// whatever other column's square overlaps it. On the grid of the map's
+    /// columns at the identity, the grid the navigator's occupancy takes, a
+    /// column's square overlaps the column's own cell alone, so it marks that
+    /// cell and places no square: the identity places each corner with no
+    /// rounding, and the rounding of a corner's offset on the lattice, under
+    /// 1e-10 of a cell for the farthest column a map holds, lies far inside
+    /// the square's inset ([`COLUMN_SQUARE_INSET`]).
     pub fn project(
         &self,
         grid_from_map: PlanarPose,
         geometry: GridGeometry,
     ) -> Result<ObstacleLayer, PlacementNotFinite> {
-        let mut known_columns = BTreeSet::new();
-        let mut marked_columns = self.drops.clone();
-        for key in self.map.known() {
-            let [x, y, z] = self.map.center(key);
+        let on_the_columns = grid_from_map == PlanarPose::IDENTITY && geometry == self.columns;
+        let to_grid = grid_from_map.placement();
+        let mut grid = CostGrid::filled(geometry, UNKNOWN);
+        let costs = grid.costs_mut();
+        let mut mark = |column: Cell, cost: u8| -> Result<(), PlacementNotFinite> {
+            if on_the_columns {
+                cover(&mut costs[geometry.index(column)], cost);
+                return Ok(());
+            }
+            let cells = self
+                .cells_under_column(column, &to_grid, &geometry)
+                .ok_or(PlacementNotFinite { grid_from_map })?;
+            for cell in cells {
+                cover(&mut costs[geometry.index(cell)], cost);
+            }
+            Ok(())
+        };
+        let known = self.map.known_columns(|z| self.heights.is_obstacle(z));
+        for KnownColumn {
+            column: [x, y],
+            occupied,
+        } in known
+        {
             let column = self
                 .columns
-                .cell_of([x, y])
-                .expect("a voxel's center lies over its column");
-            known_columns.insert(column);
-            if self.map.is_occupied(key) && self.heights.is_obstacle(z) {
-                marked_columns.insert(column);
-            }
+                .cell(x, y)
+                .expect("a column of the map is a cell of the grid of its columns");
+            mark(column, if occupied { LETHAL } else { FREE })?;
         }
-        let mut grid = CostGrid::filled(geometry, UNKNOWN);
-        for (columns, cost) in [(&known_columns, FREE), (&marked_columns, LETHAL)] {
-            for &column in columns {
-                for cell in self.cells_under_column(column, grid_from_map, &geometry)? {
-                    grid.costs_mut()[geometry.index(cell)] = cost;
-                }
-            }
+        for &drop in &self.drops {
+            mark(drop, LETHAL)?;
         }
         Ok(ObstacleLayer { grid })
     }
 
     /// The cells of a grid of `geometry` whose squares overlap the square of
-    /// the map's column `column`, placed in the grid's frame at
-    /// `grid_from_map`, its corners [`COLUMN_SQUARE_INSET`] in from the
-    /// column's sides.
+    /// the map's column `column`, placed in the grid's frame by `to_grid`,
+    /// its corners [`COLUMN_SQUARE_INSET`] in from the column's sides; none
+    /// when a corner is not finite ([`cells_overlapping`]).
     fn cells_under_column(
         &self,
         column: Cell,
-        grid_from_map: PlanarPose,
+        to_grid: &PlanarPlacement,
         geometry: &GridGeometry,
-    ) -> Result<Vec<Cell>, PlacementNotFinite> {
+    ) -> Option<impl Iterator<Item = Cell> + use<>> {
         let [x, y] = self.columns.center_of(column);
         let half = self.columns.resolution_m() * (0.5 - COLUMN_SQUARE_INSET);
         let square = [[-half, -half], [half, -half], [half, half], [-half, half]]
-            .map(|[dx, dy]| grid_from_map.apply([x + dx, y + dy]));
-        cells_overlapping(geometry, square).ok_or(PlacementNotFinite { grid_from_map })
+            .map(|[dx, dy]| to_grid.apply([x + dx, y + dy]));
+        cells_overlapping(geometry, square)
     }
 
     /// Inserts `points` of `source`'s frame as a scan in the map's own frame,
     /// the one scan occupancy_map's insert takes without a refusal, each point
-    /// of the robot's own body ([`LiveObstacles::split_off_the_body`]) and
-    /// each return beyond the obstacle range
-    /// ([`LiveObstacles::split_off_beyond_range`]) clearing its ray and
-    /// marking nothing; marks the drops the frame's rays show; and keeps as
-    /// the source's newest points the place of each of its returns but the
-    /// body's whose height lies in the band, and the center of each drop's
-    /// column that, seen from the base at `base`, lies outside the unpadded
-    /// outline.
+    /// read one time ([`Scan::readings`]): each point of the robot's own body,
+    /// whose place in the base's frame at its own time, `points_on_base` in
+    /// the order of the points, lies inside the unpadded outline, and each
+    /// reading beyond the obstacle range
+    /// ([`LiveObstacles::within_obstacle_range`]) clearing its ray and marking
+    /// nothing; marks the drops the frame's rays show
+    /// ([`LiveObstacles::vote_for_drops`]); and keeps as the source's newest
+    /// points the place on the floor's plane of each of its returns but the
+    /// body's whose height lies in the band, as the collision monitor keeps a
+    /// point of its source (src/pointcloud.cpp:174), and the center of each
+    /// drop's column that, seen from the base at `base`, lies outside the
+    /// unpadded outline.
     fn insert(
         &mut self,
         source: usize,
@@ -707,66 +738,64 @@ impl LiveObstacles {
         base: PlanarPose,
         max_range_m: PositiveFinite,
     ) {
-        let (body, seen_points) = self.split_off_the_body(points, points_on_base);
-        let frame = self.map.frame().clone();
-        let seen = Scan {
-            frame: &frame,
-            sensor,
-            points: &seen_points,
-            max_range_m,
-        };
-        let (within_range, beyond_range) = self.split_off_beyond_range(&seen);
-        let marking = Scan {
-            points: &within_range,
-            ..seen
-        };
-        self.map
-            .insert_clearing(&marking, &[body, beyond_range].concat())
-            .expect("a scan in the map's own frame inserts");
-        let drops = self.drops_shown(&Scan { points, ..seen });
-        let off_the_base_drops = drops
-            .iter()
-            .map(|&column| self.columns.center_of(column))
-            .filter(|&center| !self.footprint.outline_holds(base.apply_inverse(center)));
-        self.newest_points[source] = self
-            .obstacle_points(&seen)
-            .chain(off_the_base_drops)
-            .collect();
-        self.drops.extend(drops);
-    }
-
-    /// `points` split into the robot's own body, each point whose place in
-    /// the base's frame at its own time, `points_on_base` in the order of the
-    /// points, lies inside the unpadded outline, and the points the sensor
-    /// sees of everything else, each in its order.
-    fn split_off_the_body(
-        &self,
-        points: &[[f32; 3]],
-        points_on_base: &[[f64; 2]],
-    ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
         assert_eq!(
             points.len(),
             points_on_base.len(),
             "each point of a frame has its place on the base"
         );
-        split_points(
+        let frame = self.map.frame().clone();
+        let scan = Scan {
+            frame: &frame,
+            sensor,
             points,
-            points_on_base
+            max_range_m,
+        };
+        let origin = sensor.position();
+        let step_z = self.heights.step_plane_z();
+        let (mut marking, mut clearing, mut newest_points) = (Vec::new(), Vec::new(), Vec::new());
+        // The map hashes with FxHash, not with SipHash, the hasher of std:
+        // SipHash resists keys that an attacker selects to collide, but it is
+        // slow for small keys. These keys are the columns of the map where a
+        // sensor's readings stand or cross the floor, which the bounds of the
+        // map hold: neighbor readings give neighbor columns, not keys selected
+        // to collide.
+        let mut votes = FxHashMap::default();
+        for (reading, &on_base) in scan.readings().zip(points_on_base) {
+            let within_range = self.within_obstacle_range(origin, reading);
+            if within_range {
+                self.vote_for_drops(&mut votes, origin, reading, step_z);
+            }
+            if self.footprint.outline_holds(on_base) {
+                clearing.push(reading);
+                continue;
+            }
+            if let Reading::Return([x, y, z]) = reading
+                && self.heights.is_obstacle(z)
+            {
+                newest_points.push([x, y]);
+            }
+            if within_range {
+                marking.push(reading);
+            } else {
+                clearing.push(reading);
+            }
+        }
+        self.map
+            .insert_clearing(&frame, origin, &marking, &clearing)
+            .expect("readings in the map's own frame insert");
+        let drops: BTreeSet<Cell> = votes
+            .into_iter()
+            .filter(|(_, votes)| votes.show_a_drop())
+            .map(|(cell, _)| cell)
+            .collect();
+        newest_points.extend(
+            drops
                 .iter()
-                .map(|&on_base| self.footprint.outline_holds(on_base)),
-        )
-    }
-
-    /// The points of `scan` split into those whose readings lie within the
-    /// obstacle range ([`LiveObstacles::within_obstacle_range`]) and the
-    /// others, each in its order.
-    fn split_off_beyond_range(&self, scan: &Scan) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
-        let origin = scan.sensor.position();
-        split_points(
-            scan.points,
-            scan.readings()
-                .map(|reading| self.within_obstacle_range(origin, reading)),
-        )
+                .map(|&column| self.columns.center_of(column))
+                .filter(|&center| !self.footprint.outline_holds(base.apply_inverse(center))),
+        );
+        self.newest_points[source] = newest_points;
+        self.drops.extend(drops);
     }
 
     /// Whether `reading` lies within the obstacle range of the sensor at
@@ -778,41 +807,26 @@ impl LiveObstacles {
         (at[0] - origin[0]).hypot(at[1] - origin[1]) <= self.obstacle_max_range_m.get()
     }
 
-    /// The place on the floor's plane of each return of `scan` whose height
-    /// lies in the band, as the collision monitor keeps a point of its source
-    /// (src/pointcloud.cpp:174).
-    fn obstacle_points<'s>(&'s self, scan: &'s Scan) -> impl Iterator<Item = [f64; 2]> + 's {
-        scan.readings().filter_map(|reading| match reading {
-            Reading::Return([x, y, z]) if self.heights.is_obstacle(z) => Some([x, y]),
-            _ => None,
-        })
-    }
-
-    /// The columns the votes of `scan`'s readings within the obstacle range
-    /// show a drop in ([`FloorVotes`]).
-    fn drops_shown(&self, scan: &Scan) -> BTreeSet<Cell> {
-        let origin = scan.sensor.position();
-        let step_z = self.heights.step_plane_z();
-        let mut votes: HashMap<Cell, FloorVotes> = HashMap::new();
-        let within_range = scan
-            .readings()
-            .filter(|&reading| self.within_obstacle_range(origin, reading));
-        for reading in within_range {
-            if let Some(cell) = surface_at(reading, step_z).and_then(|at| self.columns.cell_of(at))
-            {
-                votes.entry(cell).or_default().surfaces += 1;
-            }
-            if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
-                && let Some(cell) = self.columns.cell_of(crossing)
-            {
-                votes.entry(cell).or_default().count(read);
-            }
+    /// Adds to `votes` the votes ([`FloorVotes`]) of `reading`, of the sensor
+    /// at `origin` and within the obstacle range, for the column it stands in
+    /// at or above the step's plane at `step_z` and for the column where its
+    /// ray crosses the floor's plane: a column shows a drop by the votes of a
+    /// frame's readings.
+    fn vote_for_drops(
+        &self,
+        votes: &mut FxHashMap<Cell, FloorVotes>,
+        origin: [f64; 3],
+        reading: Reading,
+        step_z: f64,
+    ) {
+        if let Some(cell) = surface_at(reading, step_z).and_then(|at| self.columns.cell_of(at)) {
+            votes.entry(cell).or_default().surfaces += 1;
         }
-        votes
-            .into_iter()
-            .filter(|(_, votes)| votes.show_a_drop())
-            .map(|(cell, _)| cell)
-            .collect()
+        if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
+            && let Some(cell) = self.columns.cell_of(crossing)
+        {
+            votes.entry(cell).or_default().count(read);
+        }
     }
 
     /// Clears every voxel of the columns under the footprint at `base`, and
@@ -833,19 +847,6 @@ impl LiveObstacles {
 /// `point` on the floor's plane: its x and y.
 fn on_the_floor([x, y, _]: [f64; 3]) -> [f64; 2] {
     [x, y]
-}
-
-/// `points` split by `holds`, one flag a point in the order of the points:
-/// the points it holds, then the others, each in its order.
-fn split_points(
-    points: &[[f32; 3]],
-    holds: impl Iterator<Item = bool>,
-) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
-    let (held, others): (Vec<_>, Vec<_>) = points.iter().zip(holds).partition(|&(_, holds)| holds);
-    let points_of = |pairs: Vec<(&[f32; 3], bool)>| -> Vec<[f32; 3]> {
-        pairs.into_iter().map(|(&point, _)| point).collect()
-    };
-    (points_of(held), points_of(others))
 }
 
 /// Where a return stands at or above the step's plane, on x and y: a surface
@@ -928,47 +929,62 @@ impl FloorVotes {
 /// grid's lattice, its corners' offsets from the origin over the resolution,
 /// is not finite, the cells of the grid that it overlaps among them, as the
 /// separating axes decide the overlap on that extent.
-fn cells_overlapping(geometry: &GridGeometry, corners: [[f64; 2]; 4]) -> Option<Vec<Cell>> {
+fn cells_overlapping(
+    geometry: &GridGeometry,
+    corners: [[f64; 2]; 4],
+) -> Option<impl Iterator<Item = Cell> + use<>> {
     if !all_finite(&corners) {
         return None;
     }
     let origin = geometry.origin();
     let resolution = geometry.resolution_m();
     let lattice = corners.map(|corner| [0, 1].map(|i| (corner[i] - origin[i]) / resolution));
-    if !all_finite(&lattice) {
-        return Some(Vec::new());
-    }
-    let cells_along = |axis: [f64; 2], size: u32| -> Option<RangeInclusive<u32>> {
+    let cells_along = |axis: [f64; 2], size: u32| -> Range<u32> {
         let [low, high] = extent_along(axis, &lattice);
         let first = low.floor().max(0.0);
         let last = (high.ceil() - 1.0).min(f64::from(size) - 1.0);
-        (first <= last).then_some(first as u32..=last as u32)
+        if first <= last {
+            first as u32..last as u32 + 1
+        } else {
+            0..0
+        }
     };
-    let (Some(xs), Some(ys)) = (
-        cells_along([1.0, 0.0], geometry.size_x()),
-        cells_along([0.0, 1.0], geometry.size_y()),
-    ) else {
-        return Some(Vec::new());
+    let (xs, ys) = if all_finite(&lattice) {
+        (
+            cells_along([1.0, 0.0], geometry.size_x()),
+            cells_along([0.0, 1.0], geometry.size_y()),
+        )
+    } else {
+        (0..0, 0..0)
     };
     let normals = [[0, 1], [1, 2]].map(|[from, to]| {
         let [dx, dy] = [0, 1].map(|i| lattice[to][i] - lattice[from][i]);
         [-dy, dx]
     });
-    let overlaps = |x: u32, y: u32| {
+    let extents = normals.map(|normal| extent_along(normal, &lattice));
+    let overlaps = move |x: u32, y: u32| {
         let (x, y) = (f64::from(x), f64::from(y));
         let cell = [[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]];
-        normals.iter().all(|&normal| {
+        normals.iter().zip(extents).all(|(&normal, [low, high])| {
             let [cell_low, cell_high] = extent_along(normal, &cell);
-            let [low, high] = extent_along(normal, &lattice);
             cell_low < high && low < cell_high
         })
     };
+    let geometry = *geometry;
     Some(
-        xs.flat_map(|x| ys.clone().map(move |y| (x, y)))
-            .filter(|&(x, y)| overlaps(x, y))
-            .map(|(x, y)| geometry.cell(x, y).expect("an extent clamped to the grid"))
-            .collect(),
+        xs.flat_map(move |x| ys.clone().map(move |y| (x, y)))
+            .filter(move |&(x, y)| overlaps(x, y))
+            .map(move |(x, y)| geometry.cell(x, y).expect("an extent clamped to the grid")),
     )
+}
+
+/// Gives `cost`, the cost of a column over a cell, to `at`, the cell's cost,
+/// unless the cell is lethal: a cell under a column that holds an obstacle or
+/// is a drop stays lethal whatever other column covers it.
+fn cover(at: &mut u8, cost: u8) {
+    if *at != LETHAL {
+        *at = cost;
+    }
 }
 
 /// Whether every coordinate of `points` is finite.
@@ -1026,10 +1042,16 @@ impl ObstacleLayer {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use control_core::footprint::Footprint;
     use control_core::non_negative_finite::NonNegativeFinite;
     use frame_tree::UnitQuaternion;
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use std::f64::consts::PI;
+    use std::ops::RangeInclusive;
 
     fn odom() -> FrameName {
         FrameName::parse("odom").unwrap()
@@ -1167,7 +1189,6 @@ mod tests {
         let cells = |corners| -> BTreeSet<(u32, u32)> {
             cells_overlapping(&geometry, corners)
                 .unwrap()
-                .into_iter()
                 .map(|cell| (cell.x(), cell.y()))
                 .collect()
         };
@@ -1198,7 +1219,7 @@ mod tests {
         let geometry = GridGeometry::new(40, 40, twentieth(), [-1.0, -1.0]).unwrap();
         for corner in [[f64::NAN, 0.0], [0.0, f64::INFINITY]] {
             let square = [corner, [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-            assert_eq!(cells_overlapping(&geometry, square), None, "{corner:?}");
+            assert!(cells_overlapping(&geometry, square).is_none(), "{corner:?}");
         }
         let far = PlanarPose::new(f64::MAX, 0.0, 0.0).unwrap();
         let two_meters =
@@ -1218,7 +1239,10 @@ mod tests {
         )
         .unwrap();
         let standing = [[-2.0, 2.0], [0.0, 0.0], [2.0, 2.0], [0.0, 4.0]];
-        assert_eq!(cells_overlapping(&finest, standing), Some(Vec::new()));
+        assert_eq!(
+            cells_overlapping(&finest, standing).map(Iterator::count),
+            Some(0)
+        );
         let empty = LiveObstacles::new(
             odom(),
             bounds(),
@@ -1230,6 +1254,217 @@ mod tests {
         .unwrap();
         let layer = empty.project(far, geometry).unwrap();
         assert!(layer.grid().costs().iter().all(|&cost| cost == UNKNOWN));
+    }
+
+    /// The obstacle layer of `live` over a grid of `geometry`, the map placed at
+    /// `grid_from_map`, by the plainest reading of the module's rule: each known voxel
+    /// read on its own, its column gathered into a set of the known columns and, for an
+    /// occupied voxel in the band, into a set of the marked columns with the drops; then
+    /// each known column's cells free and each marked column's lethal, each column's square
+    /// placed corner by corner through the pose, its cells collected
+    /// ([`cells_overlapping_collected`]).
+    fn layer_voxel_by_voxel(
+        live: &LiveObstacles,
+        grid_from_map: PlanarPose,
+        geometry: GridGeometry,
+    ) -> Result<CostGrid, PlacementNotFinite> {
+        let mut known_columns = BTreeSet::new();
+        let mut marked_columns = live.drops.clone();
+        for key in live.map.known() {
+            let [x, y, z] = live.map.center(key);
+            let column = live
+                .columns
+                .cell_of([x, y])
+                .expect("a voxel's center lies over its column");
+            known_columns.insert(column);
+            if live.map.is_occupied(key) && live.heights.is_obstacle(z) {
+                marked_columns.insert(column);
+            }
+        }
+        let mut grid = CostGrid::filled(geometry, UNKNOWN);
+        for (columns, cost) in [(&known_columns, FREE), (&marked_columns, LETHAL)] {
+            for &column in columns {
+                let [x, y] = live.columns.center_of(column);
+                let half = live.columns.resolution_m() * (0.5 - COLUMN_SQUARE_INSET);
+                let square = [[-half, -half], [half, -half], [half, half], [-half, half]]
+                    .map(|[dx, dy]| grid_from_map.apply([x + dx, y + dy]));
+                let cells = cells_overlapping_collected(&geometry, square)
+                    .ok_or(PlacementNotFinite { grid_from_map })?;
+                for cell in cells {
+                    grid.costs_mut()[geometry.index(cell)] = cost;
+                }
+            }
+        }
+        Ok(grid)
+    }
+
+    /// The cells of `geometry` whose squares overlap the parallelogram of `corners` by more
+    /// than a line or a point, as [`cells_overlapping`] gives them, collected, each cell's
+    /// overlap decided with the parallelogram's extent along each normal taken again.
+    fn cells_overlapping_collected(
+        geometry: &GridGeometry,
+        corners: [[f64; 2]; 4],
+    ) -> Option<Vec<Cell>> {
+        if !all_finite(&corners) {
+            return None;
+        }
+        let origin = geometry.origin();
+        let resolution = geometry.resolution_m();
+        let lattice = corners.map(|corner| [0, 1].map(|i| (corner[i] - origin[i]) / resolution));
+        if !all_finite(&lattice) {
+            return Some(Vec::new());
+        }
+        let cells_along = |axis: [f64; 2], size: u32| -> Option<RangeInclusive<u32>> {
+            let [low, high] = extent_along(axis, &lattice);
+            let first = low.floor().max(0.0);
+            let last = (high.ceil() - 1.0).min(f64::from(size) - 1.0);
+            (first <= last).then_some(first as u32..=last as u32)
+        };
+        let (Some(xs), Some(ys)) = (
+            cells_along([1.0, 0.0], geometry.size_x()),
+            cells_along([0.0, 1.0], geometry.size_y()),
+        ) else {
+            return Some(Vec::new());
+        };
+        let normals = [[0, 1], [1, 2]].map(|[from, to]| {
+            let [dx, dy] = [0, 1].map(|i| lattice[to][i] - lattice[from][i]);
+            [-dy, dx]
+        });
+        let overlaps = |x: u32, y: u32| {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let cell = [[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]];
+            normals.iter().all(|&normal| {
+                let [cell_low, cell_high] = extent_along(normal, &cell);
+                let [low, high] = extent_along(normal, &lattice);
+                cell_low < high && low < cell_high
+            })
+        };
+        Some(
+            xs.flat_map(|x| ys.clone().map(move |y| (x, y)))
+                .filter(|&(x, y)| overlaps(x, y))
+                .map(|(x, y)| geometry.cell(x, y).expect("an extent clamped to the grid"))
+                .collect(),
+        )
+    }
+
+    /// A drawn number from `low` to `high`.
+    fn between(tc: &TestCase, low: f64, high: f64) -> f64 {
+        tc.draw(gs::floats().min_value(low).max_value(high))
+    }
+
+    /// Live obstacles of drawn bounds, voxels and band, after drawn frames of drawn points
+    /// from drawn sensors on drawn base poses, the points of a frame about a drawn spot, at
+    /// heights in the band or anywhere from below the step to above the band, with drawn
+    /// drops beside the drops the frames show, some in columns the map knows no voxel of.
+    fn drawn_live_obstacles(tc: &TestCase) -> LiveObstacles {
+        let voxel_m = tc.draw(gs::sampled_from([0.03, 0.05, 0.1].as_slice()));
+        let voxels =
+            |most: u8| f64::from(tc.draw(gs::integers::<u8>().min_value(1).max_value(most)));
+        let min_obstacle_height_m = voxels(3) * voxel_m;
+        let heights = ObstacleHeights::parse(ObstacleHeightsParams {
+            min_obstacle_height_m,
+            max_obstacle_height_m: min_obstacle_height_m + voxels(6) * voxel_m,
+            max_step_down_m: voxels(4) * voxel_m,
+            voxel_m: PositiveFinite::parse(voxel_m).unwrap(),
+        })
+        .unwrap();
+        let low = [between(tc, -1.5, 0.0), between(tc, -1.5, 0.0)];
+        let high = low.map(|at| at + between(tc, 0.0, 2.0));
+        let bounds = Bounds {
+            min: [low[0], low[1], between(tc, -0.6, -0.05)],
+            max: [high[0], high[1], between(tc, 0.05, 0.8)],
+        };
+        let range = PositiveFinite::parse(between(tc, 0.5, 5.0)).unwrap();
+        let mut live =
+            LiveObstacles::new(odom(), bounds, heights, range, square(), NonZeroUsize::MIN)
+                .unwrap();
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(6)) {
+            let base = PlanarPose::new(
+                between(tc, low[0] - 0.5, high[0] + 0.5),
+                between(tc, low[1] - 0.5, high[1] + 0.5),
+                between(tc, -PI, PI),
+            )
+            .unwrap();
+            let sensor_z = between(tc, 0.05, 1.0);
+            let sensor_on_base = Transform::new(
+                [between(tc, -0.3, 0.3), between(tc, -0.3, 0.3), sensor_z],
+                UnitQuaternion::IDENTITY,
+            )
+            .unwrap();
+            let (lowest, highest) = if tc.draw(gs::booleans()) {
+                (heights.min_obstacle_height_m, heights.max_obstacle_height_m)
+            } else {
+                (-1.0, 0.8)
+            };
+            let spot = [
+                between(tc, -1.5, 1.5),
+                between(tc, -1.5, 1.5),
+                between(tc, lowest, highest) - sensor_z,
+            ];
+            let spread = between(tc, 0.01, 1.0);
+            let points: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().max_value(120)))
+                .map(|_| spot.map(|at| (at + between(tc, -spread, spread)) as f32))
+                .collect();
+            live.insert_depth_frame(0, &points, base, sensor_on_base, past_the_map())
+                .unwrap();
+        }
+        let columns = live.columns();
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(6)) {
+            let x = tc.draw(gs::integers::<u32>().max_value(columns.size_x() - 1));
+            let y = tc.draw(gs::integers::<u32>().max_value(columns.size_y() - 1));
+            live.drops.insert(columns.cell(x, y).unwrap());
+        }
+        live
+    }
+
+    /// A drawn projection of `live`'s map: the grid of its columns at the identity, the
+    /// navigator's occupancy, in a quarter of the draws; else that grid or a grid of a drawn
+    /// size, side and origin, at the identity, at a small move and turn, or at a move by
+    /// any finite distance.
+    fn drawn_projection(tc: &TestCase, live: &LiveObstacles) -> (PlanarPose, GridGeometry) {
+        if tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
+            return (PlanarPose::IDENTITY, live.columns());
+        }
+        let geometry = if tc.draw(gs::booleans()) {
+            live.columns()
+        } else {
+            let size = || tc.draw(gs::integers::<u32>().min_value(1).max_value(80));
+            GridGeometry::new(
+                size(),
+                size(),
+                PositiveFinite::parse(between(tc, 0.01, 0.3)).unwrap(),
+                [between(tc, -2.5, 1.0), between(tc, -2.5, 1.0)],
+            )
+            .unwrap()
+        };
+        let reach = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => return (PlanarPose::IDENTITY, geometry),
+            1 | 2 => 1.0,
+            _ => f64::MAX,
+        };
+        let grid_from_map = PlanarPose::new(
+            between(tc, -reach, reach),
+            between(tc, -reach, reach),
+            between(tc, -PI, PI),
+        )
+        .unwrap();
+        (grid_from_map, geometry)
+    }
+
+    // The layer of a projection is the plainest reading of the module's rule
+    // (`layer_voxel_by_voxel`), cell for cell, and a placement is refused by both or by
+    // neither: on drawn maps, voxels and bands after drawn frames and with drawn drops, on
+    // the grid of the map's columns or a drawn grid, at the identity or at a drawn
+    // placement.
+    #[hegel::test(test_cases = 1000)]
+    fn a_projection_is_the_plain_projection_cell_for_cell(tc: TestCase) {
+        let live = drawn_live_obstacles(&tc);
+        let (grid_from_map, geometry) = drawn_projection(&tc, &live);
+        assert_eq!(
+            live.project(grid_from_map, geometry)
+                .map(|layer| layer.grid),
+            layer_voxel_by_voxel(&live, grid_from_map, geometry),
+        );
     }
 
     // The stop's points of the newest frame are its returns placed in the grid's frame and
@@ -1727,5 +1962,116 @@ mod tests {
             lethal_columns(&seen_within(1.0 - 1e-9, sensor, &lower_floor)),
             Vec::new()
         );
+    }
+
+    /// The drops that `readings` of a sensor at `origin` show in `live`, their votes
+    /// counted in an ordered map: the columns through whose floor at least three readings
+    /// within the obstacle range read past the step's plane, more than read short of it and
+    /// stand in it.
+    fn drops_by_ordered_votes(
+        live: &LiveObstacles,
+        origin: [f64; 3],
+        readings: &[Reading],
+    ) -> BTreeSet<Cell> {
+        let step_z = live.heights.step_plane_z();
+        let mut votes: BTreeMap<Cell, FloorVotes> = BTreeMap::new();
+        let within_range = readings
+            .iter()
+            .filter(|&&reading| live.within_obstacle_range(origin, reading));
+        for &reading in within_range {
+            if let Some(cell) = surface_at(reading, step_z).and_then(|at| live.columns.cell_of(at))
+            {
+                votes.entry(cell).or_default().surfaces += 1;
+            }
+            if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
+                && let Some(cell) = live.columns.cell_of(crossing)
+            {
+                votes.entry(cell).or_default().count(read);
+            }
+        }
+        votes
+            .into_iter()
+            .filter(|(_, votes)| votes.show_a_drop())
+            .map(|(cell, _)| cell)
+            .collect()
+    }
+
+    /// Each coordinate of `points` as its bits.
+    fn bits(points: &[[f64; 2]]) -> Vec<[u64; 2]> {
+        points.iter().map(|point| point.map(f64::to_bits)).collect()
+    }
+
+    // Drawn frames of a sensor on a base over the map, at a drawn obstacle range, whose
+    // points stand on the floor, in the band, above it, below the step's plane and past the
+    // map, inside the base's outline and outside it, each repeated a drawn number of times,
+    // as the neighbor pixels of a depth frame read one surface. Each frame gives the drops
+    // that its votes, counted in an ordered map, give, and keeps as the source's newest
+    // points its returns in the band outside the outline and then the center of each drop
+    // outside it, in the order of the cells, bit for bit, whatever the order in which the
+    // map of the votes gives its columns.
+    #[hegel::test(test_cases = 50)]
+    fn a_frame_gives_the_drops_of_its_votes_counted_in_order(tc: TestCase) {
+        let obstacle_max_range_m: f64 = tc.draw(gs::floats().min_value(0.5).max_value(3.0));
+        let mut live = LiveObstacles::new(
+            odom(),
+            bounds(),
+            heights(),
+            PositiveFinite::parse(obstacle_max_range_m).unwrap(),
+            square(),
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+        let [x, y]: [f64; 2] = tc.draw(gs::arrays(gs::floats().min_value(-0.5).max_value(0.5)));
+        let yaw: f64 = tc.draw(gs::floats().min_value(-3.1).max_value(3.1));
+        let base = PlanarPose::new(x, y, yaw).unwrap();
+        let [x, y]: [f64; 2] = tc.draw(gs::arrays(gs::floats().min_value(-0.2).max_value(0.2)));
+        let z: f64 = tc.draw(gs::floats().min_value(0.2).max_value(0.9));
+        let sensor_on_base = Transform::new([x, y, z], UnitQuaternion::IDENTITY).unwrap();
+        let sensor = base.to_transform().compose(&sensor_on_base);
+        let to_sensor = sensor.inverse();
+        let mut points = Vec::new();
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(25)) {
+            let [x, y]: [f64; 2] = tc.draw(gs::arrays(gs::floats().min_value(-1.3).max_value(1.3)));
+            let z: f64 = tc.draw(gs::floats().min_value(-0.5).max_value(0.8));
+            let point = to_sensor.apply([x, y, z]);
+            for _ in 0..tc.draw(gs::integers::<usize>().min_value(1).max_value(4)) {
+                let nudge: [f64; 3] =
+                    tc.draw(gs::arrays(gs::floats().min_value(-0.001).max_value(0.001)));
+                points.push(std::array::from_fn(|i| (point[i] + nudge[i]) as f32));
+            }
+        }
+        let on_base: Vec<[f64; 2]> = points
+            .iter()
+            .map(|point| on_the_floor(sensor_on_base.apply(point.map(f64::from))))
+            .collect();
+        let max_range_m = PositiveFinite::parse(2.0).unwrap();
+        let frame = odom();
+        let readings: Vec<Reading> = Scan {
+            frame: &frame,
+            sensor,
+            points: &points,
+            max_range_m,
+        }
+        .readings()
+        .collect();
+        let drops = drops_by_ordered_votes(&live, sensor.position(), &readings);
+        let mut newest_points: Vec<[f64; 2]> = readings
+            .iter()
+            .zip(&on_base)
+            .filter(|(_, on_base)| !live.footprint.outline_holds(**on_base))
+            .filter_map(|(reading, _)| match *reading {
+                Reading::Return([x, y, z]) if live.heights.is_obstacle(z) => Some([x, y]),
+                _ => None,
+            })
+            .collect();
+        newest_points.extend(
+            drops
+                .iter()
+                .map(|&column| live.columns.center_of(column))
+                .filter(|&center| !live.footprint.outline_holds(base.apply_inverse(center))),
+        );
+        live.insert(0, &points, &on_base, sensor, base, max_range_m);
+        assert_eq!(live.drops, drops);
+        assert_eq!(bits(&live.newest_points[0]), bits(&newest_points));
     }
 }

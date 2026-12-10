@@ -1,25 +1,13 @@
 //! The arithmetic of poses on the floor as Nav2 runs it: the heading a pose of
 //! Nav2 carries once Nav2 has made its quaternion from an angle, as nav2_util's
 //! `orientationAroundZAxis` makes it with tf2's `Quaternion::setRPY`, and a
-//! reader takes it back with `tf2::getYaw`; the distance between two points,
-//! as Nav2's costmap_math gives it; and the length of a path, as nav2_util
-//! gives it, of the distances between its poses ([`PlanarPose::distance_to`]).
-
-use control_core::planar_pose::PlanarPose;
+//! reader takes it back with `tf2::getYaw`; and the distance between two
+//! points, as Nav2's costmap_math gives it.
 
 /// The distance between two points, as Nav2's costmap_math `distance` gives
 /// it.
 pub(crate) fn point_distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
-}
-
-/// The length of the polyline through `poses`, as nav2_util's
-/// `calculate_path_length` adds it: each step's distance, in order.
-pub(crate) fn path_length(poses: &[PlanarPose]) -> f64 {
-    poses
-        .windows(2)
-        .map(|step| step[0].distance_to(step[1]))
-        .fold(0.0, |length, step| length + step)
 }
 
 /// The heading that the quaternion of a turn by `theta` about the plane's
@@ -33,18 +21,6 @@ pub(crate) fn heading(theta: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // A path's length adds its steps; a single pose has none.
-    #[test]
-    fn a_path_is_as_long_as_its_steps() {
-        let pose = |x, y| PlanarPose::new(x, y, 0.0).unwrap();
-        assert_eq!(
-            path_length(&[pose(0.0, 0.0), pose(3.0, 4.0), pose(3.0, 5.0)]),
-            6.0
-        );
-        assert_eq!(path_length(&[pose(1.0, 1.0)]), 0.0);
-        assert_eq!(path_length(&[]), 0.0);
-    }
 
     // A heading read back through its quaternion is the heading, to
     // rounding, on the whole circle.

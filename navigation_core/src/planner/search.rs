@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use libstdcxx_heap::OpenSet;
 
+use super::PlanError;
 use crate::grid::{Cell, CostGrid, GridPoint, INSCRIBED, MAX_NON_OBSTACLE, UNKNOWN};
 
 /// The squared length of a step, in cells, above which `getTraversalCost`
@@ -26,6 +27,9 @@ pub(crate) struct SearchLimits {
     pub cost_travel_multiplier: f32,
     pub allow_unknown: bool,
     pub max_iterations: u32,
+    /// How many iterations the search runs between two reads of its cancel
+    /// checker (`terminal_checking_interval`).
+    pub terminal_checking_interval: u32,
 }
 
 /// Whether a cell of `cost` is in collision for the base's center:
@@ -166,23 +170,32 @@ impl Search<'_> {
     }
 
     /// `createPath` at a tolerance of 0: the cells from the goal back to the
-    /// start, none when the search ends without reaching the goal.
-    fn run(&mut self, start_index: u64) -> Option<Vec<u64>> {
+    /// start; [`PlanError::NoPath`] when the search ends without reaching the
+    /// goal, and [`PlanError::Cancelled`] when `cancel_checker` reads true at
+    /// one of its checks, at each iteration whose count is a multiple of the
+    /// terminal checking interval, the first among them
+    /// (a_star_impl.hpp:384-390).
+    fn run(
+        &mut self,
+        start_index: u64,
+        cancel_checker: &impl Fn() -> bool,
+    ) -> Result<Vec<u64>, PlanError> {
         let mut queue = OpenSet::new();
         queue.push(0.0, start_index);
         self.node(start_index).accumulated_cost = 0.0;
         let mut iterations = 0;
-        while iterations < self.limits.max_iterations {
-            let Some((_, current)) = queue.pop() else {
-                break;
-            };
+        while iterations < self.limits.max_iterations && queue.peek().is_some() {
+            if iterations % self.limits.terminal_checking_interval == 0 && cancel_checker() {
+                return Err(PlanError::Cancelled);
+            }
+            let (_, current) = queue.pop().expect("the queue holds a cell");
             if self.node(current).visited {
                 continue;
             }
             iterations += 1;
             self.node(current).visited = true;
             if current == self.goal_index {
-                return self.backtrace(current);
+                return self.backtrace(current).ok_or(PlanError::NoPath);
             }
             for neighbor in self.neighbors(current) {
                 let to_cost = self.nodes[&neighbor].cell_cost;
@@ -196,19 +209,21 @@ impl Search<'_> {
                 }
             }
         }
-        None
+        Err(PlanError::NoPath)
     }
 }
 
 /// The cells of Smac 2D's A* path from `start` to `goal`, start first, ending
-/// at the goal's cell; none when the search ends without reaching it. `start`
-/// and `goal` lie in different cells.
+/// at the goal's cell; [`PlanError::NoPath`] when the search ends without
+/// reaching it, and [`PlanError::Cancelled`] when `cancel_checker` ends it.
+/// `start` and `goal` lie in different cells.
 pub(crate) fn a_star(
     grid: &CostGrid,
     start: Cell,
     goal: GridPoint,
     limits: SearchLimits,
-) -> Option<Vec<Cell>> {
+    cancel_checker: &impl Fn() -> bool,
+) -> Result<Vec<Cell>, PlanError> {
     let geometry = grid.geometry();
     let width = u64::from(geometry.size_x());
     let x_size = i64::from(geometry.size_x());
@@ -231,11 +246,10 @@ pub(crate) fn a_star(
         limits,
         nodes: HashMap::new(),
     };
-    let path = search.run(geometry.index(start) as u64)?;
-    Some(
-        path.into_iter()
-            .rev()
-            .map(|index| geometry.cell_at(index as usize))
-            .collect(),
-    )
+    let path = search.run(geometry.index(start) as u64, cancel_checker)?;
+    Ok(path
+        .into_iter()
+        .rev()
+        .map(|index| geometry.cell_at(index as usize))
+        .collect())
 }

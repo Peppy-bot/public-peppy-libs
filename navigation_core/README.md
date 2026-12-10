@@ -15,23 +15,55 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   checks take, as Nav2 hands them only its padded footprint; a padding that makes the
   outline cross itself is refused, naming the padding. A `PaddedFootprint` gives its
   inscribed and circumscribed radii as Nav2's `calculateMinAndMaxDistances` takes them,
-  its vertices placed at a pose (`transformFootprint`), and whether the base collides at a
-  pose.
+  its vertices placed at a pose (`transformFootprint`), whether the base collides at a
+  pose, and whether it holds a point of the base's frame (`holds`).
 - `obstacles` keeps what the sensors see in an occupancy map, `LiveObstacles`: the points
   of depth frames and the hits of laser scans, each placed where the sensor stood at its
-  time, the map's columns under the padded footprint cleared after each frame, and the
-  map projected to a grid as Nav2's obstacle layer marks points, a drop below the floor
-  marked too; and, for each source, the points its newest frame saw, which the stop
-  reads beside the grid.
-- `saved_grid` reads a saved occupancy grid as Nav2's static layer takes a trinary map.
+  time, the map's columns under the padded footprint cleared after each frame, and the map
+  projected to a grid, each column marking every cell its square overlaps where Nav2's
+  obstacle layer marks the cell of each point, a drop below the floor marked too; and, for
+  each source, the points its newest frame saw, which the stop reads beside the grid.
+- `saved_grid` reads a saved occupancy grid as Nav2's static layer takes a trinary map, from
+  its image or from an occupancy grid's cells, and holds a map's extent as room_map:v1 gives
+  it (`MapExtent`).
 - `inflation` inflates a grid around its lethal cells, as Nav2's inflation layer does.
 - `costmap` composes an obstacle layer, over a saved grid when one is loaded, and inflates
   them, as Nav2's layered cost map composes its layers.
+- `goals` holds the poses a plan passes through, in their order, and drops the ones a base
+  has passed as Nav2's RemovePassedGoals drops them.
+- `path_geometry` measures a path as nav2_util measures it: `min_by`, the index of the
+  least value, the last of equally low ones; `first_after_integrated_distance`, the end of
+  the stretch of a path within a distance along it; `calculate_path_length`, a path's
+  length from one of its poses; and `distance_to_path_segment`, a point's distance to a
+  segment.
+- `kept_path` decides whether a navigation keeps its path, as the branch of Nav2's default
+  trees decides it. `GoalNearby` is IsGoalNearby on one plan: each tick finds the plan's
+  pose nearest the base among those within `max_robot_pose_search_dist_m` along the plan
+  from the pose the tick before found, or from the first pose of a new plan, the last of
+  equally near poses, and finds the goal near when the plan from it is shorter than
+  `proximity_threshold_m`. `truncate_local` is TruncatePathLocal at the trees' values: the
+  plan from its pose nearest the base over the whole plan, the last of equally near poses.
+  `closest_point_index` is ValidatePath's search of that path for the pose nearest the
+  base, by distances in single precision, the first of equally near poses, and
+  `checked_poses` gives the poses ValidatePath checks from there.
+- `path_progress` gives the distance left along a navigation's path, as Nav2's navigators
+  give it in their feedback (`PathProgress`): the segment nearest the base, searched
+  forward within `search_window_m` along the path from the one found before, the first of
+  equally near segments, and the path's length from that segment's first pose. A path of
+  another count of poses with the same last position, or of another last position, starts
+  the search over at its first segment, and a path of no pose gives no distance.
 - `planner` holds Smac 2D's planner: `search`, its A* to the goal's cell, and `plan`, its
-  path, smoothed by its smoother.
+  path, smoothed by its smoother; and `plan_through`, the path through goals, its legs
+  joined as Nav2's planner server joins them. Each search reads the caller's cancel checker
+  once every `terminal_checking_interval` iterations, the first among them, and fails with
+  `PlanError::Cancelled` once it reads true, as Smac throws `PlannerCancelled`; the legs of
+  a plan through goals read one checker.
 - `path_handler` prunes a planner's path to the poses ahead of the base, as Nav2's
   controller server hands it to its controller (`GlobalPlan::prune`, the feasible path
-  handler).
+  handler): the plan's frame placed in the cost grid's, the base read in the plan's frame
+  for the pose nearest it, and the poses ahead and the plan's goal placed in the grid's
+  frame, ending at the first placed off the grid. `GlobalPlan::closest_index` gives the
+  index, among the plan's poses, of the pose the newest prune found.
 - `goal_checker` judges whether the base reached the goal of the plan it follows, as
   Nav2's simple goal checker with `stateful` true judges it: once the position is reached,
   only the heading must still converge. Each `GlobalPlan` holds its own goal checker,
@@ -44,6 +76,13 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   checker judges it.
 - `controller` is Nav2's regulated pure pursuit (`PurePursuit::compute`): the forward
   speed and turn rate that follow the pruned plan.
+- `controller_server` runs a follow of a plan cycle by cycle (`Follow::step`), as Nav2's
+  controller server runs one over the four above: the plan pruned, the goal judged, which
+  ends the cycle when it is reached, the progress judged, and the command computed. With a
+  failure tolerance of 0 the first cycle with no valid command fails the follow; above 0
+  such a cycle has no command until none has been valid for longer than the tolerance. Each
+  plan the follow takes holds its own goal checker, and the progress checker runs on across
+  the plans.
 - `stop` slows the commanded velocity so that, at each step of the projection the slowed
   velocity covers within a time, no point of a source's newest frame lies inside the
   padded footprint, as Nav2's collision monitor slows it in its approach mode, one point a
@@ -95,6 +134,7 @@ let params = PlannerParams {
         cost_travel_multiplier: CostTravelMultiplier::parse(2.0)?,
         allow_unknown: true,
         max_iterations: NonZeroU32::new(1_000_000).unwrap(),
+        terminal_checking_interval: NonZeroU32::new(5000).unwrap(),
     },
     use_final_approach_orientation: false,
     smoother: Some(SmootherParams {
@@ -107,7 +147,7 @@ let params = PlannerParams {
 };
 let start = PlanarPose::new(0.0, 0.0, 0.0)?;
 let goal = PlanarPose::new(3.0, 1.5, 1.0)?;
-let path = plan(&grid, &footprint, start, goal, &params)?;
+let path = plan(&grid, &footprint, start, goal, &params, &|| false)?;
 ```
 
 ## The planner
@@ -147,6 +187,17 @@ and a goal in one cell before any test, where both tests run here first; and it 
 `StartOccupied` for any search that ends after one iteration, where a free start walled in
 fails `NoPath` here. The planner reads no clock: it runs as Smac 2D runs with a
 `max_planning_time` no search reaches.
+
+`plan_through` is `PlannerServer::computePlanThroughPoses` with `allow_partial_planning`
+false: the path through `Goals`, the poses a plan passes through in their order, at least
+one. Its first leg is `plan` from the start, and each later leg is `plan` from the last
+pose of the path so far. The path holds the pose where two legs meet once, and a leg whose
+start and goal share a cell adds its one pose. A leg that gives no path ends the plan with
+a `LegError`: the place of its goal among the goals, and its `PlanError`.
+
+`Goals::remove_passed` is `RemovePassedGoals::tick`: while more than one goal is left and
+the first lies within a radius of the base, the first leaves, a goal at the radius among
+them.
 
 ## The layers
 
@@ -221,33 +272,37 @@ frames, a count of two marks 152, a count of one 3,839, and a count of three tha
 outnumber the rays short and standing 516,867.
 
 `project` gives the `ObstacleLayer` over a grid's geometry, the voxel map placed in the
-grid's frame at a `PlanarPose`. A voxel stands for every point inside it, and Nav2's
-obstacle layer marks the cell of every point, so a column of the voxel map marks every
-cell whose square overlaps the column's square, on a grid turned against the map or finer
-than it too: a cell is `LETHAL` where its square overlaps the square of a column that
-holds an occupied voxel whose center lies from `min_obstacle_height_m` to
-`max_obstacle_height_m`, both included, as Nav2's observation buffer keeps a point, or of
-a drop's column; `FREE` where it overlaps the square of any other column the map knows a
-voxel of; `UNKNOWN` otherwise. Two squares overlap when they share more than a line or a
-point, which the separating axes of convex polygons decide exactly, and each column's
-square stands a sliver in from the column's sides, so on a grid of the map's own lattice a
-column marks its own cell alone. A placement that puts a corner of a column's square at a
-point that is not finite fails with `PlacementNotFinite`; a column whose square's extent
-on the grid's lattice is not finite marks no cell, the cells of the grid that its square
-overlaps among them, as the overlap is decided on that extent. `ObstacleHeights::parse`
-takes the heights with the side of the voxels, `ObstacleHeightsParams`, and refuses a
-height of the band that is not a whole number of voxels, at least one, naming the nearest
-whole values, so a voxel's center judges as its points do, but for a point exactly at
-`max_obstacle_height_m`, which lies in the voxel above the band and marks nothing where
-Nav2 keeps it, and the floor's own voxels, either side of the floor, are no obstacle;
-`max_step_down_m` takes any height above the floor. `LiveObstacles::new` makes its voxel
-map in a frame and over bounds, of the voxels the heights judge and of no more columns on
-an axis than a cost grid's axis holds (`MAX_AXIS_CELLS`), with the obstacle range, a
-`PositiveFinite` distance in the plane, and `recentered` takes bounds of no more.
-`columns` is the grid of the voxel map's columns, one cell a column: the grid a navigator
-plans on in the voxel map's frame. `recentered` moves the map and the drops over other
-bounds, keeping what it knows of the columns both hold, for a grid that moves with the
-base, and keeps each source's newest points as they are.
+grid's frame at a `PlanarPose`, and departs there from Nav2's obstacle layer, which marks
+the cell of each point of an observation in its global frame. A voxel stands for every
+point inside it, so a column of the voxel map marks every cell of the grid whose square
+overlaps the column's square: on a grid of the map's own lattice, the column's own cell,
+the cell of each point the column holds; on a grid turned against the map or finer than
+it, every cell a point of its square stands in, up to four cells and more, where Nav2's
+obstacle layer marks the cells of the points it saw alone. A cell is `LETHAL` where its
+square overlaps the square of a column that holds an occupied voxel whose center lies from
+`min_obstacle_height_m` to `max_obstacle_height_m`, both included, as Nav2's observation
+buffer keeps a point, or of a drop's column; `FREE` where it overlaps the square of any
+other column the map knows a voxel of; `UNKNOWN` otherwise. Two squares overlap when they
+share more than a line or a point, which the separating axes of convex polygons decide
+exactly, and each column's square stands a sliver in from the column's sides, so on a grid
+of the map's own lattice a column marks its own cell alone. A placement that puts a corner
+of a column's square at a point that is not finite fails with `PlacementNotFinite`; a
+column whose square's extent on the grid's lattice is not finite marks no cell, the cells
+of the grid that its square overlaps among them, as the overlap is decided on that extent.
+`ObstacleHeights::parse` takes the heights with the side of the voxels,
+`ObstacleHeightsParams`, and refuses a height of the band that is not a whole number of
+voxels, at least one, naming the nearest whole values, so a voxel's center judges as its
+points do, but for a point exactly at `max_obstacle_height_m`, which lies in the voxel
+above the band and marks nothing where Nav2 keeps it, and the floor's own voxels, either
+side of the floor, are no obstacle; `max_step_down_m` takes any height above the floor.
+`LiveObstacles::new` makes its voxel map in a frame and over bounds, of the voxels the
+heights judge and of no more columns on an axis than a cost grid's axis holds
+(`MAX_AXIS_CELLS`), with the obstacle range, a `PositiveFinite` distance in the plane, and
+`recentered` takes bounds of no more. `columns` is the grid of the voxel map's columns,
+one cell a column: the grid a navigator plans on in the voxel map's frame. `recentered`
+moves the map and the drops over other bounds, keeping what it knows of the columns both
+hold, for a grid that moves with the base, and keeps each source's newest points as they
+are.
 
 For each source, `LiveObstacles` keeps the points its newest frame saw, in the map's frame
 on the floor's plane, as the frame saw them before the clearing under the footprint: each
@@ -295,6 +350,15 @@ last; and each cell's cost as Nav2's static layer takes a trinary map with unkno
 tracked: `LETHAL`, `FREE` or `UNKNOWN`. A map as map_saver writes it in trinary mode,
 pixels 0, 254 and 205 with thresholds 0.65 and 0.196, reads back lethal, free and unknown.
 
+`SavedGrid::from_cells` reads an occupancy grid's cells of a trinary map, as room_map:v1's
+map_grids carries them, row by row from the first cell at the resolution given: 0 `FREE`,
+100 `LETHAL` and 255, the grid's -1 read unsigned, `UNKNOWN`, as Nav2's static layer takes
+them with unknown cells tracked; another value is refused, naming its cell, and so is a
+count of cells other than the columns times the rows. `MapExtent::parse` takes room_map's
+extent, `[x_min, x_max, y_min, y_max]`, each edge finite and the least of each axis at or
+below its greatest, and `contains` holds a point on its closed rectangle, the edges among
+it.
+
 `Inflation::inflate` inflates a grid as Nav2's inflation layer does, over the whole grid:
 the distance from each cell to the nearest lethal cell by the single precision
 Felzenszwalb-Huttenlocher transform, and the cost of each cell within
@@ -325,6 +389,24 @@ amd64 build, so it runs with no ROS on the machine.
   parameters, a goal tolerance of 0, the A* path is Smac 2D's with its smoother off, cell
   for cell, its poses Smac's bit for bit, and the smoothed path at the same iteration
   bound lies within 1e-9 m of Smac's. It runs on amd64.
+- `tests/ros_reference_path_through_poses.rs`: on the same cost grid, footprint, start,
+  goals and parameters, the path of `plan_through` is the one the planner server's loop
+  joins of Smac 2D's legs, pose for pose, its positions Smac's bit for bit with the
+  smoother off and within 1e-9 m smoothed; a plan that a leg ends, ends at the same leg
+  with Smac's failure; and goals of no pose are refused where the server refuses them. It
+  runs on amd64.
+- `tests/ros_reference_passed_poses.rs`: for the same goals, radius and base poses,
+  `Goals::remove_passed` leaves after each tick the goals that Nav2's RemovePassedGoals
+  node leaves, the last of the scenario's.
+- `tests/ros_reference_goal_nearby.rs`: for the same paths, threshold, search distance and
+  base poses, a new `GoalNearby` on each new path, each tick finds the goal near where
+  Nav2's IsGoalNearby node does, at the pose it found, and `truncate_local`,
+  `closest_point_index` and `checked_poses` start where TruncatePathLocal's path and
+  ValidatePath's check start.
+- `tests/ros_reference_path_progress.rs`: for the same paths, window and base poses, one
+  navigation from its start, `PathProgress` gives at each tick the segment and the
+  distance of Nav2's navigators' feedback, bit for bit, and none with no path. It runs on
+  amd64.
 - `tests/ros_reference_inflation.rs`: for the same costs, footprint, padding and
   parameters, the padded footprint and its inscribed radius are Nav2's, and the inflated
   grid of a radius at least that inscribed radius is that of Nav2's inflation layer, bit
@@ -338,16 +420,26 @@ amd64 build, so it runs with no ROS on the machine.
   or 0.1 mm or less past it, at its frame's base pose, the robot's own body, which marks
   nothing here, in a cell Nav2 holds not lethal.
 - `tests/ros_reference_global_costmap.rs`: for the same saved map, points, footprint,
-  padding, base pose and parameters, the cost grid is that of a Nav2 global cost map of a
-  static, an obstacle and an inflation layer, bit for bit, the cells under the footprint
+  padding, base pose and parameters, the saved map read from its image and from the
+  occupancy grid's values that map_io gives, and the voxel map in the cost map's own frame,
+  the cost grid is that of a Nav2 global cost map of a static, an obstacle and an inflation
+  layer, bit for bit, the cells under the footprint
   cleared over the saved map's unknown cells and its walls kept. The obstacle layer under
   test frees a cell over a voxel its rays cleared, where Nav2's, with its rays' clearing
   off, leaves it unknown; the scenario keeps the saved map's unknown cells out of the
   camera's view, and the test checks that it does. It runs on amd64.
 - `tests/ros_reference_pure_pursuit.rs`: for the same plan, pose, speed and cost grid,
-  the plan pruned by the controller server's path handler, the command equals Nav2's
-  regulated pure pursuit's within 1e-9, and the goal and progress checkers decide as
-  Nav2's.
+  the plan in the cost grid's own frame and pruned by the controller server's path
+  handler from the pose it found (`GlobalPlan::closest_index`), the command equals
+  Nav2's regulated pure pursuit's within 1e-9, and the goal and progress checkers decide
+  as Nav2's.
+- `tests/ros_reference_controller_server.rs`: for the same plan, poses, speeds, times, cost
+  grid and failure tolerance, each cycle of `Follow::step` gives the command of Nav2's
+  controller server within 1e-9, no command where the server sends zero velocity within
+  its failure tolerance, the path handler's pose found at each cycle
+  (`Follow::closest_index`), and at the step where the server ends the follow, the same
+  ending: the goal reached, no progress, no valid command, or patience exceeded. On route
+  (a), out 1.5 m and back, both take the way back 0.3 m out.
 - `tests/ros_reference_collision_monitor.rs`: for the same points, read as a source's
   newest points on a free grid that holds every pose of the projection, padded footprint,
   velocity and clock, the source's readings stamped at their arrival, the stop slows and
@@ -359,6 +451,7 @@ amd64 build, so it runs with no ROS on the machine.
 ## Tests
 
 `cargo test` runs the parity tests above and the properties and cases of each module on
-drawn grids, maps, scenes and plans (`tests/planner.rs`, `tests/inflation.rs`,
-`tests/obstacles.rs`, `tests/controller.rs`, `tests/goal_checker.rs`,
-`tests/progress_checker.rs`, `tests/stop.rs`, `tests/behaviors.rs`).
+drawn grids, maps, scenes and plans (`tests/planner.rs`, `tests/goals.rs`,
+`tests/inflation.rs`, `tests/obstacles.rs`, `tests/controller.rs`, `tests/controller_server.rs`,
+`tests/goal_checker.rs`, `tests/progress_checker.rs`, `tests/stop.rs`, `tests/behaviors.rs`,
+`tests/path_geometry.rs`, `tests/kept_path.rs`, `tests/path_progress.rs`).

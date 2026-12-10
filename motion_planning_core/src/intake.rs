@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
-use camera_core::pinhole::{DepthModel, Pinhole};
+use camera_core::pinhole::{DepthModel, PixelRays};
 use collision_geometry::chain::{
     BodyGeometry, BodyMask, ChainGeometry, Mask, Padding, PlacedMask, Rider, RiderBody,
 };
@@ -21,38 +21,41 @@ use occupancy_map::{
 use crate::arm::rider_pose;
 
 /// The depth stream of a camera the robot carries, as the map reads its frames.
-pub struct DepthCamera {
+pub struct DepthCamera<'a> {
     /// The depth optical frame in the robot frame.
     pub sensor: Transform,
-    lens: Pinhole,
+    /// The rays of the depth stream's pixels, which the caller makes one time from the
+    /// stream's lens.
+    rays: &'a PixelRays,
     /// How a sample reads as a depth.
     depth_model: DepthModel,
     /// Meters per depth count.
     depth_unit: f32,
 }
 
-impl DepthCamera {
+impl<'a> DepthCamera<'a> {
     /// The camera whose color optical frame stands at `color_in_robot` in the robot
-    /// frame, with its depth optical frame at `depth_in_color` in the color one.
+    /// frame, with its depth optical frame at `depth_in_color` in the color one, and
+    /// whose depth pixels have `rays`.
     pub fn new(
         color_in_robot: &Transform,
         depth_in_color: &Transform,
-        lens: Pinhole,
+        rays: &'a PixelRays,
         depth_model: DepthModel,
         depth_unit: f32,
     ) -> Self {
         Self {
             sensor: color_in_robot.compose(depth_in_color),
-            lens,
+            rays,
             depth_model,
             depth_unit,
         }
     }
 
-    /// The points the samples of `frame`, a z16 depth frame of the lens's size, read in
+    /// The points the samples of `frame`, a z16 depth frame of the rays' size, read in
     /// the depth optical frame; a sample of 0 makes no point.
     pub fn points(&self, frame: &[u8]) -> Result<Vec<[f32; 3]>, DepthError> {
-        depth_points(frame, &self.lens, self.depth_unit, self.depth_model)
+        depth_points(frame, self.rays, self.depth_unit, self.depth_model)
     }
 }
 
@@ -239,7 +242,7 @@ mod tests {
     // ahead of it on the floor, 6 cm along -x and 2 cm along -y.
     #[test]
     fn the_depth_frame_stands_where_its_color_frame_and_offset_put_it() {
-        let lens = Pinhole::parse(&camera_core::pinhole::Intrinsics {
+        let lens = camera_core::pinhole::Pinhole::parse(&camera_core::pinhole::Intrinsics {
             width: 1,
             height: 1,
             fx: 1.0,
@@ -250,9 +253,10 @@ mod tests {
             distortion: &[],
         })
         .expect("a pinhole model");
+        let rays = PixelRays::of(&lens);
         let down = pose([0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0]);
         let left = pose([-0.06, 0.02, 0.0], [0.0, 0.0, 0.0, 1.0]);
-        let camera = DepthCamera::new(&down, &left, lens, DepthModel::Z, 0.001);
+        let camera = DepthCamera::new(&down, &left, &rays, DepthModel::Z, 0.001);
         let point = camera.sensor.apply([0.0, 0.0, 1.0]);
         for (got, want) in point.iter().zip([-0.06, -0.02, 0.0]) {
             assert!((got - want).abs() < 1e-12, "{point:?}");

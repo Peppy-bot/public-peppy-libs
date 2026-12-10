@@ -3,8 +3,6 @@
 //! updater (moveit2 2.15.2 `PointCloudOctomapUpdater::cloudMsgCallback`),
 //! and the voxels a collision object intersects cleared.
 
-use std::collections::HashSet;
-
 use collision_geometry::chain::{Padding, PlacedMask};
 use collision_geometry::gjk::Support;
 use collision_geometry::shapes::{PlacedMesh, PlacedShape};
@@ -12,6 +10,7 @@ use control_core::positive_finite::PositiveFinite;
 use frame_tree::FrameName;
 use frame_tree::Transform;
 use nalgebra::{Point3, Vector3};
+use rustc_hash::FxHashSet;
 
 use crate::grid::Grid;
 use crate::key::{Key, TREE_VOXELS, VoxelSize};
@@ -28,7 +27,7 @@ const MAX_VOXELS: usize = 1 << 28;
 /// GJK counts two bodies as touching, 1e-10 m. GJK measures a face that touches a voxel's
 /// face as a gap of rounding, 2e-17 m for a box from 10 cm on a grid of 10 cm voxels, and
 /// no inside test can place a point on the surface.
-const TOUCH_M: f64 = 1e-9;
+pub const TOUCH_M: f64 = 1e-9;
 
 /// How far beyond the bounds of a shape, and of a mesh's triangle, a voxel's box is
 /// measured against it: twice `TOUCH_M`, so a voxel `TOUCH_M` away lies well within it
@@ -291,6 +290,16 @@ pub struct Columns {
     pub side_m: f64,
 }
 
+/// A column of the map that holds a voxel a ray has reached, as
+/// [`VoxelMap::known_columns`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownColumn {
+    /// The column, `[i, j]` of [`Columns`]: `i` along x and `j` along y.
+    pub column: [u32; 2],
+    /// Whether the column holds an occupied voxel whose center's z the caller counts.
+    pub occupied: bool,
+}
+
 /// What one voxel of the map holds.
 #[derive(Debug, PartialEq)]
 pub enum Voxel {
@@ -484,6 +493,34 @@ impl VoxelMap {
         }
     }
 
+    /// Each column of [`VoxelMap::columns`] that holds a voxel a ray has reached, x slowest
+    /// and y fastest, with whether it holds an occupied voxel whose center's z `counts`
+    /// takes: the columns that [`VoxelMap::known`] gives the voxels of, each one time, read
+    /// column by column, as the map keeps a column's voxels together.
+    pub fn known_columns(
+        &self,
+        counts: impl Fn(f64) -> bool,
+    ) -> impl Iterator<Item = KnownColumn> + '_ {
+        let [_, size_y, size_z] = self.grid.dims;
+        let lo = self.grid.lo.0;
+        let counted: Vec<bool> = (lo[2]..)
+            .take(size_z)
+            .map(|z| counts(self.grid.size.axis_center(z)))
+            .collect();
+        self.log_odds
+            .chunks_exact(size_z)
+            .enumerate()
+            .filter(|(_, voxels)| voxels.iter().any(|value| !value.is_nan()))
+            .map(move |(index, voxels)| KnownColumn {
+                column: [index / size_y, index % size_y]
+                    .map(|i| u32::try_from(i).expect("a map holds fewer voxels an axis than u32")),
+                occupied: voxels
+                    .iter()
+                    .zip(&counted)
+                    .any(|(&value, &counts)| counts && occupied(value)),
+            })
+    }
+
     /// Clears every voxel of each of `columns`, from the map's bottom to its top: each
     /// takes one miss's log-odds, so it reads free and the next hit marks it occupied
     /// again, as Nav2's obstacle layer marks a cell its footprint cleared on the next
@@ -544,8 +581,7 @@ impl VoxelMap {
         }
     }
 
-    /// Whether `shape` intersects the box of voxel `key` or comes within 1e-9 m of it,
-    /// `TOUCH_M`.
+    /// Whether `shape` intersects the box of voxel `key` or comes within [`TOUCH_M`] of it.
     pub fn touches(&self, shape: &PlacedShape, key: Key) -> bool {
         let voxel = self.voxel_box(key);
         shape.distance_to(&voxel, voxel.bounding_sphere()) <= TOUCH_M
@@ -619,42 +655,61 @@ impl VoxelMap {
     /// MoveIt's updater marks them beyond range only while its shape mask
     /// holds a body.
     pub fn insert(&mut self, scan: &Scan, cutouts: &[&dyn Cutout]) -> Result<(), InsertError> {
-        self.insert_points(scan, cutouts, &[])
+        self.insert_readings(
+            scan.frame,
+            scan.sensor.position(),
+            scan.readings(),
+            cutouts,
+            std::iter::empty(),
+        )
     }
 
     /// Insert one scan as [`VoxelMap::insert`] inserts it with no cutout,
-    /// together with `clearing`, more points in the scan's sensor frame, read
-    /// as the scan reads its points, that clear and mark nothing: the voxels
-    /// the ray of a point of `clearing` within the range crosses up to the
+    /// from the readings of its points, as [`Scan::readings`] gives them, of
+    /// a sensor whose origin stands at `origin` in `frame`, together with
+    /// `clearing`, more readings of the same sensor, that clear and mark
+    /// nothing: the voxels the ray of a return of `clearing` crosses up to the
     /// center of its voxel are misses, as a hit's are, and its voxel takes
-    /// nothing from it; a point beyond the range clears to the range as any
+    /// nothing from it; a reading with no return clears to the range as any
     /// does. Each voxel takes one update: a hit is a hit, else a crossed
     /// voxel is a miss. A navigator inserts the returns of a robot's own body
-    /// so (`navigation_core`).
+    /// so (`navigation_core`), from the readings that it reads one time for
+    /// each frame.
     pub fn insert_clearing(
         &mut self,
-        scan: &Scan,
-        clearing: &[[f32; 3]],
+        frame: &FrameName,
+        origin: [f64; 3],
+        readings: &[Reading],
+        clearing: &[Reading],
     ) -> Result<(), InsertError> {
-        self.insert_points(scan, &[], clearing)
+        self.insert_readings(
+            frame,
+            origin,
+            readings.iter().copied(),
+            &[],
+            clearing.iter().copied(),
+        )
     }
 
-    /// The insert of `scan` with `cutouts` and with the points `clearing`
-    /// that clear and mark nothing, as [`VoxelMap::insert`] and
+    /// The insert of `readings` of a sensor whose origin stands at `origin`
+    /// in `frame`, with `cutouts` and with the readings `clearing` that clear
+    /// and mark nothing, as [`VoxelMap::insert`] and
     /// [`VoxelMap::insert_clearing`] give it. It walks each ray voxel by
     /// voxel, gathers the strongest update of each voxel at the voxel's index
     /// (`ScanUpdates`), and then gives each voxel that holds an update that one
     /// update: its work follows the voxels that its rays cross, not the voxels
     /// of the map.
-    fn insert_points(
+    fn insert_readings(
         &mut self,
-        scan: &Scan,
+        frame: &FrameName,
+        origin: [f64; 3],
+        readings: impl Iterator<Item = Reading>,
         cutouts: &[&dyn Cutout],
-        clearing: &[[f32; 3]],
+        clearing: impl Iterator<Item = Reading>,
     ) -> Result<(), InsertError> {
-        if *scan.frame != self.frame {
+        if *frame != self.frame {
             return Err(InsertError::ScanFrame {
-                scan: scan.frame.clone(),
+                scan: frame.clone(),
                 map: self.frame.clone(),
             });
         }
@@ -664,64 +719,60 @@ impl VoxelMap {
                 map: self.frame.clone(),
             });
         }
-        let sensor = scan.sensor;
-        let size = self.grid.size;
-        let origin = sensor.position().map(|c| c as f32);
-        let mut hits = HashSet::new();
-        let mut cut_out = HashSet::new();
-        let mut beyond_range = HashSet::new();
-        for reading in scan.readings() {
-            let in_map = match reading {
-                Reading::Return(in_map) => in_map,
-                Reading::NoReturn(at_range) => {
-                    beyond_range.extend(size.key(at_range));
-                    continue;
-                }
-            };
-            let Some(key) = size.key(in_map) else {
-                continue;
-            };
-            if cutouts.iter().any(|cutout| cutout.contains(in_map)) {
-                cut_out.insert(key);
-            } else {
-                hits.insert(key);
-            }
-        }
-        let clearing_scan = Scan {
-            points: clearing,
-            ..*scan
-        };
-        let mut cleared = HashSet::new();
-        for reading in clearing_scan.readings() {
-            match reading {
-                Reading::Return(in_map) => cleared.extend(size.key(in_map)),
-                Reading::NoReturn(at_range) => beyond_range.extend(size.key(at_range)),
-            }
-        }
-        let mut updates = std::mem::take(&mut self.updates);
-        updates.ready_for(self.grid.len());
         let grid = self.grid;
+        let size = grid.size;
+        let origin = origin.map(|c| c as f32);
+        let mut updates = std::mem::take(&mut self.updates);
+        updates.ready_for(grid.len());
         // A voxel outside the map takes nothing, and a ray that ends outside
         // the map still gives each voxel of the map that it crosses.
-        let mut give = |key: Key, update: ScanUpdate| {
+        let give = |updates: &mut ScanUpdates, key: Key, update: ScanUpdate| {
             if let Some(index) = grid.index(key) {
                 updates.give(index, update);
             }
         };
-        let ends = hits.iter().chain(&cut_out).chain(&cleared);
-        for &end in ends.chain(&beyond_range) {
+        let marking = readings.map(|reading| match reading {
+            Reading::NoReturn(at_range) => (at_range, Some(ScanUpdate::Miss)),
+            Reading::Return(in_map) if cutouts.iter().any(|cutout| cutout.contains(in_map)) => {
+                (in_map, Some(ScanUpdate::CutOut))
+            }
+            Reading::Return(in_map) => (in_map, Some(ScanUpdate::Hit)),
+        });
+        let clearing = clearing.map(|reading| match reading {
+            Reading::NoReturn(at_range) => (at_range, Some(ScanUpdate::Miss)),
+            Reading::Return(in_map) => (in_map, None),
+        });
+        // The voxel of each reading, one time: the ray of each reading of a
+        // voxel ends at the voxel's center, so the rays of the readings of one
+        // voxel cross the same voxels, and the insert walks one ray for each
+        // voxel. The set hashes with FxHash, not with SipHash, the hasher of
+        // std: SipHash resists keys that an attacker selects to collide, but
+        // it is slow for small keys. These keys are the voxels of a sensor's
+        // readings, in the bounded range of the tree: neighbor readings give
+        // neighbor voxels, not keys selected to collide.
+        let mut ends = FxHashSet::default();
+        let mut last = None;
+        for (at, update) in marking.chain(clearing) {
+            let Some(key) = size.key(at) else {
+                continue;
+            };
+            // A sensor gives its points in the order of its pixels or of its
+            // rays, and neighbor points often lie in one voxel: a reading that
+            // gives the voxel of the reading before it the same update adds
+            // nothing.
+            if last == Some((key, update)) {
+                continue;
+            }
+            last = Some((key, update));
+            if let Some(update) = update {
+                give(&mut updates, key, update);
+            }
+            ends.insert(key);
+        }
+        for end in ends {
             walk_ray(size, origin, size.center_f32(end), |crossed| {
-                give(crossed, ScanUpdate::Miss);
+                give(&mut updates, crossed, ScanUpdate::Miss);
             });
-        }
-        for &key in &beyond_range {
-            give(key, ScanUpdate::Miss);
-        }
-        for &key in &hits {
-            give(key, ScanUpdate::Hit);
-        }
-        for &key in &cut_out {
-            give(key, ScanUpdate::CutOut);
         }
         let model = self.model;
         updates.drain(|index, update| self.update(index, update.log_odds(&model)));
@@ -732,10 +783,12 @@ impl VoxelMap {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
     use frame_tree::UnitQuaternion;
+    use hegel::TestCase;
+    use hegel::generators as gs;
 
     fn map() -> VoxelMap {
         VoxelMap::new(
@@ -785,6 +838,184 @@ mod tests {
              holds 32768 voxels from the origin on each side of each axis, 1638.4 m at 0.05 m \
              voxels: give bounds within 1638.4 m of the origin or use larger voxels"
         );
+    }
+
+    /// The points at or past `x` on the x axis of the map's frame `frame`: a cutout that
+    /// holds some points of a voxel and not the others where its plane cuts the voxel.
+    struct PastX<'a> {
+        frame: &'a FrameName,
+        x: f64,
+    }
+
+    impl Cutout for PastX<'_> {
+        fn frame(&self) -> &FrameName {
+            self.frame
+        }
+
+        fn contains(&self, point: [f64; 3]) -> bool {
+            point[0] >= self.x
+        }
+    }
+
+    /// Inserts `readings` of a sensor whose origin stands at `origin`, with `cutouts` and
+    /// with the readings `clearing`, by four ordered sets of voxels, as MoveIt's point
+    /// cloud updater keeps its key sets: the voxels of the hits, of the returns that a
+    /// cutout holds, of the readings beyond the range and of the returns of `clearing`. A
+    /// ray is walked to the center of each voxel of each set, each voxel that it crosses a
+    /// miss; each voxel beyond the range is a miss, each hit a hit and each voxel cut out
+    /// cut out; and each voxel takes the strongest of the updates that it is given.
+    fn insert_by_key_sets(
+        map: &mut VoxelMap,
+        origin: [f64; 3],
+        readings: &[Reading],
+        cutouts: &[&dyn Cutout],
+        clearing: &[Reading],
+    ) {
+        let size = map.grid.size;
+        let (mut hits, mut cut_out, mut beyond_range, mut cleared) = (
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        for &reading in readings {
+            match reading {
+                Reading::NoReturn(at_range) => beyond_range.extend(size.key(at_range)),
+                Reading::Return(in_map) if cutouts.iter().any(|cutout| cutout.contains(in_map)) => {
+                    cut_out.extend(size.key(in_map));
+                }
+                Reading::Return(in_map) => hits.extend(size.key(in_map)),
+            }
+        }
+        for &reading in clearing {
+            match reading {
+                Reading::NoReturn(at_range) => beyond_range.extend(size.key(at_range)),
+                Reading::Return(in_map) => cleared.extend(size.key(in_map)),
+            }
+        }
+        let grid = map.grid;
+        let mut strongest = BTreeMap::new();
+        let mut give = |key: Key, update: ScanUpdate| {
+            if let Some(index) = grid.index(key) {
+                let held = strongest.entry(index).or_insert(update);
+                *held = (*held).max(update);
+            }
+        };
+        let origin = origin.map(|c| c as f32);
+        for &end in hits
+            .iter()
+            .chain(&cut_out)
+            .chain(&beyond_range)
+            .chain(&cleared)
+        {
+            walk_ray(size, origin, size.center_f32(end), |crossed| {
+                give(crossed, ScanUpdate::Miss);
+            });
+        }
+        for &key in &beyond_range {
+            give(key, ScanUpdate::Miss);
+        }
+        for &key in &hits {
+            give(key, ScanUpdate::Hit);
+        }
+        for &key in &cut_out {
+            give(key, ScanUpdate::CutOut);
+        }
+        let model = map.model;
+        for (index, update) in strongest {
+            map.update(index, update.log_odds(&model));
+        }
+    }
+
+    /// Drawn points of a sensor, in its frame: each at a drawn distance from it, from a
+    /// centimeter to 2.5 m, past the range of the scans that read them and past the bounds
+    /// of [`map`], any way, or not a number; and each repeated a drawn number of times,
+    /// moved by up to a millimeter, as the neighbor pixels of a depth frame read one
+    /// surface.
+    fn drawn_points(tc: &TestCase) -> Vec<[f32; 3]> {
+        let mut points = Vec::new();
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(30)) {
+            let point = if tc.draw(gs::integers::<u8>().max_value(9)) == 0 {
+                [f32::NAN; 3]
+            } else {
+                let direction: [f64; 3] =
+                    tc.draw(gs::arrays(gs::floats().min_value(-1.0).max_value(1.0)));
+                let norm = direction.iter().map(|c| c * c).sum::<f64>().sqrt();
+                let direction = if norm > 0.1 {
+                    direction.map(|c| c / norm)
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                let distance: f64 = tc.draw(gs::floats().min_value(0.01).max_value(2.5));
+                direction.map(|c| (c * distance) as f32)
+            };
+            for _ in 0..tc.draw(gs::integers::<usize>().min_value(1).max_value(4)) {
+                let nudge: [f32; 3] = tc.draw(gs::arrays(
+                    gs::floats::<f32>().min_value(-0.001).max_value(0.001),
+                ));
+                points.push(std::array::from_fn(|i| point[i] + nudge[i]));
+            }
+        }
+        points
+    }
+
+    // Drawn frames of a sensor in the map, each inserted with a cutout or with readings
+    // that clear: their points lie within the range and beyond it, inside the map and
+    // outside it, or are not numbers, and come in runs in one voxel, of which the cutout's
+    // plane can hold some and not the others. After each frame, each voxel of the map holds
+    // the log-odds that the four key sets give it, bit for bit.
+    #[hegel::test]
+    fn a_scan_gives_each_voxel_the_log_odds_of_the_key_sets(tc: TestCase) {
+        let frame = FrameName::parse("world").expect("a frame");
+        let max_range_m = PositiveFinite::parse(1.2).expect("positive");
+        let (mut map, mut by_key_sets) = (map(), map());
+        // The voxels whose log-odds differ by a bit, with what each map holds of them.
+        let differing = |map: &VoxelMap, by_key_sets: &VoxelMap| -> Vec<(Key, Voxel, Voxel)> {
+            let differs = |index: &usize| {
+                map.log_odds[*index].to_bits() != by_key_sets.log_odds[*index].to_bits()
+            };
+            (0..map.grid.len())
+                .filter(differs)
+                .map(|index| map.grid.key_of(index))
+                .map(|key| (key, map.voxel(key), by_key_sets.voxel(key)))
+                .collect()
+        };
+        for _ in 0..tc.draw(gs::integers::<usize>().min_value(1).max_value(3)) {
+            let origin: [f64; 3] = tc.draw(gs::arrays(gs::floats().min_value(-0.5).max_value(0.5)));
+            let sensor = Transform::new(origin, UnitQuaternion::IDENTITY).expect("a pose");
+            let points = drawn_points(&tc);
+            let scan = Scan {
+                frame: &frame,
+                sensor,
+                points: &points,
+                max_range_m,
+            };
+            let readings: Vec<Reading> = scan.readings().collect();
+            if tc.draw(gs::booleans()) {
+                // The plane through a drawn point, so it can cut a run of points.
+                let through = tc.draw(gs::integers::<usize>().max_value(points.len()));
+                let x = points
+                    .get(through)
+                    .map_or(0.0, |point| origin[0] + f64::from(point[0]));
+                let past_x = PastX { frame: &frame, x };
+                map.insert(&scan, &[&past_x]).expect("the map's frame");
+                insert_by_key_sets(&mut by_key_sets, origin, &readings, &[&past_x], &[]);
+            } else {
+                let clearing_points = drawn_points(&tc);
+                let clearing: Vec<Reading> = Scan {
+                    frame: &frame,
+                    sensor,
+                    points: &clearing_points,
+                    max_range_m,
+                }
+                .readings()
+                .collect();
+                map.insert_clearing(&frame, origin, &readings, &clearing)
+                    .expect("the map's frame");
+                insert_by_key_sets(&mut by_key_sets, origin, &readings, &[], &clearing);
+            }
+            assert_eq!(differing(&map, &by_key_sets), []);
+        }
     }
 
     // A clone holds none of the bytes of an insert, and takes a scan as the map takes

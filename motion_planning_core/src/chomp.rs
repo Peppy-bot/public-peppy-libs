@@ -65,6 +65,7 @@
 //! adds no collision increment; MoveIt divides by its speed.
 
 use std::ops::RangeInclusive;
+use std::sync::LazyLock;
 
 use chain_kinematics::{Draws, Limit, Posed};
 use collision_geometry::chain::RiderBody;
@@ -238,12 +239,19 @@ fn along_the_path_run<const D: usize>(path: &[[f64; D]]) -> DMatrix<f64> {
     DMatrix::from_fn(POINTS, D, |i, j| rows[i][j])
 }
 
+/// The smoothness cost of every joint of every trajectory, which no plan changes, made the
+/// first time a refinement reads it.
+static SMOOTHNESS: LazyLock<SmoothnessCost> = LazyLock::new(SmoothnessCost::new);
+
 /// The smoothness cost of a joint, MoveIt's `ChompCost`: the quadratic form of the
 /// trajectory's weighed derivatives over all its points, and the inverse of its block over
 /// the free points, each scaled by the inverse's largest entry, as `ChompOptimizer`
 /// scales each joint's cost by the largest of any joint's.
 struct SmoothnessCost {
     full: DMatrix<f64>,
+    /// The greatest distance from the diagonal of an entry of `full` that is not zero:
+    /// each row of `full` is zero outside the columns within it of the row.
+    band: usize,
     free_inverse: DMatrix<f64>,
 }
 
@@ -273,19 +281,62 @@ impl SmoothnessCost {
             .try_inverse()
             .expect("the smoothness cost over the free points is invertible");
         let scale = free_inverse.max();
+        let full = full * scale;
+        let band = full
+            .iter()
+            .enumerate()
+            .filter(|&(_, &entry)| entry != 0.0)
+            .map(|(index, _)| (index % PADDED).abs_diff(index / PADDED))
+            .max()
+            .unwrap_or(0);
         Self {
-            full: full * scale,
+            full,
+            band,
             free_inverse: free_inverse * (1.0 / scale),
         }
     }
 
     /// The derivative of the cost of `joint`, one joint's padded trajectory.
     fn derivative(&self, joint: &DVector<f64>) -> DVector<f64> {
-        &self.full * (joint * 2.0)
+        self.full_times(&(joint * 2.0))
     }
 
     fn cost(&self, joint: &DVector<f64>) -> f64 {
-        joint.dot(&(&self.full * joint))
+        joint.dot(&self.full_times(joint))
+    }
+
+    /// `full` times `x`, to the bit as nalgebra's product of the two gives it, from the
+    /// columns of each row within the band alone. nalgebra's product starts each row with
+    /// its first column's product and adds each next column's product before the sum. A
+    /// column outside the band adds a zero product to it, which leaves a sum that is not
+    /// zero as it is, for an `x` whose values are all finite: so the sum within the band,
+    /// when it is finite and not zero, is the row's. A row whose sum within the band is
+    /// zero, whose sign the zeros outside the band can change, or not finite, sums over
+    /// every column, and an `x` with a value that is not finite, whose product with a zero
+    /// is no number, takes nalgebra's product.
+    fn full_times(&self, x: &DVector<f64>) -> DVector<f64> {
+        if !x.iter().all(|value| value.is_finite()) {
+            return &self.full * x;
+        }
+        let last = x.len() - 1;
+        DVector::from_fn(x.len(), |i, _| {
+            let within_band =
+                self.row_times(i, x, i.saturating_sub(self.band), (i + self.band).min(last));
+            if within_band != 0.0 && within_band.is_finite() {
+                within_band
+            } else {
+                self.row_times(i, x, 0, last)
+            }
+        })
+    }
+
+    /// Row `i` of `full` times `x`, over the columns from `first` to `last`, in the order of
+    /// nalgebra's product: the first column's product, and then each next column's product
+    /// added before the sum.
+    fn row_times(&self, i: usize, x: &DVector<f64>, first: usize, last: usize) -> f64 {
+        (first + 1..=last).fold(self.full[(i, first)] * x[first], |sum, j| {
+            self.full[(i, j)] * x[j] + sum
+        })
     }
 }
 
@@ -317,7 +368,7 @@ struct Chomp<'a, const N: usize, const D: usize> {
     limits: [Limit; D],
     /// The padded trajectory, one row per point and one column per joint.
     trajectory: DMatrix<f64>,
-    smoothness: SmoothnessCost,
+    smoothness: &'static SmoothnessCost,
     spheres: Vec<Sphere>,
     /// Each sphere at each point of the padded trajectory.
     at: Vec<Vec<SphereAt>>,
@@ -343,7 +394,7 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
             field,
             limits: arms.limits(),
             trajectory,
-            smoothness: SmoothnessCost::new(),
+            smoothness: &SMOOTHNESS,
             spheres,
             at,
         };
@@ -378,14 +429,13 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
     }
 
     /// Each arm posed at point `i` of the trajectory, in the group's order.
-    fn posed(&self, i: usize) -> Vec<Posed<'_, N>> {
+    fn posed(&self, i: usize) -> impl Iterator<Item = Posed<'a, N>> + use<'a, N, D> {
         let q = self.point(i);
-        self.arms
-            .arms()
+        let arms: &'a Arms<'a, N, D> = self.arms;
+        arms.arms()
             .iter()
             .enumerate()
-            .map(|(k, arm)| arm.geometry().chain().at(&Arms::<N, D>::slice(&q, k)))
-            .collect()
+            .map(move |(k, arm)| arm.geometry().chain().at(&Arms::<N, D>::slice(&q, k)))
     }
 
     /// Whether every value of the trajectory is a number.
@@ -429,33 +479,26 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
 
     /// Places each sphere at the points of `points`, with its potential and the field's
     /// gradient, as `performForwardKinematics` does, and then gives each free point's
-    /// spheres their velocities and accelerations by finite differences.
+    /// spheres their velocities and accelerations by finite differences. The arms posed at
+    /// a point, and its spheres, take the place of those of the point before.
     fn place_spheres(&mut self, points: RangeInclusive<usize>) {
         let cap = PositiveFinite::parse(PROPAGATION_DISTANCE_M).expect("a positive cap");
+        let mut posed = Vec::with_capacity(self.arms.arms().len());
         for i in points {
-            let posed = self.posed(i);
-            let placed: Vec<SphereAt> = self
-                .spheres
-                .iter()
-                .zip(&self.at[i])
-                .map(|(sphere, at)| {
-                    let position = posed[sphere.arm].link_pose_root(sphere.segment) * sphere.center;
-                    let near = self
-                        .field
-                        .gradient(position.coords.into(), cap)
-                        .ok()
-                        .flatten()
-                        .filter(|near| near.distance < cap.get());
-                    SphereAt {
-                        position: position.coords,
-                        potential: near.map_or(0.0, |near| potential(near.distance, sphere.radius)),
-                        gradient: near
-                            .map_or(Vector3::zeros(), |near| Vector3::from(near.gradient)),
-                        ..*at
-                    }
-                })
-                .collect();
-            self.at[i] = placed;
+            posed.clear();
+            posed.extend(self.posed(i));
+            for (sphere, at) in self.spheres.iter().zip(&mut self.at[i]) {
+                let position = posed[sphere.arm].link_pose_root(sphere.segment) * sphere.center;
+                let near = self
+                    .field
+                    .gradient(position.coords.into(), cap)
+                    .ok()
+                    .flatten()
+                    .filter(|near| near.distance < cap.get());
+                at.position = position.coords;
+                at.potential = near.map_or(0.0, |near| potential(near.distance, sphere.radius));
+                at.gradient = near.map_or(Vector3::zeros(), |near| Vector3::from(near.gradient));
+            }
         }
         let inverse_time = 1.0 / DISCRETIZATION_S;
         let half = DIFF_RULE_LENGTH / 2;
@@ -507,7 +550,7 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
     /// through the transpose of the sphere's Jacobian, which moves only the joints of its
     /// arm from the base to its link.
     fn collision_increments(&self, i: usize) -> [f64; D] {
-        let posed = self.posed(i);
+        let posed: Vec<Posed<'a, N>> = self.posed(i).collect();
         self.spheres
             .iter()
             .zip(&self.at[i])
@@ -660,6 +703,9 @@ mod tests {
     use control_core::path_timing::JOINT_PATH_CORNER_DEVIATION;
     use occupancy_map::VoxelMap;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
+
     use super::*;
     use crate::plan::tests::{gantry, one_arm, two_links, world};
     use crate::scene::{
@@ -698,6 +744,75 @@ mod tests {
             .into_owned();
         let identity = block * &cost.free_inverse;
         assert!((identity - DMatrix::identity(FREE, FREE)).amax() < 1e-6);
+    }
+
+    // The product with the smoothness cost within its band is nalgebra's product with the
+    // whole matrix, to the bit, on drawn trajectories: of finite values, of one value
+    // repeated, whose rows sum to zero or near it, of zeros of either sign, and of any
+    // values, those that are not finite among them. The band is that of the acceleration's
+    // rule, far narrower than the matrix.
+    #[hegel::test]
+    fn the_product_within_the_band_is_the_whole_product_to_the_bit(tc: TestCase) {
+        let cost: &SmoothnessCost = &SMOOTHNESS;
+        assert!(cost.band < DIFF_RULE_LENGTH, "a band of {}", cost.band);
+        let kind: u8 = tc.draw(gs::integers().max_value(3));
+        let repeated: f64 = tc.draw(gs::floats().min_value(-10.0).max_value(10.0));
+        let values: Vec<f64> = (0..PADDED)
+            .map(|_| match kind {
+                0 => tc.draw(gs::floats().min_value(-1e3).max_value(1e3)),
+                1 => repeated,
+                2 => {
+                    if tc.draw(gs::booleans()) {
+                        0.0
+                    } else {
+                        -0.0
+                    }
+                }
+                _ => tc.draw(gs::floats()),
+            })
+            .collect();
+        let x = DVector::from_vec(values);
+        let bits = |v: &DVector<f64>| v.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&cost.full_times(&x)), bits(&(&cost.full * &x)));
+    }
+
+    // The time, on the machine that runs it, of the two parts of the smoothness cost that a
+    // whole refinement (`tests/chomp_time.rs`) times among the rest: its making, which each
+    // refinement paid before the cost was made one time, and one product of a trajectory's
+    // joint with it, by nalgebra over the whole matrix and within its band; each step of a
+    // refinement takes two products for each joint. The median of 99 runs.
+    // `cargo test --release --lib time_the_smoothness_cost -- --ignored --nocapture` prints
+    // them.
+    #[test]
+    #[ignore = "prints times; run it by hand"]
+    fn time_the_smoothness_cost() {
+        let median = |run: &mut dyn FnMut()| {
+            let mut times: Vec<std::time::Duration> = (0..99)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    run();
+                    started.elapsed()
+                })
+                .collect();
+            times.sort();
+            times[times.len() / 2]
+        };
+        let made = median(&mut || {
+            std::hint::black_box(SmoothnessCost::new());
+        });
+        let cost: &SmoothnessCost = &SMOOTHNESS;
+        let joint = DVector::from_fn(PADDED, |i, _| (i as f64 * 0.05).sin());
+        let whole = median(&mut || {
+            std::hint::black_box(&cost.full * std::hint::black_box(&joint));
+        });
+        let within_band = median(&mut || {
+            std::hint::black_box(cost.full_times(std::hint::black_box(&joint)));
+        });
+        println!(
+            "the smoothness cost made in {made:?}; one product with it in {whole:?} over the \
+             whole matrix, in {within_band:?} within its band of {}; median of 99",
+            cost.band
+        );
     }
 
     // The points lie evenly along the path the robot runs: of a path that turns a right

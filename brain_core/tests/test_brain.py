@@ -22,9 +22,9 @@ from control_core_py.geometry import Placement, UnitQuaternion
 
 from brain_core.perception.geometry import NOT_DESCRIBED
 from brain_core.perception.none import NoneDetector
-from brain_core.handlers import abort, scan_items
+from brain_core.handlers import abort, get_state, scan_items
 from brain_core.perception.frames import FrameStore
-from brain_core.ports import ExpectedFailure, FailureKind, Refusal, Role
+from brain_core.ports import Cancelled, ExpectedFailure, FailureKind, Refusal, Role
 from brain_core.stages import scan_look
 
 
@@ -92,6 +92,29 @@ def switch_ctx() -> FakeCtx:
     return FakeCtx(fake_peppygen.switch_model, role="perception", model="fast")
 
 
+# The bodies of a grab, one for each way a goal ends.
+
+
+def succeed(job) -> dict:
+    return dict(gripper_name="left_gripper", item_id="cup_1-t0")
+
+
+def refuse(job) -> dict:
+    raise Refusal(FailureKind.REJECTED, "gripper 'claw' is unknown")
+
+
+def fail_as_expected(job) -> dict:
+    raise ExpectedFailure(FailureKind.ATTEMPT_FAILED, "model-x failed: RateLimitError: slow down")
+
+
+def break_down(job) -> dict:
+    raise RuntimeError("the GPU is gone")
+
+
+def be_stopped(job) -> dict:
+    raise Cancelled("aborted: operator", signalled=False)
+
+
 async def test_action_time_is_the_elapsed_time_whatever_the_outcome():
     ticks = Ticks()
     brain = await make_brain(ticks=ticks)
@@ -102,18 +125,6 @@ async def test_action_time_is_the_elapsed_time_whatever_the_outcome():
             return then(job)
 
         return body
-
-    def refuse(job):
-        raise Refusal(FailureKind.REJECTED, "gripper 'claw' is unknown")
-
-    def fail_as_expected(job):
-        raise ExpectedFailure(FailureKind.ATTEMPT_FAILED, "model-x failed: RateLimitError: slow down")
-
-    def break_down(job):
-        raise RuntimeError("the GPU is gone")
-
-    def succeed(job):
-        return dict(gripper_name="left_gripper", item_id="cup_1-t0")
 
     for seconds, then in ((1.5, refuse), (2.0, fail_as_expected), (2.5, break_down), (3.0, succeed)):
         ctx = grab_ctx()
@@ -157,6 +168,83 @@ async def test_a_cancelled_or_aborted_goal_reports_its_elapsed_time():
     await asyncio.wait_for(running, 1.0)
     assert (aborted.completed["message"], aborted.completed["action_time"]) == ("aborted: operator", 4.0)
     assert (stop.completed["aborted_action"], stop.completed["action_time"]) == ("grab_item", 0.0)
+
+
+@pytest.mark.parametrize("then", [succeed, refuse, fail_as_expected, break_down, be_stopped])
+async def test_a_goal_leaves_its_lane_before_its_result_goes_out(then):
+    """item_manipulation defines current_action as "Empty when no sequence
+    is running, which is also when a new goal is accepted"
+    (contracts-hub robot/item_manipulation.json5:167). While the result of a
+    goal that ended, however it ended, is on its way, get_state reads no
+    current action and a new grab is admitted."""
+    brain = await make_brain()
+
+    async def body(job) -> dict:
+        return then(job)
+
+    first = grab_ctx()
+    arrives = asyncio.Event()
+    first.hold_end(arrives)
+    ending = asyncio.create_task(brain.run_guarded(first, Role.MANIPULATION, "grab_item", body, GRAB_ZERO, ends=RESULT_ENDS))
+    await asyncio.wait_for(first.ending.wait(), 1.0)
+    assert get_state.handle(brain, None).current_action == ""
+    second = grab_ctx()
+    await asyncio.wait_for(brain.run_guarded(second, Role.MANIPULATION, "grab_item", body, GRAB_ZERO, ends=RESULT_ENDS), 1.0)
+    assert second.completed["message"] != "grab_item is running"
+    arrives.set()
+    await asyncio.wait_for(ending, 1.0)
+    assert first.completed == second.completed
+
+
+async def test_an_abort_answers_after_the_end_of_the_goal_it_stopped():
+    """A goal's job is done once its end has gone out, so an abort that
+    stopped it answers after that end."""
+    manipulator = FakeManipulator(wait_for_stop=True)
+    brain = await make_brain(manipulator=manipulator)
+
+    async def grab(job) -> dict:
+        outcome = await manipulator.grab(SimpleNamespace(item_id="cup"), SimpleNamespace(name="left_gripper"), 0.0, job.cancel, QUIET_GRAB)
+        return dict(gripper_name="left_gripper", item_id="cup") if outcome.success else GRAB_ZERO
+
+    aborted = grab_ctx()
+    arrives = asyncio.Event()
+    aborted.hold_end(arrives)
+    running = asyncio.create_task(brain.run_guarded(aborted, Role.MANIPULATION, "grab_item", grab, GRAB_ZERO, ends=RESULT_ENDS))
+    await asyncio.wait_for(manipulator.begun(), 1.0)
+    stop = FakeCtx(fake_peppygen.abort, reason="operator")
+    answering = asyncio.create_task(run_goal(abort, brain, stop))
+    await asyncio.wait_for(aborted.ending.wait(), 1.0)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not answering.done() and stop.completed is None
+    arrives.set()
+    await asyncio.wait_for(asyncio.gather(running, answering), 1.0)
+    assert aborted.completed["message"] == "aborted: operator"
+    assert stop.completed["aborted_action"] == "grab_item"
+
+
+async def test_a_shutdown_waits_until_the_end_of_a_goal_that_is_ending_has_gone_out():
+    """A goal's job is done once its end has gone out, so a shutdown that
+    begins while the result of a goal it admitted is on its way returns
+    after it."""
+    brain = await make_brain()
+
+    async def body(job) -> dict:
+        return succeed(job)
+
+    grab = grab_ctx()
+    arrives = asyncio.Event()
+    grab.hold_end(arrives)
+    ending = asyncio.create_task(brain.run_guarded(grab, Role.MANIPULATION, "grab_item", body, GRAB_ZERO, ends=RESULT_ENDS))
+    await asyncio.wait_for(grab.ending.wait(), 1.0)
+    shutdown = asyncio.create_task(brain.shutdown())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not shutdown.done()
+    arrives.set()
+    await asyncio.wait_for(ending, 1.0)
+    await asyncio.wait_for(shutdown, 1.0)
+    assert grab.completed["success"] is True
 
 
 async def test_an_expected_failure_ends_with_one_line_and_no_traceback_by_status_or_in_the_result(caplog):

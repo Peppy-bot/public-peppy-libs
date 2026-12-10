@@ -56,7 +56,7 @@ pub use cartesian::{
     CartesianFailure, CartesianPath, CartesianRequest, Collisions, FollowedFrame, cartesian_path,
     poses_in_range,
 };
-pub use clearance::{Contact, Reading, Surroundings, TERMS, term_clearances};
+pub use clearance::{Contact, Overlap, Reading, Surroundings, TERMS, term_clearances};
 pub use goal::{
     Axis, Frame, Goal, GoalError, GoalSampler, IkGoalSampler, JointTarget, OrientationTarget,
     PlacedGoal, PositionTarget, Reference,

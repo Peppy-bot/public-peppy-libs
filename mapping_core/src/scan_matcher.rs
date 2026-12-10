@@ -183,21 +183,27 @@ impl CorrelationGrid {
     }
 
     /// `SmearPoint`: the kernel about the hit at `cell`, where it rises above the grid.
+    /// Each row of the kernel covers the indexes from `half` before to `half` after the
+    /// index of its row's cell, those that lie inside the grid's rows, as karto reads
+    /// each index.
     fn smear_point(&mut self, cell: Cell) {
         let half = self.kernel_size / 2;
-        for j in -half..=half {
+        let data_size = self.grid.data_size();
+        let kernel_rows = self.kernel.chunks_exact(self.kernel_size as usize);
+        for (j, kernel_row) in (-half..=half).zip(kernel_rows) {
             let row = self.index(Cell {
                 x: cell.x,
                 y: cell.y + j,
             });
-            let kernel_constant = half + self.kernel_size * (j + half);
-            for i in -half..=half {
-                let kernel_value = self.kernel[(i + kernel_constant) as usize];
-                if let Some(value) = self.grid.at_index_mut(row + i)
-                    && kernel_value > *value
-                {
-                    *value = kernel_value;
-                }
+            let (low, high) = (row - half, row + half + 1);
+            let (start, end) = (low.clamp(0, data_size), high.clamp(0, data_size));
+            if start >= end {
+                continue;
+            }
+            let kernel_values = &kernel_row[(start - low) as usize..(end - low) as usize];
+            let values = &mut self.grid.cells_mut()[start as usize..end as usize];
+            for (value, &kernel_value) in values.iter_mut().zip(kernel_values) {
+                *value = (*value).max(kernel_value);
             }
         }
     }
@@ -315,22 +321,23 @@ impl GridIndexLookup {
 
     /// `ScanMatcher::GetResponse`: the mean value of the cells that the scan's points hit
     /// at the angle `angle_index` from the cell at `grid_index`, over 100, from 0 to 1. A
-    /// point off the grid adds nothing and still counts.
+    /// point off the grid adds nothing and still counts. The cells sum as integers, which
+    /// gives karto's sum of doubles to the bit: each partial sum is a whole number below
+    /// 255 times 2^32, which a double holds exactly.
     fn response(&self, grid: &CorrelationGrid, angle_index: usize, grid_index: i32) -> f64 {
         let offsets = &self.offsets[angle_index];
         if offsets.is_empty() {
             return 0.0;
         }
-        let data_size = grid.grid.data_size();
-        let sum = offsets
+        let cells = grid.grid.cells();
+        let sum: u64 = offsets
             .iter()
             .filter(|&&offset| offset != INVALID_SCAN)
-            .map(|&offset| grid_index.wrapping_add(offset))
-            .filter(|index| (0..data_size).contains(index))
-            .fold(0.0, |sum, index| {
-                sum + f64::from(grid.grid.at_index(index).unwrap_or_default())
-            });
-        sum / f64::from(offsets.len() as u32 * u32::from(OCCUPIED))
+            .filter_map(|&offset| usize::try_from(grid_index.wrapping_add(offset)).ok())
+            .filter_map(|index| cells.get(index))
+            .map(|&value| u64::from(value))
+            .sum();
+        sum as f64 / f64::from(offsets.len() as u32 * u32::from(OCCUPIED))
     }
 }
 
@@ -935,5 +942,223 @@ mod tests {
             "{:?} from {pose:?}",
             found.mean
         );
+    }
+
+    /// karto's `SmearPoint`, index by index: the kernel about the hit at `cell`, at each
+    /// index inside the grid's rows where it rises above the grid.
+    fn smear_point_by_index(grid: &mut CorrelationGrid, cell: Cell) {
+        let half = grid.kernel_size / 2;
+        for j in -half..=half {
+            let row = grid.index(Cell {
+                x: cell.x,
+                y: cell.y + j,
+            });
+            for i in -half..=half {
+                let kernel_value = grid.kernel[(i + half + grid.kernel_size * (j + half)) as usize];
+                if let Some(value) = grid.grid.at_index_mut(row + i)
+                    && kernel_value > *value
+                {
+                    *value = kernel_value;
+                }
+            }
+        }
+    }
+
+    // On a drawn grid and drawn hits, some on and past the edges of the grid's region and
+    // of its border, the smear by rows gives each cell the value that karto's smear index
+    // by index gives it.
+    #[hegel::test]
+    fn the_smear_by_rows_gives_each_cell_karto_s_value(tc: TestCase) {
+        let width: i32 = tc.draw(gs::integers().min_value(1).max_value(24));
+        let height: i32 = tc.draw(gs::integers().min_value(1).max_value(24));
+        let deviation_cells: f64 = tc.draw(gs::floats().min_value(0.5).max_value(4.0));
+        let mut by_rows = CorrelationGrid::new(width, height, 0.01, deviation_cells * 0.01);
+        let mut by_index = by_rows.clone();
+        let border = by_rows.roi.x;
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(12)) {
+            let cell = Cell {
+                x: tc.draw(
+                    gs::integers()
+                        .min_value(-border - 2)
+                        .max_value(width + border + 1),
+                ),
+                y: tc.draw(
+                    gs::integers()
+                        .min_value(-border - 2)
+                        .max_value(height + border + 1),
+                ),
+            };
+            by_rows.smear_point(cell);
+            smear_point_by_index(&mut by_index, cell);
+        }
+        assert_eq!(by_rows.grid.cells(), by_index.grid.cells());
+    }
+
+    /// karto's `GetResponse`, its sum in doubles.
+    fn response_in_doubles(offsets: &[i32], grid: &CorrelationGrid, grid_index: i32) -> f64 {
+        if offsets.is_empty() {
+            return 0.0;
+        }
+        let data_size = grid.grid.data_size();
+        let sum = offsets
+            .iter()
+            .filter(|&&offset| offset != INVALID_SCAN)
+            .map(|&offset| grid_index.wrapping_add(offset))
+            .filter(|index| (0..data_size).contains(index))
+            .fold(0.0, |sum, index| {
+                sum + f64::from(grid.grid.at_index(index).unwrap_or_default())
+            });
+        sum / f64::from(offsets.len() as u32 * u32::from(OCCUPIED))
+    }
+
+    // On a grid of drawn values and drawn offsets, some of points with no range and some
+    // off the grid, the response summed in integers is karto's sum in doubles, to the bit.
+    #[hegel::test]
+    fn the_response_summed_in_integers_is_karto_s_to_the_bit(tc: TestCase) {
+        let side: i32 = tc.draw(gs::integers().min_value(1).max_value(16));
+        let mut grid = CorrelationGrid::new(side, side, 0.01, 0.01);
+        for value in grid.grid.cells_mut() {
+            *value = tc.draw(gs::integers());
+        }
+        let data_size = grid.grid.data_size();
+        let offsets: Vec<i32> = (0..tc.draw(gs::integers::<usize>().max_value(40)))
+            .map(|_| {
+                if tc.draw(gs::integers::<u8>().max_value(9)) == 0 {
+                    INVALID_SCAN
+                } else {
+                    tc.draw(
+                        gs::integers()
+                            .min_value(-2 * data_size)
+                            .max_value(2 * data_size),
+                    )
+                }
+            })
+            .collect();
+        let grid_index = tc.draw(
+            gs::integers()
+                .min_value(-data_size)
+                .max_value(2 * data_size),
+        );
+        let lookup = GridIndexLookup {
+            offsets: vec![offsets.clone()],
+        };
+        assert_eq!(
+            lookup.response(&grid, 0, grid_index).to_bits(),
+            response_in_doubles(&offsets, &grid, grid_index).to_bits()
+        );
+    }
+
+    /// A scan of a room 6 m by 4 m about the origin from a sensor at `pose`: each ray reads
+    /// its distance to the nearest wall.
+    fn room_scan(laser: &Laser, pose: Pose2) -> LocalizedScan {
+        let beams = (0..laser.number_of_readings)
+            .map(|beam| {
+                let bearing = laser.minimum_angle + beam as f64 * laser.angular_resolution;
+                let (sin, cos) = (pose.yaw + bearing).sin_cos();
+                let to_wall = |position: f64, direction: f64, half_side: f64| {
+                    (half_side.copysign(direction) - position) / direction
+                };
+                Beam {
+                    reading: to_wall(pose.x, cos, 3.0).min(to_wall(pose.y, sin, 2.0)),
+                    origin: Vector2::new(0.0, 0.0),
+                    bearing,
+                }
+            })
+            .collect();
+        LocalizedScan::new(laser, beams, 0.0, pose)
+    }
+
+    /// The median of nine runs of `run`, on the machine that runs it.
+    fn median_time(run: impl FnMut()) -> std::time::Duration {
+        median_time_after(|| {}, run)
+    }
+
+    /// The median of nine runs of `run`, each after an untimed run of `prepare`, on the
+    /// machine that runs it.
+    fn median_time_after(mut prepare: impl FnMut(), mut run: impl FnMut()) -> std::time::Duration {
+        let mut times: Vec<std::time::Duration> = (0..9)
+            .map(|_| {
+                prepare();
+                let started = std::time::Instant::now();
+                run();
+                started.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[times.len() / 2]
+    }
+
+    // The time, on the machine that runs it, of one match of each of the mapper's two
+    // matchers at the values of the botshare base's room mapper
+    // (`launchers-hub/botshare/fragments/room_mapper.json5`): a lidar that reads from 0.05
+    // m to 40 m all around, in scans of 360 and 1 080 rays, in a room 6 m by 4 m. The
+    // sequential matcher (a search of 0.5 m in cells of 1 cm, a smear of 0.1 m) matches a
+    // scan against the ten scans of its running buffer, penalized and refined; the loop
+    // matcher (8 m in cells of 5 cm, a smear of 0.03 m) matches it against a chain of ten
+    // scans, as the mapper's coarse loop match does. Each line gives the median time of
+    // the whole match, and of the two parts of it that mark its correlation grid: the
+    // marks of the ten scans, each smeared, and the clear before them.
+    // `cargo test --release --lib time_one_match_of_each_matcher -- --ignored --nocapture`
+    // prints them.
+    #[test]
+    #[ignore = "prints times; run it by hand"]
+    fn time_one_match_of_each_matcher() {
+        let base_poses: Vec<Pose2> = (0..10)
+            .map(|step| {
+                Pose2::new(
+                    0.4 - 0.08 * f64::from(step),
+                    -0.2,
+                    0.1 + 0.02 * f64::from(step),
+                )
+            })
+            .collect();
+        let pose = Pose2::new(0.45, -0.17, 0.08);
+        for rays in [360, 1080] {
+            let geometry = ScanGeometry {
+                angle_min: -std::f32::consts::PI,
+                angle_increment: 2.0 * std::f32::consts::PI / rays as f32,
+                rays,
+                range_min: 0.05,
+                range_max: 40.0,
+            };
+            let laser = Laser::of(&geometry, 0.05, 40.0);
+            let scan = room_scan(&laser, pose);
+            let base: Vec<LocalizedScan> =
+                base_poses.iter().map(|&at| room_scan(&laser, at)).collect();
+            let base: Vec<&LocalizedScan> = base.iter().collect();
+            for (name, sizes, refined) in [
+                ("sequential", (0.5, 0.01, 0.1), true),
+                ("loop", (8.0, 0.05, 0.03), false),
+            ] {
+                let sizes = MatcherSizes::parse(sizes.0, sizes.1, sizes.2).expect("sizes");
+                let mut matcher =
+                    ScanMatcher::new(PARAMETERS, sizes, laser.range_threshold).expect("a matcher");
+                let mut found = None;
+                let matched = median_time(|| {
+                    found = Some(
+                        matcher
+                            .match_scan(&scan, &base, refined, refined)
+                            .expect("a match"),
+                    );
+                });
+                let grid = std::cell::RefCell::new(matcher.correlation_grid.clone());
+                let marked = median_time_after(
+                    || grid.borrow_mut().grid.clear(),
+                    || {
+                        for scan in &base {
+                            grid.borrow_mut().add_scan(scan, pose.position());
+                        }
+                    },
+                );
+                let cleared = median_time(|| grid.borrow_mut().grid.clear());
+                let found = found.expect("a match");
+                println!(
+                    "{rays} rays, {name} matcher: one match in {matched:?}, of which its grid's \
+                     marks {marked:?} and its clear {cleared:?}; the response {:.4} at {:?}; \
+                     median of 9",
+                    found.response, found.mean
+                );
+            }
+        }
     }
 }

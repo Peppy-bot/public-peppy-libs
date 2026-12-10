@@ -17,6 +17,12 @@ caller or because its sender is gone, or anyone sent abort: the job's
 token is set, the lane's stopper halts the backend and the move in flight,
 and the job finishes on its own.
 
+A job leaves its lane before its goal ends (`leave`), so a new goal of
+the lane is admitted, and get_state reads no sequence, once the end goes
+out, as item_manipulation defines current_action. It is done once its end
+has gone out (`finish`): a stop that waits for it answers after the goal's
+end, and `ended` waits for the jobs whose end is going out.
+
 `close` is the first thing a shutdown does: from then on every sequence
 is refused with "the node is shutting down", so a goal that arrives while
 the lanes stop never finds a free lane.
@@ -58,6 +64,8 @@ class Sequencer:
     def __init__(self, stopper: Optional[Stopper] = None) -> None:
         self._running: dict[Role, Job] = {}
         self._laneless: set[Job] = set()
+        # The jobs that left their lane and whose goal's end is going out.
+        self._ending: set[Job] = set()
         self._stopper = stopper
         self._closed = False
 
@@ -92,12 +100,31 @@ class Sequencer:
         until they are stopped or end."""
         self._closed = True
 
+    def leave(self, job: Job) -> None:
+        """`job` leaves its lane, or the lane-less jobs, as its goal ends: a
+        new sequence of the lane is admitted, and the job is ending until
+        `finish`."""
+        self._drop(job)
+        self._ending.add(job)
+
     def finish(self, job: Job) -> None:
+        """`job`'s goal has ended: the job holds no lane and is no longer
+        ending, and whoever waits for it goes on."""
+        self._drop(job)
+        self._ending.discard(job)
+        job.done.set()
+
+    def _drop(self, job: Job) -> None:
         if job.lane is None:
             self._laneless.discard(job)
         elif self._running.get(job.lane) is job:
             del self._running[job.lane]
-        job.done.set()
+
+    async def ended(self) -> None:
+        """Waits until the end of every job that is ending when it is
+        called has gone out."""
+        for job in list(self._ending):
+            await job.done.wait()
 
     async def cancel(self, job: Job, reason: str, *, signalled: bool) -> None:
         """Stops one job: sets its token and halts its lane's backend.

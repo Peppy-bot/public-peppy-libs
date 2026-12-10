@@ -295,7 +295,9 @@ CONSUMED_KINDS = {
 class FiredGoal:
     """One goal the brain fired at the backbone, as its handle: accepted,
     or refused with `refusal`; the test completes it, cancels it, fails it,
-    ends it another way, or makes its result fail."""
+    ends it another way, or makes its result fail. `hold_next_cancel_reply`
+    keeps the producer's reply to the next cancel of the goal from the brain
+    until the test sets `arrives`."""
 
     def __init__(self, failure, request, feedback_bound, *, refusal=None) -> None:
         self._failure = failure
@@ -305,14 +307,21 @@ class FiredGoal:
         self.refusal = refusal
         self.result_timeouts: list[float] = []
         self.cancel_asked = asyncio.Event()
+        self._cancel_reply_arrives: Optional[asyncio.Event] = None
         self._result: asyncio.Future = asyncio.get_running_loop().create_future()
 
     async def get_result(self, timeout: float):
         self.result_timeouts.append(timeout)
         return await self._result
 
+    def hold_next_cancel_reply(self, arrives: asyncio.Event) -> None:
+        self._cancel_reply_arrives = arrives
+
     async def cancel_goal(self, timeout: float):
         self.cancel_asked.set()
+        if self._cancel_reply_arrives is not None:
+            arrives, self._cancel_reply_arrives = self._cancel_reply_arrives, None
+            await arrives.wait()
 
     def complete(self, data) -> None:
         self._end(ResultStatus.COMPLETED, data=data)
@@ -338,9 +347,12 @@ class FakeConsumedAction:
     motion_planning: every goal the brain fires is a `FiredGoal` the test
     takes with `next_goal`. `refuse_next` makes the producer refuse the next
     goal with a kind and a message, `fail_next_send` makes the next send
-    fail before it reaches the producer. `producer` is what its slot is
-    bound to, none for a vacant slot, and `item_types` the dataclasses of
-    the objects inside its request, by their generated names."""
+    fail before it reaches the producer, `hold_next_acceptance` keeps the
+    producer's acceptance of the next goal it accepts from the brain until
+    the test sets `arrives`, and `next_goal` gives that goal at once.
+    `producer` is what its slot is bound to, none for a vacant slot, and
+    `item_types` the dataclasses of the objects inside its request, by their
+    generated names."""
 
     def __init__(self, name: str, request_type, *, producer: Optional[str] = "backbone", **item_types) -> None:
         self.TARGET_ACTION_NAME = name
@@ -354,6 +366,7 @@ class FakeConsumedAction:
         self._fired: asyncio.Queue = asyncio.Queue()
         self._refusal = None
         self._send_error: Optional[Exception] = None
+        self._acceptance_arrives: Optional[asyncio.Event] = None
 
     def bound_producer(self, node_runner) -> Optional[str]:
         return self._producer
@@ -363,6 +376,9 @@ class FakeConsumedAction:
 
     def fail_next_send(self, error: Exception) -> None:
         self._send_error = error
+
+    def hold_next_acceptance(self, arrives: asyncio.Event) -> None:
+        self._acceptance_arrives = arrives
 
     async def next_goal(self) -> FiredGoal:
         return await self._fired.get()
@@ -376,6 +392,9 @@ class FakeConsumedAction:
             return FiredGoal(self.Failure, request, feedback_bound, refusal=refusal)
         goal = FiredGoal(self.Failure, request, feedback_bound)
         await self._fired.put(goal)
+        if self._acceptance_arrives is not None:
+            arrives, self._acceptance_arrives = self._acceptance_arrives, None
+            await arrives.wait()
         return goal
 
 

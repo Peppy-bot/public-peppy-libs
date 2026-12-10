@@ -1,5 +1,6 @@
-//! What the loop tests share: a record of when a scripted loop listened, the
-//! cancel a scripted step fires, and the text logged while a test runs.
+//! What this crate's unit tests share: a record of when a scripted loop
+//! listened, the cancel a scripted step fires, and the text logged while a
+//! test runs.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;

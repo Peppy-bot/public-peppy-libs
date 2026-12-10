@@ -106,7 +106,7 @@ the starting model of each role, `perception_model` and
 | `limbs` | The `limbs` parameter parsed: each gripper with the arm that carries it |
 | `state` | The grippers, the known items and their ids, the rules that resolve a goal's names, `target_item`, the target value of a place or a drop or its refusal, and `forget`, which drops every item and every hold for a world that changed while the brain did not look (forget of brain_model) |
 | `sequencer` | One sequence at a time per lane (a lane is a `Role`), lane-less jobs beside them, and the way to stop the ones that run |
-| `robot` | The proxy to the backbone and to the motion planner: one limb_motion goal per move, how each one ended (completed, cancelled with its reason, refused or failed with its kind, or lost), `check_arm_move`, which asks whether a move has a plan and moves nothing, `stop`, which cancels every move in flight, `has_planner`, whether the brain consumes the motion planner and its slot is bound, `plan_joint_path` and `plan_cartesian_path`, each a goal in flight like a move that a stop cancels and that moves nothing, `execute_joint_path`, which runs a plan from its start, and the planner's `describe_arms`, `get_planning_scene` and three scene writes (`apply_collision_objects`, `apply_attached_collision_object`, `set_allowed_collision`), service calls like `check_arm_move` that say why when they give no answer; every command in the robot frame at the latest time |
+| `robot` | The proxy to the backbone and to the motion planner: one limb_motion goal per move, how each one ended (completed, cancelled with its reason, refused or failed with its kind, or lost), `check_arm_move`, which asks whether a move has a plan and moves nothing, `stop`, which cancels every move in flight and each goal sent before the stop once its acceptance reaches the brain, `has_planner`, whether the brain consumes the motion planner and its slot is bound, `plan_joint_path` and `plan_cartesian_path`, each a goal in flight like a move that a stop cancels and that moves nothing, `execute_joint_path`, which runs a plan from its start, and the planner's `describe_arms`, `get_planning_scene` and three scene writes (`apply_collision_objects`, `apply_attached_collision_object`, `set_allowed_collision`), service calls like `check_arm_move` that say why when they give no answer; every command in the robot frame at the latest time |
 | `limb_state` | The robot's measured limbs: each limb_states message parsed into a `LimbSnapshot` (each arm's joints and grasp pose, each gripper's opening), the latest one kept, the wait for one captured after another, and the openings get_state reports |
 | `models` | The model of each role, and the switch rule: a goal uses only its own role's model, and a switch never changes the model of a goal that runs |
 | `brain` | The parts assembled, `Decider`, where a goal is refused before it is accepted and the goal its handler runs is made from its request, `place_target`, a goal's target parsed and placed in the robot frame, `run_guarded`, where every goal is admitted, ended the way its contract asks and logged, `hold`, `release_placed` and `release_dropped`, each the held flag of a result and then the scene, and `make_scene_follow_holds`, which makes the motion planner's scene equal to the held flags, after each of those and at the start of each grab and each place: each held item's object `brain/<item_id>` attached to its arm's grasp link, and no other object of the brain |
@@ -206,10 +206,12 @@ classDiagram
     class Sequencer {
         check(lane_or_none)
         start(lane_or_none, action, now_ns) Job
+        leave(job)
         finish(job)
         cancel(job, reason, signalled)
         stop(lane, reason)
         stop_laneless(reason)
+        ended()
         close()
     }
     class Job {
@@ -355,12 +357,14 @@ sequenceDiagram
             T->>St: best_match, then remember
             alt no item matches
                 T-->>B: ExpectedFailure, not_found
+                B->>Q: leave(job): the goal leaves its lane before it ends
                 B-->>C: fail(not_found, "no item matches 'cup'")
             else found
                 T-->>B: result fields
+                B->>Q: leave(job): the goal leaves its lane before it ends
                 B-->>C: complete(fields, action_time)
             end
-            B->>Q: finish(job)
+            B->>Q: finish(job): the job is done once the end has gone out
         end
     end
 ```
@@ -371,6 +375,11 @@ A Refusal or an ExpectedFailure raised in the body goes up to
 result, `RESULT_ENDS` completes it with success false and the message. A
 search past its bound fails with `timeout`, and any other exception with
 `attempt_failed`. `action_time` is the elapsed time whatever the outcome.
+However a goal ended, `run_guarded` leaves its lane before it ends it: a
+get_state or a new goal that follows the end finds the lane free, as
+item_manipulation defines current_action. Its job is done once the end has
+gone out, so an abort answers after the end of the goal it stopped, and a
+shutdown returns after the end of every goal it admitted.
 
 ### The feedback of a goal
 
@@ -725,16 +734,20 @@ sequenceDiagram
     Q->>J: cancel(reason, signalled=true)
     Q->>L: the lane's stop
     L->>Mn: stop(), manipulation lane only
-    L->>R: stop(): cancel every limb_motion goal in flight
+    L->>R: stop(): cancel every goal in flight, and each one sent before the stop once its acceptance reaches the brain
     H->>J: check() raises Cancelled(signalled=true)
+    H->>Q: leave(job)
     H-->>C: complete_cancelled(reason, the zero fields)
+    H->>Q: finish(job)
     Note over C,H: abort, from any caller, item_manipulation
     C->>A: abort(reason)
     A->>Q: stop(MANIPULATION, "aborted: reason")
     Q->>J: cancel(reason, signalled=false)
     Q->>L: the lane's stop
     H->>J: check() raises Cancelled(signalled=false)
+    H->>Q: leave(job)
     H-->>C: the running goal completes success=false "aborted: reason"
+    H->>Q: finish(job)
     Q-->>A: returns once the job is done, with its action
     A-->>C: success=true, aborted_action
     Note over C,S: The node's shutdown hook
@@ -742,5 +755,6 @@ sequenceDiagram
     S->>Q: stop(MANIPULATION, "aborted: the node is shutting down")
     S->>Q: stop(PERCEPTION, "the node is shutting down"): a search ends cancelled
     S->>Q: stop_laneless(...): a switch_model ends cancelled, its role keeps its model
+    S->>Q: ended(): the end of every admitted goal has gone out
     S->>R: stop()
 ```

@@ -9,16 +9,18 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
 - `VoxelMap` holds the voxels in its frame, a `frame_tree::FrameName`, inserts a `Scan`
   with the shapes it cuts out, answers each voxel's state, its box and the occupied
   voxels inside a box, `clear`s, clears the voxels a collision object's shape intersects
-  or touches, gives its voxels seen from above as `Columns` and clears every voxel of a
-  column (`clear_columns`), and gives the map `recentered` over other bounds, each voxel
-  both bounds hold keeping what it held. `Scan::readings` gives each point of a scan in
-  the map's frame as the map inserts it (`Reading`), and `insert_clearing` inserts a scan
-  with more points that clear and mark nothing.
+  or touches, gives its voxels seen from above as `Columns`, gives the columns that hold
+  a known voxel (`known_columns`) and clears every voxel of a column (`clear_columns`),
+  and gives the map `recentered` over other bounds, each voxel both bounds hold keeping
+  what it held. `Scan::readings` gives each point of a scan in
+  the map's frame as the map inserts it (`Reading`), and `insert_clearing` inserts the
+  readings of a scan with more readings that clear and mark nothing.
 - `RobotCutout` is the robot's body to cut out: its chains placed and the body fixed
   around them, grown by `collision_geometry`, where the robot's URDF root stands in the
   map's frame; a `ShapeCutout` is a collision object's shape to cut out.
-- `depth_points` reads a z16 depth frame as the points of its valid samples, from its
-  stream's pinhole model (`camera_core::pinhole`).
+- `depth_points` reads a z16 depth frame as the points of its valid samples, through
+  the rays of its stream's pixels (`camera_core::pinhole::PixelRays`), which the caller
+  makes one time from the stream's pinhole model and keeps.
 - `DistanceField` holds, for a map as it stands, the distance from each voxel's center
   to the center of the nearest occupied voxel, and gives its gradient capped as a
   propagation field caps it.
@@ -26,7 +28,7 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
 ## Quick start
 
 ```rust
-use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
+use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
 use collision_geometry::chain::Padding;
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::{FrameName, Transform, UnitQuaternion};
@@ -51,7 +53,9 @@ let depth = Pinhole::parse(&Intrinsics {
     distortion: &intrinsics.distortion,
 })?;
 let depth_model = DepthModel::parse(&intrinsics.depth_model)?;
-let points = depth_points(&frame, &depth, depth_unit, depth_model)?;
+// The rays of the stream's pixels, made one time and kept for each frame.
+let rays = PixelRays::of(&depth);
+let points = depth_points(&frame, &rays, depth_unit, depth_model)?;
 
 // The depth stream stands where the color camera's pose in the map's frame, composed
 // with depth_to_color of get_depth_to_color_extrinsics, the depth optical frame's pose in
@@ -115,6 +119,12 @@ reads. It goes in by the rules of MoveIt's point cloud updater
 - In one scan each voxel takes one update: a cut-out voxel is free, else a hit voxel is
   a hit, else a crossed voxel is a miss.
 
+An insert walks one ray for each voxel where a reading lies: the rays of the readings of
+one voxel end at its center, so they cross the same voxels. It finds these voxels in a
+set that hashes with FxHash, not with SipHash, the hasher of std: SipHash resists keys
+that an attacker selects to collide, but it is slow for small keys, and the voxels of a
+sensor's readings are not keys selected to collide. A reading that gives the voxel of the
+reading before it the same update, as neighbor pixels often do, adds nothing to the set.
 An insert walks each ray voxel by voxel and keeps no list of its voxels. It gathers the
 strongest update of each voxel in one byte at the place of the voxel in the grid, with
 the list of the voxels that hold one, and then gives each of them its update. So its
@@ -128,13 +138,14 @@ first insert.
 `max_range_m` along the ray of a point beyond it. A navigator reads a frame's rays from
 it as the map does (`navigation_core`).
 
-`insert_clearing` inserts a scan with no shape cut out, together with more points in the
-scan's sensor frame that clear and mark nothing: each voxel the ray of such a point within
-`max_range_m` crosses up to the center of its voxel is a miss, as a hit's ray is, and its
-own voxel takes nothing from it; one beyond `max_range_m` clears to the range as any
-point beyond it does. Each voxel still takes one update: a hit voxel is a hit, else a
-crossed voxel is a miss. A navigator inserts the returns of a robot's own body so
-(`navigation_core`).
+`insert_clearing` inserts a scan with no shape cut out, from the readings of its points
+(`Scan::readings`) and the origin of its sensor in the map's frame, together with more
+readings of the same sensor that clear and mark nothing: each voxel the ray of such a
+return crosses up to the center of its voxel is a miss, as a hit's ray is, and its own
+voxel takes nothing from it; a `Reading::NoReturn` clears to the range as any does. Each
+voxel still takes one update: a hit voxel is a hit, else a crossed voxel is a miss. A
+navigator reads the points of a frame one time, and inserts the returns of a robot's own
+body so (`navigation_core`).
 
 A cut-out shape is any `Cutout`. A `RobotCutout` is the robot's body: a `PlacedMask`
 from `collision_geometry` for each of its chains, the chain's links at the frame's joint
@@ -152,16 +163,19 @@ seeing the object.
 `columns` gives the map seen from above: a grid of square columns of the voxel's side, one
 column for each pair of x and y keys the map holds, the first with its corner at the
 lowest x and y the map holds, each from the map's bottom, the lowest z the map holds, to
-its top. `clear_columns` clears every voxel of each column it is given, from the
-map's bottom to its top: each takes one miss's log-odds, so it reads free and the next hit
-marks it occupied again. A navigator clears the columns under a mobile base's footprint
-with it (`navigation_core`).
+its top. `known_columns` gives each column that holds a voxel a ray has reached, and
+whether it holds an occupied voxel whose center's z a test of the caller takes: the map
+keeps the voxels of a column together, so it reads the map one time, column by column. A
+navigator projects its obstacles onto a grid with it (`navigation_core`). `clear_columns`
+clears every voxel of each column it is given, from the map's bottom to its top: each
+takes one miss's log-odds, so it reads free and the next hit marks it occupied again. A
+navigator clears the columns under a mobile base's footprint with it (`navigation_core`).
 
 ## Collision objects
 
 `clear_intersecting` clears every voxel a collision object's shape touches: whose box it
-intersects or comes within 1e-9 m of, ten times the gap at which GJK counts two bodies as
-touching, since GJK measures a face that touches a voxel's face as a gap of rounding. Each
+intersects or comes within `TOUCH_M` of, ten times the gap at which GJK counts two bodies
+as touching, since GJK measures a face that touches a voxel's face as a gap of rounding. Each
 takes the lowest log-odds, as a clip point's voxel does, so the map holds nothing where
 the object stands. `occupy_intersecting` takes the same voxels to the highest log-odds,
 so a distance field of the map holds the object, as MoveIt's CHOMP holds each object of
@@ -236,3 +250,7 @@ OpenArm v2 takes to deproject, and to insert at 2 cm voxels with both arms cut o
 with nothing cut out, and the time the map's distance field takes after it. The chest
 camera sees both forearms, and the test prints how many of the frame's points the arms'
 mask holds.
+
+`cargo test --release --test depth_points_time -- --ignored --nocapture` prints the time
+`depth_points` takes for one frame of 640x360 and of 1280x720, for each lens model and
+each depth model.

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "brain_wire_testing"
+version = "0.1.0"
+description = "The helpers the tests of the brain nodes share to drive a brain over the wire under peppy's generated harness: the goals a test sends and how they end, the robot's limbs and moves as the harness's mocks give them, a capture of the chest camera, the answers to the brain's transform lookups, and the waits for what a brain holds before a grab. A helper that builds a message imports the generated peppygen of the node under test when it runs; no peppygen here."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    # The words of the brain a helper waits on.
+    "brain_core",
+    # The depth data of a capture.
+    "numpy>=1.26",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/brain_wire_testing"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv.sources]
+# The package beside this one in the same checkout. A node pins it and this
+# package at one commit of this repository.
+brain_core = { path = "../brain_core" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -307,11 +307,95 @@ impl Pinhole {
     /// shows, from its reading in meters, read as `model` says.
     pub fn deproject(&self, u: f64, v: f64, reading_m: f64, model: DepthModel) -> [f64; 3] {
         let (x, y) = self.ray(u, v);
+        PixelRay::through(x, y).point(reading_m, model)
+    }
+}
+
+/// The ray of one pixel: the ideal image point (x, y) at unit depth that the
+/// pixel shows, as [`Pinhole::ray`] gives it, and the length of the ray from
+/// the camera to that point, by which a range reading divides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PixelRay {
+    x: f64,
+    y: f64,
+    length: f64,
+}
+
+impl PixelRay {
+    /// The ray through the ideal image point (x, y) at unit depth.
+    fn through(x: f64, y: f64) -> Self {
+        Self {
+            x,
+            y,
+            length: (x * x + y * y + 1.0).sqrt(),
+        }
+    }
+
+    /// The point of the camera's optical frame on this ray that a depth
+    /// reading of `reading_m` meters shows, read as `model` says.
+    pub fn point(self, reading_m: f64, model: DepthModel) -> [f64; 3] {
+        let Self { x, y, length } = self;
         let z = match model {
             DepthModel::Z => reading_m,
-            DepthModel::Range => reading_m / (x * x + y * y + 1.0).sqrt(),
+            DepthModel::Range => reading_m / length,
         };
         [x * z, y * z, z]
+    }
+}
+
+/// The ray of each pixel of one camera's image, computed one time from its
+/// model: the ray of a pixel is the same in each frame of the camera, and
+/// through a `plumb_bob` lens it takes up to [`UNDISTORT_ITERATIONS`]
+/// iterations to find. A caller that deprojects the frames of a camera makes
+/// the rays when it reads the camera's model, and keeps them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PixelRays {
+    width: u32,
+    height: u32,
+    /// The ray of each pixel's center, row by row from the top left, as a
+    /// depth frame holds its samples.
+    rays: Vec<PixelRay>,
+}
+
+impl PixelRays {
+    /// The ray of each pixel of `camera`'s image, as [`Pinhole::ray`] gives
+    /// it at the pixel's center.
+    pub fn of(camera: &Pinhole) -> Self {
+        let rays = (0..camera.height)
+            .flat_map(|v| (0..camera.width).map(move |u| (u, v)))
+            .map(|(u, v)| {
+                let (x, y) = camera.ray(f64::from(u), f64::from(v));
+                PixelRay::through(x, y)
+            })
+            .collect();
+        Self {
+            width: camera.width,
+            height: camera.height,
+            rays,
+        }
+    }
+
+    /// The image's width, in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The image's height, in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The ray of each pixel, row by row from the top left.
+    pub fn rays(&self) -> &[PixelRay] {
+        &self.rays
+    }
+
+    /// The ray of pixel (u, v); none for a pixel outside the image.
+    pub fn ray(&self, u: u32, v: u32) -> Option<PixelRay> {
+        if u >= self.width || v >= self.height {
+            return None;
+        }
+        Some(self.rays[v as usize * self.width as usize + u as usize])
     }
 }
 
@@ -487,6 +571,39 @@ mod tests {
                 let back = camera.deproject(u, v, model.reading(point), model);
                 assert!(close(back, point, 1e-9), "{model:?} {back:?}");
             }
+        }
+    }
+
+    // The rays of a camera are its rays at the centers of its pixels, row by
+    // row, and deproject a reading to the point the model deprojects it to,
+    // to the bit; a pixel outside the image has none.
+    #[test]
+    fn the_rays_of_a_camera_deproject_each_pixel_as_its_model_does() {
+        for camera in [ideal(), distorted(), inverse()] {
+            let rays = PixelRays::of(&camera);
+            assert_eq!((rays.width(), rays.height()), (640, 360));
+            assert_eq!(rays.rays().len(), 640 * 360);
+            for (u, v) in [
+                (0, 0),
+                (639, 0),
+                (0, 359),
+                (639, 359),
+                (319, 179),
+                (17, 301),
+            ] {
+                let ray = rays.ray(u, v).expect("a pixel of the image");
+                assert_eq!(ray, rays.rays()[v as usize * 640 + u as usize]);
+                for model in [DepthModel::Z, DepthModel::Range] {
+                    let point = camera.deproject(f64::from(u), f64::from(v), 1.7, model);
+                    assert_eq!(
+                        ray.point(1.7, model).map(f64::to_bits),
+                        point.map(f64::to_bits),
+                        "{camera:?} ({u}, {v}) {model:?}"
+                    );
+                }
+            }
+            assert_eq!(rays.ray(640, 0), None);
+            assert_eq!(rays.ray(0, 360), None);
         }
     }
 

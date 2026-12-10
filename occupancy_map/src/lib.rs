@@ -12,15 +12,18 @@
 //!   [`RobotCutout`] is the robot's body as `collision_geometry` places it,
 //!   and a [`ShapeCutout`] a collision object's shape grown by a padding),
 //!   each point of a scan read in the map's frame as the map inserts it
-//!   ([`Reading`]), a scan inserted with points that clear and mark nothing
-//!   (`insert_clearing`),
+//!   ([`Reading`]), the readings of a scan inserted with readings that clear
+//!   and mark nothing (`insert_clearing`),
 //!   the occupied voxels inside a box, `clear`, `clear_intersecting`,
 //!   which clears the voxels a collision object's shape intersects or
-//!   touches, `occupy_intersecting`, which marks the same voxels
-//!   occupied, the map seen from above as [`Columns`], with
-//!   `clear_columns`, which clears every voxel of a column, and the map
-//!   `recentered` over other bounds, keeping the voxels both hold.
-//! - [`depth_points`]: the points a z16 depth frame reads, from its stream's
+//!   comes within [`TOUCH_M`] of, `occupy_intersecting`, which marks the
+//!   same voxels occupied, the map seen from above as [`Columns`], with
+//!   `known_columns`, each column a ray has reached a voxel of
+//!   ([`KnownColumn`]), and `clear_columns`, which clears every voxel of a
+//!   column, and the map `recentered` over other bounds, keeping the voxels
+//!   both hold.
+//! - [`depth_points`]: the points a z16 depth frame reads, from the rays of
+//!   its stream's pixels, which the caller makes one time from the stream's
 //!   pinhole model.
 //! - [`DistanceField`]: the distances of a map as it stands, and their
 //!   gradient capped as a propagation field caps it ([`DistanceGradient`]).
@@ -48,6 +51,6 @@ pub use depth::{DepthError, depth_points};
 pub use distance::{DistanceField, DistanceGradient, NotANumber};
 pub use key::Key;
 pub use map::{
-    Bounds, Columns, Cutout, InsertError, MapError, Reading, RobotCutout, Scan, ShapeCutout, Voxel,
-    VoxelBox, VoxelMap,
+    Bounds, Columns, Cutout, InsertError, KnownColumn, MapError, Reading, RobotCutout, Scan,
+    ShapeCutout, TOUCH_M, Voxel, VoxelBox, VoxelMap,
 };

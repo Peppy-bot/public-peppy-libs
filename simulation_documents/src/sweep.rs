@@ -632,12 +632,16 @@ mod tests {
             "observations": { "state_a": { "member": "packing.station_state", "role": "so101_a" } },
             "assumptions": { "spare_boxes": { "says": "At least 2 empty boxes are in the stock", "check": "state_a.spare_boxes >= 2" } },
             "success": "state_a.done",
-            "actions": {
-                "pickers": {
-                    "roles": ["so101_a", "so101_b"],
-                    "tree": { "id": "pick_loop", "timeout_s": 600, "call": { "member": "tasks.run_task", "args": { "instruction": "Fill the box", "timeout_s": 60 } } },
+            "stages": [{
+                "id": "fill",
+                "label": "Fill one box at each station",
+                "actions": {
+                    "pickers": {
+                        "roles": ["so101_a", "so101_b"],
+                        "tree": { "id": "pick_loop", "timeout_s": 600, "call": { "member": "tasks.run_task", "args": { "instruction": "Fill the box", "timeout_s": 60 } } },
+                    },
                 },
-            },
+            }],
         });
         if minimum {
             text["minimum"] = serde_json::json!("state_a.started");

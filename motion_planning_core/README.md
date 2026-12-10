@@ -110,7 +110,9 @@ A robot's node and a replay of its recorded frames, such as the example
 
 - `DepthCamera` holds the depth stream of a camera the robot carries: its depth optical
   frame in the robot frame, the color optical frame's pose there composed with the depth
-  frame's offset in it (`DepthCamera::new`), its lens, depth model and meters per count.
+  frame's offset in it (`DepthCamera::new`), the rays of its lens's pixels, which its
+  caller makes one time (`camera_core::pinhole::PixelRays`), its depth model and meters per
+  count.
   `DepthCamera::points` reads a z16 frame's points in the depth optical frame, a sample
   of 0 making none (`occupancy_map::depth_points`).
 - `JointHistory` keeps the robot's measured positions over a span longer than the
@@ -244,7 +246,9 @@ A joint that starts outside its limits by no more than its start tolerance moves
 the limit; one farther out refuses the plan, naming the joint by its URDF name
 (`StartFault::OutsideLimits`), and a caller asks `start_inside_limits` before it takes
 a request. A start in contact with an obstacle or with its own body refuses it too, and
-the refusal names the pair (`StartFault::InCollision`, `Contact`). So does a start nearer
+the refusal names the pair and how deep it overlaps (`StartFault::InCollision`, `Overlap`):
+the deepest of the pair's overlaps, as MoveIt's signed distance takes the deepest contact of
+a pair, a body against the map as deep as its deepest occupied voxel. So does a start nearer
 than `min_clearance_m` to the map or to an object no arm holds, as MoveIt's collision
 check, padded by the clearance, refuses a start in collision (START_STATE_IN_COLLISION):
 the refusal names the nearest such pair and how far apart it stands

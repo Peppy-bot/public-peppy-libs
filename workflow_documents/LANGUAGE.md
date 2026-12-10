@@ -6,7 +6,7 @@ description that perception resolves.
 
 ## Top-level fields
 
-`workflow_schema`, `manifest`, `task`, `success` and `actions` are required; the other
+`workflow_schema`, `manifest`, `task`, `success` and `stages` are required; the other
 fields are optional.
 
 - `workflow_schema`: `"workflow/v1"`, the first key.
@@ -31,19 +31,40 @@ fields are optional.
 - `assumptions`: name to `{ says, check?, kind? }`. `check` is an expression over
   observations and tables; without one, a person confirms it. `kind: "reach"` says the role
   reaches its work zone.
-- `success`, `minimum`: expressions over observations and tables. A run completes when every
-  lane completed and `success` holds, and ends degraded when `minimum` holds.
-- `initialization`: role to one step, run before the lanes.
-- `actions`: role to a lane `{ tree, safe_state? }`, or group name to a lane group
-  `{ roles: [...], params: { <role>: { <param>: <value> } }, tree, safe_state? }`. A
-  parameter value is a literal, `{ $observation: "<name>" }`, `{ $location: "<name>" }` or
-  `{ $signal: "<name>" }`.
-  `safe_state` is a list of `{ id, timeout_s, call: { member, instance?, args? } }`, run
-  when the lane suspends, fails or is aborted.
+- `success`, `minimum`: expressions over observations and tables, read after the last stage.
+  A run completes when every lane of every stage completed and `success` holds, and ends
+  degraded when `minimum` holds.
+- `initialization`: role to one step, run before the first stage.
+- `safe_state`: role to a list of `{ id, timeout_s, call: { member, instance?, args? } }`,
+  run when a lane of the role suspends, fails or is aborted, in any stage, and when the run
+  fails or is aborted while the role waits for a later stage.
+- `stages`: a list of at least one stage `{ id, label, actions }`, run in its order: a stage
+  starts when every lane of the stage before it completed.
+  - `id`: the name of the stage, its own among the stages.
+  - `label`: what the stage does, in plain words for a person: one line of 1 to 120
+    characters.
+  - `actions`: role to a lane `{ tree }`, or group name to a lane group
+    `{ roles: [...], params: { <role>: { <param>: <value> } }, tree }`, with at least one
+    lane. A parameter value is a literal, `{ $observation: "<name>" }`,
+    `{ $location: "<name>" }` or `{ $signal: "<name>" }`. A role with no lane in a stage
+    does nothing in that stage.
+
+## Stages
+
+A stage is one part of the work that is complete in itself, such as "pick the cup" or "pour
+the water". Each stage starts with no result named and no signal emitted:
+
+- A `$ref` and an expression read no result and no loop element of another stage or of the
+  initialization. A stage that needs a fact of the world reads it through an observation or
+  calls the skill that gives it.
+- A `wait_for` takes a signal that another lane of the same stage emits. Two stages can use
+  one signal name.
+- A step id, an `as` and a loop element of a role are its own over the initialization, every
+  stage and the `safe_state`, so `<role>.<id>` names one step of the workflow.
 
 ## Steps
 
-Every step has an `id`, unique within its role, and one kind key. Any step can have
+Every step has an `id`, unique within its role over the whole workflow, and one kind key. Any step can have
 `timeout_s` (its bound, at least 1 ns and at most 86400 s), `retry` (new attempts after a
 retryable failure, with no wait between them) and `invariant` (an expression over topic
 observations, checked at each poll). These fields go in the step, beside its kind key, and
@@ -69,6 +90,13 @@ never inside the object of the kind key.
 Each call step has its own `timeout_s`, or an enclosing step has one; each loop has its
 bound; each wait has `timeout_s`.
 
+A failure of a call is retryable when its kind is `attempt_failed`, `timeout`, `unverified`,
+`provider_failed` or `not_found`. After such a failure, the call goes again while its `retry`
+lasts, and so does a step around it that has a `retry`: that step runs again from its start,
+and each `as` in it takes the result of the new attempt. So a `sequence` with `retry` of a
+look and a grab looks again after a grab that failed, and the grab goes to the place that the
+new look gives. A step whose `timeout_s` passed fails, and no `retry` runs it again.
+
 ## Arguments
 
 The `args` of a call give each field of the request of its member that the contract does
@@ -76,8 +104,8 @@ not mark `$optional`, also a field that the member does not read in some cases, 
 target beside an item id. An argument is a literal, an object or a list of arguments, or
 a reference:
 
-- `{ $ref: "<name>.<path>" }`: a named result before it on every path, an observation, or
-  a loop element. A name that each case of a `match` defines is defined after the `match`
+- `{ $ref: "<name>.<path>" }`: a named result before it on every path of its stage, an
+  observation, or a loop element. A name that each case of a `match` defines is defined after the `match`
   only when it has an `otherwise` that defines it too. A call reads each observation that
   its arguments name once, as it sends its request. A field that holds an item id takes only
   a `$ref` to an item id that a call or an observation of the same node instance gives.
@@ -85,7 +113,8 @@ a reference:
 - `{ $location: "<name>" }`: a location that `locations` declares, admitted only in a field
   with the mark `location`. Such a field holds only a `$location`, directly, through a table
   row or through a parameter, never a literal and never a `$ref`.
-- `{ $param: "<param>" }`: the value a lane group gives the role.
+- `{ $param: "<param>" }`: the value a lane group gives the role, in the tree of that group
+  alone.
 
 ## Points, poses and twists
 
@@ -151,17 +180,19 @@ A subset of CEL that gives typed values: literals, names, `.field`, `[index]`, `
 `||`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `size()`, `<list>.all(x, ...)` and
 `<list>.exists(x, ...)`. An enum value is a string literal, such as `'book'`, and must be a
 value of the enum it is compared with. An expression reads observations, tables, results
-named before it on every path, loop elements and parameters, never an optional field.
+named before it on every path of its stage, loop elements and parameters, never an optional
+field.
 
 ## Rules
 
-- A name (a role, an alias, an observation, a table, a location, a signal, an `as` or a loop
-  element) and a step id are 1 to 64 lowercase letters, digits and `_`, and start with a
-  letter; a name is no word of CEL. Each `as` and each loop element of a role names one
+- A name (a role, an alias, an observation, a table, a location, a signal, a stage id, an
+  `as` or a loop element) and a step id are 1 to 64 lowercase letters, digits and `_`, and
+  start with a letter; a name is no word of CEL. Each `as` and each loop element of a role names one
   thing, apart from every alias, observation, table, location and signal.
 - No two aliases, observations, tables, locations or signals share a name.
-- Each role has one lane in `actions`, and each lane, initialization and observation names a
-  role of `roles`.
+- Each role has a lane in at least one stage and at most one lane in each stage, and each
+  lane, initialization, `safe_state` and observation names a role of `roles`.
+- No two stages share an id.
 - The `args` of an observation hold no `$ref`: a run reads an observation at any instant.
 - A `$observation` parameter names an observation of the role it is given to.
 - Each call, safe-state call and observation names its member through an alias of
@@ -174,20 +205,12 @@ named before it on every path, loop elements and parameters, never an optional f
 - No call and no observation names a member of `locations:v1`: the applier of worlds teaches
   the locations of a world, and the director lists them before a run.
 - `repeat_until` and its `fail_when` read no result of the body.
-- Signals pass between the lanes of `actions`: an initialization emits and awaits none.
-- A lane commands only its role. A lane that calls a member with the mark
-  `reaches_for_item` checks first that the robot reaches: with a `kind: "reach"` assumption
-  whose check reads an observation of its role, or with a reach check named before the
-  reaching call on every path. A reach check is a call of a member whose result has a field
-  with the mark `checks_reach`, with `as` and a `done_when` that is that field of its
-  result, alone or as a term of `&&`, such as `done_when: "near.all_workable"`. Each `$ref`
-  of an item id, a point or a pose of the reaching call reads the same result or observation
-  as the `$ref` of a point of a reach check before it, so the robot reaches only an item
-  whose point a check read. A loop element reads what the list of its loop reads.
+- Signals pass between the lanes of one stage: an initialization emits and awaits none.
+- A lane commands only its role.
 - No observation reads a member that moves the robot.
-- Each awaited signal has a `signal` step in another lane, and no waits hold each other: a
-  wait reached on every path needs a signal that some lane emits before, or beside, the waits
-  that hold that lane.
+- Each awaited signal has a `signal` step in another lane of its stage, and no waits hold
+  each other: a wait reached on every path needs a signal that some lane of its stage emits
+  before, or beside, the waits that hold that lane.
 
 ## Variation
 

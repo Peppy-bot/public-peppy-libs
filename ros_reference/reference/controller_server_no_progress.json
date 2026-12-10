@@ -1,0 +1,9 @@
+{
+  "ends": "failed_to_make_progress",
+  "kind": "controller_server",
+  "steps": [
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[6,31],"twist":[0.5,0,0]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[6,31],"twist":[0.5,0,0]},
+    {"goal_reached":false,"outcome":"command","progress":false,"pruned":[6,31],"twist":[0.5,0,0]}
+  ]
+}

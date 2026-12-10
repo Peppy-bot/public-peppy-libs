@@ -137,6 +137,8 @@ pub(crate) struct Mapper {
     loop_matcher: ScanMatcher,
     optimizer: Optimizer,
     localization_buffer: VecDeque<ScanId>,
+    /// The scans below this id are those a restored map holds; none for a new mapper.
+    map_scans_end: ScanId,
 }
 
 impl Mapper {
@@ -165,6 +167,7 @@ impl Mapper {
             )?,
             optimizer: Optimizer::default(),
             localization_buffer: VecDeque::new(),
+            map_scans_end: ScanId(0),
         })
     }
 
@@ -180,6 +183,7 @@ impl Mapper {
         mapper.running_scans = state.running_scans.clone();
         mapper.last_scan = state.last_scan;
         mapper.next_id = state.next_id;
+        mapper.map_scans_end = ScanId(state.next_id);
         mapper.running_buffer_maximum_distance =
             f64::from(parameters.scan_buffer_maximum_scan_distance as u32);
         for (&id, scan) in &mapper.scans {
@@ -309,6 +313,39 @@ impl Mapper {
         placed.set_sensor_pose(coarse.mean, &laser);
         self.sequential_matcher
             .match_scan(&placed, &base, false, true)
+    }
+
+    /// The covariance of `scan`'s sensor pose against the map, whatever the running buffer
+    /// holds: the sequential match of the scan at that pose against the scans the restored
+    /// map holds within the loop search's distance of it, unpenalized and refined, taken
+    /// about the scan's pose: the match's covariance about its own best pose, with the
+    /// outer product of the best position's offset from the scan's added to the position
+    /// block and the square of the best heading's offset added to the heading's variance,
+    /// so a scan placed away from where the map places it counts as uncertain by that
+    /// offset.
+    pub fn covariance_against_map(
+        &mut self,
+        scan: &LocalizedScan,
+    ) -> Result<Matrix3, MatcherError> {
+        let pose = scan.sensor_pose();
+        let reach = self.parameters.loop_search_maximum_distance.powi(2);
+        let base: Vec<&LocalizedScan> = self
+            .scans
+            .range(..self.map_scans_end)
+            .map(|(_, map_scan)| map_scan)
+            .filter(|map_scan| map_scan.sensor_pose().squared_distance(pose) <= reach)
+            .collect();
+        let found = self
+            .sequential_matcher
+            .match_scan(scan, &base, false, true)?;
+        let [dx, dy] = [found.mean.x - pose.x, found.mean.y - pose.y];
+        let dyaw = normalize_angle(found.mean.yaw - pose.yaw);
+        let offset = Matrix3([
+            [dx * dx, dx * dy, 0.0],
+            [dx * dy, dy * dy, 0.0],
+            [0.0, 0.0, dyaw * dyaw],
+        ]);
+        Ok(found.covariance.plus(offset))
     }
 
     /// The sequential match of `scan` against the running buffer, penalized and refined.
