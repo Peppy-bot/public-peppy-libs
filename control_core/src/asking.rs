@@ -126,7 +126,7 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use crate::test_support::{Listened, Logged, cancel, cancellation};
+    use crate::test_support::unit::{Listened, Logged, cancel, cancellation};
 
     /// The answers of a node, played in order. An ask past the end of the script fails
     /// the test.
