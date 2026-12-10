@@ -10,7 +10,9 @@ Each follow of `changes` gives the listing of the fleet, then each later step in
 through, and the node's next goal starts a follow at the listing of that moment. A hold of the
 feed (`ScriptedFleet.hold_feed`) keeps the steps made under it from every follow until its
 release, and `check_move` answers from the newest step: a test holds the feed to make a change the
-node has not heard.
+node has not heard. A silent fleet (`ScriptedFleet.silence`) gives each follow it starts nothing,
+until it answers again (`ScriptedFleet.answer_again`) and ends each such follow as lost.
+`check_move` keeps each request it answers (`ScriptedFleet.asked`).
 
 Each server takes `peppygen`, the generated package of the node under test, and builds each
 message from its modules at link id `fleet`.
@@ -88,6 +90,14 @@ class ScriptedRefusal:
 
 
 @dataclass(frozen=True)
+class MoveAsk:
+    """A request of `check_move`: the instance and the robot it names."""
+
+    instance: str | None
+    robot: str | None
+
+
+@dataclass(frozen=True)
 class MoveAnswer:
     """An answer of `check_move`: its refusal, None when it allows the move, and the revision it
     reads."""
@@ -109,6 +119,12 @@ class ScriptedFleet:
         self._losses = 0
         # The follows the node started so far.
         self._follows = 0
+        # Whether the fleet gives the follows it starts nothing.
+        self._silent = False
+        # The times the fleet answered again after a silence.
+        self._answers = 0
+        # Each request of `check_move` so far, in order.
+        self._asks: list[MoveAsk] = []
         # Set at the next change of the fleet, then replaced.
         self._changed = asyncio.Event()
 
@@ -163,23 +179,43 @@ class ScriptedFleet:
         self._losses += 1
         self._notify()
 
+    def silence(self) -> None:
+        """The fleet falls silent: each follow it starts from now on gives nothing until
+        `answer_again`. The follows that run give on."""
+        self._silent = True
+        self._notify()
+
+    def answer_again(self) -> None:
+        """The fleet answers again: each follow it started while silent ends as lost, and each
+        later follow gives its listing."""
+        self._silent = False
+        self._answers += 1
+        self._notify()
+
     def follow(self) -> Follow:
         """Starts a follow of the node: its listing reads the newest step the feed lets
-        through."""
+        through. A silent fleet starts a follow that gives nothing."""
         self._follows += 1
         next_step = self._let_through()
-        listing = FleetStep(ChangeKind.LISTING, "", self._steps[next_step - 1].state)
+        listing = (
+            None
+            if self._silent
+            else FleetStep(ChangeKind.LISTING, "", self._steps[next_step - 1].state)
+        )
+        silent_since = self._answers if self._silent else None
         self._notify()
-        return Follow(self, listing, next_step, self._losses)
+        return Follow(self, listing, next_step, self._losses, silent_since)
 
     async def followed(self, count: int) -> None:
         """Returns once the node has started `count` follows."""
         await self._wait_until(lambda: self._follows >= count)
 
-    def check_move(self) -> MoveAnswer:
-        """The answer of `check_move` now, for the robot of the fleet: refused with `halted`
-        during a halt, with `leased` while another client holds the lease of the robot, in the
-        daemon's words, and allowed otherwise, at the newest revision."""
+    def check_move(self, ask: MoveAsk) -> MoveAnswer:
+        """Keeps `ask` and gives the answer of `check_move` now, for the robot of the fleet
+        whatever `ask` names: refused with `halted` during a halt, with `leased` while another
+        client holds the lease of the robot, in the daemon's words, and allowed otherwise, at the
+        newest revision."""
+        self._asks.append(ask)
         now = self.now()
         if now.halted_by is not None:
             refusal = ScriptedRefusal(
@@ -195,6 +231,10 @@ class ScriptedFleet:
         else:
             refusal = None
         return MoveAnswer(refusal, now.revision)
+
+    def asked(self) -> list[MoveAsk]:
+        """Each request of `check_move` so far, in order."""
+        return list(self._asks)
 
     def _let_through(self) -> int:
         """How many steps the feed lets through: every step made before a hold."""
@@ -219,28 +259,50 @@ class ScriptedFleet:
 
 class Follow:
     """One follow of `changes`: its listing, then each later step the feed lets through, until a
-    loss."""
+    loss; or, started by a silent fleet, nothing until the fleet answers again or a loss."""
 
-    def __init__(self, fleet: ScriptedFleet, listing: FleetStep, next_step: int, losses: int):
+    def __init__(
+        self,
+        fleet: ScriptedFleet,
+        listing: FleetStep | None,
+        next_step: int,
+        losses: int,
+        silent_since: int | None,
+    ):
         self._fleet = fleet
-        self.listing = listing
+        # The listing the follow gives first; None once given, and None for a silent follow.
+        self._listing = listing
         # The step this follow gives next.
         self._next_step = next_step
         # The losses before this follow started.
         self._losses = losses
+        # For a follow a silent fleet started, the times it answered again before.
+        self._silent_since = silent_since
 
     async def next(self) -> FollowStep:
-        """The next step the feed lets through, once there is one; the loss once the fleet lost
-        the follow and every step the feed lets through is given."""
+        """The listing first, then the next step the feed lets through, once there is one; the
+        loss once the fleet lost the follow and every step the feed lets through is given. A silent
+        follow gives the loss once the fleet answers again or loses it, and nothing before."""
+        if self._listing is not None:
+            listing, self._listing = self._listing, None
+            return listing
         fleet = self._fleet
-        await fleet._wait_until(
-            lambda: fleet._let_through() > self._next_step or fleet._losses > self._losses
-        )
-        if fleet._let_through() <= self._next_step:
+        await fleet._wait_until(self._ends_its_wait)
+        if self._silent_since is not None or fleet._let_through() <= self._next_step:
             return Lost()
         step = fleet._steps[self._next_step]
         self._next_step += 1
         return step
+
+    def _ends_its_wait(self) -> bool:
+        """Whether the follow has something to give: a loss, a step the feed lets through, or,
+        for a silent follow, the fleet's answer."""
+        fleet = self._fleet
+        if fleet._losses > self._losses:
+            return True
+        if self._silent_since is not None:
+            return fleet._answers > self._silent_since
+        return fleet._let_through() > self._next_step
 
 
 def _feedback(messages: ModuleType, robot: str, step: FleetStep) -> Any:
@@ -296,9 +358,10 @@ def _feedback(messages: ModuleType, robot: str, step: FleetStep) -> Any:
 def serve_fleet_changes(peppygen: ModuleType, changes: Any, fleet: ScriptedFleet) -> asyncio.Task:
     """Serves the `changes` of `fleet` on `changes`, the action of the fleet mock of the node's
     harness (`mocks.deps.fleet.changes`), until the mock stops. Each goal of the node starts a
-    follow (`ScriptedFleet.follow`), whose feedback is its listing, then each step it gives. A
-    loss fails the goal with `resource_unavailable` and FOLLOW_LOST; a cancel of the node ends it
-    cancelled for FOLLOW_CANCELLED. Gives the task that serves."""
+    follow (`ScriptedFleet.follow`), whose feedback is each step it gives, its listing first. A
+    silent fleet accepts the goal and gives it nothing. A loss fails the goal with
+    `resource_unavailable` and FOLLOW_LOST; a cancel of the node ends it cancelled for
+    FOLLOW_CANCELLED. Gives the task that serves."""
     return asyncio.get_running_loop().create_task(_serve_changes(peppygen, changes, fleet))
 
 
@@ -312,7 +375,6 @@ async def _serve_changes(peppygen: ModuleType, changes: Any, fleet: ScriptedFlee
             return
         follow = fleet.follow()
         try:
-            await goal.publish_feedback(_feedback(messages, fleet.robot, follow.listing))
             await _give_steps(messages, fleet.robot, goal, follow)
         except _MESSAGING_ERRORS:
             continue
@@ -342,8 +404,9 @@ def serve_fleet_check_move(
     peppygen: ModuleType, check_move: Any, fleet: ScriptedFleet
 ) -> asyncio.Task:
     """Serves the `check_move` of `fleet` on `check_move`, the service of the fleet mock of the
-    node's harness (`mocks.deps.fleet.check_move`), until the mock stops: each request, for an
-    instance or a robot, gets `ScriptedFleet.check_move`. Gives the task that serves."""
+    node's harness (`mocks.deps.fleet.check_move`), until the mock stops: each request gets
+    `ScriptedFleet.check_move` of the instance and the robot it names. Gives the task that
+    serves."""
     return asyncio.get_running_loop().create_task(_serve_check_move(peppygen, check_move, fleet))
 
 
@@ -351,10 +414,10 @@ async def _serve_check_move(peppygen: ModuleType, check_move: Any, fleet: Script
     messages = peppygen.consumed_services.fleet.check_move
     while True:
         try:
-            _request, responder = await check_move.next_request(IDLE_S)
+            request, responder = await check_move.next_request(IDLE_S)
         except _MESSAGING_ERRORS:
             return
-        answer = fleet.check_move()
+        answer = fleet.check_move(MoveAsk(request.instance, request.robot))
         refusal = (
             None
             if answer.refusal is None

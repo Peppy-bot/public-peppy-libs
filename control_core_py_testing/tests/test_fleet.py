@@ -21,8 +21,10 @@ from control_core_py_testing.fleet import (
     FleetState,
     FleetStep,
     Follow,
+    FollowStep,
     Lost,
     MoveAnswer,
+    MoveAsk,
     ScriptedFleet,
     ScriptedRefusal,
     serve_fleet_changes,
@@ -36,20 +38,26 @@ BY = "mcp_inst"
 WAIT_S = 10.0
 
 
+async def next_now(follow: Follow) -> FollowStep | None:
+    """What `follow` gives at its first step, None when it waits: a test reads a follow with no
+    wait, so a follow that gives nothing fails it."""
+    waiting = asyncio.ensure_future(follow.next())
+    await asyncio.sleep(0)
+    if not waiting.done():
+        waiting.cancel()
+        return None
+    return waiting.result()
+
+
 async def given(follow: Follow) -> list[tuple[ChangeKind, int] | None]:
     """The change and the revision of each step `follow` gives now, its loss as None, until it
     has none to give now."""
     steps: list[tuple[ChangeKind, int] | None] = []
-    while True:
-        waiting = asyncio.ensure_future(follow.next())
-        await asyncio.sleep(0)
-        if not waiting.done():
-            waiting.cancel()
-            return steps
-        step = waiting.result()
+    while (step := await next_now(follow)) is not None:
         if isinstance(step, Lost):
             return [*steps, None]
         steps.append((step.change, step.state.revision))
+    return steps
 
 
 HALTED_REFUSAL = ScriptedRefusal(
@@ -87,11 +95,16 @@ def test_a_second_lease_fails_the_test():
         fleet.start_lease("mcp_inst", "run 8")
 
 
+def ask_of(instance: str) -> MoveAsk:
+    """A request of `check_move` that names the instance `instance`."""
+    return MoveAsk(instance=instance, robot=None)
+
+
 def test_a_check_answers_from_the_newest_step_in_the_daemons_words():
     fleet = ScriptedFleet(ROBOT)
-    assert fleet.check_move() == MoveAnswer(None, 1)
+    assert fleet.check_move(ask_of("backbone_inst")) == MoveAnswer(None, 1)
     fleet.start_lease("director_inst", "run 7")
-    assert fleet.check_move() == MoveAnswer(
+    assert fleet.check_move(ask_of("backbone_inst")) == MoveAnswer(
         ScriptedRefusal(
             MoveRefusalKind.LEASED, "robot `alpha` is leased by director_inst under the name `run 7`"
         ),
@@ -99,23 +112,32 @@ def test_a_check_answers_from_the_newest_step_in_the_daemons_words():
     )
     fleet.hold_feed()
     fleet.halt(BY)
-    assert fleet.check_move() == MoveAnswer(HALTED_REFUSAL, 4), (
+    assert fleet.check_move(ask_of("backbone_inst")) == MoveAnswer(HALTED_REFUSAL, 4), (
         "a held feed holds nothing back from a check"
     )
+
+
+def test_each_check_is_kept_with_what_it_names_in_order():
+    fleet = ScriptedFleet(ROBOT)
+    assert fleet.asked() == []
+    by_robot = MoveAsk(instance=None, robot=ROBOT)
+    fleet.check_move(ask_of("backbone_inst"))
+    fleet.check_move(by_robot)
+    assert fleet.asked() == [ask_of("backbone_inst"), by_robot]
 
 
 async def test_a_follow_gives_its_listing_then_each_step_in_order():
     fleet = ScriptedFleet(ROBOT)
     fleet.halt(BY)
     follow = fleet.follow()
-    assert follow.listing == FleetStep(ChangeKind.LISTING, "", FleetState(2, BY, None))
+    assert await next_now(follow) == FleetStep(ChangeKind.LISTING, "", FleetState(2, BY, None))
     assert await given(follow) == []
     fleet.clear_halt()
     fleet.start_lease("director_inst", "run 7")
     steps = []
     for _ in range(2):
-        step = await follow.next()
-        assert isinstance(step, FleetStep), "the follow gives a step"
+        step = await next_now(follow)
+        assert isinstance(step, FleetStep), "the follow gives a step now"
         steps.append((step.change, step.robot))
     assert steps == [(ChangeKind.HALT_END, ""), (ChangeKind.LEASE_START, ROBOT)]
 
@@ -127,9 +149,9 @@ async def test_a_held_feed_keeps_its_steps_until_its_release():
     fleet.halt(BY)
     fleet.hold_feed()
     fleet.clear_halt()
-    assert await given(follow) == []
+    assert await given(follow) == [(ChangeKind.LISTING, 1)]
     held = fleet.follow()
-    assert held.listing.state.revision == 1, (
+    assert await given(held) == [(ChangeKind.LISTING, 1)], (
         "a follow's listing reads the newest step the feed lets through"
     )
     fleet.release_feed()
@@ -143,11 +165,39 @@ async def test_a_loss_ends_each_running_follow_after_the_steps_let_through():
     fleet.hold_feed()
     fleet.clear_halt()
     fleet.lose_follow()
-    assert await given(follow) == [(ChangeKind.HALT_START, 2), None], "the held step is not given"
+    assert await given(follow) == [(ChangeKind.LISTING, 1), (ChangeKind.HALT_START, 2), None], (
+        "the held step is not given"
+    )
     fleet.release_feed()
     later = fleet.follow()
-    assert later.listing.state.revision == 3
-    assert await given(later) == [], "a later follow runs on"
+    assert await given(later) == [(ChangeKind.LISTING, 3)], "a later follow runs on"
+
+
+async def test_a_silent_fleet_gives_its_follows_nothing_until_it_answers_again():
+    fleet = ScriptedFleet(ROBOT)
+    running = fleet.follow()
+    fleet.silence()
+    fleet.halt(BY)
+    silent = fleet.follow()
+    assert await given(silent) == [], "no listing and no step"
+    assert await given(running) == [(ChangeKind.LISTING, 1), (ChangeKind.HALT_START, 2)], (
+        "a follow that runs gives on"
+    )
+    fleet.answer_again()
+    assert await given(silent) == [None]
+    assert await given(running) == [], "the running follow runs on"
+    answered = fleet.follow()
+    assert await given(answered) == [(ChangeKind.LISTING, 2)]
+    fleet.answer_again()
+    assert await given(answered) == [], "an answer of a fleet that is not silent ends no follow"
+
+
+async def test_a_loss_ends_a_silent_follow():
+    fleet = ScriptedFleet(ROBOT)
+    fleet.silence()
+    silent = fleet.follow()
+    fleet.lose_follow()
+    assert await given(silent) == [None]
 
 
 async def test_the_wait_for_follows_ends_at_their_count():
@@ -352,6 +402,7 @@ async def test_a_lease_shows_in_the_listing_and_answers_the_check(served):
     ended = await follow.heard(gate)
     assert (ended.change, ended.revision, ended.listing.leases) == ("lease_end", 4, [])
     assert await node.check_move() == MoveCheck(4, MoveRefusalKind.HALTED)
+    assert fleet.asked() == [MoveAsk(instance="backbone_inst", robot=None)] * 3
 
 
 async def test_a_check_reads_a_clear_the_node_has_not_heard():
@@ -404,3 +455,22 @@ async def test_a_cancelled_follow_ends_and_the_server_takes_the_next_goal(served
     assert await first.next() == Cancelled(FOLLOW_CANCELLED)
     second = node.follow()
     assert (await second.heard(gate)).change == "listing"
+
+
+async def test_a_silent_fleet_accepts_a_follow_and_ends_it_lost_when_it_answers_again():
+    fleet = ScriptedFleet(ROBOT)
+    fleet.silence()
+    node = Node(fleet)
+    gate = HaltGate()
+    silent = node.follow()
+    await asyncio.wait_for(fleet.followed(1), WAIT_S)
+    assert await silent.is_quiet(), "the silent fleet gives nothing"
+    fleet.halt(BY)
+    assert await silent.is_quiet(), "nor a step"
+    fleet.answer_again()
+    assert await silent.next() == Failed(FailureKind.RESOURCE_UNAVAILABLE, FOLLOW_LOST)
+    answered = node.follow()
+    listing = await answered.heard(gate)
+    assert (listing.change, listing.revision) == ("listing", 2)
+    assert gate.state() == Halted(BY)
+    node.stop()
