@@ -58,7 +58,7 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use crate::test_support::{Listened, Logged, cancel, cancellation};
+    use crate::test_support::unit::{Listened, Logged, cancel, cancellation};
 
     #[tokio::test]
     async fn a_cancel_that_already_happened_ends_the_loop_before_it_listens() {

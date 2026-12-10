@@ -7,8 +7,9 @@
 //! configured for, latched failure logging, a node's wall or simulation clock,
 //! a robot's tree of frames with the lookups that wait on that clock, waiting
 //! and locking from synchronous code, the reason a robot stop gives each move
-//! it ends, drive_link's window and follow_state, and the arms a request
-//! names, for robot nodes and the kinematics crates that plan their moves.
+//! it ends, drive_link's window and follow_state, robot_leases' lease events
+//! and move refusals, and the arms a request names, for robot nodes and the
+//! kinematics crates that plan their moves.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
@@ -101,8 +102,15 @@
 //!   stop and the reason of the stop request.
 //! - [`stream_window`]: whether a leader's stream of commands is live, its
 //!   newest command within the window its link's contract states.
+//! - [`release_burst`]: the release burst that ends a leader's stream toward a
+//!   robot, its release setpoint sent for a quarter second and at least three times.
 //! - [`drive_link`]: drive_link's window of the leader's stream and the
 //!   follow_state of each drive_states, shared by its leaders and its follower.
+//! - `test_support` (feature `test_support`): the log of a node a test binary
+//!   runs in process, kept for its tests to read.
+//! - [`robot_leases`]: the events of a `lease` goal's feedback and the
+//!   failure kinds of a `check_move` refusal, shared by robot_leases' lease
+//!   holders.
 //! - [`requested_arms`]: the arms a request names, their places among the robot's arms in
 //!   the request's order, the place of an arm or a gripper it names by name, the limb a
 //!   node's parameter names by its place, and the waypoints every arm of a joint path
@@ -133,16 +141,18 @@ pub mod path_timing;
 pub mod planar_pose;
 pub mod positive_finite;
 pub mod receiving;
+pub mod release_burst;
 pub mod report_once;
 pub mod requested_arms;
+pub mod robot_leases;
 pub mod robot_tree;
 pub mod serving;
 pub mod setpoint_stream;
 pub mod stop_reason;
 pub mod stream_window;
 pub mod sync;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test_support"))]
+pub mod test_support;
 pub mod throttle;
 pub mod time;
 pub mod timing;
