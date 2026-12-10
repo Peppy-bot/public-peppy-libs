@@ -6,10 +6,11 @@
 //! (include/nav2_util/geometry_utils.hpp:200-230), found row by row from the
 //! row's spans inside the polygon (`Polygon::getRowSpans`, :344-371) within the
 //! polygon's bounding cells (`Polygon::getBoundaries`, :324-337), and each run
-//! of them overlaid by `Shape::processRun` (:120-145) as
-//! `vector_object_utils.hpp`'s `OverlayType` names (:49-54). A polygon whose
-//! bounding box reaches off the cells draws nothing, as `putFill` refuses it
-//! (:58-63). The arithmetic runs in Nav2's order in double precision, where
+//! of them takes the polygon's value, as `Shape::processRun` (:120-145) puts a
+//! value by the server's default overlay, `OVERLAY_SEQ`
+//! (vector_object_utils.hpp:49-54, vector_object_server.cpp:152-154). A polygon
+//! whose bounding box reaches off the cells draws nothing, as `putFill` refuses
+//! it (:58-63). The arithmetic runs in Nav2's order in double precision, where
 //! Nav2 holds a polygon's points in single precision and subtracts two of them
 //! in it (nav2_msgs/msg/PolygonObject.msg:3, vector_object_shapes.cpp:352-355).
 //!
@@ -19,8 +20,7 @@
 //! [`GridGeometry::cell_of`]'s and [`GridGeometry::center_of`]'s arithmetic.
 //!
 //! [`keepout_mask`] and [`speed_mask`] draw a map's zones in their order, each
-//! over the one before (`OVERLAY_SEQ`, the server's default,
-//! vector_object_server.cpp:152-154): a keepout mask is [`OccupancyValue::OCCUPIED`]
+//! over the one before: a keepout mask is [`OccupancyValue::OCCUPIED`]
 //! in a keepout zone and [`OccupancyValue::UNKNOWN`] elsewhere, and a speed mask
 //! the zone's speed in a speed zone and no limit elsewhere.
 
@@ -65,19 +65,6 @@ pub enum SpeedMaskValue {
     Unknown,
     NoLimit,
     Limit(PositiveFinite),
-}
-
-/// How a polygon's value goes onto the cells it covers
-/// (vector_object_utils.hpp:49-54, `Shape::processRun`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Overlay {
-    /// The polygon's value replaces the cell's (`OVERLAY_SEQ`).
-    Sequence,
-    /// The greater of the two (`OVERLAY_MAX`).
-    Max,
-    /// The lesser of the two, a known value over an unknown one, and an
-    /// unknown polygon changing nothing (`OVERLAY_MIN`).
-    Min,
 }
 
 /// A value a cell over a grid's cells.
@@ -151,14 +138,10 @@ impl<T: Copy> Mask<T> {
         self.geometry.cell_of(point).map(|cell| self.value(cell))
     }
 
-    /// `Shape::putFill` (:52-118): `process_run` over each run of a row's
-    /// cells whose centers lie inside `polygon`; false, with no cell
-    /// touched, when the polygon's bounding box reaches off the cells.
-    fn put_fill_runs(
-        &mut self,
-        polygon: &ZonePolygon,
-        mut process_run: impl FnMut(&mut [T]),
-    ) -> bool {
+    /// `Shape::putFill` (:52-118): `value` on each cell whose center lies
+    /// inside `polygon`, by `OVERLAY_SEQ`; false, with no cell touched, when
+    /// the polygon's bounding box reaches off the cells.
+    pub fn put_fill(&mut self, polygon: &ZonePolygon, value: T) -> bool {
         let points = polygon.points();
         let [min_x, min_y, max_x, max_y] = boundaries(points);
         let geometry = self.geometry;
@@ -217,45 +200,11 @@ impl<T: Copy> Mask<T> {
                     hi -= 1;
                 }
                 if lo <= hi {
-                    process_run(
-                        &mut self.values[row_start + lo as usize..=row_start + hi as usize],
-                    );
+                    self.values[row_start + lo as usize..=row_start + hi as usize].fill(value);
                 }
             }
         }
         true
-    }
-}
-
-impl Mask<OccupancyValue> {
-    /// `Shape::putFill` of `polygon` with `value` by `overlay`: false, with no
-    /// cell touched, when the polygon's bounding box reaches off the cells.
-    pub fn put_fill(
-        &mut self,
-        polygon: &ZonePolygon,
-        value: OccupancyValue,
-        overlay: Overlay,
-    ) -> bool {
-        self.put_fill_runs(polygon, |run| process_run(run, value, overlay))
-    }
-}
-
-/// `Shape::processRun` (:120-145): `value` onto each cell of `run` by
-/// `overlay`.
-fn process_run(run: &mut [OccupancyValue], value: OccupancyValue, overlay: Overlay) {
-    match overlay {
-        Overlay::Sequence => run.fill(value),
-        Overlay::Max => run.iter_mut().for_each(|cell| *cell = (*cell).max(value)),
-        Overlay::Min => {
-            if value == OccupancyValue::UNKNOWN {
-                return;
-            }
-            for cell in run {
-                if *cell == OccupancyValue::UNKNOWN || value < *cell {
-                    *cell = value;
-                }
-            }
-        }
     }
 }
 
@@ -305,7 +254,7 @@ pub fn keepout_mask(
 ) -> Result<Mask<OccupancyValue>, ZoneOffMask> {
     let mut mask = Mask::filled(geometry, OccupancyValue::UNKNOWN);
     for zone in zones.iter().filter(|zone| zone.kind == ZoneKind::Keepout) {
-        if !mask.put_fill(&zone.polygon, OccupancyValue::OCCUPIED, Overlay::Sequence) {
+        if !mask.put_fill(&zone.polygon, OccupancyValue::OCCUPIED) {
             return Err(ZoneOffMask {
                 name: zone.name.clone(),
             });
@@ -327,8 +276,7 @@ pub fn speed_mask(
         let ZoneKind::Speed { max_speed_m_s } = zone.kind else {
             continue;
         };
-        let limit = SpeedMaskValue::Limit(max_speed_m_s);
-        if !mask.put_fill_runs(&zone.polygon, |run| run.fill(limit)) {
+        if !mask.put_fill(&zone.polygon, SpeedMaskValue::Limit(max_speed_m_s)) {
             return Err(ZoneOffMask {
                 name: zone.name.clone(),
             });

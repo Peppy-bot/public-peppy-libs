@@ -2,7 +2,6 @@
 
 #include <limits>
 #include <memory>
-#include <stdexcept>
 #include <string>
 
 #include <nav2_costmap_2d/cost_values.hpp>
@@ -52,10 +51,7 @@ nlohmann::json obstacle_projection(const nlohmann::json& scenario, Inputs&) {
 
     // The layer marks the cloud's points with the base at its pose, then clears the
     // cells under the padded footprint there, as a layered costmap's update runs it.
-    const auto base = entry.at("base").get<std::vector<double>>();
-    if (base.size() != 3) {
-      throw std::runtime_error("a base's pose is not x, y and yaw");
-    }
+    const auto base = pose_of(entry.at("base"));
     double min_x = std::numeric_limits<double>::max();
     double min_y = std::numeric_limits<double>::max();
     double max_x = std::numeric_limits<double>::lowest();

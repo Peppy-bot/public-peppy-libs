@@ -68,42 +68,30 @@
       "filter": {"enabled":true,"filter_info_topic":"keepout_filter_info","transform_tolerance":0.1,"override_lethal_cost":false,"lethal_override_cost":200},
       "mask": 0,
       "mask_from_grid": null,
-      "window": [0,0,24,20],
       "base": [1.05,0.15,0.0]
     },
     {
       "filter": {"enabled":true,"filter_info_topic":"keepout_filter_info","transform_tolerance":0.1,"override_lethal_cost":true,"lethal_override_cost":200},
       "mask": 0,
       "mask_from_grid": null,
-      "window": [4,3,19,16],
-      "base": [1.05,0.15,0.0]
-    },
-    {
-      "filter": {"enabled":true,"filter_info_topic":"keepout_filter_info","transform_tolerance":0.1,"override_lethal_cost":true,"lethal_override_cost":200},
-      "mask": 0,
-      "mask_from_grid": null,
-      "window": [0,0,24,20],
       "base": [0.3,0.25,0.5]
     },
     {
       "filter": {"enabled":true,"filter_info_topic":"keepout_filter_info","transform_tolerance":0.1,"override_lethal_cost":false,"lethal_override_cost":200},
       "mask": 0,
       "mask_from_grid": null,
-      "window": [0,0,24,20],
       "base": [0.3,0.25,0.5]
     },
     {
       "filter": {"enabled":true,"filter_info_topic":"keepout_filter_info","transform_tolerance":0.1,"override_lethal_cost":true,"lethal_override_cost":200},
       "mask": 0,
       "mask_from_grid": [0.125,-0.25,0.4],
-      "window": [0,0,24,20],
       "base": [0.375,0.4375,-1.0]
     },
     {
       "filter": {"enabled":true,"filter_info_topic":"keepout_filter_info","transform_tolerance":0.1,"override_lethal_cost":false,"lethal_override_cost":200},
       "mask": 1,
       "mask_from_grid": null,
-      "window": [0,0,24,20],
       "base": [1.05,0.15,0.0]
     }
   ]

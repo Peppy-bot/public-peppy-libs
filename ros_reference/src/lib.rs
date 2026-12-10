@@ -626,6 +626,16 @@ pub struct Grid {
     pub origin: [f64; 2],
 }
 
+/// An occupancy grid as a scenario or a reference output of a Nav2 mask kind gives it: its
+/// grid, its cell side in single precision, and its values, one row of cells a member from
+/// the first row, -1 for unknown and 0 to 100 for the rest.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OccupancyMask {
+    pub grid: Grid,
+    pub values: Vec<Vec<i8>>,
+}
+
 /// Where a sensor stands in a scenario's frame: its position, and its orientation as a unit
 /// quaternion [x, y, z, w].
 #[derive(Deserialize)]

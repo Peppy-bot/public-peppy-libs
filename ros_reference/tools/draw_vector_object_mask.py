@@ -7,20 +7,19 @@
 # ///
 """Writes the vector object mask scenario of the ROS reference harness.
 
-Each case is the vector object server's resolution, default value and overlay, and the
-polygons it draws in their order, each with its value and its points, x and y in meters.
+Each case is the vector object server's resolution and default value, and the polygons it
+draws in their order by its default overlay, SEQ, each with its value and its points, x
+and y in meters.
 Every coordinate is a whole number of 2^-6 m below 2^10 m, which single precision holds,
 so the server's single precision subtractions of two points are exact. The cases:
 
-- seq, max and min: a rectangle, a triangle that overlaps it, and a concave L that overlaps
-  both, of three values, at the server's resolution of 5 cm, overlaid in their order, by
-  the greater value and by the lesser value; min adds a polygon of the unknown value, which
-  changes no cell, and starts from unknown cells, which every known value replaces;
+- overlapping: a rectangle, a triangle that overlaps it, and a concave L that overlaps
+  both, of three values, at the server's resolution of 5 cm;
 - edges: cells of 0.25 m, a side that single precision holds, with polygons whose edges run
   through rows and columns of cell centers: a square, a diamond whose vertices lie on cell
   centers, and a concave U whose inner edges do too;
 - drawn: drawn polygons of four to seven vertices, which may cross themselves, of drawn
-  values, overlaid in their order.
+  values.
 
 Run it from any directory:
 
@@ -52,11 +51,10 @@ def polygon(value, points):
     return {"value": value, "points": points}
 
 
-def case(overlay, resolution, default_value, polygons):
+def case(resolution, default_value, polygons):
     return {
         "resolution": resolution,
         "default_value": default_value,
-        "overlay": overlay,
         "polygons": polygons,
     }
 
@@ -80,17 +78,14 @@ def main():
     drawn = parser.parse_args().drawn
     rng = generator(NAME)
     cases = [
-        case("seq", RESOLUTION, UNKNOWN, OVERLAPPING),
-        case("max", RESOLUTION, 0, OVERLAPPING),
-        case("min", RESOLUTION, UNKNOWN,
-             [*OVERLAPPING, polygon(UNKNOWN, at((4, 4), (56, 4), (56, 40)))]),
-        case("seq", EDGE_RESOLUTION, 0, [
+        case(RESOLUTION, UNKNOWN, OVERLAPPING),
+        case(EDGE_RESOLUTION, 0, [
             polygon(100, at((0, 0), (72, 0), (72, 40), (0, 40))),
             polygon(50, at((40, 8), (56, 24), (40, 40), (24, 24))),
             polygon(30, at((88, 8), (136, 8), (136, 56), (120, 56), (120, 24), (104, 24),
                            (104, 56), (88, 56))),
         ]),
-        case("seq", RESOLUTION, UNKNOWN, [drawn_polygon(rng) for _ in range(drawn)]),
+        case(RESOLUTION, UNKNOWN, [drawn_polygon(rng) for _ in range(drawn)]),
     ]
     write(NAME, {"kind": "vector_object_mask", "cases": cases})
 

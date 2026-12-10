@@ -27,9 +27,7 @@ use control_core::twist::PlanarTwist;
 use navigation_core::PaddedFootprint;
 use navigation_core::controller::{Lookahead, PurePursuitParams, VelocityScaledLookahead};
 use navigation_core::controller_server::{Follow, FollowError, FollowParams, Followed};
-use navigation_core::filters::keepout::{
-    CellWindow, KeepoutFilter, KeepoutParams, MaskFrame, NonObstacleCost,
-};
+use navigation_core::filters::keepout::{KeepoutFilter, KeepoutParams, MaskFrame, NonObstacleCost};
 use navigation_core::filters::speed::SpeedFilter;
 use navigation_core::goal_checker::GoalCheckerParams;
 use navigation_core::grid::{CostGrid, FREE, GridGeometry, LETHAL};
@@ -214,13 +212,7 @@ fn drive(plan: Vec<PlanarPose>, start: PlanarPose, filters: &Filters) -> Drive {
     for cycle in 0..MAX_CYCLES {
         if cycle % filters.rebuild_every == 0 {
             grid = composed.clone();
-            keepout_filter.process(
-                &mut grid,
-                CellWindow::whole(&geometry),
-                &keepout,
-                &MaskFrame::Grid,
-                [pose.x(), pose.y()],
-            );
+            keepout_filter.process(&mut grid, &keepout, &MaskFrame::Grid, [pose.x(), pose.y()]);
             let limit = speed_filter.process(&speeds, pose, velocity.linear_x());
             follow.set_speed_limit(limit);
         }
@@ -363,7 +355,6 @@ fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
     })
     .process(
         &mut grid,
-        CellWindow::whole(&geometry),
         &keepout_mask(geometry, &filters.zones).expect("zones on the map"),
         &MaskFrame::Grid,
         [start.x(), start.y()],

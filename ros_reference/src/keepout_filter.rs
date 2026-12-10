@@ -1,10 +1,10 @@
 //! Keepout filter. The reference is Nav2's keepout filter (nav2_costmap_2d 1.5.2): for each
 //! case of a scenario, configured with the case's parameters, it filters the scenario's
 //! cost grid with the mask the case names, in the grid's frame or in a frame the case
-//! places the grid's in, over the case's window, the base at the case's pose, and gives
+//! places the grid's in, over the whole grid, the base at the case's pose, and gives
 //! whether it found the base on a lethal mask cell and the costs after the filter.
 
-use crate::{Grid, Kind, read_reference, read_scenario, scenario_names};
+use crate::{Grid, Kind, OccupancyMask, read_reference, read_scenario, scenario_names};
 use serde::Deserialize;
 
 /// The `kind` of a keepout filter scenario and of its reference output, which refuses every
@@ -26,15 +26,6 @@ pub struct FilterParameters {
     pub lethal_override_cost: i64,
 }
 
-/// A mask: an occupancy grid, its cell side in single precision, and its values, one row
-/// of cells a member from the first row, -1 for unknown and 0 to 100 for the rest.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MaskInput {
-    pub grid: Grid,
-    pub values: Vec<Vec<i8>>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CaseInput {
@@ -45,9 +36,6 @@ struct CaseInput {
     /// grid's frame, and the field is required.
     #[serde(deserialize_with = "Option::deserialize")]
     mask_from_grid: Option<[f64; 3]>,
-    /// The cells the filter runs over, `[min_i, min_j, max_i, max_j]`, each maximum
-    /// excluded.
-    window: [u32; 4],
     /// The base's pose in the grid's frame, x, y and a yaw.
     base: [f64; 3],
 }
@@ -59,7 +47,7 @@ struct Scenario {
     grid: Grid,
     /// One row of cells a member, from the first row.
     costs: Vec<Vec<u8>>,
-    masks: Vec<MaskInput>,
+    masks: Vec<OccupancyMask>,
     cases: Vec<CaseInput>,
 }
 
@@ -78,13 +66,12 @@ struct Reference {
     cases: Vec<CaseRead>,
 }
 
-/// A case: the filter's parameters, its mask and where it lies, its window and the base,
-/// and what the filter gave.
+/// A case: the filter's parameters, its mask and where it lies, the base, and what the
+/// filter gave.
 pub struct Case {
     pub filter: FilterParameters,
-    pub mask: MaskInput,
+    pub mask: OccupancyMask,
     pub mask_from_grid: Option<[f64; 3]>,
-    pub window: [u32; 4],
     pub base: [f64; 3],
     /// Whether the filter found the base on a lethal mask cell.
     pub pose_lethal: bool,
@@ -152,7 +139,6 @@ fn pair(name: String, scenario: Scenario, reference: Reference) -> Cases {
                 filter: input.filter,
                 mask,
                 mask_from_grid: input.mask_from_grid,
-                window: input.window,
                 base: input.base,
                 pose_lethal: read.pose_lethal,
                 filtered: read.costs.into_iter().flatten().collect(),

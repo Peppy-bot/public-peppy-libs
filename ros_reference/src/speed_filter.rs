@@ -3,7 +3,7 @@
 //! scenario's mask, it runs the case's updates in order, each a new path or none, the base's
 //! pose and its measured speed, and gives the filter's limit after each update.
 
-use crate::{Grid, Kind, read_reference, read_scenario, scenario_names};
+use crate::{Kind, OccupancyMask, read_reference, read_scenario, scenario_names};
 use serde::Deserialize;
 
 /// The `kind` of a speed filter scenario and of its reference output, which refuses every
@@ -28,16 +28,6 @@ pub struct FilterParameters {
     pub max_lookahead: f64,
     pub path_topic: String,
     pub odom_topic: String,
-}
-
-/// The speed mask: an occupancy grid, its cell side in single precision, and its values,
-/// one row of cells a member from the first row, -1 for unknown, 0 for no limit and 1 to
-/// 100 for a limit.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MaskInput {
-    pub grid: Grid,
-    pub values: Vec<Vec<i8>>,
 }
 
 /// An update: the path the filter takes before it, or none, the base's pose, x, y and a
@@ -67,7 +57,8 @@ struct CaseInput {
 #[serde(deny_unknown_fields)]
 struct Scenario {
     kind: ThisKind,
-    mask: MaskInput,
+    /// The speed mask: -1 for unknown, 0 for no limit and 1 to 100 for a limit.
+    mask: OccupancyMask,
     cases: Vec<CaseInput>,
 }
 
@@ -98,7 +89,7 @@ pub struct Case {
 pub struct Cases {
     /// The scenario's file name under `scenarios/`, without `.json`.
     pub name: String,
-    pub mask: MaskInput,
+    pub mask: OccupancyMask,
     pub cases: Vec<Case>,
 }
 

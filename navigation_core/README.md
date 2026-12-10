@@ -33,13 +33,13 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   and a polygon (`ZonePolygon`) of three finite points or more in the map's frame.
 - `mask` holds a value a cell over a `GridGeometry` (`Mask`) and draws a polygon on it as
   Nav2's vector object server draws a shape (`Mask::put_fill`, `Shape::putFill`): the cells
-  whose centers lie inside the polygon, each run of them overlaid by `Overlay`'s sequence,
-  maximum or minimum, and nothing for a polygon that reaches off the cells.
+  whose centers lie inside the polygon, each taking the polygon's value as the server's
+  default overlay puts it, and nothing for a polygon that reaches off the cells.
   `keepout_mask` draws a map's keepout zones, occupied in a zone and unknown elsewhere, and
   `speed_mask` its speed zones, the zone's speed in a zone and no limit elsewhere, each zone
   over the ones before it.
 - `filters` holds Nav2's keepout filter (`filters::keepout::KeepoutFilter`), which raises
-  each cell of a cost grid's window to its mask cell's cost, the mask in the grid's frame or
+  each cell of a cost grid to its mask cell's cost, the mask in the grid's frame or
   placed in another, and gives raised cells `lethal_override_cost` while
   `override_lethal_cost` holds and the base stands on a lethal mask cell; and its speed
   filter (`filters::speed::SpeedFilter`), which gives the speed limit of the mask cell
@@ -460,12 +460,12 @@ amd64 build, so it runs with no ROS on the machine.
   (`Follow::closest_index`), and at the step where the server ends the follow, the same
   ending: the goal reached, no progress, no valid command, or patience exceeded. On route
   (a), out 1.5 m and back, both take the way back 0.3 m out.
-- `tests/ros_reference_vector_object_mask.rs`: for the same polygons, values, default
-  value and overlay on the map Nav2's vector object server grows to them, `Mask::put_fill`
+- `tests/ros_reference_vector_object_mask.rs`: for the same polygons, values and default
+  value on the map Nav2's vector object server grows to them, `Mask::put_fill`
   draws the server's map, cell for cell, on coordinates that are whole numbers of 2^-6 m,
   where the server's single precision arithmetic is exact. It runs on amd64.
 - `tests/ros_reference_keepout_filter.rs`: for the same costs, mask, placement of the
-  grid's frame in the mask's, window, base and parameters, `KeepoutFilter` finds the base
+  grid's frame in the mask's, base and parameters, `KeepoutFilter` finds the base
   on a lethal mask cell where Nav2's keepout filter does and filters the grid to Nav2's
   costs, cell for cell. It runs on amd64.
 - `tests/ros_reference_speed_filter.rs`: for the same mask, absolute limit, parameters,

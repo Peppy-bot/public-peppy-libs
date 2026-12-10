@@ -1,6 +1,6 @@
 //! Polygons drawn on masks: the cells a polygon fills are exactly those whose centers the
-//! ray rule puts inside it, on lattices of any cell size and origin; each overlay puts the
-//! polygon's value on those cells by its rule and leaves every other cell; a polygon that
+//! ray rule puts inside it, on lattices of any cell size and origin; a polygon puts its
+//! value on those cells and leaves every other cell; a polygon that
 //! reaches off the cells draws nothing; and a map's keepout and speed masks draw their own
 //! kind of zone, each zone over the ones before it, refusing a zone off the cells by its
 //! name.
@@ -14,8 +14,7 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use navigation_core::grid::GridGeometry;
 use navigation_core::mask::{
-    Mask, OccupancyValue, Overlay, SpeedMaskValue, ValueCount, ZoneOffMask, keepout_mask,
-    speed_mask,
+    Mask, OccupancyValue, SpeedMaskValue, ValueCount, ZoneOffMask, keepout_mask, speed_mask,
 };
 use navigation_core::zones::{Zone, ZoneKind, ZonePolygon};
 
@@ -45,48 +44,25 @@ fn value(value: i8) -> OccupancyValue {
     OccupancyValue::parse(value).expect("an occupancy value")
 }
 
-/// What `overlay` makes of a cell of `old` under a polygon of `new`
-/// (vector_object_utils.hpp:63-83).
-fn overlaid(old: OccupancyValue, new: OccupancyValue, overlay: Overlay) -> OccupancyValue {
-    match overlay {
-        Overlay::Sequence => new,
-        Overlay::Max => old.max(new),
-        Overlay::Min if new == OccupancyValue::UNKNOWN => old,
-        Overlay::Min if old == OccupancyValue::UNKNOWN => new,
-        Overlay::Min => old.min(new),
-    }
-}
-
 // The cells a polygon fills are those whose centers lie inside it by the ray rule, the
 // polygon of any shape, its edges crossing or not, on any lattice; each takes the polygon's
-// value by the overlay, and every other cell keeps its value.
+// value, and every other cell keeps its value.
 #[hegel::test(test_cases = 300)]
 fn a_polygon_fills_the_cells_whose_centers_lie_inside_it(tc: TestCase) {
     let geometry = tc.draw(lattices());
     let polygon = tc.draw(polygons_on(geometry, 8));
     let before = tc.draw(occupancy_masks(geometry));
     let new = tc.draw(occupancy_values());
-    let overlay = tc.draw(gs::sampled_from(&[
-        Overlay::Sequence,
-        Overlay::Max,
-        Overlay::Min,
-    ]));
     let mut mask = before.clone();
     assert!(
-        mask.put_fill(&polygon, new, overlay),
+        mask.put_fill(&polygon, new),
         "the polygon lies on the cells"
     );
     let expected: Vec<OccupancyValue> = before
         .values()
         .iter()
         .zip(centers_inside(geometry, &polygon))
-        .map(|(&old, inside)| {
-            if inside {
-                overlaid(old, new, overlay)
-            } else {
-                old
-            }
-        })
+        .map(|(&old, inside)| if inside { new } else { old })
         .collect();
     assert_eq!(mask.values(), expected, "{:?}", polygon.points());
 }
@@ -105,14 +81,14 @@ fn a_center_on_a_polygons_left_or_top_edge_lies_inside() {
         [0.375, 0.625],
     ])
     .unwrap();
-    assert!(mask.put_fill(&square, OccupancyValue::OCCUPIED, Overlay::Sequence));
+    assert!(mask.put_fill(&square, OccupancyValue::OCCUPIED));
     let filled: Vec<usize> = (0..12)
         .filter(|&i| mask.values()[i] == OccupancyValue::OCCUPIED)
         .collect();
     assert_eq!(filled, [9]);
     let mut mask = Mask::filled(geometry, OccupancyValue::FREE);
     let triangle = ZonePolygon::parse(&[[0.0, 0.0], [0.99, 0.0], [0.0, 0.74]]).unwrap();
-    assert!(mask.put_fill(&triangle, value(40), Overlay::Sequence));
+    assert!(mask.put_fill(&triangle, value(40)));
     let rows: Vec<Vec<i8>> = mask
         .values()
         .chunks(4)
@@ -135,7 +111,7 @@ fn a_polygon_that_reaches_off_the_cells_draws_nothing() {
     ] {
         let mut mask = Mask::filled(geometry, OccupancyValue::UNKNOWN);
         let polygon = ZonePolygon::parse(&points).unwrap();
-        assert!(!mask.put_fill(&polygon, OccupancyValue::OCCUPIED, Overlay::Sequence));
+        assert!(!mask.put_fill(&polygon, OccupancyValue::OCCUPIED));
         assert!(
             mask.values()
                 .iter()

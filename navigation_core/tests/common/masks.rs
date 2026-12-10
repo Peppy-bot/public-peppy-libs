@@ -8,7 +8,7 @@ use hegel::generators as gs;
 use navigation_core::grid::GridGeometry;
 use navigation_core::mask::{Mask, OccupancyValue};
 use navigation_core::zones::ZonePolygon;
-use ros_reference::Grid;
+use ros_reference::OccupancyMask;
 
 /// Whether `point` lies inside the polygon of `points`: a ray from it along +X crosses the
 /// polygon's edges an odd number of times, an edge counted when the point's y lies at or
@@ -66,13 +66,13 @@ pub fn occupancy_masks(tc: &TestCase, geometry: GridGeometry) -> Mask<OccupancyV
     Mask::from_values(geometry, values).expect("a value a cell")
 }
 
-/// The occupancy mask of a scenario's `grid` and `rows`, one row of values a member from the
-/// first row.
-pub fn occupancy_mask(grid: &Grid, rows: &[Vec<i8>]) -> Mask<OccupancyValue> {
-    let values = rows
+/// The mask of a scenario's occupancy grid.
+pub fn occupancy_mask(mask: &OccupancyMask) -> Mask<OccupancyValue> {
+    let values = mask
+        .values
         .iter()
         .flatten()
         .map(|&value| OccupancyValue::parse(value).expect("an occupancy grid's value"))
         .collect();
-    Mask::from_values(geometry_of(grid), values).expect("a value a cell")
+    Mask::from_values(geometry_of(&mask.grid), values).expect("a value a cell")
 }

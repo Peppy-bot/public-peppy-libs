@@ -2,7 +2,7 @@
 //! `KeepoutFilter::process` and `is_pose_lethal` the pose test of its `updateBounds`. For
 //! each case of each keepout filter scenario of the ROS reference harness, whose committed
 //! outputs hold the bits of Nav2's amd64 build, the test filters the scenario's grid with
-//! the case's mask, placement, window, base and parameters, and compares whether the base
+//! the case's mask, placement, base and parameters, and compares whether the base
 //! stands on a lethal mask cell with Nav2's, and every cost after the filter with Nav2's.
 #![cfg(target_arch = "x86_64")]
 
@@ -11,9 +11,7 @@ mod common;
 use common::masks::occupancy_mask;
 use common::planners::grid_of;
 use frame_tree::{Transform, UnitQuaternion};
-use navigation_core::filters::keepout::{
-    CellWindow, KeepoutFilter, KeepoutParams, MaskFrame, NonObstacleCost,
-};
+use navigation_core::filters::keepout::{KeepoutFilter, KeepoutParams, MaskFrame, NonObstacleCost};
 use ros_reference::keepout_filter::Cases;
 
 fn mask_frame(mask_from_grid: Option<[f64; 3]>) -> MaskFrame {
@@ -49,7 +47,7 @@ fn each_filtered_grid_is_nav2s() {
                 lethal_override_cost: NonObstacleCost::parse(case.filter.lethal_override_cost)
                     .expect("an override cost Nav2 keeps unclamped"),
             });
-            let mask = occupancy_mask(&case.mask.grid, &case.mask.values);
+            let mask = occupancy_mask(&case.mask);
             let frame = mask_frame(case.mask_from_grid);
             let position = [case.base[0], case.base[1]];
             assert_eq!(
@@ -58,10 +56,7 @@ fn each_filtered_grid_is_nav2s() {
                 "{what}: whether the base stands on a lethal mask cell"
             );
             let mut grid = grid_of(cases.grid, &cases.costs);
-            let [min_i, min_j, max_i, max_j] = case.window;
-            let window = CellWindow::new(&grid.geometry(), [min_i, min_j], [max_i, max_j])
-                .expect("the case's window");
-            filter.process(&mut grid, window, &mask, &frame, position);
+            filter.process(&mut grid, &mask, &frame, position);
             let differing: Vec<(usize, u8, u8)> = grid
                 .costs()
                 .iter()

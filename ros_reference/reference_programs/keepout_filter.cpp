@@ -1,11 +1,8 @@
 #include "keepout_filter.hpp"
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
-#include <stdexcept>
 #include <string>
-#include <vector>
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav2_costmap_2d/costmap_filters/keepout_filter.hpp>
@@ -37,45 +34,10 @@ class Filter : public nav2_costmap_2d::KeepoutFilter {
   bool pose_lethal() const { return is_pose_lethal_; }
 };
 
-// The occupancy grid of `mask` in `frame`: its grid's size, resolution, which the map holds
-// in single precision, and origin, and its values, one row of cells a member from the first
-// row, -1 for unknown and 0 to 100 for the rest.
-nav_msgs::msg::OccupancyGrid::ConstSharedPtr mask_of(const nlohmann::json& mask,
-                                                     const std::string& frame) {
-  const auto& grid = mask.at("grid");
-  const auto origin = grid.at("origin").get<std::vector<double>>();
-  if (origin.size() != 2) {
-    throw std::runtime_error("a mask's origin is not x and y");
-  }
-  auto map = std::make_shared<nav_msgs::msg::OccupancyGrid>();
-  map->header.frame_id = frame;
-  map->info.width = grid.at("size_x").get<std::uint32_t>();
-  map->info.height = grid.at("size_y").get<std::uint32_t>();
-  map->info.resolution = grid.at("resolution").get<float>();
-  map->info.origin.position.x = origin[0];
-  map->info.origin.position.y = origin[1];
-  map->info.origin.orientation.w = 1.0;
-  const auto& rows = mask.at("values");
-  if (rows.size() != map->info.height) {
-    throw std::runtime_error("a mask holds a row of values a row of cells");
-  }
-  for (const auto& row : rows) {
-    const auto values = row.get<std::vector<std::int8_t>>();
-    if (values.size() != map->info.width) {
-      throw std::runtime_error("a mask's row holds a value a cell");
-    }
-    map->data.insert(map->data.end(), values.begin(), values.end());
-  }
-  return map;
-}
-
 // The grid's frame, `odometry_frame`, placed in the mask's at `placement`, x, y and a yaw,
 // as a static transform: lookupTransform(mask frame, grid frame) gives it.
 geometry_msgs::msg::TransformStamped placement_of(const nlohmann::json& placement) {
-  const auto p = placement.get<std::vector<double>>();
-  if (p.size() != 3) {
-    throw std::runtime_error("a placement is not x, y and yaw");
-  }
+  const auto p = pose_of(placement);
   geometry_msgs::msg::TransformStamped transform;
   transform.header.frame_id = map_frame;
   transform.child_frame_id = odometry_frame;
@@ -91,7 +53,7 @@ geometry_msgs::msg::TransformStamped placement_of(const nlohmann::json& placemen
 }
 
 // The filter of `entry`, a case of `scenario`, run on the scenario's grid and costs with the
-// mask the case names.
+// mask the case names, over every cell of the grid.
 nlohmann::json filtered(const nlohmann::json& scenario, const nlohmann::json& entry) {
   const auto& parameters = entry.at("filter");
   auto node = nav2_node("keepout_filter_reference", {{filter_name, parameters}},
@@ -118,22 +80,16 @@ nlohmann::json filtered(const nlohmann::json& scenario, const nlohmann::json& en
   filter->initialize(&layered, filter_name, tf.get(), node, nullptr);
   filter->activate();
   check_declared(node, filter_name, parameters);
-  filter->take_mask(
-      mask_of(scenario.at("masks").at(entry.at("mask").get<std::size_t>()), map_frame));
+  filter->take_mask(occupancy_grid_of(
+      scenario.at("masks").at(entry.at("mask").get<std::size_t>()), map_frame));
 
-  const auto base = entry.at("base").get<std::vector<double>>();
-  if (base.size() != 3) {
-    throw std::runtime_error("a base's pose is not x, y and yaw");
-  }
+  const auto base = pose_of(entry.at("base"));
   double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0;
   for (int update = 0; update < 2; ++update) {
     filter->updateBounds(base[0], base[1], base[2], &min_x, &min_y, &max_x, &max_y);
   }
-  const auto window = entry.at("window").get<std::vector<int>>();
-  if (window.size() != 4) {
-    throw std::runtime_error("a window is min_i, min_j, max_i and max_j");
-  }
-  filter->updateCosts(master, window[0], window[1], window[2], window[3]);
+  filter->updateCosts(master, 0, 0, static_cast<int>(master.getSizeInCellsX()),
+                      static_cast<int>(master.getSizeInCellsY()));
   return {{"pose_lethal", filter->pose_lethal()}, {"costs", costs_read(master)}};
 }
 

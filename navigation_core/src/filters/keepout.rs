@@ -2,8 +2,8 @@
 //! plugins/costmap_filters/keepout_filter.cpp), which runs over a cost grid
 //! after every layer, inflation included (src/layered_costmap.cpp:203-250).
 //!
-//! [`KeepoutFilter::process`] is `KeepoutFilter::process` (:247-398) over a
-//! window of the grid's cells: each cell's center placed in the mask's frame
+//! [`KeepoutFilter::process`] is `KeepoutFilter::process` (:247-398) over
+//! every cell of the grid, the window of a full update: each cell's center placed in the mask's frame
 //! takes the cost of the mask's cell under it (`CostmapFilter::getMaskCost`,
 //! plugins/costmap_filters/costmap_filter.cpp:193-209) when that cost is
 //! known and above the cell's, or the cell is unknown (:382-392). With the
@@ -85,46 +85,6 @@ impl MaskFrame {
     }
 }
 
-/// A window of a grid's cells: the columns from `min[0]` up to `max[0]` and
-/// the rows from `min[1]` up to `max[1]`, each end excluded, as Nav2's
-/// layers update `(min_i, min_j)..(max_i, max_j)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CellWindow {
-    min: [u32; 2],
-    max: [u32; 2],
-}
-
-/// Bounds that make no window of a grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "the window from {min:?} to {max:?} is no window of a grid of {size:?} cells: give each \
-     minimum at most its maximum, and each maximum at most the grid's cells on its axis"
-)]
-pub struct NotAWindow {
-    pub min: [u32; 2],
-    pub max: [u32; 2],
-    pub size: [u32; 2],
-}
-
-impl CellWindow {
-    /// Every cell of `geometry`.
-    pub fn whole(geometry: &GridGeometry) -> Self {
-        Self {
-            min: [0, 0],
-            max: [geometry.size_x(), geometry.size_y()],
-        }
-    }
-
-    /// The cells of `geometry` from `min` up to `max`, each end excluded.
-    pub fn new(geometry: &GridGeometry, min: [u32; 2], max: [u32; 2]) -> Result<Self, NotAWindow> {
-        let size = [geometry.size_x(), geometry.size_y()];
-        if (0..2).any(|axis| min[axis] > max[axis] || max[axis] > size[axis]) {
-            return Err(NotAWindow { min, max, size });
-        }
-        Ok(Self { min, max })
-    }
-}
-
 /// `CostmapFilter::getMaskCost` (costmap_filter.cpp:193-209): an unknown
 /// value is [`UNKNOWN`], and any other one's cost is its share of 100 times
 /// [`LETHAL`], rounded half away from zero.
@@ -162,25 +122,23 @@ impl KeepoutFilter {
                 .is_some_and(|value| matches!(mask_cost(value), INSCRIBED | LETHAL))
     }
 
-    /// `process` (:247-398) on `window` of `grid`, with `mask` placed by
+    /// `process` (:247-398) on every cell of `grid`, with `mask` placed by
     /// `frame` and the base at `position` in the grid's frame.
     pub fn process(
         &self,
         grid: &mut CostGrid,
-        window: CellWindow,
         mask: &Mask<OccupancyValue>,
         frame: &MaskFrame,
         position: [f64; 2],
     ) {
         let pose_lethal = self.is_pose_lethal(mask, frame, position);
         let geometry = grid.geometry();
-        let Some([min_x, min_y, max_x, max_y]) = master_window(&geometry, window, mask, frame)
-        else {
+        let Some([min_x, min_y, max_x, max_y]) = master_window(&geometry, mask, frame) else {
             return;
         };
         for i in min_x..max_x {
             for j in min_y..max_y {
-                let cell = geometry.cell(i, j).expect("a cell within the window");
+                let cell = geometry.cell(i, j).expect("a cell of the grid");
                 let index = geometry.index(cell);
                 let old = grid.costs()[index];
                 let Some(value) = mask.value_at(frame.to_mask(geometry.center_of(cell))) else {
@@ -204,8 +162,8 @@ impl KeepoutFilter {
 
 /// The grid cells `process` runs over, `[min_x, min_y, max_x, max_y]`, each
 /// maximum excluded; none where the mask, in the grid's frame, lies off the
-/// window. With the mask in another frame, the window. With the mask in the
-/// grid's frame, the window clipped to the grid cells that hold the centers of
+/// grid. With the mask in another frame, every cell. With the mask in the
+/// grid's frame, the grid's cells clipped to the ones that hold the centers of
 /// the mask's first cell and of the cell past its last (:291-342): each corner
 /// is `worldToMapNoBounds`, the offset from the grid's origin over the grid's
 /// resolution truncated towards zero, and the far corner adds the mask's width
@@ -213,15 +171,14 @@ impl KeepoutFilter {
 /// occupancy grid's `uint32` size times its `float` resolution runs.
 fn master_window(
     geometry: &GridGeometry,
-    window: CellWindow,
     mask: &Mask<OccupancyValue>,
     frame: &MaskFrame,
 ) -> Option<[u32; 4]> {
-    let [min_i, min_j] = window.min.map(i64::from);
-    let [max_i, max_j] = window.max.map(i64::from);
+    let size = [geometry.size_x(), geometry.size_y()];
     if let MaskFrame::Other { .. } = frame {
-        return Some([window.min[0], window.min[1], window.max[0], window.max[1]]);
+        return Some([0, 0, size[0], size[1]]);
     }
+    let [max_i, max_j] = size.map(i64::from);
     let mask_geometry = mask.geometry();
     let [origin_x, origin_y] = mask_geometry.origin();
     let resolution = mask_geometry.resolution_m();
@@ -240,16 +197,16 @@ fn master_window(
         origin_x + span(mask_geometry.size_x()) + half_cell_size,
         origin_y + span(mask_geometry.size_y()) + half_cell_size,
     );
-    if last_x <= min_i || last_y <= min_j {
+    if last_x <= 0 || last_y <= 0 {
         return None;
     }
     let clipped = [
-        first_x.max(min_i),
-        first_y.max(min_j),
+        first_x.max(0),
+        first_y.max(0),
         last_x.min(max_i),
         last_y.min(max_j),
     ];
-    Some(clipped.map(|bound| u32::try_from(bound).expect("a bound within the window")))
+    Some(clipped.map(|bound| u32::try_from(bound).expect("a bound within the grid")))
 }
 
 #[cfg(test)]

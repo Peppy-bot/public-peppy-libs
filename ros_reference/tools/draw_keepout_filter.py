@@ -13,19 +13,17 @@ free cells, drawn costs between free and lethal, a lethal block and a patch of u
 cells. A mask holds two zones of 100 (cost 254), a patch of 50 (cost 127) and unknown
 cells elsewhere, its cell side in single precision, as an occupancy grid holds it. Each
 case is the filter's parameters, the mask it reads, where the grid's frame lies in the
-mask's (null for the mask's own frame, else x, y and a yaw), the window of cells the
-filter runs over, and the base's pose in the grid's frame. The override cost is 200,
-bringup's (nav2_bringup params/nav2_params.yaml:257-258); the cases:
+mask's (null for the mask's own frame, else x, y and a yaw), and the base's pose in the
+grid's frame; the filter runs over the whole grid. The override cost is 200, bringup's
+(nav2_bringup params/nav2_params.yaml:257-258); the cases:
 
-- whole: the mask in the grid's frame, over the whole grid, the override off, the base
-  outside every zone;
-- window: the same over a window inside the grid, the override on, the base outside;
+- whole: the mask in the grid's frame, the override off, the base outside every zone;
 - inside_override: the base inside a zone with the override on, so each cell the mask
   raises takes the override cost;
 - inside_no_override: the same with the override off;
 - other_frame: the grid's frame turned and moved in the mask's, the base inside a zone of
   the mask with the override on;
-- coarse: a mask of 0.2 m cells that covers part of the grid, over the whole grid.
+- coarse: a mask of 0.2 m cells that covers part of the grid.
 
 Run it from any directory:
 
@@ -95,12 +93,11 @@ def filter_parameters(override):
     }
 
 
-def case(mask_index, override, base, window=None, mask_from_grid=None):
+def case(mask_index, override, base, mask_from_grid=None):
     return {
         "filter": filter_parameters(override),
         "mask": mask_index,
         "mask_from_grid": mask_from_grid,
-        "window": window or [0, 0, SIZE_X, SIZE_Y],
         "base": base,
     }
 
@@ -124,7 +121,6 @@ def main():
     outside = [1.05, 0.15, 0.0]
     cases = [
         case(0, False, outside),
-        case(0, True, outside, window=[4, 3, 19, 16]),
         case(0, True, inside),
         case(0, False, inside),
         case(0, True, [0.375, 0.4375, -1.0], mask_from_grid=[0.125, -0.25, 0.4]),

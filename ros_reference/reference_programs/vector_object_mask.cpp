@@ -1,6 +1,5 @@
 #include "vector_object_mask.hpp"
 
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,13 +18,6 @@ namespace {
 
 // The frame of the server's map and of every polygon.
 constexpr const char* map_frame = "map";
-
-// The overlay of each name a case gives it (vector_object_utils.hpp:49-54).
-const std::map<std::string, nav2_map_server::OverlayType> overlays = {
-    {"seq", nav2_map_server::OverlayType::OVERLAY_SEQ},
-    {"max", nav2_map_server::OverlayType::OVERLAY_MAX},
-    {"min", nav2_map_server::OverlayType::OVERLAY_MIN},
-};
 
 // The server with its drawing and its map in reach: configured with the global frame
 // enforced, so it makes no tf listener and draws each polygon where its points lie, and
@@ -49,22 +41,19 @@ class Server : public nav2_map_server::VectorObjectServer {
   }
 };
 
-// The server's parameters for `entry`, a case of the scenario: its resolution, its default
-// value and its overlay, the defaults of the rest, those its services and publisher declare
-// among them, and each polygon, filled, in the map's frame, under the name
-// polygon_<index> in the case's order, its points flat as the server reads them.
+// The server's parameters for `entry`, a case of the scenario: its resolution and its
+// default value, its default overlay, OVERLAY_SEQ (vector_object_server.cpp:152-154), the
+// defaults of the rest, those its services and publisher declare among them, and each
+// polygon, filled, in the map's frame, under the name polygon_<index> in the case's order,
+// its points flat as the server reads them.
 nlohmann::json parameters_of(const nlohmann::json& entry) {
-  const auto overlay = overlays.find(entry.at("overlay").get<std::string>());
-  if (overlay == overlays.end()) {
-    throw std::runtime_error("an overlay is seq, max or min");
-  }
   nlohmann::json parameters = {
       {"map_topic", "vo_map"},
       {"global_frame_id", map_frame},
       {"enforce_global_frame_id", true},
       {"resolution", entry.at("resolution").get<double>()},
       {"default_value", entry.at("default_value").get<int>()},
-      {"overlay_type", static_cast<int>(overlay->second)},
+      {"overlay_type", static_cast<int>(nav2_map_server::OverlayType::OVERLAY_SEQ)},
       {"update_frequency", 1.0},
       {"transform_tolerance", 0.1},
       {"allow_parameter_qos_overrides", true},

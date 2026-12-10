@@ -4,7 +4,7 @@
 // case places the grid's in:
 // it takes the mask through its mask callback, runs updateBounds twice at the base's pose
 // (the first update after a new mask takes the mask's bounds, the second tests the pose,
-// keepout_filter.cpp:186-245), and processes the case's window of the grid. The output
+// keepout_filter.cpp:186-245), and processes every cell of the grid. The output
 // holds, for each case, whether the filter found the base on a lethal mask cell and the
 // grid's costs after the filter, one row of cells a member from the first row.
 #pragma once

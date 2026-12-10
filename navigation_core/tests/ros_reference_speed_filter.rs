@@ -13,10 +13,11 @@ use common::clouds::geometry_of;
 use common::poses::{pose_of, poses_of};
 use navigation_core::filters::speed::{PathLookahead, SpeedFilter, speed_mask_value};
 use navigation_core::mask::{Mask, OccupancyValue, SpeedMaskValue};
-use ros_reference::speed_filter::{Case, Cases, MaskInput};
+use ros_reference::OccupancyMask;
+use ros_reference::speed_filter::{Case, Cases};
 
 /// The speed mask of `mask`, each value read as `case`'s absolute limit.
-fn speed_mask(mask: &MaskInput, case: &Case) -> Mask<SpeedMaskValue> {
+fn speed_mask(mask: &OccupancyMask, case: &Case) -> Mask<SpeedMaskValue> {
     let values = mask
         .values
         .iter()
