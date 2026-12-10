@@ -30,8 +30,8 @@
 //!   of it.
 //! - [`node_clock`]: the clock a node reads, the wall clock or a simulation
 //!   clock fed the ticks the node receives, the time now, a wait until a
-//!   deadline on it, whether it went back between two looks, and a time of it
-//!   on the wire.
+//!   deadline on it, whether it went back between two looks, the time it
+//!   passed that never goes back, and a time of it on the wire.
 //! - [`robot_tree`]: a robot's tree of frames as a node holds it, its followers
 //!   that fill it from the messages of transforms, the lookups in it that wait
 //!   on the node's clock until the tree answers them
@@ -53,6 +53,8 @@
 //!   controller reads it, each in frame_tree's arithmetic, and read one time to place many
 //!   points.
 //! - [`twist`]: a body velocity on the floor plane in the robot frame, finite by construction.
+//! - [`deflection`]: how far an operator's drive controls are pushed, each axis a fraction
+//!   of full deflection from -1 to 1.
 //! - [`geometry`]: the geometry types of the contracts, each parsed from a generated record's
 //!   fields, their planar forms, and behind the `nalgebra` feature their nalgebra forms.
 //! - [`limiter`]: the limiter of a base's body velocity, as Nav2 1.5.2's
@@ -122,6 +124,7 @@
 pub mod asking;
 pub mod chase;
 pub mod component_model;
+pub mod deflection;
 pub mod drive_link;
 pub mod fault;
 pub mod filters;
