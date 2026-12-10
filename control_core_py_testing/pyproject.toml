@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "control_core_py_testing"
+version = "0.1.0"
+description = "The helpers the harness tests of the Python robot nodes share: the fleet of robot_leases:v1 that a test scripts, its halt, the lease of the robot by another client and the hold of the feed, served on the generated mock of the node's daemon target as its `changes` and its `check_move`. A server takes the generated peppygen package of the node under test; no peppygen here. control_core's test_support::fleet in Python."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    # The change kinds and the refusal kinds of robot_leases.
+    "control_core_py",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/control_core_py_testing"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[tool.uv.sources]
+# The package beside this one in the same checkout. A node pins it and this
+# package at one commit of this repository.
+control_core_py = { path = "../control_core_py" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+# Each asynchronous fixture runs in the event loop of its test.
+asyncio_default_fixture_loop_scope = "function"
