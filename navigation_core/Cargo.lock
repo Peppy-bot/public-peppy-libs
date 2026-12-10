@@ -459,6 +459,7 @@ dependencies = [
  "libstdcxx_heap",
  "occupancy_map",
  "ros_reference",
+ "rustc-hash",
  "thiserror 2.0.21",
 ]
 
@@ -535,6 +536,7 @@ dependencies = [
  "control_core",
  "frame_tree",
  "nalgebra",
+ "rustc-hash",
  "thiserror 2.0.21",
 ]
 
