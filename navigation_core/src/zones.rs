@@ -4,7 +4,8 @@
 //! map's frame. A polygon is three points or more, each finite, as Nav2
 //! 1.5.2's vector object server takes a polygon
 //! (nav2_map_server/src/vo_server/vector_object_shapes.cpp:406-413); its edges
-//! join the points in their order, the last back to the first.
+//! join the points in their order, the last back to the first. A zone's
+//! polygon lies inside its map's extent ([`ZonePolygon::refuse_outside`]).
 //! [`crate::mask`] draws zones on a grid's cells.
 //!
 //! A zone's record, as a map's zones file holds it and as [`Zone`] serializes, is an object
@@ -14,6 +15,8 @@
 
 use control_core::positive_finite::PositiveFinite;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::saved_grid::MapExtent;
 
 /// A zone's polygon: three points or more, each finite, in meters.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +55,31 @@ impl ZonePolygon {
     pub fn points(&self) -> &[[f64; 2]] {
         &self.points
     }
+
+    /// Refuses the polygon when a point of it lies outside `extent`, a map's closed
+    /// rectangle, naming the first such point in the polygon's order.
+    pub fn refuse_outside(&self, extent: &MapExtent) -> Result<(), PointOutsideMap> {
+        let Some(&point) = self.points.iter().find(|&&point| !extent.contains(point)) else {
+            return Ok(());
+        };
+        let ([x_min, y_min], [x_max, y_max]) = (extent.min(), extent.max());
+        Err(PointOutsideMap {
+            point,
+            extent: [x_min, x_max, y_min, y_max],
+        })
+    }
+}
+
+/// A point of a zone's polygon outside its map, and the map's extent
+/// `[x_min, x_max, y_min, y_max]` in meters.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error(
+    "the point {point:?} lies outside the map, whose extent [x_min, x_max, y_min, y_max] is \
+     {extent:?}: give points inside it"
+)]
+pub struct PointOutsideMap {
+    pub point: [f64; 2],
+    pub extent: [f64; 4],
 }
 
 /// What a zone does to a base in it.
@@ -177,6 +205,36 @@ mod tests {
         assert_eq!(polygon.points(), points);
         let refused = ZonePolygon::parse(&[]).expect_err("no point").to_string();
         assert!(refused.contains("give at least 3 points"), "{refused}");
+    }
+
+    // A polygon lies in a map when each of its points lies on the extent's closed
+    // rectangle, its edges and corners among it; the first point past an edge, in the
+    // polygon's order, is named with the extent's edges.
+    #[test]
+    fn a_polygon_lies_inside_its_maps_extent() {
+        let extent = MapExtent::parse([-1.0, 2.0, 0.0, 1.0]).expect("an extent");
+        let polygon = |points: &[[f64; 2]]| ZonePolygon::parse(points).expect("a polygon");
+        let on_the_edges = polygon(&[[-1.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.5, 0.5]]);
+        assert_eq!(on_the_edges.refuse_outside(&extent), Ok(()));
+        let past = polygon(&[[0.0, 0.0], [2.0_f64.next_up(), 0.0], [1.0, 1.5], [0.0, 1.0]]);
+        let refused = past
+            .refuse_outside(&extent)
+            .expect_err("a point past x_max");
+        assert_eq!(
+            refused,
+            PointOutsideMap {
+                point: [2.0_f64.next_up(), 0.0],
+                extent: [-1.0, 2.0, 0.0, 1.0],
+            }
+        );
+        let text = refused.to_string();
+        assert!(text.contains("is [-1.0, 2.0, 0.0, 1.0]"), "{text}");
+        assert!(text.contains("give points inside it"), "{text}");
+        let below = polygon(&[[0.0, 0.0], [1.0, 0.0], [0.5, 0.0_f64.next_down()]]);
+        assert!(matches!(
+            below.refuse_outside(&extent),
+            Err(PointOutsideMap { point: [0.5, y], .. }) if y < 0.0
+        ));
     }
 
     #[test]
