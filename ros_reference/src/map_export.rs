@@ -67,10 +67,7 @@ pub struct Loaded {
 /// The SHA-256 digest of `cells`, each a byte, row by row from the first cell, in
 /// lowercase hexadecimal: the digest the reference gives the cells the loader read.
 pub fn cells_digest(cells: &[i8]) -> String {
-    let bytes: Vec<u8> = cells
-        .iter()
-        .map(|&cell| u8::from_ne_bytes(cell.to_ne_bytes()))
-        .collect();
+    let bytes: Vec<u8> = cells.iter().map(|&cell| cell.cast_unsigned()).collect();
     sha256_hex(&bytes)
 }
 
