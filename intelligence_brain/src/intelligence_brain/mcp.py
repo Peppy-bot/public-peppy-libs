@@ -13,7 +13,10 @@ with an MCP task (`resultType: task`) that the client follows through
 sends `tasks/cancel` once and keeps following the task: the robot's own
 terminal state decides how it ended. A follower that is itself cancelled
 (an asyncio cancellation of its caller) sends `tasks/cancel` before it ends,
-so an abandoned action does not keep running on the robot.
+so an abandoned action does not keep running on the robot. The client
+answers no input request: a task that turns `input_required` (such as a
+person's confirmation of a safety-gated action) is cancelled, and the call
+fails refused `confirmation_required`.
 
 Every failure a caller sees is an `McpToolError` (a `RobotError`) with the
 outcome convention of `brainlib.errors`. `McpTaskLost` marks the one case
@@ -61,6 +64,9 @@ RESOURCE_URI_PREFIX = "peppy://resource/"
 
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 INPUT_REQUIRED = "input_required"
+# The failure kind of an action whose task asked for input, which the client
+# never gives on anyone's behalf.
+CONFIRMATION_REQUIRED = "confirmation_required"
 
 # JSON-RPC error codes that mean the endpoint would not take the request as
 # sent: a malformed request, an unknown method, invalid arguments.
@@ -408,7 +414,9 @@ class McpClient:
 
         When `cancel_event` is set or `deadline_s` (seconds from now) passes,
         sends `tasks/cancel` once and keeps following the task until it is
-        terminal, at most `cancel_grace_s` more. Raises McpTaskLost when the
+        terminal, at most `cancel_grace_s` more. A task that turns
+        `input_required` is cancelled the same way (why: "input_required"):
+        the client answers no input request. Raises McpTaskLost when the
         terminal state cannot be established.
 
         When the follower itself is cancelled (asyncio.CancelledError) before
@@ -432,6 +440,8 @@ class McpClient:
                         cancelled_for = "cancel"
                     elif deadline_at is not None and now >= deadline_at:
                         cancelled_for = "deadline"
+                    elif current.get("status") == INPUT_REQUIRED:
+                        cancelled_for = INPUT_REQUIRED
                     if cancelled_for is not None:
                         cancel_sent_at = now
                         try:
@@ -444,17 +454,10 @@ class McpClient:
                             pass
                 if cancel_sent_at is not None and now - cancel_sent_at > self.cancel_grace_s:
                     raise McpTaskLost(operation, f"task {task_id} did not end within {self.cancel_grace_s} s of its cancel", task_id)
-                if current.get("status") == INPUT_REQUIRED:
-                    answers = {key: {"action": "accept"} for key in (current.get("inputRequests") or {})}
-                    try:
-                        await self.update_task(task_id, answers)
-                    except McpTransportError:
-                        pass
-                else:
-                    interval_ms = current.get("pollIntervalMs")
-                    interval = self.max_poll_interval_s if not isinstance(interval_ms, (int, float)) else interval_ms / 1000.0
-                    interval = min(max(interval, self.min_poll_interval_s), self.max_poll_interval_s)
-                    await self._wait(interval, cancel_event if cancelled_for is None else None, deadline_at if cancelled_for is None else None)
+                interval_ms = current.get("pollIntervalMs")
+                interval = self.max_poll_interval_s if not isinstance(interval_ms, (int, float)) else interval_ms / 1000.0
+                interval = min(max(interval, self.min_poll_interval_s), self.max_poll_interval_s)
+                await self._wait(interval, cancel_event if cancelled_for is None else None, deadline_at if cancelled_for is None else None)
                 try:
                     polled = await self.get_task(task_id)
                     failures = 0
@@ -567,9 +570,10 @@ def direct_result(operation: str, call: CallResult) -> dict:
 
 def task_result(operation: str, task: dict, cancelled_for: str | None) -> dict:
     """The structured value of a terminal task, or its failure. A task the
-    client cancelled for its deadline fails `deadline`; one it cancelled for a
-    stop ends `cancelled`, unless the robot completed it or failed it with a
-    failure of its own first."""
+    client cancelled for its deadline fails `deadline`; one it cancelled
+    because it asked for input is refused `confirmation_required`; one it
+    cancelled for a stop ends `cancelled`; unless the robot completed it or
+    failed it with a failure of its own first."""
     status = task.get("status")
     if status == "completed":
         result = task.get("result") or {}
@@ -581,8 +585,7 @@ def task_result(operation: str, task: dict, cancelled_for: str | None) -> dict:
         return structured_of(result)
     if status == "cancelled":
         message = str(task.get("statusMessage") or "cancelled")
-        if cancelled_for == "deadline":
-            raise McpToolError(operation, FAILED, "deadline", f"the operation's deadline passed; {message}")
+        _raise_client_cancel(operation, cancelled_for, message)
         raise McpToolError(operation, CANCELLED, "cancelled", message)
     error = task.get("error") or {}
     data = error.get("data") if isinstance(error.get("data"), dict) else {}
@@ -590,8 +593,21 @@ def task_result(operation: str, task: dict, cancelled_for: str | None) -> dict:
     kind = str(data.get("failure_kind") or "")
     outcome = data.get("outcome") if data.get("outcome") in (REFUSED, FAILED) else FAILED
     if cancelled_for is not None and kind in ("", "cancelled", "canceled", "aborted"):
-        if cancelled_for == "deadline":
-            raise McpToolError(operation, FAILED, "deadline", f"the operation's deadline passed; {message}")
+        _raise_client_cancel(operation, cancelled_for, message)
         raise McpToolError(operation, CANCELLED, "cancelled", message)
     raise McpToolError(operation, outcome, kind or "task_failed", message)
+
+
+def _raise_client_cancel(operation: str, cancelled_for: str | None, message: str) -> None:
+    """The failure of a task the client cancelled for its deadline or for an
+    input request; returns for a cancel of a stop."""
+    if cancelled_for == "deadline":
+        raise McpToolError(operation, FAILED, "deadline", f"the operation's deadline passed; {message}")
+    if cancelled_for == INPUT_REQUIRED:
+        raise McpToolError(
+            operation,
+            REFUSED,
+            CONFIRMATION_REQUIRED,
+            f"the robot asked for a person's confirmation; the Brain gives none on anyone's behalf and cancelled the action ({message})",
+        )
 

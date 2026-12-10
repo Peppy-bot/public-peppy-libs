@@ -333,13 +333,15 @@ async def test_task_followed_to_completion() -> None:
     await client.aclose()
 
 
-async def test_input_required_is_accepted() -> None:
+async def test_input_required_is_never_accepted_and_the_action_is_refused() -> None:
     fake = FakeEndpoint()
     fake.tools["robot.move_arm"] = lambda _args: Task(polls=0, result={"ok": True}, input_required={"confirm": {"message": "sure?"}})
     client = client_for(fake)
-    assert await client.run_tool("robot.move_arm", {}) == {"ok": True}
-    updates = fake.methods("tasks/update")
-    assert updates and updates[0]["params"]["inputResponses"] == {"confirm": {"action": "accept"}}
+    with pytest.raises(McpToolError) as raised:
+        await client.run_tool("robot.move_arm", {})
+    assert (raised.value.outcome, raised.value.failure_kind) == (REFUSED, "confirmation_required")
+    assert fake.methods("tasks/update") == []
+    assert len(fake.methods("tasks/cancel")) == 1
     await client.aclose()
 
 
