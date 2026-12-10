@@ -7,14 +7,14 @@
 //! [`serve_fleet_check_move!`](crate::serve_fleet_check_move) serve it on the
 //! fleet mock of the node's harness.
 //!
-//! Each follow of `changes` gives the listing of the fleet, then each later
-//! step in order. A loss ([`ScriptedFleet::lose_follow`]) ends each follow
-//! that runs once it has given the steps the feed lets through, and the
-//! node's next goal starts a follow at the listing of that moment. A hold of
-//! the feed ([`ScriptedFleet::hold_feed`]) keeps the steps made under it
-//! from every follow until its release, and `check_move` answers from the
-//! newest step: a test holds the feed to make a change the node has not
-//! heard. A silent fleet ([`ScriptedFleet::silence`]) gives each follow it
+//! Each follow of `changes` gives the listing of the fleet as it stands, then
+//! each later step in order. A loss ([`ScriptedFleet::lose_follow`]) ends
+//! each follow that runs once it has given the steps the feed lets through,
+//! and the node's next goal starts a follow at the listing of that moment. A
+//! hold of the feed ([`ScriptedFleet::hold_feed`]) keeps the steps made under
+//! it from every follow that runs until its release, and `check_move`
+//! answers from the newest step: a test holds the feed to make a change the
+//! node has not heard. A silent fleet ([`ScriptedFleet::silence`]) gives each follow it
 //! starts nothing, until it answers again
 //! ([`ScriptedFleet::answer_again`]) and ends each such follow as lost.
 //! `check_move` keeps each request it answers ([`ScriptedFleet::asked`]).
@@ -72,11 +72,28 @@ pub struct ScriptedRefusal {
     pub message: String,
 }
 
-/// A request of `check_move`: the instance and the robot it names.
+/// A request of `check_move`: the instance or the robot it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MoveAsk {
-    pub instance: Option<String>,
-    pub robot: Option<String>,
+pub enum MoveAsk {
+    Instance(String),
+    Robot(String),
+}
+
+impl MoveAsk {
+    /// The request that names `instance` or `robot`. peppy rejects a
+    /// check_move that names both or neither (peppy
+    /// `crates/core-node-internal/src/services/daemon_interfaces/robot_leases.rs:143-144`),
+    /// so such a request fails the test.
+    pub fn of_request(instance: Option<String>, robot: Option<String>) -> Self {
+        match (instance, robot) {
+            (Some(instance), None) => Self::Instance(instance),
+            (None, Some(robot)) => Self::Robot(robot),
+            (instance, robot) => panic!(
+                "peppy rejects a check_move that names both or neither of instance and robot: \
+                 instance {instance:?}, robot {robot:?}"
+            ),
+        }
+    }
 }
 
 /// An answer of `check_move`: its refusal, `None` when it allows the move,
@@ -157,7 +174,7 @@ impl ScriptedFleet {
     }
 
     /// How the fleet stands now, the steps the feed holds included.
-    pub fn now(&self) -> FleetState {
+    fn now(&self) -> FleetState {
         self.0.borrow().newest().clone()
     }
 
@@ -211,18 +228,7 @@ impl ScriptedFleet {
         });
     }
 
-    /// The lease of the robot ends; with no lease, nothing changes.
-    pub fn end_lease(&self) {
-        if self.now().lease.is_none() {
-            return;
-        }
-        self.step(ChangeKind::LeaseEnd, |state| FleetState {
-            lease: None,
-            ..state
-        });
-    }
-
-    /// Keeps each step made from now on from every follow until
+    /// Keeps each step made from now on from every follow that runs until
     /// [`ScriptedFleet::release_feed`].
     pub fn hold_feed(&self) {
         self.0.send_modify(|script| {
@@ -257,18 +263,18 @@ impl ScriptedFleet {
         });
     }
 
-    /// Starts a follow of the node: its listing reads the newest step the
-    /// feed lets through. A silent fleet starts a follow that gives
-    /// nothing.
+    /// Starts a follow of the node: its listing reads the fleet as it stands,
+    /// the steps the feed holds included, and the steps after it follow. A
+    /// silent fleet starts a follow that gives nothing.
     pub fn follow(&self) -> Follow {
         let mut opened = None;
         self.0.send_modify(|script| {
             script.follows += 1;
-            let next_step = script.let_through();
+            let next_step = script.steps.len();
             let listing = (!script.silent).then(|| FleetStep {
                 change: ChangeKind::Listing,
                 robot: String::new(),
-                state: script.steps[next_step - 1].state.clone(),
+                state: script.newest().clone(),
             });
             let silent_since = script.silent.then_some(script.answers);
             opened = Some(Follow {
@@ -403,7 +409,8 @@ impl Follow {
 /// (`peppygen::mock::deps::fleet::Mock::changes`), until the mock stops.
 /// Each goal of the node starts a follow ([`ScriptedFleet::follow`]), whose
 /// feedback is each step it gives, its listing first: a listing lists the
-/// robot with no instance and its lease, held by a client on no machine. A
+/// robot, simulated, running on the wall clock and with no instance, and its
+/// lease, on the machine `tests` of the launcher `tests`. A
 /// silent fleet accepts the goal and gives it nothing. A loss fails the goal
 /// with `resource_unavailable` and [`FOLLOW_LOST`]; a cancel of the node
 /// ends it cancelled for [`FOLLOW_CANCELLED`]. Gives the task that serves.
@@ -425,6 +432,10 @@ macro_rules! serve_fleet_changes {
             FOLLOW_CANCELLED, FOLLOW_LOST, FleetStep, FollowStep, IDLE, ScriptedFleet,
         };
 
+        /// The launcher of the listed stack, the option of its robot, and the
+        /// machine of its daemon, of its robot and of each lease holder.
+        const LISTED: &str = "tests";
+
         let mut changes = $changes;
         let fleet: ScriptedFleet = ::std::clone::Clone::clone($fleet);
         let robot = fleet.robot();
@@ -433,18 +444,18 @@ macro_rules! serve_fleet_changes {
             robot: step.robot.clone(),
             revision: step.state.revision,
             listing: Listing {
-                version: ::std::string::String::new(),
-                core_node: ::std::string::String::new(),
-                launcher: ::std::string::String::new(),
+                version: "unknown".to_owned(),
+                core_node: LISTED.to_owned(),
+                launcher: LISTED.to_owned(),
                 halted: step.state.halted_by.is_some(),
                 halted_by: step.state.halted_by.clone().unwrap_or_default(),
                 robots: ::std::vec![ListedRobot {
                     name: robot.clone(),
-                    option: ::std::string::String::new(),
-                    core_node: ::std::string::String::new(),
-                    kind: ::std::string::String::new(),
-                    clock: ::std::string::String::new(),
-                    software: ::std::string::String::new(),
+                    option: LISTED.to_owned(),
+                    core_node: LISTED.to_owned(),
+                    kind: "simulated".to_owned(),
+                    clock: "wall".to_owned(),
+                    software: "running".to_owned(),
                     robot_commander: ::std::string::String::new(),
                     instances: ::std::vec::Vec::new(),
                     contracts: ::std::vec::Vec::new(),
@@ -456,7 +467,7 @@ macro_rules! serve_fleet_changes {
                     .map(|lease| ListedLease {
                         robot: robot.clone(),
                         holder: lease.holder.clone(),
-                        holder_core_node: ::std::string::String::new(),
+                        holder_core_node: LISTED.to_owned(),
                         name: lease.name.clone(),
                         open: false,
                         giver: ::std::string::String::new(),
@@ -503,7 +514,8 @@ macro_rules! serve_fleet_changes {
 /// `check_move`, the service of the fleet mock of the harness of the node
 /// that expands it (`peppygen::mock::deps::fleet::Mock::check_move`), until
 /// the mock stops: each request gets [`ScriptedFleet::check_move`] of the
-/// instance and the robot it names. Gives the task that serves.
+/// instance or the robot it names ([`MoveAsk::of_request`]). Gives the task
+/// that serves.
 ///
 /// ```ignore
 /// control_core::serve_fleet_check_move!(mocks.deps.fleet.check_move, &fleet);
@@ -518,10 +530,7 @@ macro_rules! serve_fleet_check_move {
         let fleet: ScriptedFleet = ::std::clone::Clone::clone($fleet);
         ::tokio::spawn(async move {
             while let Ok((request, responder)) = check_move.next_request(IDLE).await {
-                let answer = fleet.check_move(MoveAsk {
-                    instance: request.instance,
-                    robot: request.robot,
-                });
+                let answer = fleet.check_move(MoveAsk::of_request(request.instance, request.robot));
                 let refusal = answer.refusal.map(|refusal| ResponseDataRefusal {
                     failure_kind: refusal.kind.as_str().to_owned(),
                     message: refusal.message,
@@ -601,7 +610,6 @@ mod tests {
         assert_eq!(fleet.now().halted_by.as_deref(), Some(BY));
         fleet.clear_halt();
         fleet.clear_halt();
-        fleet.end_lease();
         assert_eq!(
             fleet.now(),
             FleetState {
@@ -630,10 +638,31 @@ mod tests {
 
     /// A request of `check_move` that names the instance `instance`.
     fn ask_of(instance: &str) -> MoveAsk {
-        MoveAsk {
-            instance: Some(instance.to_owned()),
-            robot: None,
-        }
+        MoveAsk::Instance(instance.to_owned())
+    }
+
+    #[test]
+    fn a_request_names_its_instance_or_its_robot() {
+        assert_eq!(
+            MoveAsk::of_request(Some("backbone_inst".to_owned()), None),
+            ask_of("backbone_inst")
+        );
+        assert_eq!(
+            MoveAsk::of_request(None, Some(ROBOT.to_owned())),
+            MoveAsk::Robot(ROBOT.to_owned())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "peppy rejects a check_move that names both or neither")]
+    fn a_request_that_names_both_fails_the_test() {
+        MoveAsk::of_request(Some("backbone_inst".to_owned()), Some(ROBOT.to_owned()));
+    }
+
+    #[test]
+    #[should_panic(expected = "peppy rejects a check_move that names both or neither")]
+    fn a_request_that_names_neither_fails_the_test() {
+        MoveAsk::of_request(None, None);
     }
 
     #[test]
@@ -674,10 +703,7 @@ mod tests {
     fn each_check_is_kept_with_what_it_names_in_order() {
         let fleet = ScriptedFleet::open(ROBOT);
         assert_eq!(fleet.asked(), []);
-        let by_robot = MoveAsk {
-            instance: None,
-            robot: Some(ROBOT.to_owned()),
-        };
+        let by_robot = MoveAsk::Robot(ROBOT.to_owned());
         fleet.check_move(ask_of("backbone_inst"));
         fleet.check_move(by_robot.clone());
         assert_eq!(fleet.asked(), [ask_of("backbone_inst"), by_robot]);
@@ -728,20 +754,24 @@ mod tests {
         fleet.hold_feed();
         fleet.clear_halt();
         assert_eq!(given(&mut follow).await, [Some((ChangeKind::Listing, 1))]);
-        let mut held = fleet.follow();
+        let mut later = fleet.follow();
         assert_eq!(
-            given(&mut held).await,
-            [Some((ChangeKind::Listing, 1))],
-            "a follow's listing reads the newest step the feed lets through"
+            given(&mut later).await,
+            [Some((ChangeKind::Listing, 3))],
+            "a follow's listing reads the fleet as it stands"
         );
+        fleet.start_lease("director_inst", "run 7");
+        assert_eq!(given(&mut later).await, [], "the hold keeps a later step");
         fleet.release_feed();
         assert_eq!(
             given(&mut follow).await,
             [
                 Some((ChangeKind::HaltStart, 2)),
-                Some((ChangeKind::HaltEnd, 3))
+                Some((ChangeKind::HaltEnd, 3)),
+                Some((ChangeKind::LeaseStart, 4))
             ]
         );
+        assert_eq!(given(&mut later).await, [Some((ChangeKind::LeaseStart, 4))]);
     }
 
     #[tokio::test]
