@@ -198,3 +198,94 @@ def test_quota_in_the_run_incidents_is_an_infrastructure_failure(tmp_path):
     result, infra = studio_result({"log": str(log), "report": None, "timed_out": False, "exit_code": 0, "wall_s": 30.0, "conversation": conversation})
     assert result["workflow_ending"] == "aborted"
     assert infra["stage"] == "robot_brain_quota" and "429" in infra["lines"][0]
+
+
+class FakeWorkflowEndpoint:
+    """McpClient of workflow_controls: each workflow.runs answers the next of
+    `listings` (the last one repeats; None: the endpoint does not answer);
+    records each abort and each client it closes."""
+
+    listings: list = []
+    aborted: list[str] = []
+    opened = 0
+    closed = 0
+
+    def __init__(self, endpoint, timeout_s=30.0):
+        type(self).opened += 1
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        type(self).closed += 1
+
+    async def run_tool(self, name, args, *, deadline_s=None):
+        from brainlib.errors import UNAVAILABLE
+
+        from intelligence_eval.mcp import McpToolError
+
+        if name == "workflow.runs":
+            runs = self.listings.pop(0) if len(self.listings) > 1 else self.listings[0]
+            if runs is None:
+                raise McpToolError(name, UNAVAILABLE, "transport", "cannot reach the director")
+            return {"runs": runs}
+        self.aborted.append(args["run"])
+        return {"run": args["run"], "state": "aborted"}
+
+
+def workflow_endpoint(monkeypatch, *listings):
+    from intelligence_eval import baseline
+
+    endpoint = type("Endpoint", (FakeWorkflowEndpoint,), {"listings": list(listings), "aborted": [], "opened": 0, "closed": 0})
+    monkeypatch.setattr(baseline, "McpClient", endpoint)
+    return endpoint
+
+
+async def test_a_listing_that_fails_is_unknown_not_empty(monkeypatch):
+    from intelligence_eval.baseline import abort_own_runs, list_runs
+
+    endpoint = workflow_endpoint(monkeypatch, None)
+    assert await list_runs("http://workflow") is None
+    # Its own listing failed: nothing is aborted, a run of another client included.
+    assert await abort_own_runs("http://workflow", set()) is None
+    assert endpoint.aborted == [] and endpoint.opened == endpoint.closed == 2
+
+
+async def test_only_the_open_runs_of_the_episode_are_aborted(monkeypatch):
+    from intelligence_eval.baseline import abort_own_runs
+
+    endpoint = workflow_endpoint(monkeypatch, [{"run": "r1", "state": "running"}, {"run": "r2", "state": "running"}, {"run": "r3", "state": "completed"}])
+    answers = await abort_own_runs("http://workflow", {"r1"})
+    assert endpoint.aborted == ["r2"] and answers == [{"run": "r2", "answer": {"run": "r2", "state": "aborted"}}]
+    assert endpoint.opened == endpoint.closed == 2
+
+
+def blocking_eval(tmp_path):
+    """An eval program that runs until it is killed."""
+    program = tmp_path / "eval"
+    program.write_text("#!/bin/sh\nexec sleep 1000\n")
+    program.chmod(0o755)
+    return StudioConfig(eval_bin=program, config=tmp_path / "c.json5", secrets_file=tmp_path / "none.env", workflow_endpoint="http://workflow")
+
+
+async def test_a_timed_out_episode_aborts_nothing_when_the_runs_before_it_are_unknown(tmp_path, monkeypatch):
+    from intelligence_eval.baseline import run_studio
+
+    endpoint = workflow_endpoint(monkeypatch, None, [{"run": "r1", "state": "running"}])
+    record = await run_studio(blocking_eval(tmp_path), {"id": "ie_t1_s0"}, tmp_path / "work", 0.0)
+    assert record["timed_out"] and record["foreign_open_runs"] is None
+    assert record["aborted_runs"] is None and "unknown" in record["abort_skipped"]
+    # Only the listing before the episode was asked.
+    assert endpoint.opened == endpoint.closed == 1 and endpoint.aborted == []
+
+
+async def test_a_timed_out_episode_aborts_the_runs_it_started(tmp_path, monkeypatch):
+    from intelligence_eval.baseline import run_studio
+
+    before = [{"run": "r1", "state": "running", "workflow": "other", "started_by": "studio-chat"}]
+    endpoint = workflow_endpoint(monkeypatch, before, before + [{"run": "r2", "state": "suspended"}])
+    record = await run_studio(blocking_eval(tmp_path), {"id": "ie_t1_s0"}, tmp_path / "work", 0.0)
+    assert record["foreign_open_runs"] == [{"run": "r1", "workflow": "other", "state": "running", "started_by": "studio-chat"}]
+    # r1 was there before the episode: only the episode's r2 is aborted.
+    assert endpoint.aborted == ["r2"] and [entry["run"] for entry in record["aborted_runs"]] == ["r2"]
+    assert "abort_skipped" not in record and endpoint.opened == endpoint.closed == 3

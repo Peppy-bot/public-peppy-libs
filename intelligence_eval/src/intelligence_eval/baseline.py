@@ -19,8 +19,10 @@ check at least; the baseline's verdict comes from this package's judges, not
 from that check.
 
 `run_studio` runs the eval program on that scenario, kills it after the
-episode's time budget (then aborts any run the director still runs), and reads
-its `report.json`. `studio_result` turns that report into a result of the
+episode's time budget (then aborts each run of the episode that the director
+still runs), and reads its `report.json`. The runs of the episode are those
+that the director did not list before the eval program started; when that
+listing failed, they are unknown and no run is aborted. `studio_result` turns that report into a result of the
 same shape as a Brain task's result, so that `report` summarizes both.
 """
 
@@ -37,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .mcp import McpClient, McpToolError
 from .reach import required_places
 from .tasks import Scenario
 
@@ -115,14 +118,13 @@ def read_secrets(path: Path) -> dict:
     return values
 
 
-async def list_runs(endpoint: str) -> list[dict]:
-    """The director's runs (`workflow.runs`); empty when it does not answer."""
-    from .mcp import McpClient
-
-    try:
-        listing = await McpClient(endpoint, timeout_s=30.0).run_tool("workflow.runs", {}, deadline_s=30.0)
-    except Exception:
-        return []
+async def list_runs(endpoint: str) -> list[dict] | None:
+    """The director's runs (`workflow.runs`); None when it does not answer."""
+    async with McpClient(endpoint, timeout_s=30.0) as client:
+        try:
+            listing = await client.run_tool("workflow.runs", {}, deadline_s=30.0)
+        except McpToolError:
+            return None
     return list(listing.get("runs") or [])
 
 
@@ -131,22 +133,24 @@ def open_runs(runs: list[dict]) -> list[dict]:
     return [run for run in runs if str(run.get("state") or "") not in ENDED_STATES]
 
 
-async def abort_own_runs(endpoint: str, before: set[str]) -> list[dict]:
+async def abort_own_runs(endpoint: str, before: set[str]) -> list[dict] | None:
     """Abort each run of the director that has not ended and that the
     episode started (not in `before`, the run ids listed before the eval
-    program started); other clients' runs are never touched."""
-    from .mcp import McpClient
-
-    client = McpClient(endpoint, timeout_s=30.0)
+    program started); other clients' runs are never touched. None, and
+    nothing aborted, when the director does not list its runs."""
+    runs = await list_runs(endpoint)
+    if runs is None:
+        return None
     answers = []
-    for run in open_runs(await list_runs(endpoint)):
-        run_id = str(run.get("run") or "")
-        if not run_id or run_id in before:
-            continue
-        try:
-            answers.append({"run": run_id, "answer": await client.run_tool("workflow.abort", {"run": run_id}, deadline_s=60.0)})
-        except Exception as error:
-            answers.append({"run": run_id, "error": f"{type(error).__name__}: {error}"})
+    async with McpClient(endpoint, timeout_s=30.0) as client:
+        for run in open_runs(runs):
+            run_id = str(run.get("run") or "")
+            if not run_id or run_id in before:
+                continue
+            try:
+                answers.append({"run": run_id, "answer": await client.run_tool("workflow.abort", {"run": run_id}, deadline_s=60.0)})
+            except McpToolError as error:
+                answers.append({"run": run_id, "error": f"{type(error).__name__}: {error}"})
     return answers
 
 
@@ -160,15 +164,14 @@ async def run_studio(studio: StudioConfig, scenario: dict, work_dir: Path, timeo
         shutil.rmtree(out)
     log_path = work_dir / "eval.log"
     env = {**os.environ, **{key: value for key, value in read_secrets(studio.secrets_file).items() if key.startswith("STUDIO_CHAT_")}, **studio.extra_env}
-    # The baseline never reaches the Brain.
-    env.pop("STUDIO_CHAT_INTELLIGENCE_BRAIN_URL", None)
     command = [str(studio.eval_bin), "--config", str(studio.config), "--scenarios", str(scenarios_path), "--only", scenario["id"], "--runs", "1", "--out", str(out)]
     record: dict = {"command": command[1:], "log": str(log_path), "report_dir": str(out), "timed_out": False}
     runs_before = await list_runs(studio.workflow_endpoint)
+    before = None if runs_before is None else {str(run.get("run")) for run in runs_before}
     # A run of another client that holds the setup claim makes every apply
-    # of the eval program fail (`claimed`): an infrastructure failure.
-    record["foreign_open_runs"] = [{key: run.get(key) for key in ("run", "workflow", "state", "started_by")} for run in open_runs(runs_before)]
-    before = {str(run.get("run")) for run in runs_before}
+    # of the eval program fail (`claimed`): an infrastructure failure. None:
+    # the runs before the episode are unknown.
+    record["foreign_open_runs"] = None if runs_before is None else [{key: run.get(key) for key in ("run", "workflow", "state", "started_by")} for run in open_runs(runs_before)]
     started = time.monotonic()
     with log_path.open("w") as log:
         process = await asyncio.create_subprocess_exec(*command, stdout=log, stderr=asyncio.subprocess.STDOUT, env=env, start_new_session=True)
@@ -183,7 +186,10 @@ async def run_studio(studio: StudioConfig, scenario: dict, work_dir: Path, timeo
                 os.killpg(process.pid, signal.SIGKILL)
                 await process.wait()
             record["exit_code"] = process.returncode
-            record["aborted_runs"] = await abort_own_runs(studio.workflow_endpoint, before)
+            # Without the runs from before the episode, no run is known to be its own.
+            record["aborted_runs"] = None if before is None else await abort_own_runs(studio.workflow_endpoint, before)
+            if record["aborted_runs"] is None:
+                record["abort_skipped"] = "workflow.runs did not answer, so the runs of the episode are unknown"
     record["wall_s"] = round(time.monotonic() - started, 2)
     report_path = out / "report.json"
     record["report"] = json.loads(report_path.read_text()) if report_path.exists() else None
