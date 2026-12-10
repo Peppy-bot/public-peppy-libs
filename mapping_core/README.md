@@ -38,12 +38,12 @@ or messaging dependencies; the library takes 2-D scans and names no sensor.
   temporary directory, flushing it and renaming it over the claim; it loads a map; and it
   removes one by renaming its directory before deleting it. A listing gives a whole map of a
   name or none; a save that stops before its rename leaves a claimed directory, which lists
-  no map, refuses a load and holds the name until a removal frees it. A map's zones
-  (`SavedZone`: a name, keepout or speed with its `max_speed_m_s`, and a polygon's points in
-  the map's frame) are the file `zones.json` in the map's directory: `replace_zones` writes
-  them, in their order, into a temporary file, flushes it and renames it over the file, no
-  zones removing it; `zones` reads them, none for a map with no file; and they go with the
-  map when it is removed.
+  no map, refuses a load and holds the name until a removal frees it. A map's zones are the
+  file `zones.json` in the map's directory, each zone of the caller's serde type, such as
+  navigation_core's `Zone`: `replace_zones` writes them, in their order, into a temporary
+  file, flushes it and renames it over the file, no zones removing it; `zones` reads them,
+  each parsed by its type, none for a map with no file; and they go with the map when it
+  is removed.
 - `Localization` keeps the base's pose in a map as slam_toolbox does in its localization
   mode: each scan added to the graph, linked and its loops closed, and the oldest added
   scan beyond the buffer dropped. It starts from an `InitialPose` with a search radius and a

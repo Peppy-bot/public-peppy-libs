@@ -28,7 +28,8 @@
 //! no map's name, and no directory of the store has the name when a writer takes it, so a
 //! save or a removal never writes into a temporary directory that an earlier writer left.
 //!
-//! A map's zones are the file `zones.json` in the map's directory ([`crate::saved_zones`]); a
+//! A map's zones are the file `zones.json` in the map's directory ([`crate::saved_zones`]),
+//! each zone of the caller's type, which parses it as the store reads it; a
 //! map with no zones has no such file. A replacement of the zones writes them into a
 //! temporary file of the map's directory, flushes it to the disk and renames it over the
 //! file, so a read gives the whole old zones or the whole new ones; the temporary file's name
@@ -36,7 +37,9 @@
 //! directories. The zones go with the map's directory when the map is removed.
 
 use crate::saved_map::{LoadError, MapSummary, RoomMap, SaveError};
-use crate::saved_zones::{NotFiniteZone, SavedZone, ZONES_FILE, parse_zones, zones_text};
+use crate::saved_zones::{ZONES_FILE, parse_zones, zones_text};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -153,8 +156,8 @@ pub enum StoreError {
         path: PathBuf,
         error: String,
     },
-    #[error(transparent)]
-    NotFiniteZone(#[from] NotFiniteZone),
+    #[error("the zones of the saved map {name} do not serialize: {error}")]
+    ZonesText { name: MapName, error: String },
 }
 
 impl MapStore {
@@ -262,9 +265,9 @@ impl MapStore {
         Ok(())
     }
 
-    /// The zones of the saved map named `name`, in their order; none when the map has no
-    /// zones file.
-    pub fn zones(&self, name: &MapName) -> Result<Vec<SavedZone>, StoreError> {
+    /// The zones of the saved map named `name`, in their order, each parsed as a `T`; none
+    /// when the map has no zones file.
+    pub fn zones<T: DeserializeOwned>(&self, name: &MapName) -> Result<Vec<T>, StoreError> {
         self.found(name)?;
         let path = self.path_of(name).join(ZONES_FILE);
         let bytes = match fs::read(&path) {
@@ -283,7 +286,11 @@ impl MapStore {
     /// `zones`, in their order; no zones removes the map's zones file. Once the file is
     /// renamed into place, or removed, the zones are replaced: a failed flush of the map's
     /// directory after it is logged.
-    pub fn replace_zones(&self, name: &MapName, zones: &[SavedZone]) -> Result<(), StoreError> {
+    pub fn replace_zones<T: Serialize>(
+        &self,
+        name: &MapName,
+        zones: &[T],
+    ) -> Result<(), StoreError> {
         self.found(name)?;
         let directory = self.path_of(name);
         RoomMap::load_summary(&directory).map_err(|error| StoreError::Load {
@@ -298,7 +305,11 @@ impl MapStore {
                 Ok(()) => {}
             }
         } else {
-            write_file_into_place(&path, zones_text(zones)?.as_bytes())?;
+            let text = zones_text(zones).map_err(|error| StoreError::ZonesText {
+                name: name.clone(),
+                error: error.to_string(),
+            })?;
+            write_file_into_place(&path, text.as_bytes())?;
         }
         if let Err(error) = sync(&directory) {
             warn!(

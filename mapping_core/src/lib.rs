@@ -36,7 +36,7 @@
 //!   description, and the grid as Nav2's map saver writes a trinary map.
 //! - [`MapStore`]: maps saved by [`MapName`] in one directory, as room_map:v1 keeps them,
 //!   listed by name with each one's summary, each save and removal whole or not at all, and
-//!   each map's zones ([`SavedZone`]), replaced whole and removed with the map.
+//!   each map's zones, of the caller's zone type, replaced whole and removed with the map.
 //! - [`Localization`]: the base's pose in a map, kept as slam_toolbox keeps it in its
 //!   localization mode, from an [`InitialPose`] and its search, from an estimate, or from
 //!   a mapping's estimate. Each [`MapPose`] carries the standard deviations of its match,
@@ -101,5 +101,4 @@ pub use mapping::{FinishError, Mapping, MappingError, MappingParameters, Paramet
 pub use occupancy_grid::{CellState, GridError, GridExtent, MapSaverFiles, OccupancyGrid};
 pub use placed_scan::PlacedScan;
 pub use saved_map::{LoadError, MapSummary, RoomMap, SaveError};
-pub use saved_zones::{NotFiniteZone, SavedZone, SavedZoneKind};
 pub use scan_matcher::MatcherError;

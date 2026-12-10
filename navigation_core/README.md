@@ -30,7 +30,9 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
 - `costmap` composes an obstacle layer, over a saved grid when one is loaded, and inflates
   them, as Nav2's layered cost map composes its layers.
 - `zones` holds a map's zones (`Zone`): a name, keepout or speed with its `max_speed_m_s`,
-  and a polygon (`ZonePolygon`) of three finite points or more in the map's frame.
+  and a polygon (`ZonePolygon`) of three finite points or more in the map's frame. A zone
+  serializes to the record a map's zones file holds, and deserializes only from a record
+  whose polygon and speed parse.
 - `mask` holds a value a cell over a `GridGeometry` (`Mask`) and draws a polygon on it as
   Nav2's vector object server draws a shape (`Mask::put_fill`, `Shape::putFill`): the cells
   whose centers lie inside the polygon, each taking the polygon's value as the server's
