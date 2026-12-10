@@ -1,0 +1,62 @@
+# intelligence_eval
+
+The trusted evaluator of the Real-time Intelligence Brain (the node `task_director`). It stands seeded tabletop scenarios up in the simulation, gives each instruction to the system under test, judges the outcome from simulator ground truth with independent judges, and writes reports. It is the only one of the two that reads ground truth: the Brain never sees it.
+
+## Endpoints
+
+The evaluator is an MCP client (`mcp.py`) of these endpoints, each on the loopback interface:
+
+| Endpoint | Default | Use |
+|---|---|---|
+| `simulation:v1` | `http://127.0.0.1:8902/simulation/v1/mcp` (`--sim`) | worlds, ground truth, disruptions; the evaluator alone |
+| `robot_control:v1` | `http://127.0.0.1:8900/robot_control/v1/mcp` (`--robot-endpoint`) | chest pictures, the cleanup before an episode, the dry-run reach probe |
+| `task_controls:v1` | `http://127.0.0.1:8905/task_controls/v1/mcp` (`--task-endpoint`) | the Brain's tasks |
+| `workflow_controls:v1` | `http://127.0.0.1:8904/workflow_controls/v1/mcp` | the runs of the Studio Chat workflow baseline |
+
+## A Brain episode
+
+`task_client.py` runs each task with `task.run` inside the call, as Studio Chat does: the arguments are the instruction, the robot, the options as JSON text and `started_by` `evaluation`. The Brain refuses an unknown option or a value of the wrong kind; `--options key=value` gives them (for example `mode=direct_tools`, `max_wall_s=600`, `brain_backend=off`).
+
+- Each progress event of the call is one feedback message of the task (`task`, `event`, `message`, `details`). The evaluator stores each one as a line of `episodes/<episode>.events.jsonl`.
+- The result of the episode is the task's result.json: from the answer of the call for a verdict or a cancelled task, and from the details of the last event, `task_ends`, for a failed goal. The failure of the goal (`failure_kind` and `message`) goes to the record too.
+- When the evaluator's time limit passes (the task's `max_wall_s`, else 900 s, plus a grace of 120 s), the evaluator stops the task with `task.stop` and waits for the call to end. When the call breaks, it reads `task.status` until the task ended, and stops the task at the time limit.
+- A task that gives no event, a request the Brain refuses as `rejected`, and a task that ends `task_refused` (another client leases the robot, the stack is halted, the fleet lists no such robot, or the director has no model) are infrastructure failures: the Brain never moved the robot.
+
+The Studio Chat workflow baseline (`baseline.py`) runs the same episodes through the platform's eval program instead, and never reaches the Brain: a configuration of the eval program that names `task_controls` is refused.
+
+## Commands
+
+```bash
+uv run intelligence-eval run --suite dev --families T1 --out <run dir>
+uv run intelligence-eval full --batch 1 --label <label>
+uv run intelligence-eval validate --suite dev
+uv run intelligence-eval report --out <run dir>
+uv run intelligence-eval compare <run dir> <run dir>
+uv run intelligence-eval scenarios --suite dev
+```
+
+The offline analyses of run records read the episode records alone:
+
+```bash
+uv run intelligence-eval numbers <run dir> [--system brain] [--json <file>] [--markdown <file>]
+uv run intelligence-eval matched-scenes <run dir> <run dir> [--group manipulation]
+uv run intelligence-eval rejudge <run dir> [--out <file>]
+```
+
+- `numbers`: per system, the model use, latencies, tool failures and recovery (a task meant to succeed that the judge passed after at least one failed cell).
+- `matched-scenes`: the judge successes of two runs over the episodes both have, and over those that ran the same scene (layout attempt, instruction and placements), with the exact McNemar test.
+- `rejudge`: the stored episodes judged again with the current judge, and where the verdict differs.
+
+## The simulation lock and the evaluation directory
+
+Other clients use the same simulation. `run` and `full` hold an exclusive lock on a lock file for each episode, and `validate` for each scenario (`lock.py`). The lock file is `--sim-lock`, else `$INTELLIGENCE_EVAL_SIM_LOCK`; without either, no lock is taken. A live test locks the same file, for example `flock "$INTELLIGENCE_EVAL_SIM_LOCK" <command>`.
+
+The evaluation directory (held-out seeds, results) is `--eval-root`, else `$INTELLIGENCE_EVAL_ROOT`, else `intelligence-workspace/evaluation` of the first parent directory that has one.
+
+## Tests
+
+```bash
+uv run pytest -q
+```
+
+The tests run offline against in-process fakes of the simulation, the robot endpoint and the Brain's task_controls endpoint.
