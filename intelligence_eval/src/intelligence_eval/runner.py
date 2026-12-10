@@ -8,9 +8,12 @@ Studio Chat workflow baseline, through the platform's eval program
 One rollout per scenario. A world whose layout the simulation does not stand
 up as planned (the apply fails, or objects do not settle upright on the table
 where the layout put them) is rejected before the Brain sees it, and the next
-layout attempt of the same seed is drawn; each rejection is recorded. An
-episode is never retried: an infrastructure failure during it is recorded as
-such.
+layout attempt of the same seed is drawn; each rejection is recorded. The
+reach probe's planner boxes carry objects' ground-truth centres and sizes:
+after the layout stands, every one still in the planner's scene is removed,
+and one that stays ends the episode as an infrastructure failure before the
+system under test starts. An episode is never retried: an infrastructure
+failure during it is recorded as such.
 """
 
 from __future__ import annotations
@@ -441,11 +444,23 @@ async def run_episode(sim: Sim, robot: McpClient, brain: BrainClient | None, fam
                 record["status"] = "infrastructure_failure"
                 record["infrastructure_failure"] = {"stage": "layout_from", "message": source["problem"]}
                 return record
-        prepared, rejections = await prepare(
-            sim, family, seed, ReachProbe(robot, config.robot) if config.reach_probe else None, attempt=source["attempt"] if source else None
-        )
+        probe = ReachProbe(robot, config.robot) if config.reach_probe else None
+        prepared, rejections = await prepare(sim, family, seed, probe, attempt=source["attempt"] if source else None)
         record["layout_rejections"] = rejections
         record["timings"]["prepare_s"] = round(time.monotonic() - started, 2)
+        if probe is not None:
+            # A probe box holds an object's ground-truth centre and size: none
+            # may stay in the planner's scene, which the system under test reads.
+            scene = await probe.clear_scene()
+            record["reach_probe_scene"] = scene
+            if prepared is not None and prepared.reach is not None:
+                prepared.reach["failed_removals"] = scene["failed_removals"]
+            if prepared is not None and not scene["clean"]:
+                record["status"] = "infrastructure_failure"
+                record["reach_probe"] = prepared.reach
+                left = ", ".join(scene["remaining"]) or "unknown"
+                record["infrastructure_failure"] = {"stage": "reach_probe_scene", "message": f"the reach probe's boxes stay in the planner's scene ({left}): {scene['error'] or 'removal refused'}"}
+                return record
         if prepared is None:
             record["status"] = "infrastructure_failure"
             held = [rejection for rejection in rejections if rejection.get("failure_kind") in HELD_SETUP_KINDS]

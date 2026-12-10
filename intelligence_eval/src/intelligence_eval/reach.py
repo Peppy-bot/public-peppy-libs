@@ -27,6 +27,12 @@ every other try failed: the probe counts such a pick as pickable and marks
 it `last_resort`. Each place target needs a plan to a point 12 cm over its
 top. Nothing moves the robot.
 
+A box whose removal the planner refuses is recorded: in `removal_failures`
+and in its pick's record (`scene_box_removal_failed`). Such a box holds an
+object's ground-truth centre and size, so `clear_scene` removes every probe
+box still in the scene before the system under test starts, and says
+whether the scene is clean (see `runner.run_episode`).
+
 A positive scenario whose required pick or place no arm reaches is rejected
 (see `runner.prepare`). T5's hidden item stands closer to its occluder than
 the planner's clearance, so `runner.t5_reach` probes the occluder's pick in
@@ -173,12 +179,19 @@ def to_base(point: tuple[float, float, float], base_position: list[float], base_
     return [float(value) for value in rotation.T @ (np.asarray(point, dtype=float) - np.asarray(base_position, dtype=float))]
 
 
+def probe_boxes(scene: dict) -> list[str]:
+    """The ids of the probe's boxes in a planning scene."""
+    return [str(entry.get("id")) for entry in scene.get("objects") or [] if str(entry.get("id", "")).startswith(SCENE_PREFIX)]
+
+
 class ReachProbe:
     def __init__(self, robot: McpClient, robot_name: str = "alpha"):
         self.robot = robot
         self.robot_name = robot_name
         self.gateway = RobotGateway(robot, robot_name, EventLog(None))
         self._cleared = False
+        # Every box removal the planner refused: {id, failure_kind, message}.
+        self.removal_failures: list[dict] = []
 
     async def _arm(self, arm: str) -> dict:
         info = await self.gateway.info()
@@ -218,13 +231,18 @@ class ReachProbe:
             return None
         return object_id
 
-    async def _remove_box(self, object_id: str | None) -> None:
+    async def _remove_box(self, object_id: str | None) -> dict | None:
+        """Remove a box of the probe; the failure when the planner refused
+        (also kept in `removal_failures`), else None."""
         if object_id is None:
-            return
+            return None
         try:
             await self.gateway.apply_collision_objects([{"id": object_id, "operation": "remove", "shapes": []}])
-        except RobotError:
-            pass
+        except RobotError as error:
+            failure = {"id": object_id, "failure_kind": error.failure_kind, "message": error.message[:300]}
+            self.removal_failures.append(failure)
+            return failure
+        return None
 
     async def refresh_map(self) -> None:
         """Empty the planner's depth map so that it fills again from fresh
@@ -280,6 +298,26 @@ class ReachProbe:
             await self._remove_box(object_id)
         return stale
 
+    async def clear_scene(self) -> dict:
+        """Remove every probe box (`SCENE_PREFIX`) still in the planner's
+        scene and read the scene again. `remaining`: the probe boxes still
+        there; `error`: why the scene could not be read or changed;
+        `failed_removals`: every removal of this probe the planner refused,
+        earlier ones included; `clean`: the scene holds no probe box."""
+        record: dict = {"removed": [], "remaining": [], "error": None}
+        try:
+            found = probe_boxes(await self.gateway.get_planning_scene())
+            for object_id in found:
+                if await self._remove_box(object_id) is None:
+                    record["removed"].append(object_id)
+            if found:
+                record["remaining"] = probe_boxes(await self.gateway.get_planning_scene())
+        except RobotError as error:
+            record["error"] = f"{error.operation}: {error.outcome} {error.failure_kind}: {error.message[:300]}"
+        record["failed_removals"] = list(self.removal_failures)
+        record["clean"] = record["error"] is None and not record["remaining"]
+        return record
+
     async def pick(self, snapshot: Snapshot, name: str, base_position: list[float], base_orientation: list[float]) -> dict:
         if not self._cleared:
             self._cleared = True
@@ -295,9 +333,12 @@ class ReachProbe:
         heights = {"top": numbers["top"] + dz, "highest": highest_z + dz}
         box = await self._add_box(name, state, base_position, base_orientation)
         try:
-            return await self._pick_tries(name, grasp, pre, heights, box is not None, numbers, yaw_of(base_orientation))
+            result = await self._pick_tries(name, grasp, pre, heights, box is not None, numbers, yaw_of(base_orientation))
         finally:
-            await self._remove_box(box)
+            removal = await self._remove_box(box)
+        if removal is not None:
+            result["scene_box_removal_failed"] = removal
+        return result
 
     async def _configuration(self, arm: str, pre: list[float], heading: float | None, grasp: list[float]) -> dict:
         """`skills._configuration_for_line`: dry-run plans to the pre-grasp,

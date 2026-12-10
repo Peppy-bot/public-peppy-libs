@@ -281,6 +281,9 @@ class RejectingProbe:
     async def scenario(self, check, snapshot, position, orientation):
         return {"ok": False, "unreachable": ["everything"], "picks": [], "places": []}
 
+    async def clear_scene(self):
+        return {"removed": [], "remaining": [], "error": None, "failed_removals": [], "clean": True}
+
 
 async def test_layout_from_runs_the_scene_of_another_run_without_redrawing(tmp_path, monkeypatch):
     from intelligence_eval import runner
