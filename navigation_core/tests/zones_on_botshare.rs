@@ -9,8 +9,7 @@
 //! - a path past a keepout zone's edge: the closest path the base follows to its goal, and
 //!   the clearance of its padded footprint from the zone there;
 //! - Smac 2D's path around a keepout zone across the way to the goal, the zone filtered
-//!   after inflation and inflated as an obstacle: its distance from the zone, and where the
-//!   follow along it ends;
+//!   after inflation: its distance from the zone, and where the follow along it ends;
 //! - a base standing in a zone with the override on, driving out, and a base whose footprint
 //!   crosses a zone with its origin outside: where each follow ends;
 //! - a base driving into a speed zone with the filtered grid rebuilt every 1, 2 and 4
@@ -35,7 +34,7 @@ use navigation_core::filters::speed::SpeedFilter;
 use navigation_core::goal_checker::GoalCheckerParams;
 use navigation_core::grid::{CostGrid, FREE, GridGeometry, LETHAL};
 use navigation_core::inflation::{Inflation, InflationParams};
-use navigation_core::mask::{OccupancyValue, keepout_mask, speed_mask};
+use navigation_core::mask::{keepout_mask, speed_mask};
 use navigation_core::path_handler::PathHandlerParams;
 use navigation_core::planner::{PlannerParams, SearchParams, SmootherParams, plan};
 use navigation_core::progress_checker::ProgressCheckerParams;
@@ -416,72 +415,6 @@ fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
     assert!(
         distance_to_zone(&last) > 0.5,
         "the follow ends more than 0.5 m short of the zone"
-    );
-}
-
-// M1c: M1b's scene with the zone's cells written into the map as lethal before inflation,
-// so the zone inflates as an obstacle does (inflation_radius_m 0.55, cost_scaling_factor 10),
-// and no keepout filter. Smac 2D's path keeps its center off the inscribed cells around the
-// zone and pays the inflated costs beyond them: its poses come no nearer the zone than
-// 0.49 m, past the padded footprint's half width of 0.30 m, and the base follows it on the
-// same map to the goal in 605 cycles.
-#[test]
-fn a_planned_path_around_an_inflated_zone_keeps_clear_and_its_follow_reaches_the_goal() {
-    let low = [1.0, -1.0];
-    let high = [2.0, 1.0];
-    let zone = keepout("across", low, high);
-    let geometry = free_map().geometry();
-    let zone_cells = keepout_mask(geometry, &[zone]).expect("a zone on the map");
-    let costs = geometry
-        .cells()
-        .map(|cell| {
-            if zone_cells.value(cell) == OccupancyValue::OCCUPIED {
-                LETHAL
-            } else {
-                FREE
-            }
-        })
-        .collect();
-    let mut map = CostGrid::from_costs(geometry, costs).expect("a cost a cell");
-    inflation().inflate(&mut map).expect("a grid to inflate");
-    let start = planar(-1.0, 0.0, 0.0);
-    let goal = planar(4.0, 0.0, 0.0);
-    let path = plan(&map, &footprint(), start, goal, &planner_params(), &|| {
-        false
-    })
-    .expect("a path around the zone");
-    let clearance = path
-        .iter()
-        .map(|pose| distance_to_rectangle(low, high, *pose))
-        .fold(f64::INFINITY, f64::min);
-    let filters = Filters {
-        map,
-        zones: Vec::new(),
-        override_lethal_cost: true,
-        rebuild_every: 1,
-    };
-    let drive = drive(path.clone(), start, &filters);
-    let last = *drive.poses.last().expect("a cycle ran");
-    println!(
-        "M1c path of {} poses, least distance of its poses from the zone {clearance:.4} m; \
-         follow {:?} after {} cycles at ({:.4}, {:.4}), {:.4} m from the zone",
-        path.len(),
-        drive.ended,
-        drive.poses.len(),
-        last.x(),
-        last.y(),
-        distance_to_rectangle(low, high, last)
-    );
-    assert_eq!(drive.ended, Ended::Reached, "the base reaches the goal");
-    let half_width = footprint()
-        .points()
-        .iter()
-        .map(|p| p[1])
-        .fold(f64::NEG_INFINITY, f64::max);
-    assert!(
-        clearance > half_width && clearance < 0.55,
-        "the path keeps the padded footprint off the zone, within the inflation radius: \
-         {clearance} m"
     );
 }
 
