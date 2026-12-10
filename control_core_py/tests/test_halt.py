@@ -1,36 +1,45 @@
-"""Tests of control_core_py.halt, the cases of control_core::halt's. The property test of the
-Rust suite runs here over seeded sequences of writes."""
+"""Tests of control_core_py.halt, the cases of control_core::halt's."""
 
 from __future__ import annotations
 
 import asyncio
-import random
+from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
+from control_core_py import halt
 from control_core_py.halt import (
+    FOLLOW_RETRY_S,
     NO_LISTING_REASON,
     Change,
     Clear,
+    Cleared,
+    Entered,
     FeedEvent,
     Halted,
     HaltGate,
     HaltReading,
     HaltState,
     HoldEdge,
+    HoldRefusal,
+    HoldRefusalKind,
     Listing,
     Lost,
     MoveCheck,
     NoListing,
     halt_reason,
     hold_reason,
-    holds,
     parse_feed_event,
+    refusal,
 )
 from control_core_py.robot_leases import MoveRefusalKind, UnknownChangeKind, UnknownMoveRefusalKind
 
 BY = "mcp_inst"
 HALTED = Halted(BY)
+ENTERED_HALTED = Entered(HALTED)
 
 
 def listing(revision: int, halted_by: str | None) -> Listing:
@@ -48,6 +57,11 @@ def listed(revision: int, halted_by: str | None) -> HaltGate:
     return gate
 
 
+def confirm_now(gate: HaltGate, check: MoveCheck) -> HoldEdge | None:
+    """Counts `check` in `gate` as asked now."""
+    return gate.confirm(gate.ticket(), check)
+
+
 async def has_first_listing(gate: HaltGate) -> bool:
     """Whether `gate` has had its first listing: its wait returns at its first step."""
     waiting = asyncio.ensure_future(gate.first_listing())
@@ -62,27 +76,35 @@ def test_the_halt_reason_names_the_client_and_the_clear():
     assert halt_reason("") == "the stack is halted until peppy fleet clear-halt"
 
 
+def test_each_holding_state_gives_the_refusal_the_contracts_state():
+    assert refusal(Clear()) is None
+    assert hold_reason(Clear()) is None
+    assert refusal(HALTED) == HoldRefusal(HoldRefusalKind.HALTED, halt_reason(BY))
+    assert hold_reason(HALTED) == halt_reason(BY)
+    no_listing = (
+        "the backbone has no fleet listing: it holds the robot until the daemon answers;"
+        " `peppy fleet list` tells whether the stack is halted or the backbone has no fleet listing"
+    )
+    assert refusal(NoListing()) == HoldRefusal(HoldRefusalKind.RESOURCE_UNAVAILABLE, no_listing)
+    assert hold_reason(NoListing()) == no_listing == NO_LISTING_REASON
+    assert [kind.value for kind in HoldRefusalKind] == ["halted", "resource_unavailable"]
+
+
 def test_a_new_gate_holds_for_want_of_a_listing():
     gate = HaltGate()
     assert gate.state() == NoListing()
     assert gate.holds()
-    assert holds(gate.state())
-    assert hold_reason(gate.state()) == (
-        "the backbone has no fleet listing: it holds the robot until the daemon answers"
-    )
 
 
-def test_a_clear_listing_ends_the_hold_and_a_halt_starts_it():
+def test_a_clear_listing_ends_the_hold_and_a_halt_starts_it_in_its_state():
     gate = HaltGate()
-    assert gate.follow(listing(1, None)) == HoldEdge.CLEARED
+    assert gate.follow(listing(1, None)) == Cleared()
     assert gate.state() == Clear()
     assert not gate.holds()
-    assert hold_reason(gate.state()) is None
-    assert gate.follow(change(2, BY)) == HoldEdge.ENTERED
+    assert gate.follow(change(2, BY)) == ENTERED_HALTED
     assert gate.state() == HALTED
     assert gate.holds()
-    assert hold_reason(gate.state()) == halt_reason(BY)
-    assert gate.follow(change(3, None)) == HoldEdge.CLEARED
+    assert gate.follow(change(3, None)) == Cleared()
 
 
 def test_a_write_that_keeps_the_hold_gives_no_edge():
@@ -92,7 +114,7 @@ def test_a_write_that_keeps_the_hold_gives_no_edge():
     assert gate.follow(change(2, BY)) is None
     assert gate.follow(Lost()) is None, "a loss of a halted feed keeps the hold"
     assert gate.state() == NoListing()
-    assert gate.follow(listing(3, None)) == HoldEdge.CLEARED
+    assert gate.follow(listing(3, None)) == Cleared()
     assert gate.follow(change(4, None)) is None
 
 
@@ -101,7 +123,7 @@ def test_a_change_no_later_than_the_newest_reading_changes_nothing():
     assert gate.follow(change(5, BY)) is None
     assert gate.follow(change(4, BY)) is None
     assert gate.state() == Clear()
-    assert gate.follow(change(6, BY)) == HoldEdge.ENTERED
+    assert gate.follow(change(6, BY)) == ENTERED_HALTED
 
 
 def test_a_change_with_no_listing_changes_nothing():
@@ -114,59 +136,76 @@ def test_a_change_with_no_listing_changes_nothing():
     assert gate.state() == NoListing()
 
 
-def test_a_lost_feed_holds_until_the_listing_of_the_next_follow():
+def test_a_lost_feed_holds_in_no_listing_until_the_listing_of_the_next_follow():
     gate = listed(1, None)
-    assert gate.follow(Lost()) == HoldEdge.ENTERED
+    assert gate.follow(Lost()) == Entered(NoListing())
     assert gate.state() == NoListing()
-    assert hold_reason(gate.state()) == NO_LISTING_REASON
-    assert gate.follow(listing(2, None)) == HoldEdge.CLEARED
+    assert gate.follow(listing(2, None)) == Cleared()
     assert gate.state() == Clear()
 
 
 def test_each_listing_starts_the_order_of_revisions_afresh():
     gate = listed(9, BY)
-    assert gate.follow(listing(2, None)) == HoldEdge.CLEARED, (
-        "a listing counts whatever its revision"
-    )
-    assert gate.follow(change(3, BY)) == HoldEdge.ENTERED, (
+    assert gate.follow(listing(2, None)) == Cleared(), "a listing counts whatever its revision"
+    assert gate.follow(change(3, BY)) == ENTERED_HALTED, (
         "a change after the listing of revision 2 counts"
     )
 
 
-@pytest.mark.parametrize("refusal", [None, MoveRefusalKind.LEASED, MoveRefusalKind.NOT_LEASED])
-def test_a_check_not_refused_halted_reads_the_stack_clear_at_its_revision(refusal):
+@pytest.mark.parametrize("refused", [None, MoveRefusalKind.LEASED, MoveRefusalKind.NOT_LEASED])
+def test_a_check_not_refused_halted_reads_the_stack_clear_at_its_revision(refused):
     gate = listed(3, BY)
-    assert gate.confirm(MoveCheck(5, refusal)) == HoldEdge.CLEARED
+    assert confirm_now(gate, MoveCheck(5, refused)) == Cleared()
     assert gate.state() == Clear()
     assert gate.follow(change(4, BY)) is None, "a halt older than the check"
     assert gate.follow(change(5, BY)) is None, "a halt of the check's revision"
-    assert gate.follow(change(6, BY)) == HoldEdge.ENTERED
+    assert gate.follow(change(6, BY)) == ENTERED_HALTED
 
 
 def test_a_check_refused_halted_changes_nothing():
     clear = listed(3, None)
-    assert clear.confirm(MoveCheck(5, MoveRefusalKind.HALTED)) is None
+    assert confirm_now(clear, MoveCheck(5, MoveRefusalKind.HALTED)) is None
     assert clear.state() == Clear()
-    assert clear.follow(change(4, BY)) == HoldEdge.ENTERED, "the newest reading stays at revision 3"
+    assert clear.follow(change(4, BY)) == ENTERED_HALTED, "the newest reading stays at revision 3"
     halted_gate = listed(3, BY)
-    assert halted_gate.confirm(MoveCheck(5, MoveRefusalKind.HALTED)) is None
+    assert confirm_now(halted_gate, MoveCheck(5, MoveRefusalKind.HALTED)) is None
     assert halted_gate.state() == HALTED
-    assert halted_gate.follow(change(4, None)) == HoldEdge.CLEARED, (
+    assert halted_gate.follow(change(4, None)) == Cleared(), (
         "the newest reading stays at revision 3"
     )
 
 
 def test_a_check_no_later_than_the_newest_reading_changes_nothing():
     gate = listed(5, BY)
-    assert gate.confirm(MoveCheck(5, None)) is None
-    assert gate.confirm(MoveCheck(4, None)) is None
+    assert confirm_now(gate, MoveCheck(5, None)) is None
+    assert confirm_now(gate, MoveCheck(4, None)) is None
     assert gate.state() == HALTED
 
 
 def test_a_check_with_no_listing_changes_nothing():
     gate = HaltGate()
-    assert gate.confirm(MoveCheck(5, None)) is None
+    assert confirm_now(gate, MoveCheck(5, None)) is None
     assert gate.state() == NoListing()
+
+
+@pytest.mark.parametrize("restart", [listing(1, BY), Lost()])
+def test_a_check_asked_under_an_earlier_follow_changes_nothing(restart: FeedEvent):
+    gate = listed(7, BY)
+    ticket = gate.ticket()
+    gate.follow(restart)
+    gate.follow(listing(1, BY))
+    assert gate.confirm(ticket, MoveCheck(9, None)) is None, (
+        "a check of the follow before the restart, which a restarted daemon's revisions pass"
+    )
+    assert gate.state() == HALTED
+    assert confirm_now(gate, MoveCheck(9, None)) == Cleared()
+
+
+def test_a_change_keeps_the_follow_a_check_is_asked_under():
+    gate = listed(7, BY)
+    ticket = gate.ticket()
+    gate.follow(change(8, BY))
+    assert gate.confirm(ticket, MoveCheck(9, None)) == Cleared()
 
 
 def test_a_feedback_parses_into_the_event_of_its_change():
@@ -196,64 +235,175 @@ async def test_the_first_listing_ends_the_wait_and_a_later_loss_does_not_undo_it
     await asyncio.sleep(0)
     assert not waiting.done()
     gate.follow(listing(2, BY))
-    await waiting
+    await asyncio.sleep(0)
+    assert waiting.done(), "the wait ends at the first listing, halted or not"
     gate.follow(Lost())
     assert await has_first_listing(gate)
 
 
-# One write of the property test: an event of the feed, or a check.
-Write = FeedEvent | MoveCheck
+def feedback(change_kind: str, revision: int, halted_by: str | None) -> SimpleNamespace:
+    """A feedback of `change_kind` at `revision`, halted by `halted_by`, as the generated package
+    gives it."""
+    listing_after = SimpleNamespace(halted=halted_by is not None, halted_by=halted_by or "")
+    return SimpleNamespace(change=change_kind, revision=revision, listing=listing_after)
 
 
-def random_write(draw: random.Random) -> Write:
-    revision = draw.randint(0, 8)
-    kind = draw.randint(0, 3)
-    if kind == 2:
-        return Lost()
-    if kind == 3:
-        return MoveCheck(revision, draw.choice([None, *MoveRefusalKind]))
-    reading = HaltReading(revision, draw.choice([None, BY, "peppy-cli"]))
-    return Listing(reading) if kind == 0 else Change(reading)
+class ScriptedGoal:
+    """A `changes` goal that gives each of `feedback`, then fails with `end`, or waits on with no
+    end."""
+
+    def __init__(self, feedback: list[SimpleNamespace], end: str | None, cancels: list[str]):
+        self._feedback = list(feedback)
+        self._end = end
+        self._cancels = cancels
+
+    async def on_next_feedback_message(self) -> SimpleNamespace:
+        if self._feedback:
+            return self._feedback.pop(0)
+        if self._end is None:
+            await asyncio.Event().wait()
+        raise RuntimeError(self._end)
+
+    async def cancel_goal(self, timeout: float) -> None:
+        self._cancels.append("cancelled")
+
+
+async def test_the_follow_counts_each_feedback_and_follows_again_after_an_end_or_a_failed_start(
+    capsys,
+):
+    cancels: list[str] = []
+    starts: list[ScriptedGoal | Exception] = [
+        ScriptedGoal(
+            [feedback("listing", 1, None), feedback("halt", 2, BY), feedback("halt_start", 3, BY)],
+            "the daemon ended it",
+            cancels,
+        ),
+        RuntimeError("the daemon is gone"),
+        ScriptedGoal([feedback("listing", 4, None)], "the daemon ended it again", cancels),
+    ]
+    happened: list[str] = []
+    edges: list[HoldEdge | None] = []
+
+    async def start() -> ScriptedGoal:
+        happened.append("start")
+        if not starts:
+            await asyncio.Event().wait()
+        next_start = starts.pop(0)
+        if isinstance(next_start, Exception):
+            raise next_start
+        return next_start
+
+    async def pause() -> None:
+        happened.append("pause")
+
+    async def after_each(edge: HoldEdge | None) -> None:
+        edges.append(edge)
+
+    gate = HaltGate()
+    following = asyncio.ensure_future(halt._follow_changes(start, gate, after_each, pause))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    following.cancel()
+    assert happened == ["start", "pause", "start", "pause", "start", "pause", "start"], (
+        "a pause after the end of the first follow, after the failed start, and after the end of"
+        " the second follow"
+    )
+    assert edges == [Cleared(), ENTERED_HALTED, None, Cleared(), Entered(NoListing())], (
+        "the listing, the halt, the loss of the halted feed, the next listing and its loss; the"
+        " unknown change is skipped"
+    )
+    assert gate.state() == NoListing()
+    assert cancels == ["cancelled", "cancelled"]
+    logged = capsys.readouterr().out.splitlines()
+    assert sum("fleet change 'halt' is none of robot_leases'" in line for line in logged) == 1
+    assert sum(f"the fleet hold starts: {halt_reason(BY)}" in line for line in logged) == 1
+    assert sum(f"the fleet hold starts: {NO_LISTING_REASON}" in line for line in logged) == 1
+    assert sum("the fleet hold ends" in line for line in logged) == 2
+    assert sum("the follow of the fleet's changes failing" in line for line in logged) == 2, (
+        "the end and the failed start after it are one run, and the second follow's feedback"
+        " starts the next"
+    )
+
+
+def test_the_follow_waits_a_second_before_it_follows_again():
+    assert FOLLOW_RETRY_S == 1.0
+
+
+@dataclass(frozen=True)
+class CheckWrite:
+    """A check of the property test, and the write before which its ticket was read."""
+
+    check: MoveCheck
+    asked_at: int
+
+
+Write = FeedEvent | CheckWrite
+
+readings = st.builds(HaltReading, st.integers(0, 8), st.sampled_from([None, BY, "peppy-cli"]))
+
+
+@st.composite
+def write_sequences(draw) -> list[Write]:
+    writes: list[Write] = []
+    for at in range(draw(st.integers(0, 40))):
+        kind = draw(st.integers(0, 3))
+        if kind == 0:
+            writes.append(Listing(draw(readings)))
+        elif kind == 1:
+            writes.append(Change(draw(readings)))
+        elif kind == 2:
+            writes.append(Lost())
+        else:
+            refused = draw(st.sampled_from([None, *MoveRefusalKind]))
+            check = MoveCheck(draw(st.integers(0, 8)), refused)
+            writes.append(CheckWrite(check, draw(st.integers(0, at))))
+    return writes
 
 
 def state_of_writes(writes: list[Write]) -> HaltState:
     """The state the writes give, read off them whole: no listing when the last listing or loss
     is a loss or there is none; else the reading of the latest revision among that listing, the
-    changes after it and the checks after it not refused `halted`, each check a clear, and the
-    first of them at that revision."""
+    changes after it and the checks after it not refused `halted` whose ticket was read after it,
+    each check a clear, and the first of them at that revision."""
     restarts = [at for at, write in enumerate(writes) if isinstance(write, (Listing, Lost))]
     if not restarts or isinstance(writes[restarts[-1]], Lost):
         return NoListing()
-    first, *later = writes[restarts[-1] :]
-    readings = [first.reading]
-    for write in later:
+    restart = restarts[-1]
+    readings_after = [writes[restart].reading]
+    for write in writes[restart + 1 :]:
         if isinstance(write, Change):
-            readings.append(write.reading)
-        if isinstance(write, MoveCheck) and write.refusal != MoveRefusalKind.HALTED:
-            readings.append(HaltReading(write.revision, None))
-    latest = max(reading.revision for reading in readings)
-    newest = next(reading for reading in readings if reading.revision == latest)
+            readings_after.append(write.reading)
+        if (
+            isinstance(write, CheckWrite)
+            and write.check.refusal != MoveRefusalKind.HALTED
+            and write.asked_at > restart
+        ):
+            readings_after.append(HaltReading(write.check.revision, None))
+    latest = max(reading.revision for reading in readings_after)
+    newest = next(reading for reading in readings_after if reading.revision == latest)
     return Clear() if newest.halted_by is None else Halted(newest.halted_by)
 
 
-# Over any writes, the gate's state is the newest reading since the last listing, each write
-# gives the edge of the change of the hold it makes and no other, and the first listing's wait
-# returns once a listing came.
-@pytest.mark.parametrize("seed", range(200))
-async def test_the_gate_keeps_the_newest_reading_and_marks_each_change_of_its_hold(seed):
-    draw = random.Random(seed)
-    writes = [random_write(draw) for _ in range(draw.randint(0, 40))]
+# Over any writes, the gate's state is the newest reading since the last listing, a check counting
+# only when its ticket was read since then, each write gives the edge of the change of the hold it
+# makes, with the state it holds in, and no other, and the first listing's wait returns once a
+# listing came.
+@given(write_sequences())
+def test_the_gate_keeps_the_newest_reading_and_marks_each_change_of_its_hold(writes: list[Write]):
     gate = HaltGate()
+    tickets = []
     for at, write in enumerate(writes):
+        tickets.append(gate.ticket())
         held = gate.holds()
-        edge = gate.confirm(write) if isinstance(write, MoveCheck) else gate.follow(write)
+        if isinstance(write, CheckWrite):
+            edge = gate.confirm(tickets[write.asked_at], write.check)
+        else:
+            edge = gate.follow(write)
         state = state_of_writes(writes[: at + 1])
         assert gate.state() == state
         assert gate.holds() == (state != Clear())
-        assert holds(gate.state()) == gate.holds()
-        expected_edge = {(False, True): HoldEdge.ENTERED, (True, False): HoldEdge.CLEARED}.get(
+        expected_edge = {(False, True): Entered(state), (True, False): Cleared()}.get(
             (held, gate.holds())
         )
         assert edge == expected_edge
-    any_listing = any(isinstance(write, Listing) for write in writes)
-    assert await has_first_listing(gate) == any_listing
+    assert gate._listed.is_set() == any(isinstance(write, Listing) for write in writes)
