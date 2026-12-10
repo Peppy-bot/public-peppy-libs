@@ -35,7 +35,9 @@
 //! [`follow_changes`] follows `changes` into the gate, again
 //! [`FOLLOW_RETRY`] after a start that failed and after each follow that
 //! ended; [`follow_fleet_changes!`](crate::follow_fleet_changes) runs it on a
-//! node's generated `fleet` types.
+//! node's generated `fleet` types. [`confirm_halt`] asks `check_move` under a
+//! ticket and counts the answer; [`confirm_fleet_halt!`](crate::confirm_fleet_halt)
+//! asks it by the node's own instance.
 
 use std::future::Future;
 use std::time::Duration;
@@ -468,6 +470,70 @@ fn logged(edge: Option<HoldEdge>) -> Option<HoldEdge> {
         None => {}
     }
     edge
+}
+
+/// Counts in `gate` the `check_move` answer that `ask` gives, as the revision
+/// it reads and the failure kind of its refusal, under the ticket read before
+/// the ask, and gives the edge of the hold it crosses, which is logged once.
+/// An ask with no answer, or an answer whose failure kind robot_leases does
+/// not name, is logged and leaves the gate as it is.
+pub async fn confirm_halt<F>(gate: &HaltGate, ask: impl FnOnce() -> F) -> Option<HoldEdge>
+where
+    F: Future<Output = Result<(u64, Option<String>), String>>,
+{
+    let ticket = gate.ticket();
+    let (revision, failure_kind) = match ask().await {
+        Ok(answer) => answer,
+        Err(why) => {
+            warn!("the fleet's check_move gave no answer: {why}");
+            return None;
+        }
+    };
+    match MoveCheck::parse(revision, failure_kind.as_deref()) {
+        Ok(check) => logged(gate.confirm(ticket, check)),
+        Err(unknown) => {
+            warn!("the fleet's check_move: {unknown}");
+            None
+        }
+    }
+}
+
+/// Asks the daemon's `check_move` whether the robot of the node that expands
+/// it may move, by the node's own instance, within [`FOLLOW_CALL_TIMEOUT`],
+/// through its generated `peppygen::consumed_services::fleet::check_move`, and
+/// counts the answer in the [`HaltGate`] `gate` ([`confirm_halt`]); `runner`
+/// is the node's `NodeRunner`, or an `Arc` of it. Gives the future that
+/// resolves to the edge of the hold the answer crosses.
+///
+/// ```ignore
+/// let edge = control_core::confirm_fleet_halt!(runner, gate).await;
+/// ```
+#[macro_export]
+macro_rules! confirm_fleet_halt {
+    ($runner:expr, $gate:expr $(,)?) => {
+        async {
+            use peppygen::consumed_services::fleet::check_move;
+
+            let runner: &peppygen::NodeRunner = &$runner;
+            let gate: &$crate::halt::HaltGate = &$gate;
+            $crate::halt::confirm_halt(gate, || async move {
+                let instance =
+                    ::std::borrow::ToOwned::to_owned(runner.processor().bound_instance_id());
+                let asked = check_move::Request::new(::std::option::Option::Some(instance), None);
+                let answer = check_move::poll(
+                    runner,
+                    check_move::bound_producer(runner),
+                    $crate::halt::FOLLOW_CALL_TIMEOUT,
+                    asked,
+                )
+                .await
+                .map_err(|e| ::std::string::ToString::to_string(&e))?;
+                let failure_kind = answer.data.refusal.map(|refusal| refusal.failure_kind);
+                ::std::result::Result::Ok((answer.data.revision, failure_kind))
+            })
+            .await
+        }
+    };
 }
 
 /// Follows the daemon's `changes` into the [`HaltGate`] `gate` until the node
@@ -995,6 +1061,60 @@ mod tests {
         async fn cancel(self) {
             *lock_ignoring_poison(&self.cancels) += 1;
         }
+    }
+
+    #[tokio::test]
+    async fn a_confirm_counts_the_answer_under_the_ticket_read_before_the_ask() {
+        let (logged, _capture) = Logged::capture();
+        let gate = listed(3, Some(BY));
+        let edge = confirm_halt(&gate, || async { Ok((5, None)) }).await;
+        assert_eq!(edge, Some(HoldEdge::Cleared));
+        assert_eq!(gate.state(), HaltState::Clear);
+        assert_eq!(logged.lines_holding("the fleet hold ends"), 1);
+        let leased = listed(3, Some(BY));
+        assert_eq!(
+            confirm_halt(&leased, || async { Ok((5, Some("leased".to_string()))) }).await,
+            Some(HoldEdge::Cleared),
+            "a leased refusal answers for the lease"
+        );
+        let refollowed = listed(3, Some(BY));
+        let edge = confirm_halt(&refollowed, || {
+            let _ = refollowed.follow(listing(1, Some(BY)));
+            async { Ok((5, None)) }
+        })
+        .await;
+        assert_eq!(
+            edge, None,
+            "a follow that starts during the ask makes its answer stale"
+        );
+        assert_eq!(refollowed.state(), halted());
+    }
+
+    #[tokio::test]
+    async fn a_confirm_with_no_answer_or_an_unknown_kind_leaves_the_gate_as_it_is() {
+        let (logged, _capture) = Logged::capture();
+        let gate = listed(3, Some(BY));
+        assert_eq!(
+            confirm_halt(&gate, || async { Err("the daemon is gone".to_string()) }).await,
+            None
+        );
+        assert_eq!(
+            logged.lines_holding("the fleet's check_move gave no answer: the daemon is gone"),
+            1
+        );
+        assert_eq!(
+            confirm_halt(&gate, || async { Ok((5, Some("rejected".to_string()))) }).await,
+            None
+        );
+        assert_eq!(
+            logged.lines_holding("check_move refusal kind 'rejected' is none of robot_leases'"),
+            1
+        );
+        assert_eq!(
+            confirm_halt(&gate, || async { Ok((5, Some("halted".to_string()))) }).await,
+            None
+        );
+        assert_eq!(gate.state(), halted());
     }
 
     #[test]
