@@ -14,8 +14,14 @@ with a user sentence, follow its events, stop it and read its result:
   robot is stopped and the arms hold still.
 - `GET /v1/tasks`: the recent tasks. `GET /v1/health`: the service is up.
 
+Every request must name the loopback interface in its `Host` header
+(`127.0.0.1`, another loopback address, `[::1]` or `localhost`, with or
+without a port) and carry no `Origin` header (403 otherwise), and every POST
+must be `Content-Type: application/json` (415 otherwise). A web page in a
+browser on this machine therefore cannot start or stop a task, not even with
+a CORS "simple" request, and a DNS-rebound name cannot read the service.
 When `BRAIN_SERVICE_TOKEN` is set in the service's environment, every request
-but health needs `Authorization: Bearer <token>`.
+but health also needs `Authorization: Bearer <token>`.
 
 When `BRAIN_LEASE_URL` is set (the stack's `brain_lease` node, for example
 `http://127.0.0.1:8911`), each task holds the robot's lease from before its
@@ -28,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -51,6 +58,28 @@ MAX_TASK_CHARS = 4000
 MAX_CONTEXT_LINES = 20
 
 
+def is_loopback_host(value: str) -> bool:
+    """Whether a `Host` header names the loopback interface: a loopback IP
+    address (IPv6 in brackets) or `localhost`, with or without a port."""
+    host = value.strip()
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        name, rest = host[1:end], host[end + 1 :]
+    else:
+        name, colon, port = host.partition(":")
+        rest = colon + port
+    if rest and not (rest[0] == ":" and rest[1:].isdigit()):
+        return False
+    if name.lower().rstrip(".") == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
 class BrainService:
     def __init__(self, *, runs_root: str | Path, robot_endpoint: str = DEFAULT_ROBOT_ENDPOINT, token: str | None = None, default_options: dict | None = None, sif: str | None = None, lease_url: str | None = None, lease_token: str | None = None):
         self.runs_root = Path(runs_root)
@@ -69,7 +98,7 @@ class BrainService:
     # --- app -----------------------------------------------------------------
 
     def app(self) -> web.Application:
-        app = web.Application(middlewares=[self._auth], client_max_size=1 << 20)
+        app = web.Application(middlewares=[self._local_only, self._auth], client_max_size=1 << 20)
         app.add_routes(
             [
                 web.get("/v1/health", self.health),
@@ -82,6 +111,19 @@ class BrainService:
         )
         app.on_shutdown.append(self._shutdown)
         return app
+
+    @web.middleware
+    async def _local_only(self, request: web.Request, handler):
+        """Refuse what a web page could send: a request with an `Origin`, a
+        `Host` that is not the loopback interface (DNS rebinding), a POST that
+        is not JSON (a CORS "simple" request)."""
+        if not is_loopback_host(request.headers.get("Host", "")):
+            return web.json_response({"error": "the Host header must name the loopback interface"}, status=403)
+        if "Origin" in request.headers:
+            return web.json_response({"error": "requests from a web page (with an Origin header) are refused"}, status=403)
+        if request.method == "POST" and request.content_type != "application/json":
+            return web.json_response({"error": "a POST must be Content-Type application/json"}, status=415)
+        return await handler(request)
 
     @web.middleware
     async def _auth(self, request: web.Request, handler):
