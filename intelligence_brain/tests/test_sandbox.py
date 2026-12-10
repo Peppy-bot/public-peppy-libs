@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -34,9 +35,9 @@ SOURCE_TREE = Path(__file__).resolve().parents[3]  # the superproject
 def sif():
     try:
         apptainer = find_apptainer()
+        return ensure_worker_image(apptainer)
     except SandboxUnavailable as error:
         pytest.skip(str(error))
-    return ensure_worker_image(apptainer)
 
 
 def make_frame(height=720, width=1280):
@@ -383,22 +384,28 @@ async def test_host_environment_is_not_visible(shared):
 async def test_no_host_home_and_no_source_tree(shared):
     worker, _ = shared
     home = str(Path.home())
-    code = f"""
+    # A directory that is there on the host for this test only.
+    sentinel = Path(tempfile.mkdtemp(prefix=".intelligence-brain-sentinel-", dir=home))
+    try:
+        code = f"""
 import json, os
 home = {home!r}
 json.dumps({{
     "home_entries": sorted(os.listdir(home)) if os.path.isdir(home) else None,
+    "sentinel": os.path.exists({str(sentinel)!r}),
     "peppy_config": os.path.exists(os.path.join(home, ".config/peppy")),
     "source_tree": os.path.exists({str(SOURCE_TREE)!r}),
     "brainlib_host_path": os.path.exists({str(host_module.BRAINLIB_DIR)!r}),
     "workspace": os.path.exists(os.path.join(home, "workspace")),
 }})
 """
-    seen = cell_value(await run_ok(worker, code))
+        seen = cell_value(await run_ok(worker, code))
+        assert sentinel.is_dir()
+    finally:
+        sentinel.rmdir()
     print(f"\ncontainer view of {home}: {seen}")
-    assert (Path.home() / ".config/peppy").exists()  # it is there on the host
     assert seen["home_entries"] in (None, [])
-    assert seen == {**seen, "peppy_config": False, "source_tree": False, "brainlib_host_path": False,
+    assert seen == {**seen, "sentinel": False, "peppy_config": False, "source_tree": False, "brainlib_host_path": False,
                     "workspace": False}
 
 
@@ -603,7 +610,9 @@ async def test_stop_kills_every_process_of_the_worker(sif, tmp_path):
     assert not worker.running
 
 
-async def test_worker_command_isolation_flags(sif, tmp_path):
+async def test_worker_command_isolation_flags(tmp_path):
+    # The argv only: no image and no Apptainer needed.
+    sif = tmp_path / "worker.sif"
     worker = WorkerHost(FakeHandler(), run_dir=tmp_path, sif=sif, memory_limit_mb=2048, max_tasks=128)
     argv = worker.command(Path(sif), "apptainer")
     for flag in ("--containall", "--no-home", "--cleanenv", "--net"):
