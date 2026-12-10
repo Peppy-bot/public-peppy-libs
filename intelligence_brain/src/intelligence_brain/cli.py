@@ -4,10 +4,11 @@
     intelligence-brain run "put the apple on the plate" [--robot alpha] [--option key=value ...]
     intelligence-brain ops
 
-The model key is read from the environment (`STUDIO_CHAT_ANTHROPIC_API_KEY` or
-`ANTHROPIC_API_KEY`); when it is not set, the `KEY=value` lines of
-`~/.config/peppy/*.env` fill the environment of this process only. No key is
-printed or written.
+Every command first fills the environment of this process (only) from the
+`KEY=value` lines of every `~/.config/peppy/*.env` file: each variable those
+files name that is not set already, the model key and every other one. The
+model key is then read from the environment (`STUDIO_CHAT_ANTHROPIC_API_KEY` or
+`ANTHROPIC_API_KEY`). No value of those files is printed or written.
 
 `INTELLIGENCE_BRAIN_BACKEND=off` (with `INTELLIGENCE_BRAIN_BACKEND_REASON`)
 withholds the robot's existing Peppy brain backend from every task of `serve`

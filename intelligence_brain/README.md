@@ -27,7 +27,7 @@ The Brain never receives simulation privileges: no `simulation`, `framework_cont
   - `gateway.py`: `RobotGateway`, the allowlisted robot operations of one robot; one result and error convention; budgets; cancellation; the motion lock.
   - `sandbox/host.py`: `WorkerHost`, starts and stops the worker, runs cells with deadlines, serves the worker's requests through the gateway.
   - `director.py`: the Director loop on the model provider.
-  - `session.py`, `events.py`: the task session state and its append-only JSONL run record.
+  - `events.py`: the task's append-only JSONL run record. The task session state is in `runner.py`.
   - `runner.py`: `TaskRunner`, one task end to end. The CLI, the service, the evaluator and Studio Chat all run tasks through it.
   - `service.py`: the local task service on `127.0.0.1` (start, events, stop, status).
   - `cli.py`: `intelligence-brain serve | run | tools`.
