@@ -399,6 +399,44 @@ async def test_cancel_sends_one_cancel_and_follows_to_cancelled() -> None:
     await client.aclose()
 
 
+async def test_a_cancelled_follower_sends_one_cancel_and_re_raises() -> None:
+    import asyncio
+
+    fake = FakeEndpoint()
+    fake.tools["robot.move_arm"] = lambda _args: Task(never_ends=True)
+    client = client_for(fake)
+    started = asyncio.Event()
+    follower = asyncio.ensure_future(client.run_tool("robot.move_arm", {}, on_task=lambda _task_id: started.set()))
+    await started.wait()
+    follower.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await follower
+    cancels = fake.methods("tasks/cancel")
+    assert len(cancels) == 1 and cancels[0]["params"]["taskId"] == "task-1"
+    assert fake.tasks["task-1"].cancelled
+    await client.aclose()
+
+
+async def test_a_cancelled_follower_does_not_repeat_a_cancel_it_sent() -> None:
+    import asyncio
+
+    fake = FakeEndpoint()
+    fake.tools["robot.move_arm"] = lambda _args: Task(never_ends=True, ignore_cancel=True)
+    client = client_for(fake)
+    cancel = threading.Event()
+    cancel.set()
+    handle = await client.call_tool("robot.move_arm", {})
+    follower = asyncio.ensure_future(client.follow_task(handle.task_id, task=handle.task, cancel_event=cancel))
+    # The task ignores the cancel, so the follower keeps polling it.
+    while not fake.methods("tasks/get"):
+        await asyncio.sleep(0)
+    follower.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await follower
+    assert len(fake.methods("tasks/cancel")) == 1
+    await client.aclose()
+
+
 async def test_cancel_before_start_sends_nothing() -> None:
     fake = FakeEndpoint()
     fake.tools["robot.move_arm"] = lambda _args: Task()

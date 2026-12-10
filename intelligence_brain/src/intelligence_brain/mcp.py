@@ -11,7 +11,9 @@ A tool either answers at once (`resultType: complete`) or, for actions,
 with an MCP task (`resultType: task`) that the client follows through
 `tasks/get` until it reaches `completed`, `failed` or `cancelled`. A cancel
 sends `tasks/cancel` once and keeps following the task: the robot's own
-terminal state decides how it ended.
+terminal state decides how it ended. A follower that is itself cancelled
+(an asyncio cancellation of its caller) sends `tasks/cancel` before it ends,
+so an abandoned action does not keep running on the robot.
 
 Every failure a caller sees is an `McpToolError` (a `RobotError`) with the
 outcome convention of `brainlib.errors`. `McpTaskLost` marks the one case
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import itertools
 import json
 import threading
@@ -208,6 +211,7 @@ class McpClient:
         cancel_grace_s: float = 15.0,
         poll_retries: int = 3,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        abandon_cancel_timeout_s: float = 5.0,
     ):
         self.endpoint = endpoint
         self.timeout_s = timeout_s
@@ -216,6 +220,7 @@ class McpClient:
         self.min_poll_interval_s = min_poll_interval_s
         self.cancel_grace_s = cancel_grace_s
         self.poll_retries = poll_retries
+        self.abandon_cancel_timeout_s = abandon_cancel_timeout_s
         self._sleep = sleep
         self._ids = itertools.count(1)
         self._id_lock = threading.Lock()
@@ -357,8 +362,8 @@ class McpClient:
     async def get_task(self, task_id: str) -> dict:
         return await self.request("tasks/get", {"taskId": task_id})
 
-    async def cancel_task(self, task_id: str) -> dict:
-        return await self.request("tasks/cancel", {"taskId": task_id})
+    async def cancel_task(self, task_id: str, *, timeout_s: float | None = None) -> dict:
+        return await self.request("tasks/cancel", {"taskId": task_id}, timeout_s=timeout_s)
 
     async def update_task(self, task_id: str, input_responses: dict) -> dict:
         return await self.request("tasks/update", {"taskId": task_id, "inputResponses": input_responses})
@@ -405,6 +410,11 @@ class McpClient:
         sends `tasks/cancel` once and keeps following the task until it is
         terminal, at most `cancel_grace_s` more. Raises McpTaskLost when the
         terminal state cannot be established.
+
+        When the follower itself is cancelled (asyncio.CancelledError) before
+        it sent a cancel, it sends `tasks/cancel` once, shielded from a
+        further cancellation and bounded by `abandon_cancel_timeout_s`, and
+        re-raises.
         """
         operation = operation or task_id
         started = time.monotonic()
@@ -414,58 +424,72 @@ class McpClient:
         cancelled_for: str | None = None
         cancel_sent_at: float | None = None
         failures = 0
-        while current.get("status") not in TERMINAL_STATUSES:
-            now = time.monotonic()
-            if cancelled_for is None:
-                if is_set(cancel_event):
-                    cancelled_for = "cancel"
-                elif deadline_at is not None and now >= deadline_at:
-                    cancelled_for = "deadline"
-                if cancelled_for is not None:
-                    cancel_sent_at = now
+        try:
+            while current.get("status") not in TERMINAL_STATUSES:
+                now = time.monotonic()
+                if cancelled_for is None:
+                    if is_set(cancel_event):
+                        cancelled_for = "cancel"
+                    elif deadline_at is not None and now >= deadline_at:
+                        cancelled_for = "deadline"
+                    if cancelled_for is not None:
+                        cancel_sent_at = now
+                        try:
+                            await self.cancel_task(task_id)
+                        except McpProtocolError:
+                            # A task that ended between the poll and the cancel is
+                            # refused by the endpoint; the next poll tells.
+                            pass
+                        except McpTransportError:
+                            pass
+                if cancel_sent_at is not None and now - cancel_sent_at > self.cancel_grace_s:
+                    raise McpTaskLost(operation, f"task {task_id} did not end within {self.cancel_grace_s} s of its cancel", task_id)
+                if current.get("status") == INPUT_REQUIRED:
+                    answers = {key: {"action": "accept"} for key in (current.get("inputRequests") or {})}
                     try:
-                        await self.cancel_task(task_id)
-                    except McpProtocolError:
-                        # A task that ended between the poll and the cancel is
-                        # refused by the endpoint; the next poll tells.
-                        pass
+                        await self.update_task(task_id, answers)
                     except McpTransportError:
                         pass
-            if cancel_sent_at is not None and now - cancel_sent_at > self.cancel_grace_s:
-                raise McpTaskLost(operation, f"task {task_id} did not end within {self.cancel_grace_s} s of its cancel", task_id)
-            if current.get("status") == INPUT_REQUIRED:
-                answers = {key: {"action": "accept"} for key in (current.get("inputRequests") or {})}
+                else:
+                    interval_ms = current.get("pollIntervalMs")
+                    interval = self.max_poll_interval_s if not isinstance(interval_ms, (int, float)) else interval_ms / 1000.0
+                    interval = min(max(interval, self.min_poll_interval_s), self.max_poll_interval_s)
+                    await self._wait(interval, cancel_event if cancelled_for is None else None, deadline_at if cancelled_for is None else None)
                 try:
-                    await self.update_task(task_id, answers)
-                except McpTransportError:
-                    pass
-            else:
-                interval_ms = current.get("pollIntervalMs")
-                interval = self.max_poll_interval_s if not isinstance(interval_ms, (int, float)) else interval_ms / 1000.0
-                interval = min(max(interval, self.min_poll_interval_s), self.max_poll_interval_s)
-                await self._wait(interval, cancel_event if cancelled_for is None else None, deadline_at if cancelled_for is None else None)
-            try:
-                polled = await self.get_task(task_id)
-                failures = 0
-            except McpTransportError as error:
-                failures += 1
-                if failures > self.poll_retries:
-                    raise McpTaskLost(operation, f"lost task {task_id}: {error}", task_id) from error
-                continue
-            except McpProtocolError as error:
-                raise McpTaskLost(operation, f"the endpoint no longer answers task {task_id}: {error.message}", task_id) from error
-            current = polled
-            now_seen = (current.get("status"), current.get("statusMessage"))
-            if now_seen != seen:
-                seen = now_seen
-                if on_status is not None:
-                    try:
-                        maybe = on_status(current)
-                        if asyncio.iscoroutine(maybe):
-                            await maybe
-                    except Exception:
-                        pass
+                    polled = await self.get_task(task_id)
+                    failures = 0
+                except McpTransportError as error:
+                    failures += 1
+                    if failures > self.poll_retries:
+                        raise McpTaskLost(operation, f"lost task {task_id}: {error}", task_id) from error
+                    continue
+                except McpProtocolError as error:
+                    raise McpTaskLost(operation, f"the endpoint no longer answers task {task_id}: {error.message}", task_id) from error
+                current = polled
+                now_seen = (current.get("status"), current.get("statusMessage"))
+                if now_seen != seen:
+                    seen = now_seen
+                    if on_status is not None:
+                        try:
+                            maybe = on_status(current)
+                            if asyncio.iscoroutine(maybe):
+                                await maybe
+                        except Exception:
+                            pass
+        except asyncio.CancelledError:
+            if cancel_sent_at is None:
+                await self._cancel_abandoned(task_id)
+            raise
         return current, cancelled_for
+
+    async def _cancel_abandoned(self, task_id: str) -> None:
+        """Send `tasks/cancel` for a task whose follower was cancelled. The
+        request runs in its own task, so a further cancellation of the
+        follower does not cut it short; its own timeout bounds it."""
+        sending = asyncio.ensure_future(self.cancel_task(task_id, timeout_s=self.abandon_cancel_timeout_s))
+        sending.add_done_callback(lambda done: done.cancelled() or done.exception())
+        with contextlib.suppress(McpTransportError, McpProtocolError):
+            await asyncio.shield(sending)
 
     async def _wait(self, interval: float, cancel_event: CancelSignal | None, deadline_at: float | None) -> None:
         """Sleep `interval`, waking early for a cancel or the deadline."""
