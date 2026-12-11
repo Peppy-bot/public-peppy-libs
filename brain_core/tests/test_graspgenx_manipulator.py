@@ -1,6 +1,6 @@
-"""The GraspGenX manipulator on the fake robot: the grab straight to the
-first kept grasp the arm reaches, the close and the lift, and each way it
-fails with its cause."""
+"""The GraspGenX manipulator on the fake robot: the check of the grasp
+service at the start, the grab straight to the first kept grasp the arm
+reaches, the close and the lift, and each way it fails with its cause."""
 
 import asyncio
 import threading
@@ -16,7 +16,7 @@ from control_core_py.geometry import quaternion_of, rotate
 
 from brain_core.limb_state import LimbStateStore
 from brain_core.manipulators.graspgenx import GraspGenXManipulator
-from brain_core.manipulators.graspgenx.client import MIN_POINTS, GraspGenXError, GraspGenXNoReply, GraspReply
+from brain_core.manipulators.graspgenx.client import MIN_POINTS, GraspGenXError, GraspGenXNoReply, GraspReply, Health
 from brain_core.manipulators.graspgenx.manipulator import ENTRY_M, approach_up
 from brain_core.manipulators.scripted.manipulator import LIFT_M
 from brain_core.ports import Cancelled, CancelToken, Item, ItemShape, Outcome, Senses
@@ -91,6 +91,25 @@ class SilentServer(FakeServer):
         return super().__call__(points)
 
 
+class FakeHealth:
+    """What `GET /health` gives: `health`, or `error` raised; with `hold`,
+    each call sets `called` and waits until `released` is set."""
+
+    def __init__(self, health=Health(("openarm_v2",)), error=None, hold=False) -> None:
+        self.health, self.error, self.hold = health, error, hold
+        self.calls = 0
+        self.called, self.released = threading.Event(), threading.Event()
+
+    def __call__(self):
+        self.calls += 1
+        if self.hold:
+            self.called.set()
+            self.released.wait()
+        if self.error is not None:
+            raise self.error
+        return self.health
+
+
 def a_reply(*grasps, scores=None) -> GraspReply:
     scores = scores if scores is not None else [0.9 - 0.05 * i for i in range(len(grasps))]
     positions = np.array([position for position, _ in grasps], dtype=np.float64).reshape(-1, 3)
@@ -102,19 +121,20 @@ def lime(points=POINTS) -> Item:
     return Item("lime_1-t0", "lime", (0.40, 0.10, 0.47), None, 0.9, 1, points=points)
 
 
-async def started(server, robot=None):
+async def started(server, robot=None, health=None):
     robot = robot if robot is not None else FakePlannerRobot()
     store = LimbStateStore()
     robot.limb_states = store
     store.add(limb_states_message(1.0, left_gripper=0.4))
-    manipulator = GraspGenXManipulator(infer=server, clock=FakeClock())
+    manipulator = GraspGenXManipulator(infer=server, health=health or FakeHealth(), clock=FakeClock())
     await manipulator.start(Senses(robot, store, None, None, None))
     return manipulator, robot, store
 
 
 def grab_lines(log) -> list[str]:
-    """The log lines of the grab."""
-    return [record.getMessage() for record in log.records]
+    """The log lines of the grab, without the lines of the check of the
+    grasp service at the start."""
+    return [record.getMessage() for record in log.records if not record.getMessage().startswith("GraspGenX grasp service")]
 
 
 def holds_after_the_lift(robot, store, closed: float = 0.3, after: float = 0.3, lift_move: int = 2) -> None:
@@ -160,6 +180,61 @@ async def test_a_grab_plans_to_the_entry_of_the_best_grasp_moves_in_closes_and_l
     messages = grab_lines(log)
     assert messages[0].startswith("GraspGenX for item 'lime_1-t0': 102 points sent, 2 grasps back in 7 ms, 2 of score 0.70")
     assert messages[1].startswith("GraspGenX grasp 1 of 2 for item 'lime_1-t0' (robot frame, tcp): score 0.900, position [0.400, 0.100, 0.450]")
+
+
+def service_lines(log) -> list[str]:
+    return [record.getMessage() for record in log.records if record.getMessage().startswith("GraspGenX grasp service")]
+
+
+async def test_start_asks_health_in_the_background_and_logs_the_grippers(caplog):
+    health = FakeHealth(Health(("openarm_v2", "franka")))
+    with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
+        manipulator, robot, store = await started(FakeServer(a_reply(graspgenx_grasp(FIRST))), health=health)
+        await manipulator._service_check
+    assert health.calls == 1
+    assert service_lines(log) == ["GraspGenX grasp service answers and serves the grippers openarm_v2, franka"]
+    assert log.records[0].levelname == "INFO"
+
+
+async def test_a_health_fault_at_start_is_logged_and_fails_no_grab(caplog):
+    health = FakeHealth(error=GraspGenXNoReply("the grasp service refused the connection: it does not run at its address"))
+    server = FakeServer(a_reply(graspgenx_grasp(FIRST)))
+    with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
+        manipulator, robot, store = await started(server, health=health)
+        await manipulator._service_check
+        holds_after_the_lift(robot, store)
+        assert (await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)).success
+    assert service_lines(log) == [
+        "GraspGenX grasp service check at the start failed: the grasp service refused the connection: it does not run at its address"
+    ]
+    assert log.records[0].levelname == "WARNING"
+
+
+async def test_a_service_without_openarm_v2_is_logged_at_start_and_refused_by_check_service(caplog):
+    health = FakeHealth(Health(("franka",)))
+    with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
+        manipulator, robot, store = await started(FakeServer(a_reply(graspgenx_grasp(FIRST))), health=health)
+        await manipulator._service_check
+    words = "the grasp service does not serve the gripper 'openarm_v2': it serves 'franka'"
+    assert service_lines(log) == [f"GraspGenX grasp service check at the start failed: {words}"]
+    with pytest.raises(GraspGenXError, match=f"^{words}$"):
+        await manipulator.check_service()
+    assert health.calls == 2
+    assert (await GraspGenXManipulator(infer=FakeServer(), health=FakeHealth()).check_service()) == Health(("openarm_v2",))
+
+
+async def test_a_grab_does_not_wait_for_the_health_call():
+    health = FakeHealth(hold=True)
+    server = FakeServer(a_reply(graspgenx_grasp(FIRST)))
+    manipulator, robot, store = await started(server, health=health)
+    holds_after_the_lift(robot, store)
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, health.called.wait)
+        assert (await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)).success
+        assert not manipulator._service_check.done()
+    finally:
+        health.released.set()
+    await manipulator._service_check
 
 
 async def test_an_item_with_fewer_points_than_the_server_takes_fails_before_any_call():

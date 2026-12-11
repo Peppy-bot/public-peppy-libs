@@ -4,7 +4,10 @@ on the item's depth points and moves the arm straight to one of them.
 
 The service (`client.service_from`) comes from GRASP_SERVICE_API_BASE and
 GRASP_SERVICE_API_KEY, read once when the manipulator is built: a value it
-cannot take is a ValueError there.
+cannot take is a ValueError there. start() asks `GET /health` in the
+background and logs the grippers the service serves, or the fault; a grab
+does not wait for it. `check_service` asks the same and raises the fault:
+a switch to the model runs it.
 
 A grab:
 
@@ -66,6 +69,7 @@ gripper alone.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from functools import partial
 from dataclasses import dataclass
@@ -75,7 +79,7 @@ import numpy as np
 from control_core_py.geometry import rotate
 
 from ...perception.perceiver import in_daemon_thread
-from ...ports import Cancelled, CancelToken, Gripper, Item, Outcome, Quat, Vec3
+from ...ports import Cancelled, CancelToken, Gripper, Item, Outcome, Quat, Senses, Vec3
 from ...robot import ArmDescription, JointPlan
 from ...stages import GrabReports
 from ...waiting import until
@@ -98,11 +102,15 @@ from ..scripted.manipulator import (
     line_down_duration_s,
 )
 from .client import (
+    GRIPPER_NAME,
     MAX_POINTS,
     MIN_POINTS,
     GraspGenXError,
     GraspReply,
+    Health,
+    ask_health,
     infer_grasps,
+    require_gripper,
     service_from,
 )
 from .frames import MIN_SCORE, TOP_COUNT, Candidate, best_candidates
@@ -146,23 +154,58 @@ class GraspGenXManipulator(ScriptedManipulator):
         self,
         *,
         infer: Optional[Callable[[np.ndarray], GraspReply]] = None,
+        health: Optional[Callable[[], Health]] = None,
         min_score: float = MIN_SCORE,
         count: int = TOP_COUNT,
         entry_m: float = ENTRY_M,
         **scripted,
     ) -> None:
-        """`infer` gives the grasps of a cloud, a blocking call; the grasp
-        service of the environment (`service_from`) gives it when it is not
-        passed. A ValueError there refuses the model before any grab."""
+        """`infer` gives the grasps of a cloud and `health` what the service
+        serves, each a blocking call; the grasp service of the environment
+        (`service_from`) gives the one not passed. A ValueError there
+        refuses the model before any grab."""
         # The scripted base takes a proposer for its own grab, which this
         # class replaces (`_grab`): the CentreProposer is never asked.
         super().__init__(CentreProposer(), **scripted)
-        if infer is None:
-            infer = partial(infer_grasps, service=service_from())
+        if infer is None or health is None:
+            service = service_from()
+            infer = infer or partial(infer_grasps, service=service)
+            health = health or partial(ask_health, service)
         self._infer = infer
+        self._health = health
+        # The check of the service that start() runs in the background.
+        self._service_check: Optional[asyncio.Future] = None
         self._min_score = min_score
         self._count = count
         self._entry_m = entry_m
+
+    async def start(self, senses: Senses) -> None:
+        """Starts the scripted base, then checks the grasp service in the
+        background (`check_service`) and logs the answer or the fault. A
+        grab does not wait for it."""
+        await super().start(senses)
+        self._service_check = asyncio.ensure_future(self._log_service())
+
+    async def check_service(self) -> Health:
+        """What `GET /health` of the grasp service gives, asked in a thread
+        of its own. A GraspGenXError when the service does not answer, or
+        does not serve `client.GRIPPER_NAME`."""
+        health = await in_daemon_thread(self._ask_health)
+        require_gripper(health, GRIPPER_NAME)
+        return health
+
+    def _ask_health(self) -> Health:
+        """The blocking `GET /health`, for a thread of its own."""
+        return self._health()
+
+    async def _log_service(self) -> None:
+        """The check of start(). Its fault is logged and fails no grab."""
+        try:
+            health = await self.check_service()
+        except GraspGenXError as error:
+            logger.warning("GraspGenX grasp service check at the start failed: %s", error)
+            return
+        logger.info("GraspGenX grasp service answers and serves the grippers %s", ", ".join(health.grippers))
 
     async def _grab(
         self, item: Item, gripper: Gripper, max_effort: float, cancel: CancelToken, reports: GrabReports,

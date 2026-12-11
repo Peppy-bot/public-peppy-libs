@@ -1,6 +1,6 @@
-"""The client of the GraspGenX grasp service: `POST /v1/grasps` over HTTP
-with JSON, version 1 of the contract that `grasp_service/README.md` of
-Peppy-bot/GraspGenX gives.
+"""The client of the GraspGenX grasp service: `POST /v1/grasps` and
+`GET /health` over HTTP with JSON, version 1 of the contract that
+`grasp_service/README.md` of Peppy-bot/GraspGenX gives.
 
 The service (`service_from`) comes from the node's environment:
 GRASP_SERVICE_API_BASE, the base address of the service, and
@@ -8,8 +8,8 @@ GRASP_SERVICE_API_KEY, the token it checks. No base gives `DEFAULT_BASE`;
 no key sends no Authorization header. A key with no base, or a base that
 is not an http:// or https:// address with a host, is a ValueError. A
 value of spaces counts as not set, and each value is read without the
-spaces around it. A base keeps its path: the client adds `/v1/grasps`
-after it.
+spaces around it. A base keeps its path: the client adds `/v1/grasps` and
+`/health` after it.
 
 A request carries the item's points, (N, 3) float32 metres as base64 of
 little-endian values, the name of the gripper and `top_k`. A cloud of more
@@ -62,10 +62,12 @@ MAX_POINTS = 20_000
 # the line of the service, then run one pass of 0.15 to 0.3 s, so 30 s
 # holds two full waits and their passes.
 CALL_TIMEOUT_S = 30.0
+HEALTH_TIMEOUT_S = 5.0
 # How far the length of a quaternion of an answer may be from 1.
 QUATERNION_TOLERANCE = 1e-3
 BASE_SCHEMES = ("http", "https")
 GRASPS_PATH = "/v1/grasps"
+HEALTH_PATH = "/health"
 # The statuses of a full line and of a wait or a pass that did not run.
 BUSY_STATUSES = (429, 503)
 _WHOLE_SECONDS = re.compile(r"[0-9]+")
@@ -107,6 +109,14 @@ class GraspReply:
     orientations: np.ndarray
     scores: np.ndarray
     infer_ms: float
+
+
+@dataclass(frozen=True)
+class Health:
+    """What `GET /health` gives: the names of the grippers the service
+    serves."""
+
+    grippers: tuple[str, ...]
 
 
 def service_from(environ: Mapping[str, str] = os.environ) -> GraspService:
@@ -285,6 +295,28 @@ def infer_grasps(
                 f"the grasp service is busy ({answer.describe()}), and its wait of {retry_after} s ends after the deadline of the call ({timeout_s:g} s)"
             )
         wait(retry_after)
+
+
+def ask_health(service: GraspService, timeout_s: float = HEALTH_TIMEOUT_S) -> Health:
+    """What `GET /health` of the service gives, with no token. A
+    GraspGenXError with the same rules as a call, or for an answer that
+    has no list of gripper names."""
+    answer = _send(Request(service.url(HEALTH_PATH), method="GET"), timeout_s)
+    if answer.status != 200:
+        raise _status_error(answer)
+    grippers = _json_object(answer.body, "health answer").get("grippers")
+    if not isinstance(grippers, list) or not all(isinstance(name, str) for name in grippers):
+        raise GraspGenXError("the health answer has no list of gripper names")
+    return Health(tuple(grippers))
+
+
+def require_gripper(health: Health, gripper_name: str = GRIPPER_NAME) -> None:
+    """A GraspGenXError that lists the grippers served when `health` does
+    not serve `gripper_name`."""
+    if gripper_name in health.grippers:
+        return
+    served = ", ".join(f"'{name}'" for name in health.grippers) or "none"
+    raise GraspGenXError(f"the grasp service does not serve the gripper '{gripper_name}': it serves {served}")
 
 
 @dataclass(frozen=True)

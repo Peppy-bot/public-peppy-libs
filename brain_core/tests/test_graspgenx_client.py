@@ -1,6 +1,7 @@
 """The client of the grasp service against a stub HTTP service on
 127.0.0.1: the request, the answer, each status, the retries of a busy
-service on a fake clock, and the service the environment names."""
+service on a fake clock, `/health`, and the service the environment
+names."""
 
 import base64
 import json
@@ -18,10 +19,13 @@ from brain_core.manipulators.graspgenx.client import (
     GraspGenXError,
     GraspGenXNoReply,
     GraspService,
+    Health,
+    ask_health,
     fit_points,
     infer_grasps,
     parse_points,
     parse_reply,
+    require_gripper,
     service_from,
 )
 
@@ -142,6 +146,12 @@ def grasps_body(count: int = 3) -> dict:
     }
 
 
+HEALTH_BODY = {
+    "status": "ready", "model": "graspgenx", "planner": "diffusion", "grippers": ["openarm_v2"],
+    "limits": {"min_points": 100, "max_points": 20000, "max_top_k": 200, "max_queue": 4},
+}
+
+
 def service(stub, key=None, path="") -> GraspService:
     return GraspService(stub.base + path, key)
 
@@ -178,10 +188,11 @@ def test_a_key_goes_in_the_authorization_header_and_no_key_sends_none(stub):
 
 
 def test_a_base_with_a_path_keeps_its_path(stub):
-    stub.default = json_answer(200, grasps_body())
+    stub.answers = [json_answer(200, grasps_body()), json_answer(200, HEALTH_BODY), json_answer(200, HEALTH_BODY)]
     call(stub, path="/grasp")
-    call(stub, path="/grasp/")
-    assert [request.path for request in stub.requests] == ["/grasp/v1/grasps", "/grasp/v1/grasps"]
+    ask_health(service(stub, path="/grasp/"))
+    ask_health(service(stub))
+    assert [request.path for request in stub.requests] == ["/grasp/v1/grasps", "/grasp/health", "/health"]
 
 
 @pytest.mark.parametrize("points", [np.zeros((0, 3)), np.zeros((4, 2)), np.array([[0.0, float("nan"), 0.0]])])
@@ -379,11 +390,14 @@ def test_no_message_holds_the_base_or_the_key(stub, closed_port, monkeypatch):
     ]:
         stub.answers = [answer]
         failure(lambda: call(stub, key=TEST_KEY, path=path))
+    stub.answers = [error_answer(500, "internal_error", "no")]
+    failure(lambda: ask_health(service(stub, TEST_KEY, path)))
     failure(lambda: infer_grasps(POINTS, service=GraspService(f"http://127.0.0.1:{closed_port}{path}", TEST_KEY)))
+    failure(lambda: ask_health(GraspService(f"http://127.0.0.1:{closed_port}{path}", TEST_KEY)))
     with monkeypatch.context() as patch:
         patch.setattr(client, "_OPENER", TimingOut(URLError(TimeoutError(f"{stub.base}{path}"))))
         failure(lambda: call(stub, key=TEST_KEY, path=path))
-    assert len(messages) == 10
+    assert len(messages) == 12
     for message in messages:
         assert TEST_KEY not in message and "127.0.0.1" not in message and path not in message, message
 
@@ -429,7 +443,7 @@ def test_no_base_gives_localhost_8600_and_no_key():
 def test_a_base_and_a_key_are_read_without_the_spaces_around_them():
     named = service_from({"GRASP_SERVICE_API_BASE": "  http://10.0.0.2:8600/grasp \n", "GRASP_SERVICE_API_KEY": f" {TEST_KEY}\t"})
     assert named == GraspService("http://10.0.0.2:8600/grasp", TEST_KEY)
-    assert named.url("/v1/grasps") == "http://10.0.0.2:8600/grasp/v1/grasps"
+    assert named.url("/health") == "http://10.0.0.2:8600/grasp/health"
 
 
 def test_a_value_of_spaces_counts_as_not_set():
@@ -474,3 +488,43 @@ def test_a_key_that_holds_a_character_that_is_not_visible_ascii_is_refused_and_n
 def test_the_repr_of_the_service_holds_neither_value():
     text = repr(GraspService("http://10.0.0.2:8600/grasp", TEST_KEY))
     assert "10.0.0.2" not in text and TEST_KEY not in text
+
+
+# /health.
+
+
+def test_health_gives_the_grippers_and_sends_no_authorization_header(stub):
+    stub.default = json_answer(200, {**HEALTH_BODY, "grippers": ["openarm_v2", "franka"]})
+    assert ask_health(service(stub, TEST_KEY)) == Health(("openarm_v2", "franka"))
+    [request] = stub.requests
+    assert (request.method, request.path) == ("GET", "/health")
+    assert "Authorization" not in request.headers
+
+
+def test_health_with_no_answer_raises_no_reply(stub, closed_port):
+    with pytest.raises(GraspGenXNoReply, match="refused the connection"):
+        ask_health(GraspService(f"http://127.0.0.1:{closed_port}", None))
+    stub.answers = [CLOSE]
+    with pytest.raises(GraspGenXNoReply, match="closed the connection with no answer"):
+        ask_health(service(stub))
+
+
+@pytest.mark.parametrize("answer, words", [
+    ((200, {}, b"ready"), "^the health answer is not JSON$"),
+    (json_answer(200, ["openarm_v2"]), "^the health answer is not a JSON object$"),
+    (json_answer(200, {"status": "ready"}), "^the health answer has no list of gripper names$"),
+    (json_answer(200, {"grippers": [1]}), "^the health answer has no list of gripper names$"),
+    (error_answer(503, "loading", "the model loads"), r"^the grasp service failed \(503 loading\)$"),
+])
+def test_a_bad_health_answer_is_refused(stub, answer, words):
+    stub.default = answer
+    with pytest.raises(GraspGenXError, match=words):
+        ask_health(service(stub))
+
+
+def test_a_service_that_does_not_serve_the_gripper_is_refused_with_the_grippers_it_serves():
+    require_gripper(Health(("franka", "openarm_v2")))
+    with pytest.raises(GraspGenXError, match="^the grasp service does not serve the gripper 'openarm_v2': it serves 'franka', 'robotiq'$"):
+        require_gripper(Health(("franka", "robotiq")))
+    with pytest.raises(GraspGenXError, match="^the grasp service does not serve the gripper 'openarm_v2': it serves none$"):
+        require_gripper(Health(()))
