@@ -545,6 +545,12 @@ macro_rules! confirm_fleet_halt {
 /// after each feedback and each loss the gate counts, with the edge of the
 /// hold it crossed. Gives the future that follows.
 ///
+/// Expand it once per node process and share its gate: the daemon keeps one
+/// follow of `changes` per process (peppy `FleetBook::follow`), so a second
+/// follow of the same process, this one's or any other, ends the first, and
+/// each restart [`FOLLOW_RETRY`] later ends the other, the gate falling to
+/// [`HaltState::NoListing`] at each turn.
+///
 /// ```ignore
 /// tokio::spawn(control_core::follow_fleet_changes!(runner.clone(), gate.clone(), |edge| async move {
 ///     if let Some(HoldEdge::Entered(state)) = edge { /* end every move */ }

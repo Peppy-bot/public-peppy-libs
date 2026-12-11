@@ -18,6 +18,9 @@
 //! each later step in order. A loss ([`ScriptedFleet::lose_follow`]) ends
 //! each follow that runs once it has given the steps the feed lets through,
 //! and the node's next goal starts a follow at the listing of that moment. A
+//! later follow ends each follow that runs once it has given its listing,
+//! cancelled for [`FOLLOW_REPLACED`], as the daemon keeps one follow of
+//! `changes` per process of the client (peppy `FleetBook::follow`). A
 //! hold of the feed ([`ScriptedFleet::hold_feed`]) keeps the steps made under
 //! it from every follow that runs until its release, and every other member
 //! answers from the newest step: a test holds the feed to make a change the
@@ -49,6 +52,12 @@ pub const FOLLOW_LOST: &str = "the scripted fleet lost the follow";
 
 /// The reason the fleet ends a follow that the node cancels with.
 pub const FOLLOW_CANCELLED: &str = "the node cancelled the follow";
+
+/// The reason the fleet ends a follow that a later follow of the node
+/// replaced with: the daemon's own (peppy
+/// `crates/core-node-internal/src/services/daemon_interfaces/robot_leases.rs:339`).
+pub const FOLLOW_REPLACED: &str =
+    "a later `changes` goal of the same process of the client replaced it";
 
 /// The reason each `lease` goal of the client ends cancelled with at
 /// [`ScriptedFleet::end_lease_goal`], as a daemon that starts again ends
@@ -225,11 +234,13 @@ pub struct FleetStep {
     pub state: FleetState,
 }
 
-/// What a follow gives next: a step, or its loss.
+/// What a follow gives next: a step, its loss, or its end by a later follow
+/// of the node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FollowStep {
     Change(FleetStep),
     Lost,
+    Replaced,
 }
 
 /// A refusal of `check_move`: its failure kind and its message.
@@ -726,7 +737,8 @@ impl ScriptedFleet {
 
     /// Starts a follow of the node: its listing reads the fleet as it stands,
     /// the steps the feed holds included, and the steps after it follow. A
-    /// silent fleet starts a follow that gives nothing.
+    /// silent fleet starts a follow that gives nothing. It ends each follow
+    /// that runs ([`FollowStep::Replaced`]).
     pub fn follow(&self) -> Follow {
         let mut opened = None;
         self.0.send_modify(|script| {
@@ -740,6 +752,7 @@ impl ScriptedFleet {
             let silent_since = script.silent.then_some(script.answers);
             opened = Some(Follow {
                 fleet: self.clone(),
+                number: script.follows,
                 listing,
                 next_step,
                 losses: script.losses,
@@ -935,11 +948,14 @@ fn take_by_the_client(script: &mut Script, robot: &str, name: &str) -> Result<()
 }
 
 /// One follow of `changes`: its listing, then each later step the feed lets
-/// through, until a loss; or, started by a silent fleet, nothing until the
-/// fleet answers again or a loss.
+/// through, until a loss or a later follow; or, started by a silent fleet,
+/// nothing until the fleet answers again, a loss or a later follow.
 #[derive(Debug)]
 pub struct Follow {
     fleet: ScriptedFleet,
+    /// The follows the node started up to this one, this one included: a
+    /// follow with a higher count replaces it.
+    number: u64,
     /// The listing the follow gives first; none once given, and none for a
     /// silent follow.
     listing: Option<FleetStep>,
@@ -956,16 +972,20 @@ impl Follow {
     /// The listing first, then the next step the feed lets through, once
     /// there is one; the loss once the fleet lost the follow and every step
     /// the feed lets through is given. A silent follow gives the loss once
-    /// the fleet answers again or loses it, and nothing before.
+    /// the fleet answers again or loses it, and nothing before. Once the node
+    /// started a later follow, the end replaced, before any other step, as
+    /// the daemon's follow reads its replacement before its next change.
     pub async fn next(&mut self) -> FollowStep {
         if let Some(listing) = self.listing.take() {
             return FollowStep::Change(listing);
         }
-        let (next_step, losses, silent_since) = (self.next_step, self.losses, self.silent_since);
+        let (number, next_step, losses, silent_since) =
+            (self.number, self.next_step, self.losses, self.silent_since);
         let mut script = self.fleet.0.subscribe();
         let script = script
             .wait_for(|script| {
-                script.losses > losses
+                script.follows > number
+                    || script.losses > losses
                     || match silent_since {
                         Some(answers) => script.answers > answers,
                         None => script.let_through() > next_step,
@@ -973,6 +993,9 @@ impl Follow {
             })
             .await
             .expect("the follow holds the sender of the receiver it waits on");
+        if script.follows > number {
+            return FollowStep::Replaced;
+        }
         if silent_since.is_some() || script.let_through() <= next_step {
             return FollowStep::Lost;
         }
@@ -1145,7 +1168,9 @@ macro_rules! __scripted_listing {
 /// fleet's [`ScriptedStack`]. A silent fleet accepts the goal and gives it
 /// nothing. A loss fails the goal with `resource_unavailable` and
 /// [`FOLLOW_LOST`]; a cancel of the node ends it cancelled for
-/// [`FOLLOW_CANCELLED`]. Gives the task that serves.
+/// [`FOLLOW_CANCELLED`], and a later goal of the node for
+/// [`FOLLOW_REPLACED`]: each goal runs while the next is taken, as the
+/// daemon takes them. Gives the task that serves.
 ///
 /// ```ignore
 /// let fleet = ScriptedFleet::open("alpha");
@@ -1167,13 +1192,14 @@ macro_rules! serve_fleet_changes {
         };
         use peppygen::mock::deps::fleet::changes::FailureKind;
         use $crate::test_support::fleet::{
-            FOLLOW_CANCELLED, FOLLOW_LOST, FleetStep, FollowStep, IDLE, ScriptedFleet,
+            FOLLOW_CANCELLED, FOLLOW_LOST, FOLLOW_REPLACED, FleetStep, FollowStep, IDLE,
+            ScriptedFleet,
         };
 
         let mut changes = $changes;
         let fleet: ScriptedFleet = ::std::clone::Clone::clone($fleet);
         let stack = fleet.stack();
-        let feedback = move |step: &FleetStep| FeedbackMessage {
+        let feedback = ::std::sync::Arc::new(move |step: &FleetStep| FeedbackMessage {
             change: step.change.as_str().to_owned(),
             robot: step.robot.clone(),
             revision: step.state.revision,
@@ -1181,32 +1207,44 @@ macro_rules! serve_fleet_changes {
                 ListedRobot, ListedInstance, ListedContract, ListedLease,
                 ListedDocument, ListedNode, ListedMachine, ListedNodeInstance,
             }),
-        };
+        });
         ::tokio::spawn(async move {
+            let mut goals = ::tokio::task::JoinSet::new();
             while let Ok(pending) = changes.next_goal(IDLE).await {
                 let Ok(goal) = pending.accept().await else {
                     continue;
                 };
                 let mut follow = fleet.follow();
-                loop {
-                    let next = ::tokio::select! {
-                        () = goal.cancel_signal() => {
-                            let _ = goal.complete_cancelled(FOLLOW_CANCELLED).await;
+                let feedback = ::std::sync::Arc::clone(&feedback);
+                goals.spawn(async move {
+                    loop {
+                        let next = ::tokio::select! {
+                            () = goal.cancel_signal() => {
+                                let _ = goal.complete_cancelled(FOLLOW_CANCELLED).await;
+                                break;
+                            }
+                            next = follow.next() => next,
+                        };
+                        let step = match next {
+                            FollowStep::Change(step) => step,
+                            FollowStep::Lost => {
+                                let _ = goal
+                                    .fail(FailureKind::ResourceUnavailable, FOLLOW_LOST)
+                                    .await;
+                                break;
+                            }
+                            FollowStep::Replaced => {
+                                let _ = goal.complete_cancelled(FOLLOW_REPLACED).await;
+                                break;
+                            }
+                        };
+                        if goal.publish_feedback(&feedback(&step)).await.is_err() {
                             break;
                         }
-                        next = follow.next() => next,
-                    };
-                    let FollowStep::Change(step) = next else {
-                        let _ = goal
-                            .fail(FailureKind::ResourceUnavailable, FOLLOW_LOST)
-                            .await;
-                        break;
-                    };
-                    if goal.publish_feedback(&feedback(&step)).await.is_err() {
-                        break;
                     }
-                }
+                });
             }
+            while goals.join_next().await.is_some() {}
         })
     }};
 }
@@ -1459,15 +1497,21 @@ mod tests {
     }
 
     /// The change and the revision of each step `follow` gives now, its
-    /// loss as `None`, until it has none to give now.
+    /// loss as `None`, until it has none to give now. A follow that a later
+    /// one replaced fails the test: a test reads that end with [`next_now`].
     async fn given(follow: &mut Follow) -> Vec<Option<(ChangeKind, u64)>> {
         let mut given = Vec::new();
         while let Some(next) = next_now(follow).await {
-            let FollowStep::Change(step) = next else {
-                given.push(None);
-                return given;
-            };
-            given.push(Some((step.change, step.state.revision)));
+            match next {
+                FollowStep::Change(step) => given.push(Some((step.change, step.state.revision))),
+                FollowStep::Lost => {
+                    given.push(None);
+                    return given;
+                }
+                FollowStep::Replaced => {
+                    panic!("a later follow replaced the follow after {given:?}")
+                }
+            }
         }
         given
     }
@@ -2085,14 +2129,8 @@ mod tests {
         fleet.hold_feed();
         fleet.clear_halt();
         assert_eq!(given(&mut follow).await, [Some((ChangeKind::Listing, 1))]);
-        let mut later = fleet.follow();
-        assert_eq!(
-            given(&mut later).await,
-            [Some((ChangeKind::Listing, 3))],
-            "a follow's listing reads the fleet as it stands"
-        );
         fleet.start_lease("director_inst", "run 7");
-        assert_eq!(given(&mut later).await, [], "the hold keeps a later step");
+        assert_eq!(given(&mut follow).await, [], "the hold keeps a later step");
         fleet.release_feed();
         assert_eq!(
             given(&mut follow).await,
@@ -2102,7 +2140,54 @@ mod tests {
                 Some((ChangeKind::LeaseStart, 4))
             ]
         );
-        assert_eq!(given(&mut later).await, [Some((ChangeKind::LeaseStart, 4))]);
+    }
+
+    #[tokio::test]
+    async fn a_follows_listing_reads_the_steps_the_feed_holds() {
+        let fleet = ScriptedFleet::open(ROBOT);
+        fleet.hold_feed();
+        fleet.halt(BY);
+        let mut follow = fleet.follow();
+        assert_eq!(
+            given(&mut follow).await,
+            [Some((ChangeKind::Listing, 2))],
+            "a follow's listing reads the fleet as it stands"
+        );
+        fleet.clear_halt();
+        assert_eq!(given(&mut follow).await, [], "the hold keeps a later step");
+        fleet.release_feed();
+        assert_eq!(given(&mut follow).await, [Some((ChangeKind::HaltEnd, 3))]);
+    }
+
+    #[tokio::test]
+    async fn a_later_follow_ends_the_follow_that_runs_after_its_listing() {
+        let fleet = ScriptedFleet::open(ROBOT);
+        let mut first = fleet.follow();
+        assert_eq!(given(&mut first).await, [Some((ChangeKind::Listing, 1))]);
+        let mut unread = fleet.follow();
+        let mut later = fleet.follow();
+        fleet.halt(BY);
+        assert_eq!(
+            next_now(&mut first).await,
+            Some(FollowStep::Replaced),
+            "a later follow ends the follow that runs before its next step"
+        );
+        assert_eq!(
+            next_now(&mut unread)
+                .await
+                .map(|next| matches!(next, FollowStep::Change(_))),
+            Some(true),
+            "a replaced follow gives its listing first"
+        );
+        assert_eq!(next_now(&mut unread).await, Some(FollowStep::Replaced));
+        assert_eq!(
+            given(&mut later).await,
+            [
+                Some((ChangeKind::Listing, 1)),
+                Some((ChangeKind::HaltStart, 2))
+            ],
+            "the latest follow runs on"
+        );
     }
 
     #[tokio::test]
@@ -2137,8 +2222,6 @@ mod tests {
         let mut running = fleet.follow();
         fleet.silence();
         fleet.halt(BY);
-        let mut silent = fleet.follow();
-        assert_eq!(given(&mut silent).await, [], "no listing and no step");
         assert_eq!(
             given(&mut running).await,
             [
@@ -2147,9 +2230,10 @@ mod tests {
             ],
             "a follow that runs gives on"
         );
+        let mut silent = fleet.follow();
+        assert_eq!(given(&mut silent).await, [], "no listing and no step");
         fleet.answer_again();
         assert_eq!(given(&mut silent).await, [None]);
-        assert_eq!(given(&mut running).await, [], "the running follow runs on");
         let mut answered = fleet.follow();
         assert_eq!(given(&mut answered).await, [Some((ChangeKind::Listing, 2))]);
         fleet.answer_again();
