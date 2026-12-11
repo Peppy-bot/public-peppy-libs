@@ -6,6 +6,8 @@ names."""
 import base64
 import json
 import socket
+import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -528,3 +530,12 @@ def test_a_service_that_does_not_serve_the_gripper_is_refused_with_the_grippers_
         require_gripper(Health(("franka", "robotiq")))
     with pytest.raises(GraspGenXError, match="^the grasp service does not serve the gripper 'openarm_v2': it serves none$"):
         require_gripper(Health(()))
+
+
+def test_the_import_leaves_zmq_and_msgpack_out():
+    loaded = subprocess.run(
+        [sys.executable, "-c", "import sys, brain_core.manipulators.graspgenx; print(' '.join(sorted(sys.modules)))"],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    assert "brain_core.manipulators.graspgenx.client" in loaded
+    assert [name for name in loaded if name.split(".")[0] in ("zmq", "msgpack", "msgpack_numpy")] == []
