@@ -14,7 +14,10 @@
 //! object attached to a link. Placed at a configuration, each piece gives its hull and
 //! its bounding sphere in the frame of the URDF root. Each piece, and each piece of a
 //! carried part, also holds the body its element's collision spheres are placed on
-//! ([`SphereSource`]), as MoveIt's CHOMP places them.
+//! ([`SphereSource`]), as MoveIt's CHOMP places them, and the mesh that MoveIt's mesh
+//! filter draws of its element ([`FilterMesh`]), a mesh's vertices merged within 0.1 mm
+//! as MoveIt merges a link's. Placed, the chain gives each piece's mesh with its link's
+//! pose.
 //!
 //! A [`Mask`] grows every collision element by a [`Padding`]: the element scaled about
 //! its center, a mesh from its piece and a primitive as itself, and every point within
@@ -25,13 +28,15 @@
 //! screens only the pieces whose reach may hold it.
 //!
 //! A [`BodyGeometry`] holds the pieces of the links that fixed joints alone join to the
-//! URDF root, the robot's body around its chains. Its [`BodyMask`] grows them by the same
-//! rule, and stands where the body stands as a [`PlacedMask`].
+//! URDF root, the robot's body around its chains, each with the mesh that MoveIt's mesh
+//! filter draws of its element. Its [`BodyMask`] grows them by the same rule, and stands
+//! where the body stands as a [`PlacedMask`].
 
 use chain_kinematics::{Chain, ChainSpec, Joint, Posed};
 use nalgebra::{Isometry3, Point3, Vector3};
 
 use crate::GeometryError;
+use crate::filter_mesh::FilterMesh;
 use crate::fit::fit_pieces;
 use crate::gjk::{self, Hull, Placed, Vertex};
 use crate::hull::ConvexHull;
@@ -88,6 +93,7 @@ pub struct Piece {
     hull: Hull,
     element: Collision,
     sphere_source: SphereSource,
+    filter_mesh: FilterMesh,
 }
 
 impl Piece {
@@ -102,6 +108,11 @@ impl Piece {
     /// The body the element's collision spheres are placed on.
     pub fn sphere_source(&self) -> &SphereSource {
         &self.sphere_source
+    }
+
+    /// The mesh that MoveIt's mesh filter draws of the element, in the link's frame.
+    pub fn filter_mesh(&self) -> &FilterMesh {
+        &self.filter_mesh
     }
 }
 
@@ -138,6 +149,7 @@ pub struct CarriedPart {
     offset: Isometry3<f64>,
     pieces: Vec<Hull>,
     sphere_sources: Vec<SphereSource>,
+    filter_meshes: Vec<FilterMesh>,
 }
 
 impl CarriedPart {
@@ -150,6 +162,12 @@ impl CarriedPart {
     /// own frame.
     pub fn sphere_sources(&self) -> &[SphereSource] {
         &self.sphere_sources
+    }
+
+    /// The meshes that MoveIt's mesh filter draws of the part's `<collision>` elements,
+    /// one per piece, in the part's own frame.
+    pub fn filter_meshes(&self) -> &[FilterMesh] {
+        &self.filter_meshes
     }
 
     /// The part as a rider of the link that carries it.
@@ -197,14 +215,17 @@ impl<const N: usize> ChainGeometry<N> {
                     offset,
                 });
             } else if let Some((segment, offset)) = carrier_of_part(&collisions, &segments, &name) {
-                let (pieces, sphere_sources): (Vec<Hull>, Vec<SphereSource>) =
-                    pieces_of(&collisions, &name, meshes_dir)?
-                        .into_iter()
-                        .map(|piece| (piece.hull, piece.sphere_source))
-                        .unzip();
+                let (pieces, (sphere_sources, filter_meshes)): (
+                    Vec<Hull>,
+                    (Vec<SphereSource>, Vec<FilterMesh>),
+                ) = pieces_of(&collisions, &name, meshes_dir)?
+                    .into_iter()
+                    .map(|piece| (piece.hull, (piece.sphere_source, piece.filter_mesh)))
+                    .unzip();
                 carried.push(CarriedPart {
                     pieces,
                     sphere_sources,
+                    filter_meshes,
                     link: name,
                     segment,
                     offset,
@@ -289,6 +310,17 @@ impl<'a> PlacedChain<'a> {
             link.pieces
                 .iter()
                 .map(move |piece| (link.name(), Placed::new(&piece.hull, *pose)))
+        })
+    }
+
+    /// The mesh that MoveIt's mesh filter draws of every piece of every link, in its
+    /// link's frame, with the link's pose in the frame of the URDF root. A mesh borrows the
+    /// chain's geometry alone.
+    pub fn filter_meshes(&self) -> impl Iterator<Item = (&'a FilterMesh, Isometry3<f64>)> + '_ {
+        self.links().flat_map(|(link, pose)| {
+            link.pieces
+                .iter()
+                .map(move |piece| (&piece.filter_mesh, *pose))
         })
     }
 }
@@ -397,6 +429,17 @@ impl BodyGeometry {
     /// The names of the body's links.
     pub fn link_names(&self) -> impl Iterator<Item = &str> {
         self.links.iter().map(|link| link.name.as_str())
+    }
+
+    /// The mesh that MoveIt's mesh filter draws of each `<collision>` element of each link
+    /// of the body, in the link's frame, with the link's frame in the frame of the URDF
+    /// root.
+    pub fn filter_meshes(&self) -> impl Iterator<Item = (&FilterMesh, Isometry3<f64>)> {
+        self.links.iter().flat_map(|link| {
+            link.pieces
+                .iter()
+                .map(move |piece| (&piece.filter_mesh, link.frame))
+        })
     }
 
     /// The body's pieces grown by `padding`, to test points against: an element's piece
@@ -895,7 +938,8 @@ fn path_to(collisions: &UrdfCollisions, tip: &str) -> Vec<String> {
 }
 
 /// The pieces of `link`, one per `<collision>` element, each fitted to the element's
-/// surface in the link's frame, the meshes read from `meshes_dir`.
+/// surface in the link's frame with the element's filter mesh, the meshes read from
+/// `meshes_dir`.
 fn pieces_of(
     collisions: &UrdfCollisions,
     link: &str,
@@ -905,13 +949,14 @@ fn pieces_of(
         .collisions_of(link)
         .into_iter()
         .map(|element| {
-            let local = element.local_surface(meshes_dir)?;
+            let (local, filter_mesh) = FilterMesh::with_local_surface(element, meshes_dir)?;
             let surface: Vec<Point3<f64>> = local.iter().map(|v| element.origin * v).collect();
             let [hull] = <[Hull; 1]>::try_from(fit_pieces(link, &[surface])?)
                 .expect("a fit gives one piece per surface");
             Ok(Piece {
                 hull,
                 sphere_source: SphereSource::of(element, &local),
+                filter_mesh,
                 element: element.clone(),
             })
         })

@@ -66,10 +66,7 @@ impl Collision {
     pub(crate) fn local_surface(&self, meshes_dir: &str) -> Result<Vec<Point3<f64>>, String> {
         Ok(match &self.geometry {
             CollisionGeometry::Mesh { basename, scale } => {
-                crate::stl::load_stl(&format!("{meshes_dir}/{basename}"))?
-                    .into_iter()
-                    .map(|v| Point3::from(v.coords.component_mul(scale)))
-                    .collect()
+                scaled(&read_mesh(meshes_dir, basename)?, scale)
             }
             CollisionGeometry::Box { size } => triangles_of_hull(&box_corners(size))?,
             CollisionGeometry::Cylinder { radius, length } => {
@@ -80,6 +77,20 @@ impl Collision {
             }
         })
     }
+}
+
+/// The triangles of the mesh file `basename` in `meshes_dir`, three points each in the
+/// file's order, unscaled.
+pub(crate) fn read_mesh(meshes_dir: &str, basename: &str) -> Result<Vec<Point3<f64>>, String> {
+    crate::stl::load_stl(&format!("{meshes_dir}/{basename}"))
+}
+
+/// `points` scaled componentwise by `scale`.
+pub(crate) fn scaled(points: &[Point3<f64>], scale: &Vector3<f64>) -> Vec<Point3<f64>> {
+    points
+        .iter()
+        .map(|v| Point3::from(v.coords.component_mul(scale)))
+        .collect()
 }
 
 /// The geometry of a URDF `<collision>` element of `link`, refusing a shape the fit

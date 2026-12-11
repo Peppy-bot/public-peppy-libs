@@ -19,6 +19,10 @@
 //!   point lies inside one grown by a padding by the same rule.
 //! - [`spheres`] places the collision spheres of a `<collision>` element as MoveIt's
 //!   CHOMP places them, along the bounding cylinder of the element grown by a padding.
+//! - [`filter_mesh`] meshes a `<collision>` element or a shape as MoveIt's mesh filter
+//!   draws it into a depth image, meshed by geometric_shapes and, for a robot link's
+//!   mesh, its vertices merged within 0.1 mm, each vertex with its normal. Each piece of a chain, of a part it carries and of the body, and each shape,
+//!   holds its mesh.
 //! - [`urdf_collision`], [`stl`] and [`hull`] read the collision elements of a URDF
 //!   (meshes, boxes, cylinders and spheres) and build the exact convex hull of a point
 //!   cloud.
@@ -41,6 +45,7 @@
 pub mod chain;
 pub mod clip;
 mod error;
+pub mod filter_mesh;
 pub mod fit;
 pub mod gjk;
 pub mod hull;
