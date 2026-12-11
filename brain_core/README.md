@@ -725,11 +725,8 @@ no aligner, so a grab, a place and a drop call no model.
 1. It sends the item's depth points (`Item.points`, robot frame, from the
    look that last saw the item) to the GraspGenX server at
    `GRASPGENX_ADDRESS` (`tcp://localhost:5556` when unset), gripper
-   `openarm_v2`, in a thread of its own so the event loop runs on. The
-   manipulator's start sends a warm-up call in the background, since the
-   first call warms CUDA up; a grab waits for it. A call may take 30 s
-   until the server has answered one, then 5 s. A stop ends the wait at
-   once.
+   `openarm_v2`, in a thread of its own so the event loop runs on. A call
+   may take 30 s. A stop ends the wait at once.
 2. It keeps the grasps of confidence `min_score` (0.7) or more whose approach
    does not point up, the `count` (20) of the highest score, the highest
    first. The direction of the approach gives no preference. Each grasp

@@ -6,11 +6,8 @@ A grab:
 
 1. sends the item's depth points (`Item.points`, robot frame, from the look
    that last saw it) to the GraspGenX server, in a thread of its own so
-   the event loop runs on. start() sends a warm-up call in the background,
-   since the first call after the server starts warms CUDA up; a grab
-   waits for it. A call gets
-   `client.TIMEOUT_MS` (30 s) until the server has answered one, then
-   `client.WARM_TIMEOUT_MS` (5 s). A stop ends the wait at once;
+   the event loop runs on. A call gets `client.TIMEOUT_MS` (30 s). A stop
+   ends the wait at once;
 2. keeps the grasps of confidence `min_score` or more whose approach does
    not point up (a grasp from below meets the table), the `count` of the
    highest score, the highest first: the direction of the approach gives no
@@ -64,9 +61,7 @@ alone.
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import time
 from functools import partial
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional
@@ -74,7 +69,7 @@ from typing import Awaitable, Callable, Optional
 import numpy as np
 
 from ...perception.perceiver import in_daemon_thread
-from ...ports import Cancelled, CancelToken, Gripper, Item, Outcome, Quat, Senses, Vec3
+from ...ports import Cancelled, CancelToken, Gripper, Item, Outcome, Quat, Vec3
 from ...robot import ArmDescription, JointPlan
 from ...stages import GrabReports
 from ...waiting import until
@@ -98,10 +93,7 @@ from ..scripted.manipulator import (
 )
 from .client import (
     MIN_POINTS,
-    TIMEOUT_MS,
-    WARM_TIMEOUT_MS,
     GraspGenXError,
-    GraspGenXNoReply,
     GraspReply,
     address_from,
     infer_grasps,
@@ -116,11 +108,6 @@ MAX_APPROACH_UP = 0.0
 # How far back along its approach from the grasp pose the plan ends: more
 # than the planner's clearance, 4.1 cm, from what is under the item.
 ENTRY_M = 0.06
-# The cloud of the warm-up call: 256 points on a 3 cm ball, more than the
-# server's `client.MIN_POINTS`.
-WARM_UP_POINTS = (
-    0.4 + 0.03 * np.array([[np.sin(t) * np.cos(p), np.sin(t) * np.sin(p), np.cos(t)] for t in np.linspace(0.2, 2.9, 16) for p in np.linspace(0.0, 5.9, 16)])
-).astype(np.float32)
 # How far above the surface under the item the box around the open gripper
 # stays at the grasp pose. The boxes (`frames.GRIPPER_BOXES`) hold the
 # gripper with a margin of their own.
@@ -163,32 +150,9 @@ class GraspGenXManipulator(ScriptedManipulator):
             # refuses the model before any grab.
             infer = partial(infer_grasps, address=address_from())
         self._infer = infer
-        # The warm-up call that start() sends, and whether the server has
-        # answered a call yet.
-        self._warming: Optional[asyncio.Future] = None
-        self._answered = False
         self._min_score = min_score
         self._count = count
         self._entry_m = entry_m
-
-    async def start(self, senses: Senses) -> None:
-        """Starts the scripted base, then sends the server a warm-up call in
-        the background, so that the first grab does not wait for CUDA to
-        warm up."""
-        await super().start(senses)
-        self._warming = asyncio.ensure_future(self._warm_up())
-
-    async def _warm_up(self) -> None:
-        """The warm-up call. Its fault is logged and fails no grab: the
-        next call gets the long timeout, since the server has not
-        answered."""
-        started = time.monotonic()
-        try:
-            await self._call_server(WARM_UP_POINTS, TIMEOUT_MS)
-        except Exception as error:  # noqa: BLE001 - the warm-up never fails a grab: each fault is logged
-            logger.warning("GraspGenX warm-up call failed: %r", error)
-            return
-        logger.info("GraspGenX warm-up call: answered in %.1f s", time.monotonic() - started)
 
     async def _grab(
         self, item: Item, gripper: Gripper, max_effort: float, cancel: CancelToken, reports: GrabReports,
@@ -242,11 +206,8 @@ class GraspGenXManipulator(ScriptedManipulator):
         """The kept grasps of `item`, the highest score first, each logged.
         A `_Failed` with the cause when
         the item has no points, the server does not answer, or no grasp is
-        kept. A grab while the warm-up call runs waits for it. The call of
-        a grab gets
-        `WARM_TIMEOUT_MS` once the server has answered a call, and
-        `TIMEOUT_MS` before: that call warms the server up. A cancel ends
-        either wait at once, the thread of the call left to end by itself."""
+        kept. A cancel ends the wait at once, the thread of the call left
+        to end by itself."""
         if item.points is None or len(item.points) == 0:
             raise _Failed(f"item '{item.item_id}' has no depth points for GraspGenX: identify it first")
         points = item.points
@@ -254,12 +215,8 @@ class GraspGenXManipulator(ScriptedManipulator):
             raise _Failed(
                 f"item '{item.item_id}' has {len(points)} depth points, and GraspGenX takes {MIN_POINTS} or more: the look saw too little of it"
             )
-        if self._warming is not None and not self._warming.done():
-            await until(cancel.wait(), asyncio.shield(self._warming))
-            cancel.check()
-        timeout_ms = WARM_TIMEOUT_MS if self._answered else TIMEOUT_MS
         try:
-            reply = await until(cancel.wait(), self._call_server(points, timeout_ms))
+            reply = await until(cancel.wait(), in_daemon_thread(self._ask_server, points))
         except (GraspGenXError, ValueError) as error:
             raise _Failed(f"GraspGenX gave no answer: {error}") from None
         cancel.check()
@@ -279,19 +236,6 @@ class GraspGenXManipulator(ScriptedManipulator):
             )
         return candidates
 
-    async def _call_server(self, points: np.ndarray, timeout_ms: int) -> GraspReply:
-        """The call to the server in a thread of its own. Any reply, an
-        error reply too, tells that the server has answered a call."""
-        try:
-            reply = await in_daemon_thread(self._ask_server, points, timeout_ms)
-        except GraspGenXNoReply:
-            raise
-        except Exception:
-            self._answered = True
-            raise
-        self._answered = True
-        return reply
-
     async def _move_in(self, arm: str, entry: Vec3, point: Vec3, orientation: Quat, cancel: CancelToken, notes: list[str]) -> None:
         """The move from the entry point into the grasp pose along the
         approach, as the line down of the scripted grab: at
@@ -304,9 +248,9 @@ class GraspGenXManipulator(ScriptedManipulator):
         on_contact = ", on contact" if moved.ended_on_contact else ""
         notes.append(f"moved in {_offset_cm(moved.final_position, point)} from the grasp point{on_contact}")
 
-    def _ask_server(self, points: np.ndarray, timeout_ms: int) -> GraspReply:
+    def _ask_server(self, points: np.ndarray) -> GraspReply:
         """The blocking call to the server, for a thread of its own."""
-        return self._infer(points, timeout_ms=timeout_ms)
+        return self._infer(points)
 
     async def _first_reachable(
         self, item: Item, gripper: Gripper, candidates: list[Candidate], cancel: CancelToken, notes: list[str],

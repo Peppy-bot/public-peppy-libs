@@ -16,8 +16,8 @@ from control_core_py.geometry import quaternion_of
 
 from brain_core.limb_state import LimbStateStore
 from brain_core.manipulators.graspgenx import GraspGenXManipulator
-from brain_core.manipulators.graspgenx.client import MIN_POINTS, TIMEOUT_MS, WARM_TIMEOUT_MS, GraspGenXError, GraspGenXNoReply, GraspReply
-from brain_core.manipulators.graspgenx.manipulator import ENTRY_M, WARM_UP_POINTS
+from brain_core.manipulators.graspgenx.client import MIN_POINTS, GraspGenXError, GraspReply
+from brain_core.manipulators.graspgenx.manipulator import ENTRY_M
 from brain_core.manipulators.graspgenx.frames import T_FIX
 from brain_core.manipulators.scripted.manipulator import LIFT_M
 from brain_core.ports import Cancelled, CancelToken, Item, ItemShape, Outcome, Senses
@@ -63,37 +63,31 @@ def same_rotation(q, other) -> bool:
 
 
 class FakeServer:
-    """Answers each call with `reply`, or raises `error`, after the answers
-    queued in `first` (a reply or an exception each); keeps the points and
-    the timeout of each call. The first call is the warm-up call of
-    start()."""
+    """Answers each call with `reply`, or raises `error`; keeps the points
+    of each call."""
 
-    def __init__(self, reply=None, error=None, first=()) -> None:
-        self.reply, self.error, self.first = reply, error, list(first)
-        self.points, self.timeouts = [], []
+    def __init__(self, reply=None, error=None) -> None:
+        self.reply, self.error = reply, error
+        self.points = []
 
-    def __call__(self, points, *, timeout_ms):
+    def __call__(self, points):
         self.points.append(points)
-        self.timeouts.append(timeout_ms)
-        answer = self.first.pop(0) if self.first else (self.error or self.reply)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
+        if self.error is not None:
+            raise self.error
+        return self.reply
 
 
 class SilentServer(FakeServer):
-    """Answers the warm-up call, then sets `called` at each other call and
-    holds it until `released` is set."""
+    """Sets `called` at each call and holds it until `released` is set."""
 
     def __init__(self, reply) -> None:
         super().__init__(reply)
         self.called, self.released = threading.Event(), threading.Event()
 
-    def __call__(self, points, *, timeout_ms):
-        if self.points:
-            self.called.set()
-            self.released.wait()
-        return super().__call__(points, timeout_ms=timeout_ms)
+    def __call__(self, points):
+        self.called.set()
+        self.released.wait()
+        return super().__call__(points)
 
 
 def a_reply(*grasps, scores=None) -> GraspReply:
@@ -116,8 +110,8 @@ async def started(server, robot=None):
 
 
 def grab_lines(log) -> list[str]:
-    """The log lines of the grab, without the line of the warm-up call."""
-    return [record.getMessage() for record in log.records if not record.getMessage().startswith("GraspGenX warm-up call")]
+    """The log lines of the grab."""
+    return [record.getMessage() for record in log.records]
 
 
 def holds_after_the_lift(robot, store, closed: float = 0.3, after: float = 0.3, lift_move: int = 2) -> None:
@@ -146,7 +140,8 @@ async def test_a_grab_plans_to_the_entry_of_the_best_grasp_moves_in_closes_and_l
     with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
         outcome = await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
     assert outcome.success
-    np.testing.assert_array_equal(server.points[1], POINTS)
+    [points] = server.points
+    np.testing.assert_array_equal(points, POINTS)
     kinds = [call[0] for call in robot.calls]
     assert kinds == ["grip", "describe", "add", "allow", "plan", "line", "run", "move", "grip", "move"]
     assert robot.calls[0] == ("grip", "left_gripper", 1.0, 0.0)
@@ -164,49 +159,12 @@ async def test_a_grab_plans_to_the_entry_of_the_best_grasp_moves_in_closes_and_l
     assert messages[1].startswith("GraspGenX grasp 1 of 2 for item 'lime_1-t0' (robot frame, tcp): score 0.900, position [0.400, 0.100, 0.450]")
 
 
-async def test_start_warms_the_server_up_with_the_long_timeout_and_a_grab_gets_the_short_one():
-    server = FakeServer(a_reply(graspgenx_grasp(FIRST)))
-    manipulator, robot, store = await started(server)
-    holds_after_the_lift(robot, store)
-    outcome = await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
-    assert outcome.success
-    np.testing.assert_array_equal(server.points[0], WARM_UP_POINTS)
-    # The server refuses a cloud of fewer than 100 points.
-    assert len(WARM_UP_POINTS) >= 100
-    assert server.timeouts == [TIMEOUT_MS, WARM_TIMEOUT_MS]
-
-
-async def test_after_a_warm_up_with_no_reply_the_long_timeout_stays_until_the_server_answers(caplog):
-    fault = GraspGenXNoReply("the GraspGenX server at tcp://localhost:5556 did not answer within 30000 ms")
-    server = FakeServer(a_reply(graspgenx_grasp(FIRST)), first=[fault])
-    manipulator, robot, store = await started(server)
-    holds_after_the_lift(robot, store)
-    with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
-        assert (await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)).success
-    assert server.timeouts == [TIMEOUT_MS, TIMEOUT_MS]
-    assert log.records[0].getMessage() == f"GraspGenX warm-up call failed: {fault!r}"
-    await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
-    assert server.timeouts == [TIMEOUT_MS, TIMEOUT_MS, WARM_TIMEOUT_MS]
-
-
-@pytest.mark.parametrize("fault", [GraspGenXError("ValueError: point_cloud must be (N, 3)"), TypeError("argument of type 'int' is not iterable")])
-async def test_a_warm_up_that_gets_a_reply_it_cannot_use_still_gives_the_next_call_the_short_timeout(caplog, fault):
-    server = FakeServer(a_reply(graspgenx_grasp(FIRST)), first=[fault])
-    manipulator, robot, store = await started(server)
-    holds_after_the_lift(robot, store)
-    with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
-        assert (await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)).success
-    assert server.timeouts == [TIMEOUT_MS, WARM_TIMEOUT_MS]
-    assert log.records[0].getMessage() == f"GraspGenX warm-up call failed: {fault!r}"
-
-
 async def test_an_item_with_fewer_points_than_the_server_takes_fails_before_any_call():
     server = FakeServer(a_reply(graspgenx_grasp(FIRST)))
     manipulator, robot, store = await started(server)
     outcome = await manipulator.grab(lime(points=POINTS[: MIN_POINTS - 1]), LEFT, 12.0, CancelToken(), QUIET_GRAB)
     assert outcome == Outcome(False, "item 'lime_1-t0' has 99 depth points, and GraspGenX takes 100 or more: the look saw too little of it")
-    # The warm-up call alone may reach the server.
-    assert all(points is WARM_UP_POINTS for points in server.points)
+    assert server.points == []
     assert robot.calls == []
 
 

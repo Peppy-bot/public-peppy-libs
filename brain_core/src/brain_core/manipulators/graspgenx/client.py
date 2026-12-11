@@ -40,10 +40,9 @@ DEFAULT_ADDRESS = "tcp://localhost:5556"
 GRIPPER_NAME = "openarm_v2"
 NUM_GRASPS = 200
 TOPK_NUM_GRASPS = 100
-# The first call after the server starts warms CUDA up and takes longer than
-# the next ones, which take 150 to 270 ms on the VLA box.
+# The time of one call. A call takes 150 to 270 ms on the VLA box; the
+# first after the server starts warms CUDA up and takes longer.
 TIMEOUT_MS = 30_000
-WARM_TIMEOUT_MS = 5_000
 # The service refuses a cloud of fewer points, and by default one of more.
 MIN_POINTS = 100
 MAX_POINTS = 20_000
