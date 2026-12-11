@@ -17,8 +17,9 @@ Definitions:
   nothing); a `brain.*` grab or place that answered `success: false`; a cell
   that ended with an error from `skills.pick` or a `skills.place*` skill. The
   count of failed attempts is the episode's recovery attempts.
-- the events of a task: the feedback messages of `task.run` ({task, event,
-  message, details}), whose `cell_ends` gives the cell record with each
+- the events of a task: the feedback messages of `task_director.run`
+  ({task, event, activity, details}; older runs have `message` in place of
+  `activity`), whose `cell_ends` gives the cell record with each
   robot operation of the cell (its operation, outcome, failure kind and
   time, not its arguments or result), or the Brain's own record events
   (`op` with the operation's arguments and result, `cell_end`). The gripper

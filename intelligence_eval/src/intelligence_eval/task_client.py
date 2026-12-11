@@ -1,17 +1,20 @@
-"""Client of the Brain's MCP endpoint `task_controls:v1` (the node
-task_director, contract `task_director:v1`): the product's own entry point.
+"""Client of the robot's task director (node task_director, contract
+`task_director:v1`) through the robots' MCP endpoint `robot_control:v1`:
+the product's own entry point. Every tool takes `robot`, the robot's name.
 
-The evaluator runs a task with `task.run` inside the call, as Studio Chat
-does: the endpoint relays each feedback message of the goal as a progress
-notification ({task, event, message, details}, `details` as JSON text) and
-answers once the task ended. The answer of a task with a verdict, or of a
-cancelled one, holds the result message ({task, outcome, summary, result},
-`result` the JSON text of the task's result.json). A goal that failed
-(`task_refused`, `task_stopped`, `task_error`, or `rejected` at admission)
-answers a tool error with its failure kind and message; the result.json of
-such a task is in the details of its last event, `task_ends`. `task.stop`
-stops a task as a cancel of its run does, and `task.status` reads the state
-and the details of one. Nothing else of the Brain is reachable to it.
+The evaluator runs a task with `task_director.run` inside the call: the
+endpoint relays each feedback message of the goal as a progress notification
+({task, event, activity, details}, `details` as JSON text) and answers once
+the task ended. The goal completes only for the outcome success, with the
+result message ({task, outcome, summary, result}, `result` the JSON text of
+the task's result record); a cancelled goal answers that message as a tool
+error. Every other end fails the goal with a failure kind: a verdict
+(`task_partial`, `task_failed`, `task_infeasible`, `task_uncertain`), or
+`task_stopped`, `task_error`, `task_refused` (the task did not start), or
+`rejected` at admission. The result record of every goal that started is in
+the details of its last event, `task_ends`. `task_director.abort` stops the
+task that runs on the robot, and `task_director.get_state` reads which task
+runs. Nothing else of the director is reachable to it.
 """
 
 from __future__ import annotations
@@ -22,17 +25,22 @@ from typing import Callable
 
 import httpx
 
+from .camera import ROBOT_ENDPOINT
 from .mcp import CallResult, McpClient, McpProtocolError, McpToolError, McpTransportError, content_text, protocol_failure, structured_of
 
-TASK_ENDPOINT = "http://127.0.0.1:8905/task_controls/v1/mcp"
 STARTED_BY = "evaluation"
 TERMINAL_EVENT = "task_ends"
+# The failure kinds of a goal whose task ran and ended: the verdicts, and a
+# stop or an internal error. The task's result record is in its `task_ends`.
+VERDICT_KINDS = frozenset({"task_partial", "task_failed", "task_infeasible", "task_uncertain"})
+ENDED_KINDS = VERDICT_KINDS | {"task_stopped", "task_error"}
+# The failure kinds of a goal whose task never started.
+NOT_STARTED_KINDS = frozenset({"task_refused", "rejected"})
 # The endpoint reports progress at least every 5 s; a longer silence than
 # this breaks the call.
 PROGRESS_SILENCE_S = 60.0
-# `task.stop` answers once the task ended: the robot stopped and the lease
-# was released.
-STOP_DEADLINE_S = 120.0
+# `task_director.abort` answers once the robot came to rest and the task ended.
+ABORT_DEADLINE_S = 120.0
 READ_DEADLINE_S = 30.0
 
 
@@ -51,11 +59,18 @@ class TaskError(Exception):
 
 @dataclass
 class RunAnswer:
-    """How one `task.run` call ended: the task's result.json, or the failure
-    of its goal ({outcome, failure_kind, message})."""
+    """How one `task_director.run` call ended: the task's result record, or
+    the failure of its goal ({outcome, failure_kind, message})."""
 
     result: dict | None = None
     failure: dict | None = None
+
+    @property
+    def task_over(self) -> bool:
+        """Whether the answer says the task no longer runs: a result, or a
+        failure kind of the director. Any other error (such as a call that
+        got no progress for too long) leaves the task's state unknown."""
+        return self.result is not None or (self.failure or {}).get("failure_kind") in ENDED_KINDS | NOT_STARTED_KINDS
 
 
 def json_object(text: object) -> dict | None:
@@ -78,9 +93,9 @@ def feedback_of(params: dict) -> dict:
 
 
 def run_answer(call: CallResult) -> RunAnswer:
-    """The result or the failure that the answer of `task.run` gives. A
-    result message (a verdict, or a cancelled task as a tool error) holds
-    the result.json as JSON text."""
+    """The result or the failure that the answer of `task_director.run`
+    gives. A result message (success, or a cancelled task as a tool error)
+    holds the result record as JSON text."""
     structured = call.structured if isinstance(call.structured, dict) else structured_of(call.raw)
     result = json_object(structured.get("result"))
     if result is not None:
@@ -88,11 +103,11 @@ def run_answer(call: CallResult) -> RunAnswer:
     if call.is_error:
         message = str(structured.get("message") or content_text(call.content) or "the tool answered an error")
         return RunAnswer(failure={"outcome": str(structured.get("outcome") or "failed"), "failure_kind": str(structured.get("failure_kind") or "tool_error"), "message": message})
-    return RunAnswer(failure={"outcome": "failed", "failure_kind": "protocol", "message": "the answer of task.run holds no result"})
+    return RunAnswer(failure={"outcome": "failed", "failure_kind": "protocol", "message": "the answer of task_director.run holds no result"})
 
 
 class TaskClient:
-    def __init__(self, endpoint: str = TASK_ENDPOINT, *, transport: httpx.AsyncBaseTransport | None = None, timeout_s: float = READ_DEADLINE_S):
+    def __init__(self, endpoint: str = ROBOT_ENDPOINT, *, transport: httpx.AsyncBaseTransport | None = None, timeout_s: float = READ_DEADLINE_S):
         self.endpoint = endpoint
         self.mcp = McpClient(endpoint, timeout_s=timeout_s, transport=transport)
 
@@ -111,36 +126,32 @@ class TaskClient:
         except McpToolError as error:
             raise TaskError(f"{name}: {error.outcome} ({error.failure_kind}): {error.message}", failure_kind=error.failure_kind) from error
 
-    async def tasks(self) -> list[dict]:
-        """The tasks the director keeps, newest first (`task.tasks`)."""
-        return list((await self._tool("task.tasks", {}, READ_DEADLINE_S)).get("tasks") or [])
+    async def get_state(self, robot: str) -> dict:
+        """What the robot's director does now (`task_director.get_state`):
+        {current_task, instruction, elapsed_s, model_provider}."""
+        return await self._tool("task_director.get_state", {"robot": robot}, READ_DEADLINE_S)
 
-    async def status(self, task_id: str) -> dict:
-        """The state of one task and its details, parsed (`task.status`):
-        the session of a running task, the result.json of an ended one."""
-        answer = await self._tool("task.status", {"task": task_id}, READ_DEADLINE_S)
-        return {"state": answer.get("state"), "details": json_object(answer.get("details"))}
-
-    async def stop(self, task_id: str, reason: str) -> dict:
-        """Stop a task; answers {stopped, state} once it ended (`task.stop`)."""
-        return await self._tool("task.stop", {"task": task_id, "reason": reason}, STOP_DEADLINE_S)
+    async def abort(self, robot: str, reason: str) -> dict:
+        """Stop the task that runs on the robot; answers {success, message,
+        aborted_task} once it ended (`task_director.abort`)."""
+        return await self._tool("task_director.abort", {"robot": robot, "reason": reason}, ABORT_DEADLINE_S)
 
     async def run(self, task: str, *, robot: str, options: dict, on_event: Callable[[dict], None], context: list[str] | None = None) -> RunAnswer:
-        """Run a task until it ends (`task.run`); each feedback message goes
-        to `on_event` as it arrives. `options` travel as JSON text: the
-        director refuses an unknown option or a value of the wrong kind.
-        Raises TaskError when the endpoint refuses the request or the call
-        breaks."""
-        args: dict = {"task": task, "robot": robot, "started_by": STARTED_BY}
+        """Run a task until it ends (`task_director.run`); each feedback
+        message goes to `on_event` as it arrives. `options` travel as JSON
+        text: the director refuses an unknown option or a value of the wrong
+        kind. Raises TaskError when the endpoint refuses the request or the
+        call breaks."""
+        args: dict = {"robot": robot, "task": task, "started_by": STARTED_BY}
         if options:
             args["options"] = json.dumps(options)
         if context:
             args["context"] = list(context)
         try:
-            call = await self.mcp.call_with_progress("task.run", args, lambda params: on_event(feedback_of(params)), silence_s=PROGRESS_SILENCE_S)
+            call = await self.mcp.call_with_progress("task_director.run", args, lambda params: on_event(feedback_of(params)), silence_s=PROGRESS_SILENCE_S)
         except McpProtocolError as error:
-            refusal = protocol_failure("task.run", error)
-            raise TaskError(f"task.run: {refusal.outcome} ({refusal.failure_kind}): {refusal.message}", failure_kind=refusal.failure_kind) from error
+            refusal = protocol_failure("task_director.run", error)
+            raise TaskError(f"task_director.run: {refusal.outcome} ({refusal.failure_kind}): {refusal.message}", failure_kind=refusal.failure_kind) from error
         except McpTransportError as error:
-            raise TaskError(f"task.run: {error}", failure_kind="transport", delivered=error.maybe_delivered) from error
+            raise TaskError(f"task_director.run: {error}", failure_kind="transport", delivered=error.maybe_delivered) from error
         return run_answer(call)

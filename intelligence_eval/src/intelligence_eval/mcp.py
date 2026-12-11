@@ -1,5 +1,5 @@
 """Async MCP client of the evaluator for the endpoints it calls: the
-simulation, robot_control and the Brain's task_controls.
+simulation and robot_control (the robots and their task directors).
 
 The endpoints speak MCP revision 2026-07-28 over stateless Streamable HTTP:
 every request is one POST that carries its own protocol version, client

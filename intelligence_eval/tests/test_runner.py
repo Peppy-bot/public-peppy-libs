@@ -2,7 +2,7 @@ import asyncio
 import json
 
 import pytest
-from fakes import FakeDirector, FakeRobot, FakeSim, cell_ends
+from fakes import ENDPOINT, FakeDirector, FakeRobot, FakeSim, cell_ends
 from helpers import TOP
 
 from intelligence_eval.report import write_summary
@@ -38,7 +38,7 @@ async def test_episode_success_is_judged_and_recorded(tmp_path):
     assert record["brain"]["result"]["outcome"] == "success"
     assert record["brain"]["saw_task_end"] and not record["brain"]["stopped_by_evaluator"]
     assert record["brain"]["task_id"] == FakeDirector.TASK and record["brain"]["status"] == "finished"
-    assert record["brain_url"] == "http://director/task_controls/v1/mcp"
+    assert record["brain_url"] == ENDPOINT
     assert "error" in record["chest_initial"]
     assert "check" not in json.dumps(brain.started)
     saved = json.loads((tmp_path / "episodes" / "T1-s0.json").read_text())
@@ -65,9 +65,9 @@ async def test_evaluator_stops_a_task_past_its_time(tmp_path):
     brain = FakeDirector(hold=True)
     async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=0))
-    assert record["brain"]["stopped_by_evaluator"] and record["brain"]["stop_answer"] == {"stopped": True, "state": "ended"}
-    assert brain.stops == [{"task": FakeDirector.TASK, "reason": "the evaluator's time limit of 0 s passed"}]
-    assert record["brain"]["result"]["outcome"] == "cancelled"
+    assert record["brain"]["stopped_by_evaluator"] and record["brain"]["abort_answer"]["aborted_task"] == FakeDirector.TASK
+    assert brain.aborts == [{"robot": "alpha", "reason": "the evaluator's time limit of 0 s passed"}]
+    assert record["brain"]["failure"]["failure_kind"] == "task_stopped" and record["brain"]["result"]["outcome"] == "cancelled"
     assert record["status"] == "completed"
     summary = write_summary(tmp_path, {"label": "test"})
     assert summary["families"]["T1"]["terminal"] == {"evaluator_timeout": 1}
@@ -103,7 +103,7 @@ async def test_unreachable_brain_is_an_infrastructure_failure(tmp_path):
         raise httpx.ConnectError("refused")
 
     sim = FakeSim()
-    async with TaskClient("http://director/task_controls/v1/mcp", transport=httpx.MockTransport(refuse)) as client:
+    async with TaskClient(ENDPOINT, transport=httpx.MockTransport(refuse)) as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["status"] == "infrastructure_failure"
     assert record["infrastructure_failure"]["stage"] == "brain_start"
@@ -179,81 +179,121 @@ def test_feasibility_flags_drift_and_toppling():
     assert "did not settle" in text and "planned spot" in text and "tilted" in text
 
 
-async def test_a_broken_call_reads_the_task_status_until_it_ended(tmp_path, monkeypatch):
+def break_after(brain: FakeDirector, events: int) -> None:
+    """Make the fake's call break after its first `events` messages."""
     import httpx
 
+    inner = brain._run
+
+    async def broken(request_id, token):
+        stream = inner(request_id, token)
+        for _ in range(events):
+            yield await anext(stream)
+        raise httpx.ReadError("the connection broke")
+
+    brain._run = broken
+
+
+async def test_a_broken_call_reads_the_state_until_the_task_ended_and_its_result_is_missing(tmp_path, monkeypatch):
     from intelligence_eval import runner
 
     monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
     sim = FakeSim()
     brain = FakeDirector(on_start=finish_t1(sim))
     brain.running_reads = 2
-    inner = brain._run
-
-    async def broken(request_id, token):
-        stream = inner(request_id, token)
-        yield await anext(stream)
-        raise httpx.ReadError("the connection broke")
-
-    brain._run = broken
+    break_after(brain, 1)
     async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=600))
     assert "the connection broke" in record["brain"]["stream_error"]
-    assert brain.status_reads == 3 and not brain.stops
+    assert brain.state_reads == 3 and not brain.aborts
+    assert record["brain"]["status"] == "ended" and record["brain"]["result"] is None
+    assert "result is missing" in record["brain"]["result_missing"] and record["brain"]["result_missing"].endswith("the task ended")
+    # The world is judged once the task no longer runs; with no result of
+    # the task, the episode is the evaluator's failure.
+    assert record["judgement"]["success"]
+    assert record["status"] == "infrastructure_failure" and record["infrastructure_failure"] == {"stage": "brain_task", "message": record["brain"]["result_missing"]}
+
+
+async def test_a_call_that_broke_after_task_ends_keeps_its_result(tmp_path):
+    sim = FakeSim()
+    brain = FakeDirector(on_start=finish_t1(sim))
+    break_after(brain, 2)
+    async with brain.client() as client:
+        record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=600))
+    assert record["brain"]["stream_error"] and brain.state_reads == 0
     assert record["brain"]["status"] == "finished" and record["brain"]["result"]["outcome"] == "success"
     assert record["status"] == "completed"
-    assert record["judgement"]["success"]
 
 
-async def test_a_broken_call_of_a_task_that_runs_on_is_stopped_at_the_time_limit(tmp_path, monkeypatch):
-    import httpx
-
+async def test_a_broken_call_of_a_task_that_runs_on_is_aborted_at_the_time_limit(tmp_path, monkeypatch):
     from intelligence_eval import runner
 
     monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
     brain = FakeDirector(hold=True)
     brain.running_reads = 10**6
-    inner = brain._run
-
-    async def broken(request_id, token):
-        stream = inner(request_id, token)
-        yield await anext(stream)
-        raise httpx.ReadError("the connection broke")
-
-    brain._run = broken
+    break_after(brain, 1)
     async with brain.client() as client:
         record = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=0))
-    assert record["brain"]["stopped_by_evaluator"] and brain.stops[0]["reason"] == "the evaluator's time limit passed"
-    assert record["brain"]["status"] == "finished" and record["brain"]["result"]["outcome"] == "cancelled"
-    assert record["status"] == "completed"
+    assert record["brain"]["stopped_by_evaluator"] and brain.aborts == [{"robot": "alpha", "reason": "the evaluator's time limit passed"}]
+    assert record["brain"]["status"] == "ended" and record["brain"]["result"] is None
+    assert record["status"] == "infrastructure_failure" and record["infrastructure_failure"]["stage"] == "brain_task"
 
 
-async def test_a_task_that_does_not_end_after_its_stop_is_an_infrastructure_failure(tmp_path, monkeypatch):
-    import httpx
-
+async def test_a_task_that_still_runs_after_its_abort_is_an_infrastructure_failure(tmp_path, monkeypatch):
     from intelligence_eval import runner
 
     monkeypatch.setattr(runner, "STOP_WAIT_S", 0.0)
+    monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
     brain = FakeDirector(hold=True)
-    inner = brain._run
-
-    async def broken(request_id, token):
-        stream = inner(request_id, token)
-        yield await anext(stream)
-        raise httpx.ReadError("the connection broke")
-
-    brain._run = broken
+    break_after(brain, 1)
     original = brain.tool
 
     def never_ends(name, args):
         answer = original(name, args)
-        return {"state": "stopping", "details": "{}"} if name == "task.status" else answer
+        return {**answer, "current_task": FakeDirector.TASK} if name == "task_director.get_state" else answer
 
     brain.tool = never_ends
     async with brain.client() as client:
         record = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=0))
-    assert record["brain"]["status"] == "stopping" and record["brain"]["result"] is None
+    assert record["brain"]["status"] == "running" and record["brain"]["result"] is None and brain.aborts
+    assert record["brain"]["result_missing"].endswith("still runs after its abort")
     assert record["status"] == "infrastructure_failure" and record["infrastructure_failure"]["stage"] == "brain_task"
+
+
+async def test_an_error_of_the_endpoint_reads_the_state_before_the_world_is_judged(tmp_path, monkeypatch):
+    from intelligence_eval import runner
+
+    monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
+    brain = FakeDirector()
+    brain.running_reads = 1
+    # The endpoint ends the call with an error of its own, such as a minute
+    # with no progress, before task_ends.
+    inner = brain._run
+
+    async def no_progress(request_id, token):
+        stream = inner(request_id, token)
+        yield await anext(stream)
+        error = {"resultType": "complete", "content": [{"type": "text", "text": "no progress for 60 s"}], "isError": True}
+        yield ("event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": request_id, "result": error}) + "\n\n").encode()
+
+    brain._run = no_progress
+    async with brain.client() as client:
+        record = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=600))
+    assert brain.state_reads == 2 and record["brain"]["failure"]["failure_kind"] == "tool_error"
+    assert record["brain"]["status"] == "ended" and "no progress for 60 s" in record["brain"]["result_missing"]
+    assert record["status"] == "infrastructure_failure"
+
+
+@pytest.mark.parametrize("verdict", ["partial", "failed", "infeasible", "uncertain"])
+async def test_a_verdict_that_fails_the_call_is_the_brains_result(tmp_path, verdict):
+    brain = FakeDirector(outcome=verdict)
+    async with brain.client() as client:
+        record = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
+    assert record["status"] == "completed" and record["infrastructure_failure"] is None
+    assert record["brain"]["failure"]["failure_kind"] == f"task_{verdict}" and brain.state_reads == 0
+    assert record["brain"]["status"] == "finished" and record["brain"]["result"]["outcome"] == verdict
+    summary = write_summary(tmp_path, {"label": "test"})
+    assert summary["families"]["T1"]["terminal"] == {verdict: 1} and summary["families"]["T1"]["infrastructure_failures"] == 0
 
 
 async def test_a_refused_task_is_an_infrastructure_failure(tmp_path):
@@ -262,9 +302,9 @@ async def test_a_refused_task_is_an_infrastructure_failure(tmp_path):
     async with brain.client() as client:
         record = await run_episode(sim, FakeRobot(), client, "T1", 0, config(tmp_path))
     assert record["status"] == "infrastructure_failure"
-    assert record["infrastructure_failure"] == {"stage": "task_refused", "message": "task_refused: robot alpha is leased by another client"}
+    assert record["infrastructure_failure"] == {"stage": "task_refused", "message": "task_refused: s; done"}
     assert record["brain"]["failure"]["failure_kind"] == "task_refused"
-    # The result.json of a failed goal comes from its task_ends event.
+    # The result record of a failed goal comes from its task_ends event.
     assert record["brain"]["result"]["task_id"] == FakeDirector.TASK
     summary = write_summary(tmp_path, {"label": "test"})
     assert summary["families"]["T1"]["infrastructure_by_stage"] == {"task_refused": 1}

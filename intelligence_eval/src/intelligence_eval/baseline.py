@@ -23,7 +23,10 @@ episode's time budget (then aborts each run of the episode that the director
 still runs), and reads its `report.json`. The runs of the episode are those
 that the director did not list before the eval program started; when that
 listing failed, they are unknown and no run is aborted. `studio_result` turns that report into a result of the
-same shape as a Brain task's result, so that `report` summarizes both.
+same shape as a Brain task's result, so that `report` summarizes both. A
+session with a workflow that calls the robot's task director, which the
+robots' endpoint also serves, is an infrastructure failure: that run is the
+system under test, not the baseline.
 """
 
 from __future__ import annotations
@@ -339,7 +342,12 @@ def studio_result(record: dict, model_name: str | None = None) -> tuple[dict, di
     }
     infra = None
     claimed = [line.strip()[:300] for line in log_text.splitlines() if "(claimed)" in line or "holds the setup claim" in line]
-    if claimed and summary.get("run_ending") is None:
+    # The robots' endpoint also serves the robot's task director: a workflow
+    # that calls it runs the system under test, not the baseline.
+    director = sorted(name for name, text in (summary.get("workflows") or {}).items() if "task_director" in text)
+    if director:
+        infra = {"stage": "baseline_called_task_director", "message": "a workflow of the session calls the robot's task director", "workflows": director}
+    elif claimed and summary.get("run_ending") is None:
         infra = {"stage": "setup_claimed", "message": "another client's workflow run holds the simulation's setup claim", "lines": claimed[:5], "foreign_open_runs": record.get("foreign_open_runs")}
     elif quota:
         infra = {"stage": "robot_brain_quota", "message": "the robot brain's model provider refused for quota (429 RESOURCE_EXHAUSTED)", "lines": quota[:10]}

@@ -170,6 +170,17 @@ def test_a_foreign_setup_claim_is_an_infrastructure_failure(tmp_path):
     assert result["outcome"] == "failed"
 
 
+def test_a_workflow_that_calls_the_task_director_is_an_infrastructure_failure(tmp_path):
+    from intelligence_eval.baseline import studio_result
+
+    log = tmp_path / "eval.log"
+    log.write_text("")
+    workflows = {"c1/workflows/w0.json5": "{ steps: [{ call: 'item_manipulation.place' }] }", "c1/workflows/w1.json5": "{ steps: [{ call: 'task_director.run' }] }"}
+    conversation = {"run_ends": [{"run": 0, "state": "ended", "ending": "completed"}], "workflows": workflows}
+    _, infra = studio_result({"log": str(log), "report": None, "timed_out": False, "exit_code": 0, "wall_s": 3.0, "conversation": conversation})
+    assert infra["stage"] == "baseline_called_task_director" and infra["workflows"] == ["c1/workflows/w1.json5"]
+
+
 def test_open_runs_leaves_ended_ones_out():
     from intelligence_eval.baseline import open_runs
 

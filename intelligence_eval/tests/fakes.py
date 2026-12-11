@@ -1,4 +1,4 @@
-"""In-process fakes of the simulation and the Brain's task_controls endpoint."""
+"""In-process fakes of the simulation and the robot's task director on the robots' endpoint."""
 
 from __future__ import annotations
 
@@ -108,19 +108,21 @@ class FakeRobot:
 def cell_ends(*operations: dict, ok: bool = True, error: str | None = None) -> dict:
     """A `cell_ends` feedback message whose cell ran `operations`."""
     cell = {"cell_id": 1, "label": "director", "ok": ok, "error": error, "operations": list(operations)}
-    return {"event": "cell_ends", "message": "", "details": json.dumps(cell)}
+    return {"event": "cell_ends", "activity": "", "details": json.dumps(cell)}
 
 
 class FakeDirector:
-    """The Brain's task_controls endpoint over httpx.MockTransport.
+    """The robot's task director on the robots' endpoint, over
+    httpx.MockTransport.
 
-    `task.run` answers on a stream: the progress of `task_starts` and of
-    `events` (feedback messages without their task id), then it waits for
-    `release` (set by a test, or by `task.stop`), gives `task_ends` with the
-    result.json and answers: the result message, a cancelled one after a
-    stop, or with `failure` (a failure kind) the tool error of a failed
-    goal. `on_start` runs when a task starts (a test uses it to act on the
-    fake world as the robot would)."""
+    `task_director.run` answers on a stream: the progress of `task_starts`
+    and of `events` (feedback messages without their task id), then it waits
+    for `release` (set by a test, or by `task_director.abort`), gives
+    `task_ends` with the result record and answers: the result message for
+    the outcome success, a cancelled one after an abort, or the tool error
+    of a failed goal: with `failure` that failure kind, else the verdict's
+    kind (`task_failed` for the outcome failed). `on_start` runs when a task
+    starts (a test uses it to act on the fake world as the robot would)."""
 
     TASK = "t-1"
 
@@ -133,17 +135,18 @@ class FakeDirector:
         if not hold:
             self.release.set()
         self.started: list[dict] = []
-        self.stops: list[dict] = []
-        self.status_reads = 0
-        # How many reads of task.status answer `running` before a stop.
+        self.aborts: list[dict] = []
+        self.state_reads = 0
+        # How many reads of task_director.get_state name the task as running
+        # before an abort.
         self.running_reads = 0
 
     def result(self) -> dict:
-        outcome = "cancelled" if self.stops else self.outcome
+        outcome = "cancelled" if self.aborts else self.outcome
         return {
             "task_id": self.TASK,
             "outcome": outcome,
-            "reason": "done" if not self.stops else "stopped: " + self.stops[0]["reason"],
+            "reason": "done" if not self.aborts else "stopped: " + self.aborts[0]["reason"],
             "summary": "s",
             "wall_s": 12.5,
             "time_to_first_motion_s": 3.0,
@@ -153,37 +156,36 @@ class FakeDirector:
 
     def answer(self) -> dict:
         result = self.result()
-        if self.failure is not None:
-            failure = {"outcome": "failed", "failure_kind": self.failure, "message": f"{self.failure}: robot alpha is leased by another client"}
+        kind = self.failure or ("task_stopped" if self.aborts else None) or (None if result["outcome"] == "success" else f"task_{result['outcome']}")
+        if kind is not None:
+            failure = {"outcome": "failed", "failure_kind": kind, "message": f"{kind}: s; {result['reason']}"}
             return {"resultType": "complete", "content": [{"type": "text", "text": failure["message"]}], "structuredContent": failure, "isError": True}
         message = {"task": self.TASK, "outcome": result["outcome"], "summary": result["summary"], "result": json.dumps(result)}
-        return {"resultType": "complete", "content": [{"type": "text", "text": json.dumps(message)}], "structuredContent": message, "isError": bool(self.stops)}
+        return {"resultType": "complete", "content": [{"type": "text", "text": json.dumps(message)}], "structuredContent": message, "isError": False}
 
     async def _run(self, request_id: int, token: str):
         def progress(feedback: dict) -> bytes:
             note = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": 1, "message": json.dumps({"task": self.TASK, **feedback})}}
             return ("event: message\ndata: " + json.dumps(note) + "\n\n").encode()
 
-        yield progress({"event": "task_starts", "message": "", "details": "{}"})
+        yield progress({"event": "task_starts", "activity": "", "details": "{}"})
         for event in self.events:
             yield progress(event)
         await self.release.wait()
-        yield progress({"event": "task_ends", "message": "", "details": json.dumps(self.result())})
+        yield progress({"event": "task_ends", "activity": "", "details": json.dumps(self.result())})
         yield ("event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": request_id, "result": self.answer()}) + "\n\n").encode()
 
     def tool(self, name: str, args: dict) -> dict:
-        if name == "task.stop":
-            self.stops.append(args)
+        if name == "task_director.abort":
+            self.aborts.append(args)
             self.release.set()
-            return {"stopped": True, "state": "ended"}
-        if name == "task.status":
-            self.status_reads += 1
-            if self.running_reads > 0 and not self.stops:
+            return {"success": True, "message": "", "aborted_task": self.TASK}
+        if name == "task_director.get_state":
+            self.state_reads += 1
+            if self.running_reads > 0 and not self.aborts:
                 self.running_reads -= 1
-                return {"state": "running", "details": "{}"}
-            return {"state": "ended", "details": json.dumps(self.result())}
-        if name == "task.tasks":
-            return {"tasks": [{"task": self.TASK, "state": "ended"}]}
+                return {"current_task": self.TASK, "instruction": "t", "elapsed_s": 1.0, "model_provider": "anthropic"}
+            return {"current_task": "", "instruction": "", "elapsed_s": 0.0, "model_provider": "anthropic"}
         raise AssertionError(f"no tool {name}")
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -191,7 +193,8 @@ class FakeDirector:
         params = body["params"]
         assert body["method"] == "tools/call"
         name, args = params["name"], params["arguments"]
-        if name == "task.run":
+        assert args.get("robot"), f"{name} without robot"
+        if name == "task_director.run":
             self.started.append(args)
             if self.on_start is not None:
                 self.on_start(args)
@@ -203,4 +206,7 @@ class FakeDirector:
         return httpx.MockTransport(self.handler)
 
     def client(self) -> TaskClient:
-        return TaskClient("http://director/task_controls/v1/mcp", transport=self.transport())
+        return TaskClient(ENDPOINT, transport=self.transport())
+
+
+ENDPOINT = "http://robots/robot_control/v1/mcp"

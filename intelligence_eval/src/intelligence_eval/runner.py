@@ -1,8 +1,9 @@
 """Episodes: stand a scenario's world up, give the system under test its
 instruction, judge the outcome from ground truth, keep a record.
 
-The system is the Brain, through `task.run` of its MCP endpoint
-task_controls (`system` "brain", see `task_client`), or the Studio Chat
+The system is the Brain, through `task_director.run` of the robot's task
+director on the robots' MCP endpoint robot_control (`system` "brain", see
+`task_client`), or the Studio Chat
 workflow baseline, through the platform's eval program (`system`
 "studio_workflow", see `baseline`).
 
@@ -40,7 +41,7 @@ from .judge import UPRIGHT_DEG, has_upright_pose, judge, on_table
 from .mcp import McpClient
 from .sim import Sim, SimError
 from .snapshot import Snapshot
-from .task_client import TERMINAL_EVENT, RunAnswer, TaskClient, TaskError, json_object
+from .task_client import NOT_STARTED_KINDS, TERMINAL_EVENT, RunAnswer, TaskClient, TaskError, json_object
 from .tasks import Scenario, generate
 from .worlds import TABLE_TOP_Z, LayoutError
 
@@ -329,11 +330,11 @@ class EpisodeConfig:
         return float(self.options.get("max_wall_s", DEFAULT_MAX_WALL_S)) + self.grace_s
 
 
-async def follow_call(brain: TaskClient, call: asyncio.Task, started: asyncio.Event, record: dict, timeout_s: float) -> RunAnswer | None:
-    """Wait for a `task.run` call: for its first event at most
-    START_WAIT_S, then for its end at most `timeout_s`, and stop the task
-    with `task.stop` when that passes. The call's answer, or None when the
-    call broke or did not end (`record["stream_error"]` says why)."""
+async def follow_call(brain: TaskClient, robot: str, call: asyncio.Task, started: asyncio.Event, record: dict, timeout_s: float) -> RunAnswer | None:
+    """Wait for a `task_director.run` call: for its first event at most
+    START_WAIT_S, then for its end at most `timeout_s`, and abort the task
+    with `task_director.abort` when that passes. The call's answer, or None
+    when the call broke or did not end (`record["stream_error"]` says why)."""
     waiter = asyncio.create_task(started.wait())
     try:
         await asyncio.wait({call, waiter}, timeout=START_WAIT_S, return_when=asyncio.FIRST_COMPLETED)
@@ -352,28 +353,28 @@ async def follow_call(brain: TaskClient, call: asyncio.Task, started: asyncio.Ev
     except TaskError as error:
         record["stream_error"] = str(error)
         return None
-    await stop_task(brain, record, f"the evaluator's time limit of {timeout_s:.0f} s passed")
+    await abort_task(brain, robot, record, f"the evaluator's time limit of {timeout_s:.0f} s passed")
     try:
         return await asyncio.wait_for(call, timeout=STOP_WAIT_S)
     except asyncio.TimeoutError:
-        record["stream_error"] = f"the call did not end within {STOP_WAIT_S:.0f} s of the stop"
+        record["stream_error"] = f"the call did not end within {STOP_WAIT_S:.0f} s of the abort"
     except TaskError as error:
         record["stream_error"] = str(error)
     return None
 
 
-async def stop_task(brain: TaskClient, record: dict, reason: str) -> None:
-    """Stop the task with `task.stop`; the answer or the error goes to the record."""
+async def abort_task(brain: TaskClient, robot: str, record: dict, reason: str) -> None:
+    """Abort the task with `task_director.abort`; the answer or the error goes to the record."""
     record["stopped_by_evaluator"] = True
     try:
-        record["stop_answer"] = await brain.stop(record["task_id"], reason)
+        record["abort_answer"] = await brain.abort(robot, reason)
     except TaskError as error:
-        record["stop_error"] = str(error)
+        record["abort_error"] = str(error)
 
 
 async def run_task(brain: TaskClient, instruction: str, config: EpisodeConfig, events_path: Path) -> tuple[dict, RunAnswer | None]:
-    """Run the task through `task.run` and store each of its events in
-    `events_path`, one JSON feedback message per line. The record of the
+    """Run the task through `task_director.run` and store each of its events
+    in `events_path`, one JSON feedback message per line. The record of the
     call (`task_id` from its first event) and the call's answer, None when
     it broke or did not end."""
     record: dict = {"task_id": None, "event_count": 0, "saw_task_end": False, "stopped_by_evaluator": False, "stream_error": None, "task_ends": None}
@@ -394,7 +395,7 @@ async def run_task(brain: TaskClient, instruction: str, config: EpisodeConfig, e
 
         call = asyncio.create_task(brain.run(instruction, robot=config.robot, options=config.options, on_event=on_event))
         try:
-            answer = await follow_call(brain, call, started, record, config.outer_timeout_s)
+            answer = await follow_call(brain, config.robot, call, started, record, config.outer_timeout_s)
         finally:
             if not call.done():
                 call.cancel()
@@ -402,27 +403,28 @@ async def run_task(brain: TaskClient, instruction: str, config: EpisodeConfig, e
     return record, answer
 
 
-async def wait_ended(brain: TaskClient, task_id: str, timeout_s: float) -> dict:
-    """The task's `task.status` once it ended, or as it stands after `timeout_s`."""
+async def wait_not_running(brain: TaskClient, robot: str, task_id: str, timeout_s: float) -> bool:
+    """Read `task_director.get_state` until the robot no longer runs the
+    task, at most `timeout_s`; whether it no longer runs it."""
     deadline = time.monotonic() + max(0.0, timeout_s)
     while True:
-        status = await brain.status(task_id)
-        if status["state"] == "ended" or time.monotonic() > deadline:
-            return status
+        if (await brain.get_state(robot)).get("current_task") != task_id:
+            return True
+        if time.monotonic() > deadline:
+            return False
         await asyncio.sleep(RESULT_POLL_S)
 
 
-async def ended_result(brain: TaskClient, follow: dict, remaining_s: float) -> dict | None:
-    """The result.json of a task whose call broke, from `task.status`: the
-    task may still run, so wait for it until the evaluator's time limit and
-    stop it then, so the world is never judged mid-task."""
+async def wait_task_over(brain: TaskClient, robot: str, follow: dict, remaining_s: float) -> bool:
+    """For a call that ended without saying how the task ended: wait until
+    the task no longer runs, until the evaluator's time limit, and abort it
+    then, so the world is never judged mid-task. Whether it no longer runs."""
     task_id = follow["task_id"]
-    status = await wait_ended(brain, task_id, STOP_WAIT_S if follow["stopped_by_evaluator"] else remaining_s)
-    if status["state"] != "ended" and not follow["stopped_by_evaluator"]:
-        await stop_task(brain, follow, "the evaluator's time limit passed")
-        status = await wait_ended(brain, task_id, STOP_WAIT_S)
-    follow["status"] = status["state"]
-    return status["details"] if status["state"] == "ended" else None
+    over = await wait_not_running(brain, robot, task_id, STOP_WAIT_S if follow["stopped_by_evaluator"] else remaining_s)
+    if not over and not follow["stopped_by_evaluator"]:
+        await abort_task(brain, robot, follow, "the evaluator's time limit passed")
+        over = await wait_not_running(brain, robot, task_id, STOP_WAIT_S)
+    return over
 
 
 async def run_studio_task(sim: Sim, scenario: Scenario, world_text: str, episode_id: str, config: EpisodeConfig, record: dict) -> bool:
@@ -569,7 +571,7 @@ async def run_episode(sim: Sim, robot: McpClient, brain: TaskClient | None, fami
             record["status"] = "completed"
         if unfinished:
             record["status"] = "infrastructure_failure"
-            record["infrastructure_failure"] = {"stage": "brain_task", "message": f"the task did not finish (status {record['brain'].get('status')})"}
+            record["infrastructure_failure"] = {"stage": "brain_task", "message": record["brain"].get("result_missing") or f"the task did not finish (status {record['brain'].get('status')})"}
     except Exception as error:
         record["status"] = "infrastructure_failure"
         record["infrastructure_failure"] = {"stage": stage, "message": f"{type(error).__name__}: {error}", "traceback": traceback.format_exc()[-4000:]}
@@ -580,16 +582,18 @@ async def run_episode(sim: Sim, robot: McpClient, brain: TaskClient | None, fami
     return record
 
 
-# Failures of a goal that never reached the robot: the Brain was not tried.
-# `task_refused`: another client leases the robot, the stack is halted, the
-# fleet lists no such robot, or the director has no model.
-NOT_STARTED_KINDS = {"task_refused": "task_refused", "rejected": "brain_start"}
+# The stage of an infrastructure failure of a goal that never started:
+# `task_refused`, a task ran already, or the director has no model or no
+# isolation for the code of a task; `rejected`, the endpoint refused the
+# request.
+NOT_STARTED_STAGE = {"task_refused": "task_refused", "rejected": "brain_start"}
 
 
 async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episode_id: str, config: EpisodeConfig, record: dict, stop_watch: asyncio.Event, disruption_task, brain_started: float, sim_started: float) -> bool | None:
-    """Run the episode through the Brain's `task.run`; fills
-    `record["brain"]`. Returns whether the task did not finish, or None when
-    it could not start (the record then holds the infrastructure failure)."""
+    """Run the episode through the director's `task_director.run`; fills
+    `record["brain"]`. Returns whether the evaluator has no result of the
+    task, or None when it could not start (the record then holds the
+    infrastructure failure)."""
     events_path = config.out / "episodes" / f"{episode_id}.events.jsonl"
     follow, answer = await run_task(brain, scenario.instruction, config, events_path)
     stop_watch.set()
@@ -603,19 +607,24 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
         record["status"] = "infrastructure_failure"
         record["infrastructure_failure"] = {"stage": "brain_start", "message": follow["stream_error"]}
         return None
-    # A failed goal gives its result.json in its last event alone.
+    # Only a success answers the result record; every goal gives it in its
+    # last event, a failed one (a verdict other than success) there alone.
     result = (answer.result if answer is not None else None) or task_ends
-    if answer is None and result is None:
-        result = await ended_result(brain, record["brain"], config.outer_timeout_s - (time.monotonic() - brain_started))
     record["brain"]["result"] = result
-    if answer is not None or result is not None:
+    if result is not None or (answer is not None and answer.task_over):
         record["brain"]["status"] = "finished"
+    else:
+        # The call broke, or answered an error that is not the director's,
+        # before task_ends: the task may still run.
+        over = await wait_task_over(brain, config.robot, record["brain"], config.outer_timeout_s - (time.monotonic() - brain_started))
+        record["brain"]["status"] = "ended" if over else "running"
+        why = follow["stream_error"] or ((answer.failure or {}).get("message") if answer is not None else None)
+        record["brain"]["result_missing"] = f"the call ended before task_ends ({why}): the task's result is missing, and the task " + ("ended" if over else "still runs after its abort")
     failure = record["brain"]["failure"] or {}
-    stage = NOT_STARTED_KINDS.get(failure.get("failure_kind"))
-    if stage is not None:
+    if failure.get("failure_kind") in NOT_STARTED_KINDS:
         # The Brain never moved the robot: an infrastructure failure, not the Brain's.
         record["status"] = "infrastructure_failure"
-        record["infrastructure_failure"] = {"stage": stage, "message": str(failure.get("message"))[:400]}
+        record["infrastructure_failure"] = {"stage": NOT_STARTED_STAGE[failure["failure_kind"]], "message": str(failure.get("message"))[:400]}
     return record["brain"]["status"] != "finished"
 
 
