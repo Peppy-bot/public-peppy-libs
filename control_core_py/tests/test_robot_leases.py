@@ -1,14 +1,35 @@
-"""Tests of control_core_py.robot_leases, the cases of control_core::robot_leases' for its change
-kinds and refusal kinds."""
+"""Tests of control_core_py.robot_leases, the cases of control_core::robot_leases' for its lease
+events, change kinds and refusal kinds."""
 
 import pytest
 
 from control_core_py.robot_leases import (
     ChangeKind,
+    LeaseEventKind,
     MoveRefusalKind,
     UnknownChangeKind,
+    UnknownLeaseEventKind,
     UnknownMoveRefusalKind,
 )
+
+
+def test_the_events_are_robot_leases_in_its_order():
+    assert [event.value for event in LeaseEventKind] == [
+        "offer",
+        "offer_end",
+        "lease_end",
+        "lease_back",
+    ]
+
+
+def test_each_event_of_robot_leases_parses_and_no_other():
+    for event in LeaseEventKind:
+        assert LeaseEventKind.parse(event.value) is event
+    with pytest.raises(UnknownLeaseEventKind) as refused:
+        LeaseEventKind.parse("lease_start")
+    assert str(refused.value) == (
+        "lease event 'lease_start' is none of robot_leases': offer, offer_end, lease_end, lease_back"
+    )
 
 
 def test_the_changes_are_robot_leases_in_its_order():

@@ -1,10 +1,15 @@
-"""robot_leases' terms that its clients share: the changes of the `changes` goal's feedback, and
-the failure kinds of a `check_move` refusal. control_core::robot_leases' `ChangeKind` and
-`MoveRefusalKind` in Python, each parsed with the message of its Rust twin."""
+"""robot_leases' terms that its clients share: the events of the `lease` goal's feedback, the
+changes of the `changes` goal's feedback, and the failure kinds of a `check_move` refusal.
+control_core::robot_leases' `LeaseEventKind`, `ChangeKind` and `MoveRefusalKind` in Python, each
+parsed with the message of its Rust twin."""
 
 from __future__ import annotations
 
 from enum import StrEnum
+
+
+class UnknownLeaseEventKind(ValueError):
+    """An event that names none of the `lease` goal's events."""
 
 
 class UnknownChangeKind(ValueError):
@@ -22,6 +27,24 @@ def _parse[Kind: StrEnum](kinds: type[Kind], value: str, unknown: type[ValueErro
     if kind is None:
         raise unknown(f"{what} '{value}' is none of robot_leases': {', '.join(kinds)}")
     return kind
+
+
+class LeaseEventKind(StrEnum):
+    """The event of a `lease` goal's feedback, in robot_leases' order."""
+
+    # A lease is offered to the goal's sender.
+    OFFER = "offer"
+    # An offer to the sender ends.
+    OFFER_END = "offer_end"
+    # A lease of the sender ends.
+    LEASE_END = "lease_end"
+    # A lease that the sender offered comes back to it.
+    LEASE_BACK = "lease_back"
+
+    @classmethod
+    def parse(cls, value: str) -> LeaseEventKind:
+        """The event a feedback message names `value`."""
+        return _parse(cls, value, UnknownLeaseEventKind, "lease event")
 
 
 class ChangeKind(StrEnum):
