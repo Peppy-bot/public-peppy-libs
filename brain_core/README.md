@@ -728,7 +728,7 @@ the node's environment name it, read once when the manipulator is built:
 
 | Variable | Use | Not set |
 |---|---|---|
-| `GRASP_SERVICE_API_BASE` | The base address of the service, `http://` or `https://` with a host; a path is kept, and `/v1/grasps` and `/health` go after it | `http://localhost:8600` |
+| `GRASP_SERVICE_API_BASE` | The base address of the service, `http://` or `https://` with a host; a path is kept, and `/v1/grasps` goes after it | `http://localhost:8600` |
 | `GRASP_SERVICE_API_KEY` | The token of the service, sent as `Authorization: Bearer <token>` to `POST /v1/grasps` | No `Authorization` header |
 
 A key with no base, a base that is not such an address, a base that holds a
@@ -738,11 +738,8 @@ The message names the variable and never holds its value; no message and no
 log line holds the base or the key. The client follows no redirect, because
 urllib would send the key again to the target of the redirect.
 
-The manipulator's start asks `GET /health` (no token, 5 s) in the
-background, and logs the grippers that the service serves or the fault: a
-grab does not wait for it. `check_service` asks the same and raises a
-`GraspGenXError` when the service does not answer or does not serve
-`openarm_v2`.
+Neither the start of the manipulator nor a switch to `graspgenx` calls the
+service: the first grab tells whether it answers.
 
 1. It sends the item's depth points (`Item.points`, robot frame, from the
    look that last saw the item) to `POST /v1/grasps`, gripper
