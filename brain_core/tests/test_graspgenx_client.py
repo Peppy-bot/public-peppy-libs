@@ -5,6 +5,7 @@ service on a fake clock, and the service the environment names."""
 import base64
 import json
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -332,6 +333,20 @@ def test_a_redirect_is_refused_and_no_second_request_is_sent(stub, status):
 def test_a_refused_connection_raises_no_reply(closed_port):
     with pytest.raises(GraspGenXNoReply, match="^the grasp service refused the connection: it does not run at its address$"):
         infer_grasps(POINTS, service=GraspService(f"http://127.0.0.1:{closed_port}", None))
+
+
+def test_a_tls_handshake_that_fails_raises_no_reply(stub):
+    # The stub speaks plain HTTP, so the TLS handshake of https:// fails.
+    https = GraspService(stub.base.replace("http://", "https://", 1), None)
+    with pytest.raises(GraspGenXNoReply, match="^the TLS handshake with the grasp service failed$"):
+        infer_grasps(POINTS, service=https)
+
+
+def test_a_tls_certificate_that_cannot_be_verified_raises_no_reply(stub, monkeypatch):
+    unverified = ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed certificate")
+    monkeypatch.setattr(client, "_OPENER", TimingOut(URLError(unverified)))
+    with pytest.raises(GraspGenXNoReply, match="^the TLS certificate of the grasp service could not be verified$"):
+        call(stub)
 
 
 def test_a_connection_closed_with_no_answer_raises_no_reply(stub):

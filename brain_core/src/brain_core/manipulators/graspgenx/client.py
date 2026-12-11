@@ -39,6 +39,7 @@ import math
 import os
 import re
 import socket
+import ssl
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
@@ -377,6 +378,10 @@ def _no_reply(error: BaseException, timeout_s: float) -> GraspGenXNoReply:
         return GraspGenXNoReply("the grasp service refused the connection: it does not run at its address")
     if isinstance(reason, socket.gaierror):
         return GraspGenXNoReply("the host of the grasp service does not resolve")
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return GraspGenXNoReply("the TLS certificate of the grasp service could not be verified")
+    if isinstance(reason, ssl.SSLError):
+        return GraspGenXNoReply("the TLS handshake with the grasp service failed")
     if isinstance(reason, (ConnectionError, http.client.HTTPException)):
         return GraspGenXNoReply("the grasp service closed the connection with no answer")
     return GraspGenXNoReply("the grasp service cannot be reached")

@@ -749,7 +749,9 @@ service: the first grab tells whether it answers.
    time. A call has one deadline of 30 s, its retries included: a 429 or a
    503 with a `Retry-After` of whole seconds waits that long and sends
    again while the deadline allows. A 401 names `GRASP_SERVICE_API_KEY`; a
-   422 gives the words of the service. A stop ends the wait at once.
+   422 gives the words of the service. An `https://` service whose TLS
+   certificate cannot be verified fails with words of their own; the
+   client never turns the verification off. A stop ends the wait at once.
 2. It keeps the grasps of score `min_score` (0.7) or more whose approach
    does not point up, the `count` (20) of the highest score, the highest
    first. The direction of the approach gives no preference. Each grasp of
