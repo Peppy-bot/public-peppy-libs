@@ -460,6 +460,8 @@ dependencies = [
  "occupancy_map",
  "ros_reference",
  "rustc-hash",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

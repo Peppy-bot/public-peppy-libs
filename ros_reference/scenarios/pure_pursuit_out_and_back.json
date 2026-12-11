@@ -15,6 +15,7 @@
   "progress_checker": {"required_movement_radius":0.5,"movement_time_allowance":10.0},
   "path_handler": {"reject_unit_path":false,"max_robot_pose_search_dist":2.5,"prune_distance":2.0,"enforce_path_inversion":false,"enforce_path_rotation":false,"inversion_xy_tolerance":0.2,"inversion_yaw_tolerance":0.4,"minimum_rotation_angle":0.785},
   "plan": {"planned_by":"path_through_poses_out_and_back"},
+  "speed_limits": [],
   "steps": [
     {"at_ns":1000000000,"pose":[0.0,0.0,0.0],"speed":[0.0,0.0,0.0]}
   ]

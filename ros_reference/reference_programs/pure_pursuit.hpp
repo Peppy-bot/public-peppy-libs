@@ -7,8 +7,10 @@
 // progress, and the controller computes the command. The output holds, for each step,
 // the pruned plan, the goal checker's and the progress checker's verdicts, each null when
 // the step ended before it, and the command or the exception that ended the step, with
-// the inscribed and circumscribed radii of the footprint. The controller server reference
-// runs the same plugins, cycle by cycle.
+// the inscribed and circumscribed radii of the footprint. Before a step, the controller takes
+// each speed limit the scenario gives it there, as the controller server hands each limit it
+// takes to its controllers (nav2_controller 1.5.2 controller_server.cpp:987-993). The
+// controller server reference runs the same plugins, cycle by cycle.
 #pragma once
 
 #include <cstddef>
@@ -66,6 +68,10 @@ class ControllerPlugins {
   // computeAndPublishVelocity, in that order. Gives the step's record: the pruned plan,
   // the checkers' verdicts, and the command or the exception that ended the step.
   nlohmann::json cycle(const nlohmann::json& step);
+
+  // ControllerServer::speedLimitCallback with an absolute `speed_limit` in m/s, 0 for no
+  // limit: the controller's setSpeedLimit.
+  void set_speed_limit(double speed_limit);
 
   // The node that holds the plugins' parameters, whose clock a cycle sets.
   const nav2::LifecycleNode::SharedPtr& node() const { return node_; }

@@ -35,6 +35,7 @@ find_package(nav2_velocity_smoother REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(octomap REQUIRED)
+find_package(OpenSSL REQUIRED)
 find_package(ompl REQUIRED)
 find_package(orocos_kdl REQUIRED)
 find_package(pluginlib REQUIRED)
@@ -116,6 +117,9 @@ add_executable(ros_reference
   reference_programs/collision_monitor.cpp
   reference_programs/diff_drive_odometry.cpp
   reference_programs/transform_lookup.cpp
+  reference_programs/vector_object_mask.cpp
+  reference_programs/keepout_filter.cpp
+  reference_programs/speed_filter.cpp
 )
 # The velocity smoother exports its library and headers as variables, and no target.
 target_include_directories(ros_reference PRIVATE ${nav2_velocity_smoother_INCLUDE_DIRS})
@@ -148,9 +152,11 @@ target_link_libraries(ros_reference PRIVATE
   nav2_controller::simple_goal_checker
   nav2_controller::simple_progress_checker
   nav2_core::nav2_core
+  nav2_costmap_2d::filters
   nav2_costmap_2d::layers
   nav2_costmap_2d::nav2_costmap_2d_core
   nav2_map_server::map_io
+  nav2_map_server::vector_object_core
   nav2_regulated_pure_pursuit_controller::nav2_regulated_pure_pursuit_controller
   nav2_ros_common::nav2_ros_common
   nav2_smac_planner::nav2_smac_planner_common
@@ -159,6 +165,7 @@ target_link_libraries(ros_reference PRIVATE
   ${nav_msgs_TARGETS}
   nlohmann_json::nlohmann_json
   ${OCTOMAP_LIBRARIES}
+  OpenSSL::Crypto
   ompl::ompl
   pluginlib::pluginlib
   PNG::PNG

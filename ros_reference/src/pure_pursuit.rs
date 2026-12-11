@@ -4,8 +4,10 @@
 //! checker: on each scenario's cost grid and footprint, following the scenario's plan, it
 //! takes each step at its own time with the base's pose and speed, and gives the pruned
 //! plan, whether the goal is reached, whether the base makes progress, and the command or
-//! the exception that ended the step. A scenario's grid, costs and plan are each given, or
-//! named by `planned_by`, the path through poses scenario that plans them.
+//! the exception that ended the step. Before a step, the controller takes each speed limit
+//! the scenario gives there, as the controller server hands its controllers each limit it
+//! takes (`ControllerServer::speedLimitCallback`). A scenario's grid, costs and plan are each
+//! given, or named by `planned_by`, the path through poses scenario that plans them.
 
 use crate::path_through_poses::GivenOrPlanned;
 use crate::{Grid, Kind, read_reference, read_scenario, scenario_names};
@@ -111,7 +113,18 @@ struct Scenario {
     path_handler: PathHandlerParameters,
     /// Each pose x and y in meters and a heading in radians.
     plan: GivenOrPlanned<Vec<[f64; 3]>>,
+    /// The speed limits the controller takes, each before the step it names.
+    speed_limits: Vec<SpeedLimit>,
     steps: Vec<StepInput>,
+}
+
+/// A speed limit message: the index of the step the controller takes it before, and the
+/// absolute limit in m/s, 0 for no limit (`setSpeedLimit` with `percentage` false).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeedLimit {
+    pub before_step: usize,
+    pub speed_limit: f64,
 }
 
 /// A step: when it runs, in nanoseconds, the base's pose, and its speed, linear x, linear y
@@ -204,6 +217,7 @@ pub struct Cases {
     pub inscribed_radius: f64,
     pub circumscribed_radius: f64,
     pub plan: Vec<[f64; 3]>,
+    pub speed_limits: Vec<SpeedLimit>,
     pub steps: Vec<Step>,
 }
 
@@ -222,8 +236,17 @@ impl Cases {
     }
 }
 
-/// The scene, the plan and the steps of `scenario`.
-fn scene_of(scenario: Scenario) -> (Scene, Vec<[f64; 3]>, Vec<StepInput>) {
+/// What a pure pursuit scenario follows: its scene, its plan, its speed limits and its
+/// steps.
+struct Follow {
+    scene: Scene,
+    plan: Vec<[f64; 3]>,
+    speed_limits: Vec<SpeedLimit>,
+    steps: Vec<StepInput>,
+}
+
+/// The scene, the plan, the speed limits and the steps of `scenario`.
+fn follow_of(scenario: Scenario) -> Follow {
     let Scenario {
         kind: ThisKind::PurePursuit,
         grid,
@@ -236,6 +259,7 @@ fn scene_of(scenario: Scenario) -> (Scene, Vec<[f64; 3]>, Vec<StepInput>) {
         progress_checker,
         path_handler,
         plan,
+        speed_limits,
         steps,
     } = scenario;
     let scene = Scene {
@@ -249,13 +273,19 @@ fn scene_of(scenario: Scenario) -> (Scene, Vec<[f64; 3]>, Vec<StepInput>) {
         progress_checker,
         path_handler,
     };
-    (scene, plan.path(), steps)
+    Follow {
+        scene,
+        plan: plan.path(),
+        speed_limits,
+        steps,
+    }
 }
 
 /// The scene and the plan of the pure pursuit scenario `name`, which a controller server
-/// scenario names as the scene of its follow.
+/// scenario names as the scene of its follow; the speed limits and the steps of `name`
+/// belong to its own follow.
 pub(crate) fn read_scene(name: &str) -> (Scene, Vec<[f64; 3]>) {
-    let (scene, plan, _) = scene_of(read_scenario(name));
+    let Follow { scene, plan, .. } = follow_of(read_scenario(name));
     (scene, plan)
 }
 
@@ -307,7 +337,18 @@ pub(crate) fn paired_steps(
 }
 
 fn pair(name: String, scenario: Scenario, reference: Reference) -> Cases {
-    let (scene, plan, steps) = scene_of(scenario);
+    let Follow {
+        scene,
+        plan,
+        speed_limits,
+        steps,
+    } = follow_of(scenario);
+    assert!(
+        speed_limits
+            .iter()
+            .all(|limit| limit.before_step < steps.len()),
+        "{name}: each speed limit comes before a step"
+    );
     let Reference {
         kind: ThisKind::PurePursuit,
         inscribed_radius,
@@ -321,6 +362,7 @@ fn pair(name: String, scenario: Scenario, reference: Reference) -> Cases {
         inscribed_radius,
         circumscribed_radius,
         plan,
+        speed_limits,
         steps,
     }
 }
