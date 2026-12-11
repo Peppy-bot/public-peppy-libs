@@ -390,7 +390,12 @@ async def follow_fleet_changes(
     `fleet` of the node whose generated package is `peppygen`, again FOLLOW_RETRY_S after a start
     that failed and after each follow that ended. A feedback whose change robot_leases does not
     name is logged and skipped; `after_each` runs after each feedback and each loss the gate
-    counts, with the edge of the hold it crossed, which is logged once."""
+    counts, with the edge of the hold it crossed, which is logged once.
+
+    Run it once per node process and share its gate: the daemon keeps one follow of `changes` per
+    process (peppy `FleetBook::follow`), so a second follow of the same process, this one's or any
+    other, ends the first, and each restart FOLLOW_RETRY_S later ends the other, the gate falling
+    to `NoListing` at each turn."""
     changes = peppygen.consumed_actions.fleet.changes
     daemon = changes.bound_producer(node_runner)
 
