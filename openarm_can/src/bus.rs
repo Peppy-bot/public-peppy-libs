@@ -24,7 +24,7 @@ use crate::protocol::{
 use crate::{CanError, EnableFailure, Result, Unconfirmed};
 
 /// Highest valid 11-bit standard CAN id.
-const CAN_SFF_MAX: u32 = 0x7FF;
+pub(crate) const CAN_SFF_MAX: u32 = 0x7FF;
 
 /// SO_RCVTIMEO on the bus socket: the reference implementation's 100us
 /// stuck-read guard, kept so a blocking read can never outlive one kernel
