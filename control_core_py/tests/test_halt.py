@@ -82,8 +82,11 @@ def test_each_holding_state_gives_the_refusal_the_contracts_state():
     assert refusal(HALTED) == HoldRefusal(HoldRefusalKind.HALTED, halt_reason(BY))
     assert hold_reason(HALTED) == halt_reason(BY)
     no_listing = (
-        "the backbone has no fleet listing: it holds the robot until the daemon answers;"
-        " `peppy fleet list` tells whether the stack is halted or the backbone has no fleet listing"
+        "the backbone has no fleet listing: it holds the robot until the daemon answers; after a"
+        " restart of the coordinator's daemon, launch the robot on its machine again from the"
+        " coordinator (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or `--join"
+        " OPTION:NAME@CORE_NODE` for a robot that joined); `peppy fleet list` tells whether the"
+        " stack is halted or the backbone has no fleet listing"
     )
     assert refusal(NoListing()) == HoldRefusal(HoldRefusalKind.RESOURCE_UNAVAILABLE, no_listing)
     assert hold_reason(NoListing()) == no_listing == NO_LISTING_REASON

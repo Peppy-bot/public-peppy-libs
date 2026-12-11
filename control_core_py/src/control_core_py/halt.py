@@ -51,8 +51,11 @@ from control_core_py.runtime import Latch, _unless_cancelled, log
 # Why a backbone holds its robot while it has no fleet listing: the message of the
 # `resource_unavailable` refusal that limb_motion, postures and base_motion state.
 NO_LISTING_REASON = (
-    "the backbone has no fleet listing: it holds the robot until the daemon answers;"
-    " `peppy fleet list` tells whether the stack is halted or the backbone has no fleet listing"
+    "the backbone has no fleet listing: it holds the robot until the daemon answers; after a"
+    " restart of the coordinator's daemon, launch the robot on its machine again from the"
+    " coordinator (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or `--join"
+    " OPTION:NAME@CORE_NODE` for a robot that joined); `peppy fleet list` tells whether the stack"
+    " is halted or the backbone has no fleet listing"
 )
 
 # How long a follow of `changes` waits for the daemon to answer its start and its cancel: the 2 s

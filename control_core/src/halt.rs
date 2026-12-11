@@ -52,8 +52,10 @@ use crate::robot_leases::{ChangeKind, MoveRefusalKind, UnknownChangeKind, Unknow
 /// message of the `resource_unavailable` refusal that limb_motion, postures
 /// and base_motion state.
 pub const NO_LISTING_REASON: &str = "the backbone has no fleet listing: it holds the robot until \
-     the daemon answers; `peppy fleet list` tells whether the stack is halted or the backbone has \
-     no fleet listing";
+     the daemon answers; after a restart of the coordinator's daemon, launch the robot on its \
+     machine again from the coordinator (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or \
+     `--join OPTION:NAME@CORE_NODE` for a robot that joined); `peppy fleet list` tells whether the \
+     stack is halted or the backbone has no fleet listing";
 
 /// How long a follow of `changes` waits for the daemon to answer its start
 /// and its cancel: the 2 s of waldo_commander's and xr_commander's calls of
@@ -724,8 +726,11 @@ mod tests {
         );
         assert_eq!(halted().hold_reason(), Some(halt_reason(BY)));
         let no_listing = "the backbone has no fleet listing: it holds the robot until the daemon \
-                          answers; `peppy fleet list` tells whether the stack is halted or the \
-                          backbone has no fleet listing";
+                          answers; after a restart of the coordinator's daemon, launch the robot \
+                          on its machine again from the coordinator (`peppy stack launch LAUNCHER \
+                          --place NAME@CORE_NODE`, or `--join OPTION:NAME@CORE_NODE` for a robot \
+                          that joined); `peppy fleet list` tells whether the stack is halted or \
+                          the backbone has no fleet listing";
         assert_eq!(
             HaltState::NoListing.refusal(),
             Some(HoldRefusal {
