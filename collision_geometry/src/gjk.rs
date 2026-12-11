@@ -88,7 +88,8 @@ pub struct Hull {
 }
 
 /// Result of a GJK query: signed surface distance (negative is penetration of
-/// the rounded shapes) and the closest point on each surface.
+/// the rounded shapes) and the closest point on each surface; at a core contact
+/// with no `normal`, the point where the cores touch on each core.
 #[derive(Debug, Clone)]
 pub struct GjkDistance {
     pub distance: f64,
@@ -430,12 +431,9 @@ pub fn distance(a: &impl Support, b: &impl Support) -> GjkDistance {
     // `v` points from b's core witness toward a's: the separating direction,
     // whether the rounded surfaces are clear or in shallow overlap.
     let (on_a, on_b, normal) = if core_dist > ORIGIN_EPS2.sqrt() {
-        let n = v / core_dist;
-        (
-            core_a - n * ra,
-            core_b + n * rb,
-            Some(Unit::new_unchecked(n)),
-        )
+        let n = Unit::new_unchecked(v / core_dist);
+        let (on_a, on_b) = rounded_witnesses(core_a, core_b, n, ra, rb);
+        (on_a, on_b, Some(n))
     } else {
         (core_a, core_b, None)
     };
@@ -529,7 +527,7 @@ fn epa(a: &impl Support, b: &impl Support, kept: &[SupportPoint], ra: f64, rb: f
     }
     match best {
         Some(face) => {
-            let (distance, on_a, on_b, normal) = epa_result(&points, &face, ra, rb);
+            let (distance, on_a, on_b, normal) = epa_result(&points, &faces, &face, ra, rb);
             GjkDistance {
                 distance,
                 on_a,
@@ -643,39 +641,58 @@ fn epa_horizon(faces: &[EpaFace], visible: &[usize]) -> Vec<(usize, usize)> {
 }
 
 /// Signed distance, witnesses and the separating normal from the closest face: depth
-/// `face.dist` along `face.normal`, witnesses the barycentric blend of the face's support
-/// points.
+/// `face.dist` along `face.normal`. `nearest`, the origin's projection on that face's
+/// plane, is the point of the polytope's surface nearest the origin, so it lies in `face`
+/// or in a face of `faces` coplanar with it. The witnesses blend the support points of
+/// the face that lies nearest `nearest`, by the weights of that face's point nearest it:
+/// weights of 0 or more, which clamp to the face's edge a projection that rounding puts
+/// just outside every face. The face's corners lie on the plane at depth `face.dist`, so
+/// each support point blended lies on its core's supporting plane square to the normal,
+/// and each witness, a convex blend of them, lies on its core's surface.
 fn epa_result(
     points: &[SupportPoint],
+    faces: &[EpaFace],
     face: &EpaFace,
     ra: f64,
     rb: f64,
 ) -> (f64, Point3<f64>, Point3<f64>, Unit<Vector3<f64>>) {
-    let (pa, pb, pc) = (points[face.v[0]], points[face.v[1]], points[face.v[2]]);
-    let [l0, l1, l2] = barycentric(face.normal * face.dist, pa.v, pb.v, pc.v);
-    let on_a = Point3::from(pa.a.coords * l0 + pb.a.coords * l1 + pc.a.coords * l2);
-    let on_b = Point3::from(pa.b.coords * l0 + pb.b.coords * l1 + pc.b.coords * l2);
+    let nearest = face.normal * face.dist;
+    // The polytope's last growth can drop `face` from `faces`, so it joins the candidates.
+    let carrier = faces
+        .iter()
+        .chain(std::iter::once(face))
+        .map(|f| {
+            let [p, q, r] = f.v.map(|i| SupportPoint {
+                v: points[i].v - nearest,
+                ..points[i]
+            });
+            closest_triangle(p, q, r)
+        })
+        .min_by(|x, y| {
+            x.closest
+                .norm_squared()
+                .total_cmp(&y.closest.norm_squared())
+        })
+        .expect("the closest face");
+    let on_a = weighted_point(carrier.simplex.points(), &carrier.weights, |s| s.a);
+    let on_b = weighted_point(carrier.simplex.points(), &carrier.weights, |s| s.b);
     // The face normal deepens the overlap for a; a separates along its negation.
-    (
-        -face.dist - ra - rb,
-        on_a - face.normal * ra,
-        on_b + face.normal * rb,
-        Unit::new_unchecked(-face.normal),
-    )
+    let n = Unit::new_unchecked(-face.normal);
+    let (on_a, on_b) = rounded_witnesses(on_a, on_b, n, ra, rb);
+    (-face.dist - ra - rb, on_a, on_b, n)
 }
 
-/// Barycentric coordinates of `p` in triangle `abc` (Ericson 3.4).
-fn barycentric(p: Vector3<f64>, a: Vector3<f64>, b: Vector3<f64>, c: Vector3<f64>) -> [f64; 3] {
-    let (e0, e1, e2) = (b - a, c - a, p - a);
-    let (d00, d01, d11) = (e0.dot(&e0), e0.dot(&e1), e1.dot(&e1));
-    let (d20, d21) = (e2.dot(&e0), e2.dot(&e1));
-    let denom = d00 * d11 - d01 * d01;
-    if denom.abs() < 1e-18 {
-        return [1.0, 0.0, 0.0];
-    }
-    let v = (d11 * d20 - d01 * d21) / denom;
-    let w = (d00 * d21 - d01 * d20) / denom;
-    [1.0 - v - w, v, w]
+/// The witnesses on the rounded surfaces of a pair whose core witnesses are `core_a` and
+/// `core_b` and which separates along `n`, from b toward a: each core witness pushed by
+/// its radius toward the other body.
+fn rounded_witnesses(
+    core_a: Point3<f64>,
+    core_b: Point3<f64>,
+    n: Unit<Vector3<f64>>,
+    ra: f64,
+    rb: f64,
+) -> (Point3<f64>, Point3<f64>) {
+    (core_a - n.into_inner() * ra, core_b + n.into_inner() * rb)
 }
 
 /// Barycentric blend of a chosen core point over the simplex, by the weight
@@ -1052,15 +1069,25 @@ mod tests {
 
     /// Axis-aligned box of half-extent `h` centered at `c`, as eight vertices.
     fn box_hull(c: Point3<f64>, h: f64, radius: f64) -> Hull {
-        let mut verts = Vec::new();
-        for sx in [-1.0, 1.0] {
-            for sy in [-1.0, 1.0] {
-                for sz in [-1.0, 1.0] {
-                    verts.push(pt(c.x + sx * h, c.y + sy * h, c.z + sz * h));
-                }
-            }
-        }
-        Hull::new(&crate::hull::exact_hull(&verts).expect("box hull"), radius).expect("box")
+        cuboid_hull(c, [h; 3], radius)
+    }
+
+    /// The box about `c` of half sides `half`, rounded by `radius`, its corners listed
+    /// with x slowest and z fastest.
+    fn cuboid_hull(c: Point3<f64>, half: [f64; 3], radius: f64) -> Hull {
+        let signs = [-1.0, 1.0];
+        let corners: Vec<Point3<f64>> = signs
+            .into_iter()
+            .flat_map(|sx| {
+                signs.into_iter().flat_map(move |sy| {
+                    signs
+                        .into_iter()
+                        .map(move |sz| c + Vector3::new(sx * half[0], sy * half[1], sz * half[2]))
+                })
+            })
+            .collect();
+        let hull = crate::hull::exact_hull(&corners).expect("box hull");
+        Hull::new(&hull, radius).expect("box")
     }
 
     #[test]
@@ -1123,17 +1150,122 @@ mod tests {
         );
     }
 
+    /// The half edge of the rounded boxes of the witness tests.
+    const HALF_EDGE: f64 = 0.5;
+    /// The rounding radius of box a of the witness tests.
+    const RADIUS_A: f64 = 0.1;
+    /// The rounding radius of box b of the witness tests.
+    const RADIUS_B: f64 = 0.2;
+
+    /// Box a at the origin rounded by `RADIUS_A` against box b centered at `x` on the x
+    /// axis rounded by `RADIUS_B`.
+    fn rounded_boxes_with_b_at(x: f64) -> GjkDistance {
+        distance(
+            &box_hull(pt(0.0, 0.0, 0.0), HALF_EDGE, RADIUS_A),
+            &box_hull(pt(x, 0.0, 0.0), HALF_EDGE, RADIUS_B),
+        )
+    }
+
+    /// Asserts that `r` measures `expected` with a separating normal along -x and each
+    /// witness at the point of its rounded surface deepest toward the other box: a's face
+    /// pushed out by `RADIUS_A`, b's by `RADIUS_B`.
+    fn assert_deepest_witnesses(r: &GjkDistance, b_x: f64, expected: f64) {
+        assert!(
+            (r.distance - expected).abs() < 1e-6,
+            "expected {expected}, got {}",
+            r.distance
+        );
+        let normal = r.normal.expect("an overlap along x has a direction");
+        assert!(
+            (normal.into_inner() + Vector3::x()).norm() < 1e-6,
+            "{normal:?}"
+        );
+        let (on_a_x, on_b_x) = (HALF_EDGE + RADIUS_A, b_x - HALF_EDGE - RADIUS_B);
+        assert!(
+            (r.on_a.x - on_a_x).abs() < 1e-6 && (r.on_b.x - on_b_x).abs() < 1e-6,
+            "witness x expected a {on_a_x}, b {on_b_x}; got a {}, b {}",
+            r.on_a.x,
+            r.on_b.x
+        );
+    }
+
+    #[test]
+    fn cores_apart_with_overlapping_radii_put_the_witnesses_deepest() {
+        // Core faces 0.05 apart; the radii overlap the rounded surfaces by 0.25.
+        let b_x = 2.0 * HALF_EDGE + 0.05;
+        let r = rounded_boxes_with_b_at(b_x);
+        assert_deepest_witnesses(&r, b_x, 0.05 - RADIUS_A - RADIUS_B);
+    }
+
     #[test]
     fn epa_penetration_runs_through_the_radii() {
         // Cores overlap 0.7 on x; radii 0.1 + 0.2 deepen it to 1.0.
-        let a = box_hull(pt(0.0, 0.0, 0.0), 0.5, 0.1);
-        let b = box_hull(pt(0.3, 0.0, 0.0), 0.5, 0.2);
-        let r = distance(&a, &b);
+        let b_x = 0.3;
+        assert_deepest_witnesses(&rounded_boxes_with_b_at(b_x), b_x, -1.0);
+    }
+
+    #[test]
+    fn epa_puts_the_witnesses_deepest_when_the_cores_overlap_less_than_the_radii() {
+        let b_x = 2.0 * HALF_EDGE - 0.05;
+        let r = rounded_boxes_with_b_at(b_x);
+        assert_deepest_witnesses(&r, b_x, -0.05 - RADIUS_A - RADIUS_B);
+    }
+
+    #[test]
+    fn the_witnesses_move_with_b_as_the_cores_come_into_contact() {
+        // b moves 2 * NEAR across core contact, from GJK's case to EPA's.
+        const NEAR: f64 = 1e-4;
+        let apart = rounded_boxes_with_b_at(2.0 * HALF_EDGE + NEAR);
+        let overlapping = rounded_boxes_with_b_at(2.0 * HALF_EDGE - NEAR);
+        let most = 2.0 * NEAR + 1e-6;
         assert!(
-            (r.distance + 1.0).abs() < 1e-6,
-            "expected -1.0, got {}",
-            r.distance
+            (apart.on_a.x - overlapping.on_a.x).abs() <= most,
+            "{apart:?} {overlapping:?}"
         );
+        assert!(
+            (apart.on_b.x - overlapping.on_b.x).abs() <= most,
+            "{apart:?} {overlapping:?}"
+        );
+    }
+
+    #[test]
+    fn epa_puts_the_witnesses_of_parallel_faces_on_both_boxes() {
+        // Two boxes turned alike, a's +x face inside b: the difference's nearest facet is
+        // split into coplanar triangles, and the origin projects past the one EPA stops on.
+        let (half_a, half_b) = ([0.25, 0.125, 0.25], [0.0625, 0.296875, 0.25]);
+        let origin = pt(0.0, 0.0, 0.0);
+        let (a, b) = (
+            cuboid_hull(origin, half_a, 0.0),
+            cuboid_hull(origin, half_b, 0.0),
+        );
+        let turn = UnitQuaternion::new_unchecked(Quaternion::new(
+            0.15720342648951008,
+            -0.5246508245752914,
+            0.8366771151241224,
+            0.0,
+        ));
+        let pose_a = Isometry3::from_parts(Translation3::new(0.0, 0.0, 0.0), turn);
+        let pose_b = Isometry3::from_parts(
+            Translation3::new(0.11432638576153452, -0.10650605625364595, 0.0),
+            turn,
+        );
+        let (a, b) = (Placed::new(&a, pose_a), Placed::new(&b, pose_b));
+        let r = distance(&a, &b);
+        let b_in_a = pose_a.inverse_transform_point(&Point3::from(pose_b.translation.vector));
+        let depth = half_a[0] + half_b[0] - b_in_a.x;
+        assert!((r.distance + depth).abs() < EPA_TOL, "{r:?}");
+        let normal = r.normal.expect("a penetration has a direction");
+        assert!(
+            (normal.into_inner() + turn * Vector3::x()).norm() < 1e-9,
+            "{normal:?}"
+        );
+        for (name, witness, core) in [("a", r.on_a, &a), ("b", r.on_b, &b)] {
+            let from_core = distance(&Vertex(witness), core).distance;
+            assert!(
+                from_core.abs() < EPA_TOL,
+                "the witness on {name} lies {from_core} from its box: {r:?}"
+            );
+        }
     }
 
     #[test]

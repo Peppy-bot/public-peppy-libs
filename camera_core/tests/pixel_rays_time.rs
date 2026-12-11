@@ -8,28 +8,31 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
+use common::{STREAM_FOCAL, STREAM_SIZE, TIMED_LENSES};
+
+mod common;
 
 /// The runs the test times, for each camera.
 const RUNS: usize = 9;
 
 /// The sizes of the cameras, in pixels.
-const SIZES: [(u32, u32); 2] = [(640, 360), (1280, 720)];
+const SIZES: [(u32, u32); 2] = [(STREAM_SIZE[0], STREAM_SIZE[1]), (1280, 720)];
 
 /// Each lens, by its name and its coefficients: no lens, and two Brown-Conrady lenses.
 const LENSES: [(&str, &[f64]); 4] = [
     ("none", &[]),
-    ("inverse_plumb_bob", &[0.1, -0.25, 0.001, -0.0005, 0.1]),
-    ("plumb_bob", &[0.1, -0.25, 0.001, -0.0005, 0.1]),
-    ("plumb_bob", &[-0.28, 0.07, 0.0002, 0.00002, 0.0]),
+    ("inverse_plumb_bob", &TIMED_LENSES[0]),
+    ("plumb_bob", &TIMED_LENSES[0]),
+    ("plumb_bob", &TIMED_LENSES[1]),
 ];
 
 /// The reading of each pixel, in meters.
 const READING_M: f64 = 1.5;
 
-/// A camera of `width` by `height` pixels whose image spans about 87 degrees across,
-/// with `lens`.
+/// A camera of `width` by `height` pixels whose image spans as many degrees across as
+/// the depth stream of this crate's tests, about 82, with `lens`.
 fn camera(width: u32, height: u32, (model, coefficients): (&str, &[f64])) -> Pinhole {
-    let focal = 0.576_6 * f64::from(width);
+    let focal = STREAM_FOCAL / f64::from(STREAM_SIZE[0]) * f64::from(width);
     Pinhole::parse(&Intrinsics {
         width,
         height,

@@ -16,6 +16,8 @@ robot_description = { path = "../robot_description" }
 thiserror = "2"
 
 [dev-dependencies]
+hegeltest = { version = "0.51", features = ["static-engine"] }
+kinematics_properties = { path = "../kinematics_properties" }
 robot_description = { path = "../robot_description", features = ["meshes"] }
 ros_reference = { path = "../ros_reference" }
 serde_json = "1"
