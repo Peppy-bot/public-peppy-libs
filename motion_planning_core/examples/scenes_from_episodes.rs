@@ -21,7 +21,8 @@
 //!   the planner's frame interval after the last one it took and one stamped where the
 //!   limb_states do not reach, and inserts each with the robot cut out where the
 //!   limb_states put it at the frame's stamp: both arms, the fingers at the grippers'
-//!   openings and the body, grown by the planner's padding. An episode holds the frames
+//!   openings and the body, by the mesh filter at the planner's settings. An episode
+//!   holds the frames
 //!   that the planner's map took in between the recording's clear of the map and its plan
 //!   request, so the map holds the frames the planner planned on.
 //! - The start: the measured start, each joint outside a limit of the scenario's arm by no
@@ -46,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use camera_core::encoding::DEPTH_ENCODING;
 use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
-use collision_geometry::chain::Padding;
+use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::FrameName;
 use frame_tree::Transform;
@@ -56,7 +57,7 @@ use motion_planning_core::{
     term_clearances,
 };
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
-use occupancy_map::{Bounds, DistanceField, Scan, VoxelMap};
+use occupancy_map::{Bounds, DistanceField, MeshFilterSettings, Scan, VoxelMap};
 use robot_description::{ArmId, PerArm};
 use ros_reference::arm_planning::{Scene as ReferenceScene, SceneGoal, Scenes};
 use serde::Deserialize;
@@ -146,6 +147,9 @@ struct PlannerArguments {
     start_tolerance_rad: f64,
     padding_scale: f64,
     padding_offset_m: f64,
+    shadow_threshold_m: f64,
+    near_clipping_plane_distance_m: f64,
+    far_clipping_plane_distance_m: f64,
     voxel_size_m: f64,
     map_min_x_m: f64,
     map_min_y_m: f64,
@@ -184,7 +188,7 @@ struct Instance {
 /// The motion planner's map and requests, from its arguments.
 struct Planner {
     start_tolerance: f64,
-    padding: Padding,
+    mesh_filter: MeshFilterSettings,
     voxel_size: PositiveFinite,
     bounds: Bounds,
     max_range_m: PositiveFinite,
@@ -220,11 +224,27 @@ impl Planner {
             PositiveFinite::parse(value)
                 .unwrap_or_else(|_| panic!("{name} is {value}; it is a finite number above 0"))
         };
+        let not_negative = |name: &str, value: f64| {
+            NonNegativeFinite::parse(value)
+                .unwrap_or_else(|_| panic!("{name} is {value}; it is a finite number of 0 or more"))
+        };
         let rate = positive("max_update_rate_hz", a.max_update_rate_hz);
         Self {
             start_tolerance: positive("start_tolerance_rad", a.start_tolerance_rad).get(),
-            padding: Padding::new(a.padding_scale, a.padding_offset_m)
-                .expect("padding_scale and padding_offset_m make a padding"),
+            mesh_filter: MeshFilterSettings::new(
+                positive(
+                    "near_clipping_plane_distance_m",
+                    a.near_clipping_plane_distance_m,
+                ),
+                positive(
+                    "far_clipping_plane_distance_m",
+                    a.far_clipping_plane_distance_m,
+                ),
+                not_negative("shadow_threshold_m", a.shadow_threshold_m),
+                not_negative("padding_offset_m", a.padding_offset_m),
+                not_negative("padding_scale", a.padding_scale),
+            )
+            .unwrap_or_else(|e| panic!("the {PLANNER_NODE} arguments of {}: {e}", path.display())),
             voxel_size: positive("voxel_size_m", a.voxel_size_m),
             bounds: Bounds {
                 min: [a.map_min_x_m, a.map_min_y_m, a.map_min_z_m],
@@ -383,11 +403,12 @@ struct Episode {
 }
 
 /// The depth camera of an episode: its colour optical frame in the robot frame, its depth
-/// optical frame in the colour one, the rays of its depth pixels, its depth model and its
-/// meters per depth count.
+/// optical frame in the colour one, its depth stream's lens and the rays of its pixels, its
+/// depth model and its meters per depth count.
 struct EpisodeCamera {
     color_in_robot: Transform,
     depth_in_color: Transform,
+    lens: Pinhole,
     rays: PixelRays,
     depth_model: DepthModel,
     depth_unit: f32,
@@ -448,6 +469,7 @@ impl Episode {
             color_in_robot: pose(&camera.color_in_robot, "color_in_robot"),
             depth_in_color: pose(&camera.depth_in_color, "depth_in_color"),
             rays: PixelRays::of(&lens),
+            lens,
             depth_model,
             depth_unit: camera.depth_unit,
         };
@@ -599,7 +621,9 @@ fn map_of_episode(planner: &Planner, robot: &Robot, episode: &Episode) -> (Voxel
                 points: &points,
                 max_range_m: planner.max_range_m,
             },
-            &robot.mask(&arms, &fingers, planner.padding),
+            &episode.camera.lens,
+            &robot.meshes(&arms, &fingers),
+            planner.mesh_filter,
         )
         .expect("the map and every scan stand in the robot frame");
         last_taken = Some(*at);

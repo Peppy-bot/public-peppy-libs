@@ -570,7 +570,7 @@ pub fn map_of(size: f64, half: f64, boxes: &[VoxelBox]) -> VoxelMap {
             points: &points,
             max_range_m: PositiveFinite::parse(MAX_RANGE_M).expect("a positive range"),
         },
-        &[],
+        None,
     )
     .expect("the scan stands in the map's frame");
     map
