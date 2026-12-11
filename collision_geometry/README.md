@@ -36,6 +36,10 @@ or messaging dependencies.
 - `spheres` places the collision spheres of a `<collision>` element as MoveIt's CHOMP
   places them (see Collision spheres); each piece of a chain, and of a part it carries,
   holds the body they are placed on.
+- `filter_mesh::FilterMesh` is the triangle mesh that MoveIt's mesh filter draws of a
+  `<collision>` element or a shape, each vertex with its normal, as geometric_shapes
+  meshes it (see Filter meshes); each piece of a chain, of a part it carries and of the
+  body, and each shape, holds its mesh.
 - `urdf_collision`, `stl` and `hull` read the collision elements of a URDF (meshes,
   boxes, cylinders and spheres) and build the exact convex hull of a point cloud.
 
@@ -170,6 +174,43 @@ and twice to the length. For each sphere padding of the chain collision scenario
 ROS reference harness, each link's spheres are those CHOMP's checker places, within
 1e-12 (`tests/ros_reference_chain_collision.rs`).
 
+## Filter meshes
+
+MoveIt 2.15.2 cuts the robot and the collision objects out of a depth image by drawing
+each into the camera's image with its mesh filter. `FilterMesh` is the mesh it draws, as
+geometric_shapes 2.3.4 builds it and MoveIt's planning scene monitor hands it to the
+filter; `src/filter_mesh.rs` cites the source line of each rule.
+
+- A `<mesh>` element is the file's triangles, in the file's order and winding, with the
+  corners at one position joined into one vertex, as Assimp 6.0.4's
+  `aiProcess_JoinIdenticalVertices` joins the corners of an STL, each vertex scaled by
+  the element's `scale`. A scale that mirrors the mesh, the product of its components
+  negative (OpenArm v2's left arm's `scale="1 -1 1"`), reverses the corners of each
+  triangle, so the mirrored mesh winds outward as its file does. This is the one rule
+  that departs from geometric_shapes: it keeps the file's order, and MoveIt's mesh
+  filter pads its mirrored mesh inward and draws its far faces.
+- A robot link's `<mesh>` then has its vertices merged within 0.1 mm, as the planning
+  scene monitor merges them with `Mesh::mergeVertices(1e-4)`: each vertex in turn that
+  no kept vertex has claimed is kept and claims every later vertex within 0.1 mm of it,
+  a later claim replacing an earlier one, and each triangle names the kept vertex of
+  each of its corners. OpenArm v2's distinct collision meshes keep 13,779 of their
+  14,805 vertices. A collision object's shape is drawn unmerged.
+- A `<box>` is its 8 corners and 12 triangles; a `<sphere>` has a ring per centimeter of
+  its diameter and a segment per centimeter of its equator, at least 6 of each; a
+  `<cylinder>` has 100 sides per meter of radius, at least 6, in bands each at most a
+  side's arc long.
+- A collision object's closed mesh is its vertices and triangles as the shape holds
+  them.
+
+The normal of a vertex is the sum of the normals of the triangles about it, each
+weighted by the triangle's angle at the vertex, a unit vector or zero. A piece's mesh
+(`Piece::filter_mesh`) stands in its link's frame, moved by the element's origin, and so
+does each of a carried part's (`CarriedPart::filter_meshes`), in the part's frame.
+`PlacedChain::filter_meshes` gives each piece's mesh with its link's pose in the frame
+of the URDF root, `BodyGeometry::filter_meshes` each mesh of the body with its link's
+frame in that frame, and `Shape::filter_mesh` a shape's mesh in its own frame. Each is
+built once, when its holder is, a mesh file read once with its piece's surface.
+
 ## The robot filter
 
 `Mask` holds every collision element grown by a `Padding`: the element scaled by `scale`
@@ -258,8 +299,9 @@ ships Qhull's `COPYING.txt` with it and states that Qhull's source can be obtain
 [qhull.org](http://www.qhull.org).
 
 `src/spheres.rs` translates MoveIt's placement of collision spheres and geometric_shapes'
-bounding cylinder, and keeps their BSD license notice. A binary distributed with this crate
-in it ships that notice with it too, as the notice's second clause asks.
+bounding cylinder, and `src/filter_mesh.rs` geometric_shapes' meshes and their normals;
+each keeps their BSD license notice. A binary distributed with this crate in it ships
+those notices with it too, as each notice's second clause asks.
 
 ## Layout
 
@@ -281,6 +323,8 @@ src/
                      and inside test
   spheres.rs         CollisionSphere, SphereSource: CHOMP's collision spheres of an
                      element
+  filter_mesh.rs     FilterMesh: the mesh MoveIt's mesh filter draws of an element or
+                     a shape
   stl.rs             binary STL reader
   urdf_collision.rs  URDF collision elements and their surfaces, fixed poses, joint
                      transforms
@@ -290,6 +334,8 @@ tests/
                                      robot filter on one link, and the body
   shapes.rs                          box meshes against their boxes, the L's open corner,
                                      paddings, scales, bounds, a mirrored mesh
+  filter_mesh.rs                     the filter meshes of a box, a sphere, a cylinder,
+                                     an STL and a mesh element, and their holders
   common/properties.rs               the dressed robots and paddings the properties draw
   common/growth.rs                   MoveIt's growth of a primitive, which the
                                      properties and the MoveIt comparison read
@@ -390,6 +436,25 @@ bars; a mesh whose mirrored half meets the other with -0.0 is closed; a point wi
 coordinate that is not a finite number lies inside no shape; and a shape refuses what
 it cannot be, an open mesh among them. `HEGEL_TEST_CASES` sets the cases each property
 runs, 100 by default.
+
+For the filter meshes: a box has geometric_shapes' 8 corners and 12 triangles, each
+vertex normal along the box's diagonal through it; a sphere and a cylinder have the
+vertices and triangles geometric_shapes gives them at the fewest divisions and more,
+a sphere of 7 cm its equator's segments rounded, each triangle wound and each normal
+pointing out, and lay them out in geometric_shapes' order; OpenArm v1's `link6_symp.stl`
+at its URDF's scale keeps the 286 vertices MoveIt keeps, each two more than 0.1 mm
+apart, and each triangle the corners of its facet in the file's order within 0.1 mm; a
+mesh element, scaled with two components negative and moved by a turned origin, is the
+same element's mesh at the identity moved and turned; OpenArm v2's left `link1`, its
+right one mirrored, bounds a positive volume equal to the right one's, most of the
+normals of each point away from its centroid, and each of the left one's triangles has
+its surface's corners reversed; each piece, carried part, body link and shape holds the
+mesh of its element, in its frame, the placed chain each piece's with its link's pose,
+and a shape's mesh keeps two vertices 0.05 mm apart; corners at one position join into
+the vertex of their first appearance, -0.0 joining 0.0; merged vertices keep MoveIt's
+counts on OpenArm v1, v2 and SO-101 meshes, and a vertex claimed twice names its last
+claimer; and a drawn mesh on a small grid, whose triangles often repeat a corner or lie
+on a line, has each vertex normal a unit vector or zero.
 
 `tests/ros_reference_chain_collision.rs` is the evidence for the chain geometry and
 the robot filter against MoveIt: at every configuration of the chain collision

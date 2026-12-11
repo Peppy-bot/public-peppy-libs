@@ -10,6 +10,9 @@
 //! mesh, and a body wholly inside it lies at a negative distance, its distance to the
 //! surface taken as a depth. [`PlacedMesh`] gives a placed mesh's triangles one by one,
 //! each triangle's bounds and its distance to a convex body as the mesh measures it.
+//!
+//! Each shape holds the mesh that MoveIt's mesh filter draws of it, in its own frame
+//! ([`FilterMesh`]).
 
 use std::collections::HashMap;
 
@@ -18,6 +21,7 @@ use nalgebra::{Isometry3, Point3, Vector3};
 use urdf_rs::{Geometry, Vec3};
 
 use crate::chain::Padding;
+use crate::filter_mesh::FilterMesh;
 use crate::gjk::{self, Support, Vertex};
 
 /// The most triangles a leaf of a mesh's hierarchy holds.
@@ -63,9 +67,13 @@ pub enum ShapeError {
     },
 }
 
-/// A shape of a collision object, in its own frame.
+/// A shape of a collision object, in its own frame, with the mesh that MoveIt's mesh
+/// filter draws of it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Shape(Form);
+pub struct Shape {
+    form: Form,
+    filter_mesh: FilterMesh,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Form {
@@ -106,7 +114,7 @@ impl Shape {
     /// A box about the origin, its sides along the axes, of the lengths `size`.
     pub fn cuboid(size: [f64; 3]) -> Result<Self, ShapeError> {
         let [x, y, z] = size;
-        Ok(Shape(Form::Box {
+        Ok(Shape::new(Form::Box {
             size: Vector3::new(
                 dimension("box", "x side", x)?,
                 dimension("box", "y side", y)?,
@@ -117,14 +125,14 @@ impl Shape {
 
     /// A sphere about the origin.
     pub fn sphere(radius: f64) -> Result<Self, ShapeError> {
-        Ok(Shape(Form::Sphere {
+        Ok(Shape::new(Form::Sphere {
             radius: dimension("sphere", "radius", radius)?,
         }))
     }
 
     /// A cylinder about the z axis, centered on the origin, `height` along it.
     pub fn cylinder(radius: f64, height: f64) -> Result<Self, ShapeError> {
-        Ok(Shape(Form::Cylinder {
+        Ok(Shape::new(Form::Cylinder {
             radius: dimension("cylinder", "radius", radius)?,
             height: dimension("cylinder", "height", height)?,
         }))
@@ -132,12 +140,30 @@ impl Shape {
 
     /// A closed mesh of `triangles`, each three indices into `vertices`.
     pub fn mesh(vertices: Vec<Point3<f64>>, triangles: Vec<[u32; 3]>) -> Result<Self, ShapeError> {
-        Ok(Shape(Form::Mesh(TriangleMesh::new(vertices, triangles)?)))
+        Ok(Shape::new(Form::Mesh(TriangleMesh::new(
+            vertices, triangles,
+        )?)))
+    }
+
+    /// The shape of `form`, with the mesh that MoveIt's mesh filter draws of it.
+    fn new(form: Form) -> Self {
+        let filter_mesh = match &form {
+            Form::Box { size } => FilterMesh::cuboid(*size),
+            Form::Sphere { radius } => FilterMesh::sphere(*radius),
+            Form::Cylinder { radius, height } => FilterMesh::cylinder(*radius, *height),
+            Form::Mesh(mesh) => FilterMesh::mesh(mesh.vertices.clone(), mesh.triangles.clone()),
+        };
+        Shape { form, filter_mesh }
+    }
+
+    /// The mesh that MoveIt's mesh filter draws of the shape, in its own frame.
+    pub fn filter_mesh(&self) -> &FilterMesh {
+        &self.filter_mesh
     }
 
     /// The shape's parts.
     pub fn kind(&self) -> ShapeKind<'_> {
-        match &self.0 {
+        match &self.form {
             Form::Box { size } => ShapeKind::Box {
                 size: (*size).into(),
             },
@@ -177,7 +203,7 @@ impl<'a> PlacedShape<'a> {
     /// The center and the radius of a sphere that holds the shape.
     pub fn bounding_sphere(&self) -> (Point3<f64>, f64) {
         let center = Point3::from(self.pose.translation.vector);
-        match &self.shape.0 {
+        match &self.shape.form {
             Form::Box { size } => (center, size.norm() / 2.0),
             Form::Sphere { radius } => (center, *radius),
             Form::Cylinder { radius, height } => (center, radius.hypot(height / 2.0)),
@@ -190,7 +216,7 @@ impl<'a> PlacedShape<'a> {
     /// URDF primitive of the same dimensions ([`primitive_bounds`]), and a mesh's of its
     /// vertices.
     pub fn bounds(&self) -> (Point3<f64>, Point3<f64>) {
-        let primitive = match &self.shape.0 {
+        let primitive = match &self.shape.form {
             Form::Box { size } => Geometry::Box {
                 size: Vec3([size.x, size.y, size.z]),
             },
@@ -213,7 +239,7 @@ impl<'a> PlacedShape<'a> {
     /// The signed distance from the shape to a convex `body` that `sphere` holds:
     /// negative when they overlap, and when the body lies wholly inside a mesh.
     pub fn distance_to<C: Support>(&self, body: &C, sphere: (Point3<f64>, f64)) -> f64 {
-        match &self.shape.0 {
+        match &self.shape.form {
             Form::Mesh(mesh) => {
                 let local = InFrame {
                     body,
@@ -228,7 +254,7 @@ impl<'a> PlacedShape<'a> {
 
     /// The shape's triangles, placed, for a mesh; none for a primitive.
     pub fn mesh(&self) -> Option<PlacedMesh<'_>> {
-        match &self.shape.0 {
+        match &self.shape.form {
             Form::Mesh(mesh) => Some(PlacedMesh {
                 mesh,
                 pose: self.pose,
@@ -246,7 +272,7 @@ impl<'a> PlacedShape<'a> {
         if let Some(convex) = Convex::of(other) {
             return self.distance_to(&convex, other.bounding_sphere());
         }
-        let (Form::Mesh(mine), Form::Mesh(theirs)) = (&self.shape.0, &other.shape.0) else {
+        let (Form::Mesh(mine), Form::Mesh(theirs)) = (&self.shape.form, &other.shape.form) else {
             unreachable!("a shape without a convex form is a mesh")
         };
         // Each of my triangles against the other mesh: negative where one lies inside it.
@@ -275,7 +301,7 @@ impl<'a> PlacedShape<'a> {
         }
         let p = self.pose.inverse_transform_point(point);
         let (scale, offset) = (padding.scale(), padding.offset());
-        match &self.shape.0 {
+        match &self.shape.form {
             Form::Box { size } => distance_outside_box(&p, &(size * (scale / 2.0))) <= offset,
             Form::Sphere { radius } => p.coords.norm() - radius * scale <= offset,
             Form::Cylinder { radius, height } => {
@@ -336,7 +362,7 @@ impl Convex {
 
     /// The convex form of `shape`, unless it is a mesh.
     fn of(shape: &PlacedShape) -> Option<Self> {
-        match &shape.shape.0 {
+        match &shape.shape.form {
             Form::Mesh(_) => None,
             form => Some(Self::new(form, shape.pose)),
         }
@@ -754,7 +780,7 @@ fn refuse_open(vertices: &[Point3<f64>], triangles: &[[u32; 3]]) -> Result<(), S
 
 /// The bits by which a vertex's coordinate joins the vertices at its position: -0.0
 /// joins 0.0.
-fn position_bits(coordinate: f64) -> u64 {
+pub(crate) fn position_bits(coordinate: f64) -> u64 {
     if coordinate == 0.0 {
         0.0_f64.to_bits()
     } else {
