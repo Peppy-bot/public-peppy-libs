@@ -153,7 +153,7 @@ quaternion [x, y, z, w], in the robot frame unless the member says otherwise.
 | `arm` | The planned arm's limb name, `left_arm` or `right_arm`. |
 | `start` | The arm's measured joints at the request, in radians. |
 | `goal` | The request's pose goal: `link`, the arm's grasp point; `position`; `orientation`; `tolerance_m`; `tolerance_rad`. |
-| `camera` | The depth camera as the motion planner reads it: `color_in_robot`, the pose of its color optical frame; `depth_in_color`, the pose of its depth optical frame in the color one; `intrinsics`, its depth stream's `width`, `height`, `fx`, `fy`, `cx`, `cy`, `distortion_model`, `distortion` and `depth_model`; `depth_unit`, the meters of a sample step; and `align_mode`. |
+| `camera` | The depth camera as the motion planner reads it: `color_in_robot`, the pose of its color optical frame; `depth_in_color`, the pose of its depth optical frame in the color one; `intrinsics`, its depth stream's `width`, `height`, `fx`, `fy`, `cx`, `cy`, `distortion_model`, `distortion`, `depth_model`, and `min_depth_m` and `max_depth_m`, the depths it reports, which the planner takes as the mesh filter's clipping planes; `depth_unit`, the meters of a sample step; and `align_mode`. |
 | `limb_states` | Each limb_states message of the recording: `at`, its stamp; `joints`, each arm's joints by limb name; `openings`, each gripper's opening by gripper name. |
 | `frames` | Each depth frame that the planner's map took in between the recording's clear of the map and its plan request: `at`, its stamp; `encoding`, `z16`; `width`; `height`; `align_mode`; and `samples`, the file of its samples, little-endian u16, relative to the episode's directory. |
 
