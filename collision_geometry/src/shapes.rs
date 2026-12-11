@@ -1,6 +1,5 @@
 //! The shapes of collision objects: boxes, spheres, cylinders and closed triangle meshes,
-//! placed in a frame, measured against a convex body, and tested for the points they
-//! hold.
+//! placed in a frame and measured against a convex body.
 //!
 //! A box, a sphere and a cylinder are convex: [`gjk::distance`] measures a convex body
 //! against them through their support functions. A mesh is a closed solid, each of its
@@ -20,9 +19,8 @@ use chain_kinematics::primitive_bounds;
 use nalgebra::{Isometry3, Point3, Vector3};
 use urdf_rs::{Geometry, Vec3};
 
-use crate::chain::Padding;
 use crate::filter_mesh::FilterMesh;
-use crate::gjk::{self, Support, Vertex};
+use crate::gjk::{self, Support};
 
 /// The most triangles a leaf of a mesh's hierarchy holds.
 const LEAF_TRIANGLES: usize = 4;
@@ -288,47 +286,6 @@ impl<'a> PlacedShape<'a> {
         }
         surfaces
     }
-
-    /// Whether `point` lies inside the shape grown by `padding`, by the rule of a link's
-    /// [`Mask`](crate::chain::Mask): within the offset of the shape scaled about its
-    /// center. A box, a sphere and a cylinder scale about their origin; a mesh scales
-    /// about the center of its bounds, and holds its inside and every point within the
-    /// offset of a triangle. A point with a coordinate that is not a finite number lies
-    /// inside no shape.
-    pub fn contains(&self, point: &Point3<f64>, padding: Padding) -> bool {
-        if !point.coords.iter().all(|c| c.is_finite()) {
-            return false;
-        }
-        let p = self.pose.inverse_transform_point(point);
-        let (scale, offset) = (padding.scale(), padding.offset());
-        match &self.shape.form {
-            Form::Box { size } => distance_outside_box(&p, &(size * (scale / 2.0))) <= offset,
-            Form::Sphere { radius } => p.coords.norm() - radius * scale <= offset,
-            Form::Cylinder { radius, height } => {
-                distance_outside_cylinder(&p, radius * scale, height * scale / 2.0) <= offset
-            }
-            Form::Mesh(mesh) => {
-                let unscaled = mesh.center + (p - mesh.center) / scale;
-                scale * mesh.distance_to(&Vertex(unscaled), (unscaled, 0.0)) <= offset
-            }
-        }
-    }
-}
-
-/// How far `local`, in a box's frame, lies outside the box of `half_extents` about the
-/// origin along the frame's axes: 0 inside.
-pub(crate) fn distance_outside_box(local: &Point3<f64>, half_extents: &Vector3<f64>) -> f64 {
-    (local.coords.abs() - half_extents)
-        .sup(&Vector3::zeros())
-        .norm()
-}
-
-/// How far `local`, in a cylinder's frame, lies outside the cylinder of `radius` about
-/// the frame's z axis, `half_length` along it either way from the origin: 0 inside.
-pub(crate) fn distance_outside_cylinder(local: &Point3<f64>, radius: f64, half_length: f64) -> f64 {
-    let radial = (local.coords.xy().norm() - radius).max(0.0);
-    let axial = (local.z.abs() - half_length).max(0.0);
-    radial.hypot(axial)
 }
 
 /// A box, a sphere or a cylinder, placed, as GJK measures it: a sphere is its center

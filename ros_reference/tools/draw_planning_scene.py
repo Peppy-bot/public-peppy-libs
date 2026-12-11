@@ -28,10 +28,6 @@ configuration to the lower limits, passes a post: a sphere at the left grasp poi
 halfway along the run, which the calls add with the table. The reference checks each
 path again with MoveIt's links padded by PATH_PADDING.
 
-The cut-out probes are points drawn about each object the calls leave standing but the
-lid, PROBES_PER_OBJECT of them within PROBE_REACH of its origin on each axis, which the
-reference tests against MoveIt's shape mask of the objects grown by each of PADDINGS.
-
 The scene holds a voxel map from the start: voxels that the table, the item and the cap
 fill where they are added, which the scene clears and MoveIt's octomap keeps; a voxel
 beside CONTACT_LINK's box at its placed configuration, MAP_STANDOFF off the box or more;
@@ -117,28 +113,12 @@ POST_RADIUS = 0.03
 # some pass among the objects, some run into them, and some keep clear of them.
 CLUTTER_PATHS = 12
 CLUTTER_REACH_RAD = 0.3
-# The paddings the cut-out probes are tested at: none; the motion planner's launch
-# padding_offset_m of 0.04 at padding_scale 1; and a scale with an offset, which MoveIt
-# applies to each dimension about the shape's center, then the offset (geometric_shapes'
-# scaleAndPadd): at 1.2 and 0.02, the scale moves each side face of the 4 cm item 4 mm
-# out, and the offset 2 cm more.
-PADDINGS = [
-    {"scale": 1.0, "offset": 0.0},
-    {"scale": 1.0, "offset": 0.04},
-    {"scale": 1.2, "offset": 0.02},
-]
 # The padding of MoveIt's second check of each path, and the clearance of this crate's: the
 # motion planner's launch min_clearance_m. MoveIt pads each link with collision geometry,
 # moving each vertex of its mesh along the vertex's normal, so a face beside a right-angled
 # edge moves out the padding over the square root of 2; it pads no object the hand holds,
 # which takes the padding of the grasp point, a link with no collision geometry.
 PATH_PADDING = 0.04
-PROBES_PER_OBJECT = 12
-# 15 cm on each axis from an object's origin: past the grown faces of the caddy, the
-# farthest of the small objects' (its can's top, 6 + 4 = 10 cm from its origin, 14 cm
-# grown by the launch offset), so their probes fall inside them, between their paddings
-# and beyond them; the table's and the L's probes lie about their origins.
-PROBE_REACH = 0.15
 # The caddy's shapes: a box, a cylinder standing on it, and a cube mesh beside it.
 CADDY_BOX = [0.1, 0.06, 0.04]
 CADDY_CAN = [0.08, 0.02]
@@ -302,27 +282,6 @@ def main():
         "position": [caddy_at["position"][0], -caddy_at["position"][1], caddy_at["position"][2]],
         "orientation": caddy_at["orientation"],
     }
-    probe_rng = generator(f"{NAME}:cut_out")
-    probes = [
-        [c + probe_rng.uniform(-PROBE_REACH, PROBE_REACH) for c in at["position"]]
-        for at in [
-            table_at,
-            post_at,
-            caddy_at,
-            pose_by_link(parsed, CORNER_LINK, placed_at["corner"], corner_origin),
-            pose_by_link(parsed, INSIDE_LINK, placed_at["inside"], inside_center),
-            pose_by_link(parsed, CONTACT_LINK, placed_at["contact"], contact_center),
-            pose_by_link(parsed, ALLOWED_LINK, placed_at["contact"], allowed_center),
-            tote_at,
-            # The attached objects where the calls leave them: the item and the cap on the
-            # left grasp point, at the configuration the cap is attached at, and the tool
-            # on the right one.
-            pose_by_link(parsed, LEFT_ARM.grasp_link, placed_at["detach"], [0.0, 0.0, 0.0]),
-            cap_at,
-            pose_by_link(parsed, RIGHT_ARM.grasp_link, right_at, [0.0, 0.0, 0.0]),
-        ]
-        for _ in range(PROBES_PER_OBJECT)
-    ]
     operations = [
         objects(
             entry("add", "box", box_at, [shape("box", box_size)]),
@@ -425,7 +384,6 @@ def main():
             "configurations": left_configurations,
             "paths": paths,
             "path_padding": PATH_PADDING,
-            "cut_out": {"paddings": PADDINGS, "probes": probes},
         },
     )
 

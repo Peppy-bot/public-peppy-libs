@@ -275,10 +275,10 @@ ours in 6 of 7187 voxels (0.08%).
 The scenario cuts out a sphere and no chain, and the test cuts it out as a ball of its
 own (`tests/common/ball.rs`): a point nearer its center than its radius lies inside, the
 strict test MoveIt's robot filter makes of a body's bounding sphere, which for a sphere
-is the sphere: the ball labels those points `CutOut`. So the test runs neither the mesh
-filter nor collision_geometry's robot filter. Every point of a scenario lies more than
-1 µm from the sphere's surface, which the test checks, so the rounding of the frame a
-point is judged in, the sensor's for MoveIt and the map's for the map, decides no point.
+is the sphere: the ball labels those points `CutOut`. So the test runs no mesh filter.
+Every point of a scenario lies more than 1 µm from the sphere's surface, which the test
+checks, so the rounding of the frame a point is judged in, the sensor's for MoveIt and
+the map's for the map, decides no point.
 
 A scan with no filter still clears its far points to `max_range_m`: MoveIt's updater
 marks them beyond range only while its shape mask holds a body.

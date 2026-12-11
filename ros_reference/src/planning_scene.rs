@@ -11,10 +11,7 @@
 //! attached object and a link it may not touch; and the reference tells, of each pair FCL
 //! finds apart, whether one body lies wholly inside the other's closed mesh. MoveIt's
 //! path check (`PlanningScene::isPathValid`) checks each path of the scenario, the rest
-//! of the robot standing still, and gives the waypoints it finds invalid; and MoveIt's
-//! shape mask, as the octomap updater cuts the objects out of a cloud, tells whether each
-//! probe of the scenario lies inside an object the calls leave standing, grown by each
-//! padding.
+//! of the robot standing still, and gives the waypoints it finds invalid.
 
 use crate::{Kind, Robot, read_reference, read_robot, read_scenario, scenario_names};
 use robot_description::Arm;
@@ -107,42 +104,6 @@ struct Scenario {
     /// The padding of MoveIt's links in its second check of each path, and the clearance
     /// of this crate's: the motion planner's launch min_clearance_m.
     path_padding: f64,
-    cut_out: CutOutProbes,
-}
-
-/// The paddings to grow the objects by, and the points to test against the objects so
-/// grown, in the model frame.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CutOutProbes {
-    paddings: Vec<GrowthPadding>,
-    probes: Vec<[f64; 3]>,
-}
-
-/// A padding of MoveIt's shape mask: a scale, and an offset in meters.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GrowthPadding {
-    pub scale: f64,
-    pub offset: f64,
-}
-
-/// MoveIt's answer to the probes: for each padding, whether each probe lies inside an
-/// object grown by it.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CutOutAnswer {
-    inside: Vec<Vec<bool>>,
-}
-
-/// The cut-out probes of a scenario and MoveIt's shape mask's answer to them: for each
-/// padding, whether each probe lies inside a shape of an object the calls leave standing,
-/// grown by it.
-pub struct CutOut {
-    pub paddings: Vec<GrowthPadding>,
-    pub probes: Vec<[f64; 3]>,
-    /// One row per padding, one answer per probe.
-    pub inside: Vec<Vec<bool>>,
 }
 
 /// A shape as MoveIt's message gives it back.
@@ -202,7 +163,6 @@ struct Reference {
     pairs: Vec<[String; 2]>,
     configurations: Vec<Row>,
     paths: Vec<CheckedPath>,
-    cut_out: CutOutAnswer,
     one_link_pairs: Vec<OneLinkPair>,
 }
 
@@ -303,7 +263,6 @@ pub struct Cases {
     /// The padding of MoveIt's second check of each path, and the clearance of this
     /// crate's.
     pub path_padding: f64,
-    pub cut_out: CutOut,
     pub one_link_pairs: Vec<OneLinkPair>,
 }
 
@@ -328,7 +287,6 @@ impl Cases {
             configurations,
             paths,
             path_padding,
-            cut_out: CutOutProbes { paddings, probes },
         } = read_scenario(&name);
         let robot = read_robot(&name, &description);
         let arm = robot.arm(&name, &arm);
@@ -338,13 +296,8 @@ impl Cases {
             pairs,
             configurations: rows,
             paths: checked,
-            cut_out: CutOutAnswer { inside },
             one_link_pairs,
         } = read_reference(&name);
-        assert!(
-            inside.len() == paddings.len() && inside.iter().all(|row| row.len() == probes.len()),
-            "{name}: one answer per padding and probe"
-        );
         assert_eq!(paths.len(), checked.len(), "{name}: one check per path");
         let paths = paths
             .into_iter()
@@ -383,11 +336,6 @@ impl Cases {
             configurations: pair(&name, &pairs, configurations, rows),
             paths,
             path_padding,
-            cut_out: CutOut {
-                paddings,
-                probes,
-                inside,
-            },
             one_link_pairs,
             name,
         }
@@ -578,8 +526,7 @@ mod tests {
             format!(
                 r#"{{"kind": "{kind}", "description": "d", "arm": "arm",
                     "octomap": {{"voxel_size": 0.04, "keys": []}}, "operations": [],
-                    "configurations": [], "paths": [], "path_padding": 0.04,
-                    "cut_out": {{"paddings": [], "probes": []}}}}"#
+                    "configurations": [], "paths": [], "path_padding": 0.04}}"#
             )
         };
         assert!(serde_json::from_str::<Scenario>(&scenario("self_distance")).is_err());

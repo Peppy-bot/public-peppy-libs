@@ -13,16 +13,9 @@ Each arm of OpenArm v2, dressed in its collision meshes, and the arm of PRIMITIV
 dressed in boxes, cylinders and spheres drawn about any origin and in a wedge mesh
 turned about its origin, is posed at its zero configuration, its lower limits, its
 upper limits, and configurations drawn uniformly inside its limits, one by default.
-At each configuration, POINTS_PER_LINK probe points are drawn uniformly in the frame of
-each link the arm carries, inside the bounds of that link's collision elements grown by
-MARGIN on each side, so they fall inside the link, near it and outside it; and at the
-first, for each padding and each primitive, a point SURFACE_STEP inside and one
-SURFACE_STEP outside a drawn point of the surface of the primitive grown by the padding.
-A probe lies in its link's frame, so it tests the same body at every configuration. The
-robot filter grows the links by each of PADDINGS: none, an offset alone, and a scale
-with an offset. CHOMP's collision checker places each carried link's collision spheres
-at each of SPHERE_PADDINGS: none, and the clearance of OpenArm v2's launch. Run it from
-any directory:
+CHOMP's collision checker places each carried link's collision spheres at each of
+SPHERE_PADDINGS: none, and the clearance of OpenArm v2's launch. Run it from any
+directory:
 
     uv run ros_reference/tools/draw_chain_collision.py
     uv run ros_reference/tools/draw_chain_collision.py --drawn 50
@@ -40,27 +33,16 @@ from drawing import (
     OPENARM_V2,
     REPOSITORY,
     arms,
-    chain_links,
     configurations,
-    element_to_link,
     generator,
     joint_limits,
-    link_bounds,
     meshes,
     model_file,
     options,
-    robot,
     write,
 )
 
 DRAWN_CONFIGURATIONS = 1
-POINTS_PER_LINK = 4
-MARGIN = 0.05
-PADDINGS = [
-    {"scale": 1.0, "offset": 0.0},
-    {"scale": 1.0, "offset": 0.03},
-    {"scale": 1.1, "offset": 0.01},
-]
 # The paddings of the collision spheres, in meters: none, and the min_clearance_m of
 # OpenArm v2's motion planner (launchers-hub openarm/fragments/motion_planner.json5).
 SPHERE_PADDINGS = [0.0, 0.04]
@@ -87,116 +69,20 @@ FINGER_TRAVEL = (0.0, 0.05)
 WEDGE_LINK = "link_4"
 WEDGE = "wedge.stl"
 WEDGE_SCALE = 0.1
-# How far inside and outside the surface of a grown primitive a surface probe lies, in
-# meters.
-SURFACE_STEP = 1e-5
 # The least and the largest size of a drawn primitive, and the reach of its origin from
 # its link's frame, in meters.
 SIZES = (0.02, 0.15)
 REACH = 0.08
 
 
-def carried_links(parsed, description, arm):
-    """The collision-bearing links that `arm`, an arm of the model directory `description`
-    whose URDF is `parsed`, carries: each link of its chain past its base link, in the
-    chain's order, that holds a collision element."""
-    return [
-        link
-        for link in chain_links(description, arm)
-        if parsed.find(f"link[@name='{link}']/collision") is not None
-    ]
-
-
-def probe_points(rng, bounds):
-    return [
-        {
-            "link": link,
-            "position": [rng.uniform(lo - MARGIN, hi + MARGIN) for lo, hi in zip(*box)],
-        }
-        for link, box in bounds.items()
-        for _ in range(POINTS_PER_LINK)
-    ]
-
-
-def grown_surface_point(rng, geometry, padding):
-    """A drawn point of the surface of the primitive `geometry` grown by `padding`, in
-    the primitive's frame, with the surface's outward unit normal there; None for a mesh.
-    A point of a face of a box, of the side or a cap of a cylinder, lies within 90% of
-    the face, the length or the radius."""
-    scale, offset = padding["scale"], padding["offset"]
-    inset = lambda extent: 0.9 * extent * rng.uniform(-1, 1)
-    box = geometry.find("box")
-    cylinder = geometry.find("cylinder")
-    sphere = geometry.find("sphere")
-    if box is not None:
-        half = [float(v) / 2 for v in box.get("size").split()]
-        axis = rng.randrange(3)
-        sign = rng.choice([-1.0, 1.0])
-        point = [
-            sign * (half[i] * scale + offset) if i == axis else inset(half[i]) for i in range(3)
-        ]
-        return point, [sign if i == axis else 0.0 for i in range(3)]
-    if cylinder is not None:
-        radius, length = float(cylinder.get("radius")), float(cylinder.get("length"))
-        angle = rng.uniform(-math.pi, math.pi)
-        if rng.random() < 0.5:
-            radial = [math.cos(angle), math.sin(angle), 0.0]
-            reach = radius * scale + offset
-            return [radial[0] * reach, radial[1] * reach, inset(length / 2)], radial
-        sign = rng.choice([-1.0, 1.0])
-        across = 0.9 * radius * rng.random()
-        cap = sign * (length * scale / 2 + offset)
-        return [across * math.cos(angle), across * math.sin(angle), cap], [0.0, 0.0, sign]
-    if sphere is not None:
-        direction = [rng.gauss(0, 1) for _ in range(3)]
-        norm = math.sqrt(sum(d * d for d in direction))
-        direction = [d / norm for d in direction]
-        reach = float(sphere.get("radius")) * scale + offset
-        return [d * reach for d in direction], direction
-    return None
-
-
-def surface_probes(rng, parsed, links):
-    """For each padding and each primitive of `links`, the probe points SURFACE_STEP
-    inside and outside a drawn point of the surface of the grown primitive."""
-    probes = []
-    for padding in PADDINGS:
-        for link in links:
-            for collision in parsed.findall(f"link[@name='{link}']/collision"):
-                drawn = grown_surface_point(rng, collision.find("geometry"), padding)
-                if drawn is None:
-                    continue
-                point, normal = drawn
-                to_link = element_to_link(collision)
-                probes += [
-                    {
-                        "link": link,
-                        "position": to_link([point[k] + normal[k] * step for k in range(3)]),
-                    }
-                    for step in (-SURFACE_STEP, SURFACE_STEP)
-                ]
-    return probes
-
-
 def posed_arm(rng, description, arm, drawn):
     """`arm`, an arm of the model directory `description`, as a scenario poses it, with its
-    configurations, the probe points about each link it carries at each, and the surface
-    probes of their primitives at the first."""
-    parsed = robot(description)
-    links = carried_links(parsed, description, arm)
-    bounds = {link: link_bounds(parsed, link, meshes(description)) for link in links}
+    configurations."""
     limits = [joint_limits(description, joint) for joint in arm.joints]
     return {
         "name": arm.name,
         "configurations": [
-            {
-                "positions": positions,
-                "points": probe_points(rng, bounds)
-                + (surface_probes(rng, parsed, links) if index == 0 else []),
-            }
-            for index, positions in enumerate(
-                configurations(rng, limits, drawn)
-            )
+            {"positions": positions} for positions in configurations(rng, limits, drawn)
         ],
     }
 
@@ -356,7 +242,6 @@ def main():
         {
             "kind": "chain_collision",
             "description": OPENARM_V2,
-            "paddings": PADDINGS,
             "sphere_paddings": SPHERE_PADDINGS,
             "arms": [posed_arm(rng, OPENARM_V2, arm, drawn) for arm in arms(OPENARM_V2)],
         },
@@ -369,7 +254,6 @@ def main():
         {
             "kind": "chain_collision",
             "description": PRIMITIVE_ARM,
-            "paddings": PADDINGS,
             "sphere_paddings": SPHERE_PADDINGS,
             "arms": [posed_arm(rng, PRIMITIVE_ARM, arm, drawn) for arm in arms(PRIMITIVE_ARM)],
         },

@@ -3,11 +3,8 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
-#include <geometric_shapes/bodies.h>
-#include <geometric_shapes/body_operations.h>
 #include <moveit/collision_distance_field/collision_distance_field_types.hpp>
 #include <moveit/robot_state/robot_state.hpp>
 
@@ -55,46 +52,6 @@ std::vector<std::string> carried_links(const moveit::core::RobotModel& model,
   return carried;
 }
 
-// The body of each collision shape of `links`, each with the transform from its link's
-// frame, as MoveIt's robot filter (point_containment_filter::ShapeMask) holds them: a
-// convex mesh for a mesh, and the primitive itself for a box, a cylinder or a sphere.
-std::vector<std::pair<bodies::BodyPtr, Eigen::Isometry3d>> shape_bodies(
-    const moveit::core::RobotModel& model, const std::vector<std::string>& links) {
-  std::vector<std::pair<bodies::BodyPtr, Eigen::Isometry3d>> shapes;
-  for (const auto& link : links) {
-    const auto* link_model = model.getLinkModel(link);
-    const auto& origins = link_model->getCollisionOriginTransforms();
-    for (std::size_t i = 0; i < link_model->getShapes().size(); ++i) {
-      shapes.emplace_back(bodies::createBodyFromShape(link_model->getShapes()[i].get()),
-                          origins[i]);
-    }
-  }
-  return shapes;
-}
-
-// For each body of `shapes`, in their order, the center that MoveIt grows it about, in
-// its link's frame: the mean of a convex mesh's vertices, or a primitive's origin.
-nlohmann::json growth_centers(
-    const moveit::core::RobotModel& model, const std::vector<std::string>& links,
-    std::vector<std::pair<bodies::BodyPtr, Eigen::Isometry3d>>& shapes) {
-  auto centers = nlohmann::json::array();
-  std::size_t shape = 0;
-  for (const auto& link : links) {
-    for (std::size_t i = 0; i < model.getLinkModel(link)->getShapes().size(); ++i) {
-      auto& [body, origin] = shapes[shape++];
-      body->setScaleDirty(1.0);
-      body->setPaddingDirty(0.0);
-      body->setPose(origin);
-      bodies::BoundingSphere sphere;
-      body->computeBoundingSphere(sphere);
-      centers.push_back(
-          {{"link", link},
-           {"center", {sphere.center.x(), sphere.center.y(), sphere.center.z()}}});
-    }
-  }
-  return centers;
-}
-
 // For each padding of `paddings`, in their order, the collision spheres of each of
 // `links`, in their order, in the link's frame: the spheres of CHOMP's collision checker,
 // which decomposes each link's bodies grown by the link's padding
@@ -134,8 +91,6 @@ nlohmann::json chain_collision(const nlohmann::json& scenario, Inputs& inputs) {
     const auto& joints = arm.joints;
     require_named_path(*model, arm.tip_link, joints);
     const auto links = carried_links(*model, joints, arm.tip_link);
-    auto shapes = shape_bodies(*model, links);
-    const auto centers = growth_centers(*model, links, shapes);
     auto configurations = nlohmann::json::array();
     for (const auto& configuration : posed.at("configurations")) {
       const auto positions = configuration.at("positions").get<std::vector<double>>();
@@ -152,44 +107,10 @@ nlohmann::json chain_collision(const nlohmann::json& scenario, Inputs& inputs) {
       for (const auto& link : links) {
         poses.push_back(link_pose(state, link));
       }
-      std::vector<Eigen::Vector3d> points;
-      for (const auto& point : configuration.at("points")) {
-        const auto link = point.at("link").get<std::string>();
-        const auto position = point.at("position").get<std::vector<double>>();
-        if (position.size() != 3) {
-          throw std::runtime_error("a probe point of " + link + " does not hold three coordinates");
-        }
-        points.push_back(state.getGlobalLinkTransform(link) *
-                         Eigen::Vector3d(position[0], position[1], position[2]));
-      }
-      auto inside = nlohmann::json::array();
-      for (const auto& padding : scenario.at("paddings")) {
-        std::size_t shape = 0;
-        for (const auto& link : links) {
-          const auto& transform = state.getGlobalLinkTransform(link);
-          for (std::size_t i = 0; i < model->getLinkModel(link)->getShapes().size(); ++i) {
-            auto& [body, origin] = shapes[shape++];
-            body->setScaleDirty(padding.at("scale").get<double>());
-            body->setPaddingDirty(padding.at("offset").get<double>());
-            body->setPose(transform * origin);
-          }
-        }
-        auto held = nlohmann::json::array();
-        for (const auto& point : points) {
-          bool contained = false;
-          for (const auto& [body, origin] : shapes) {
-            contained = contained || body->containsPoint(point);
-          }
-          held.push_back(contained);
-        }
-        inside.push_back(held);
-      }
-      configurations.push_back({{"links", poses},
-                                {"inside", inside}});
+      configurations.push_back({{"links", poses}});
     }
     arms.push_back({{"name", arm.name},
                       {"links", links},
-                      {"bodies", centers},
                       {"spheres", collision_spheres(*model, links, scenario.at("sphere_paddings"))},
                       {"configurations", configurations}});
   }
