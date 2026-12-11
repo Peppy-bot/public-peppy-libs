@@ -11,10 +11,12 @@ import pytest
 import zmq
 from control_core_py.geometry import rotate
 
+from brain_core.manipulators.graspgenx import client
 from brain_core.manipulators.graspgenx.client import (
     GraspGenXError,
     GraspGenXNoReply,
     GraspService,
+    fit_points,
     address_from,
     infer_grasps,
     parse_address,
@@ -117,6 +119,19 @@ def test_a_server_that_never_answers_raises_and_the_next_call_still_works():
 def test_points_the_server_cannot_take_are_refused_before_any_call(points):
     with pytest.raises(ValueError):
         parse_points(points)
+
+
+def test_a_cloud_of_more_points_than_the_service_takes_is_cut_to_the_same_points_each_time():
+    cloud = np.arange(25 * 3, dtype=np.float32).reshape(25, 3)
+    cut = fit_points(cloud, max_points=10)
+    # An even stride over the 25 rows, the first and the last among them.
+    np.testing.assert_array_equal(cut, cloud[[0, 3, 5, 8, 11, 13, 16, 19, 21, 24]])
+    np.testing.assert_array_equal(fit_points(cloud, max_points=10), cut)
+
+
+def test_a_cloud_within_the_limit_goes_as_it_is():
+    cloud = parse_points(np.ones((client.MAX_POINTS, 3)))
+    assert fit_points(cloud) is cloud
 
 
 def _rotation_y(angle: float) -> np.ndarray:

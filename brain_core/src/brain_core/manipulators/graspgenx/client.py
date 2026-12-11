@@ -44,8 +44,9 @@ TOPK_NUM_GRASPS = 100
 # the next ones, which take 150 to 270 ms on the VLA box.
 TIMEOUT_MS = 30_000
 WARM_TIMEOUT_MS = 5_000
-# The server refuses a cloud of fewer points.
+# The service refuses a cloud of fewer points, and by default one of more.
 MIN_POINTS = 100
+MAX_POINTS = 20_000
 BASE_VARIABLE = "GRASP_SERVICE_API_BASE"
 KEY_VARIABLE = "GRASP_SERVICE_API_KEY"
 # The service on the VLA box, beside the brain.
@@ -173,6 +174,16 @@ def parse_points(points) -> np.ndarray:
     if not np.isfinite(cloud).all():
         raise ValueError("the points hold a value that is not finite")
     return cloud
+
+
+def fit_points(cloud: np.ndarray, max_points: int = MAX_POINTS) -> np.ndarray:
+    """`cloud` as it is when it has `max_points` rows or fewer, else the
+    `max_points` rows at an even stride over it, the first and the last
+    among them: no random number, so the same cloud gives the same rows."""
+    if len(cloud) <= max_points:
+        return cloud
+    rows = np.linspace(0, len(cloud) - 1, max_points).round().astype(np.intp)
+    return cloud[rows]
 
 
 def parse_reply(reply: dict) -> GraspReply:
