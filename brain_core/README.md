@@ -113,7 +113,7 @@ the starting model of each role, `perception_model` and
 | `handlers` | One module per exposed member |
 | `serve`, `waiting` | The loop of an exposed action or service, and the one way a part waits unless a stop comes first |
 | `perception` | The `Perceiver` (frames in, world detections out, each with its shape for the motion planner, which the look's log line names), `item_points` (the depth readings inside a box, less the surface under the item, the group that holds the reading nearest the box's centre) and `item_box` (the upright box around them, turned to the smallest rectangle from above, from the surface to the highest point: an `ItemShape`), the frame store, the camera model, the intrinsics learner and the `Placer` (the robot frame from sensor_mounts; the frame a picture names at its capture time, and a goal's target at its timestamp, placed in it by transform_lookup), `in_daemon_thread` for a detector whose model blocks, `NoneDetector`; `wrist`, the newest frame of each arm's wrist camera, the wait for one captured after a move, and the period of each camera as its frames arrive |
-| `manipulators` | The `Manipulator` port (started with the `Senses`; `grab`, `drop`, `place`, each given the reports of its goal, `stop`, `why_unavailable` and `starting`); `none`, the `NoneManipulator`; `scripted`, the `ScriptedManipulator`, a grab from above through a fixed sequence of moves, with the `CentreProposer`, the grasp from the item's position, the geometry (`grasp`: the orientations workspace_core tries, the pre-grasp and lifted points, the turn about the vertical, `Grasp` and the `GraspProposer` port) and the `Aligner` port (`aligning`) of the step a node may put between the move above the item and the descent, given the reports of the goal; `graspgenx`, the `GraspGenXManipulator`, a grab at a grasp that the GraspGenX grasp service gives for the item's depth points (`client`, the HTTP client of the service; `frames`, the grasps as candidates, the boxes around the open gripper and the order of the grasps), a grab that fails with its cause when it has no grasp |
+| `manipulators` | The `Manipulator` port (started with the `Senses`; `grab`, `drop`, `place`, each given the reports of its goal, `stop`, `why_unavailable` and `starting`); `none`, the `NoneManipulator`; `scripted`, the `ScriptedManipulator`, a grab from above through a fixed sequence of moves, with the `CentreProposer`, the grasp from the item's position, the geometry (`grasp`: the orientations workspace_core tries, the pre-grasp and lifted points, the turn about the vertical, `Grasp` and the `GraspProposer` port) and the `Aligner` port (`aligning`) of the step a node may put between the move above the item and the descent, given the reports of the goal; `graspgenx`, the `GraspGenXManipulator`, a grab at a grasp that the GraspGenX grasp service gives for the item's depth points (`client`, the HTTP client of the service; `frames`, the grasps as candidates, the boxes around the open gripper and the order of the grasps), a grab that falls back to the scripted grab when it fails before the arm moves |
 | `bindings`, `node` | The generated modules a node passes in, and the shared entry |
 
 ## Tests
@@ -781,12 +781,20 @@ service: the first grab tells whether it answers.
    back to the entry point; a slip after the lift opens them at the lifted
    point.
 
-The grab fails, and its message gives the cause, when the item has fewer
-than 100 depth points (the service takes no fewer), the service does not
-answer or answers with an error, no grasp is kept, or the arm reaches no
-kept grasp (the count of each kind of refusal, the jaws put back as they
-were). A planner that refuses the start with the jaws open and closed
-fails the grab. It never becomes a grab of another kind.
+Steps 1 to 3 move no arm. When one of them fails, the jaws go back as they
+were and the scripted grab of the base class runs (the `CentreProposer`, no
+aligner). The causes are: the item has fewer than 100 depth points (the
+service takes no fewer), the service does not answer or answers with an
+error, no grasp is kept, the arm reaches no kept grasp (the count of each
+kind of refusal), or the planner refuses the start with the jaws open and
+closed. A warning log line gives the cause
+(`GraspGenX grab of item ... falls back to the scripted grab: ...`), and the
+message of the outcome gives it after the result of the scripted grab:
+`the scripted grab took the item (GraspGenX failed before the arm moved: <cause>)`,
+or `the scripted grab failed: <its cause> (GraspGenX failed before the arm moved: <cause>)`.
+A stop during these steps ends the grab with no fall back. From the entry
+point on the arm has moved, and a failure ends the grab with its cause and
+no fall back.
 
 The place and the drop go from above: an item that the hand took from the
 side turns with the hand. The gripper name and the boxes around the open

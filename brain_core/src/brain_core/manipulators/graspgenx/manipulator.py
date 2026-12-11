@@ -48,14 +48,23 @@ A grab:
    stopped, lifts straight up `lift_m`, and judges the hold as the
    scripted grab does.
 
-There is no search of rolls beyond the half turn and no alignment. A step that fails from the entry point on (the move in, the
-close, the lift) opens the jaws and goes back the way the arm came in, to
-the entry point; a slip after the lift opens them at the lifted point. The
-grab fails, and its message gives the cause, when the item has fewer depth
+There is no search of rolls beyond the half turn and no alignment.
+
+Steps 1 to 4 move no arm. When one of them fails, the jaws go back as they
+were and the scripted grab of the base class runs in its place (its
+proposer, `CentreProposer`, and no aligner): the item has fewer depth
 points than the service takes (`client.MIN_POINTS`), the service does not
 answer or answers with an error, no grasp is kept, or the arm reaches no
-kept grasp (the count of each kind of refusal, the jaws put back as they
-were). It never becomes a grab of another kind. Its outcome has no step
+kept grasp (the count of each kind of refusal). The outcome of the scripted
+grab then gives the GraspGenX cause in its message, also when it holds the
+item, and a warning logs it. A failure that a stop ended falls back to
+nothing.
+
+From the entry point on there is no fall back: a step that fails there
+(the move to the entry point, the move in, the close, the lift) fails the
+grab with its cause. From the move in on, it opens the jaws and goes back
+the way the arm came in, to the entry point; a slip after the lift opens
+them at the lifted point. The outcome of a GraspGenX grab has no step
 records: the steps of the scripted grab (the carry, the align step, the
 descent) are not its steps.
 
@@ -71,7 +80,7 @@ from __future__ import annotations
 
 import logging
 from functools import partial
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Optional
 
 import numpy as np
@@ -159,8 +168,8 @@ class GraspGenXManipulator(ScriptedManipulator):
         """`infer` gives the grasps of a cloud, a blocking call; the grasp
         service of the environment (`service_from`) gives it when it is not
         passed. A ValueError there refuses the model before any grab."""
-        # The scripted base takes a proposer for its own grab, which this
-        # class replaces (`_grab`): the CentreProposer is never asked.
+        # The proposer of the scripted grab that a GraspGenX failure before
+        # the arm moves falls back to (`_fall_back`).
         super().__init__(CentreProposer(), **scripted)
         if infer is None:
             infer = partial(infer_grasps, service=service_from())
@@ -174,15 +183,13 @@ class GraspGenXManipulator(ScriptedManipulator):
         notes: list[str], steps: list[StepRecord],
     ) -> Outcome:
         self._require_started()
-        candidates = await self._ask_graspgenx(item, gripper, cancel)
         opening_before = _opening_of(self._limb_states.latest, gripper.name)
-        await reports.plan()
-        await self._grip(gripper.name, OPEN, 0.0, cancel)
         try:
-            reach = await self._first_reachable(item, gripper, candidates, cancel, notes)
+            candidates, reach = await self._reach_a_graspgenx_grasp(item, gripper, opening_before, cancel, reports, notes)
         except _Failed as failure:
-            # The arm has not moved: the jaws go back as they were.
-            raise await self._put_jaws_back(failure, gripper, opening_before, cancel, notes) from None
+            if failure.stopped:
+                raise
+            return await self._fall_back(failure, item, gripper, max_effort, cancel, reports, notes, steps)
         logger.info(
             "GraspGenX grasp taken for item '%s': grasp %d of %d: %s", item.item_id, reach.rank, len(candidates), reach.candidate.describe(),
         )
@@ -219,6 +226,37 @@ class GraspGenXManipulator(ScriptedManipulator):
         except Cancelled:
             await reach.abandon()
             raise
+
+    async def _reach_a_graspgenx_grasp(
+        self, item: Item, gripper: Gripper, opening_before: float, cancel: CancelToken, reports: GrabReports, notes: list[str],
+    ) -> tuple[list[Candidate], _GraspReach]:
+        """Steps 1 to 4 of the grab, which move no arm: the kept grasps and
+        the first that the arm reaches. A `_Failed` with the cause when
+        there is none, the jaws put back to `opening_before` once they
+        opened."""
+        candidates = await self._ask_graspgenx(item, gripper, cancel)
+        await reports.plan()
+        await self._grip(gripper.name, OPEN, 0.0, cancel)
+        try:
+            return candidates, await self._first_reachable(item, gripper, candidates, cancel, notes)
+        except _Failed as failure:
+            raise await self._put_jaws_back(failure, gripper, opening_before, cancel, notes) from None
+
+    async def _fall_back(
+        self, cause: _Failed, item: Item, gripper: Gripper, max_effort: float, cancel: CancelToken, reports: GrabReports,
+        notes: list[str], steps: list[StepRecord],
+    ) -> Outcome:
+        """The scripted grab of the base class, for a GraspGenX grab that
+        failed with `cause` before the arm moved. Its outcome, or its
+        failure, gives `cause` in its message."""
+        why = f"GraspGenX failed before the arm moved: {cause.message}"
+        logger.warning("GraspGenX grab of item '%s' falls back to the scripted grab: %s", item.item_id, why)
+        notes.append(f"{why}; the scripted grab runs")
+        try:
+            outcome = await super()._grab(item, gripper, max_effort, cancel, reports, notes, steps)
+        except _Failed as scripted:
+            raise _Failed(f"the scripted grab failed: {scripted.message} ({why})", stopped=scripted.stopped) from None
+        return replace(outcome, message=f"the scripted grab took the item ({why})")
 
     async def _ask_graspgenx(self, item: Item, gripper: Gripper, cancel: CancelToken) -> list[Candidate]:
         """The kept grasps of `item`, the highest score first, each logged.

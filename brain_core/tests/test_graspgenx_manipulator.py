@@ -1,6 +1,7 @@
 """The GraspGenX manipulator on the fake robot: the grab straight to the
-first kept grasp the arm reaches, the close and the lift, and each way it
-fails with its cause."""
+first kept grasp the arm reaches, the close and the lift, the fall back to
+the scripted grab before the arm moves, and each way it fails with its
+cause."""
 
 import asyncio
 import threading
@@ -11,14 +12,15 @@ import pytest
 from conftest import QUIET_GRAB, Reports, records_of
 from fake_peppygen import limb_states_message
 from test_planned_transit import AT_PRE, GRIPPER_LINKS, LEFT, NOT_CLEAR_AT_PRE, STARTS_IN_COLLISION, FakePlannerRobot, no_plan, reached
-from test_scripted import FakeClock, FakeRobot, arrived, gripped, line_down_bars, move_failed
+from test_scripted import FakeClock, FakeRobot, arrived, gripped, holding, line_down_bars, move_failed
 from control_core_py.geometry import quaternion_of, rotate
 
 from brain_core.limb_state import LimbStateStore
 from brain_core.manipulators.graspgenx import GraspGenXManipulator
 from brain_core.manipulators.graspgenx.client import MIN_POINTS, GraspGenXError, GraspGenXNoReply, GraspReply
 from brain_core.manipulators.graspgenx.manipulator import ENTRY_M, approach_up
-from brain_core.manipulators.scripted.manipulator import LIFT_M
+from brain_core.manipulators.scripted.centre_proposer import CentreProposer
+from brain_core.manipulators.scripted.manipulator import LIFT_M, ScriptedManipulator
 from brain_core.ports import Cancelled, CancelToken, Item, ItemShape, Outcome, Senses
 from brain_core.robot import ArmDescriptions, CartesianPath, JointPlan, MoveCheck, MoveEnd
 from brain_core.stages import GrabReports, Stage
@@ -112,6 +114,20 @@ async def started(server, robot=None):
     return manipulator, robot, store
 
 
+async def scripted_reference(robot):
+    """The plain scripted grab of `lime()` on `robot`, a fresh fake robot set
+    as the one of the test: its outcome and its calls."""
+    store = LimbStateStore()
+    robot.limb_states = store
+    store.add(limb_states_message(1.0, left_gripper=0.4))
+    scripted = ScriptedManipulator(CentreProposer(), clock=FakeClock())
+    await scripted.start(Senses(robot, store, None, None, None))
+    return await scripted.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB), robot.calls
+
+
+FELL_BACK = "GraspGenX grab of item 'lime_1-t0' falls back to the scripted grab: GraspGenX failed before the arm moved: "
+
+
 def grab_lines(log) -> list[str]:
     """The log lines of the grab."""
     return [record.getMessage() for record in log.records]
@@ -160,15 +176,6 @@ async def test_a_grab_plans_to_the_entry_of_the_best_grasp_moves_in_closes_and_l
     messages = grab_lines(log)
     assert messages[0].startswith("GraspGenX for item 'lime_1-t0': 102 points sent, 2 grasps back in 7 ms, 2 of score 0.70")
     assert messages[1].startswith("GraspGenX grasp 1 of 2 for item 'lime_1-t0' (robot frame, tcp): score 0.900, position [0.400, 0.100, 0.450]")
-
-
-async def test_an_item_with_fewer_points_than_the_server_takes_fails_before_any_call():
-    server = FakeServer(a_reply(graspgenx_grasp(FIRST)))
-    manipulator, robot, store = await started(server)
-    outcome = await manipulator.grab(lime(points=POINTS[: MIN_POINTS - 1]), LEFT, 12.0, CancelToken(), QUIET_GRAB)
-    assert outcome == Outcome(False, "item 'lime_1-t0' has 99 depth points, and GraspGenX takes 100 or more: the look saw too little of it")
-    assert server.points == []
-    assert robot.calls == []
 
 
 async def test_the_move_in_runs_as_slowly_as_a_line_down_and_stops_on_contact():
@@ -308,16 +315,22 @@ async def test_a_start_refused_with_the_jaws_open_closes_them_plans_again_and_op
     assert close(clear_points, (entry(FIRST),)) and avoid is True
 
 
-async def test_a_start_refused_with_the_jaws_open_and_closed_fails_and_puts_the_jaws_back():
+async def test_a_start_refused_with_the_jaws_open_and_closed_puts_the_jaws_back_and_falls_back(caplog):
     server = FakeServer(a_reply(graspgenx_grasp(FIRST), graspgenx_grasp(SECOND)))
     manipulator, robot, store = await started(server)
     robot.plans.extend([no_plan("start_in_collision", STARTS_IN_COLLISION)] * 2)
-    outcome = await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
+    with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
+        outcome = await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
+    reference, scripted_calls = await scripted_reference(FakePlannerRobot())
     assert not outcome.success
-    assert outcome.message.startswith("with the jaws open and with the jaws closed, the planner refuses the start where the arm stands (")
-    assert outcome.message.endswith(f"): start_in_collision: {STARTS_IN_COLLISION}")
-    assert robot.kinds() == ["grip", "describe", "add", "allow", "plan", "grip", "plan", "remove", "grip"]
-    assert robot.calls[-1] == ("grip", "left_gripper", 0.4, 0.0)
+    cause = "with the jaws open and with the jaws closed, the planner refuses the start where the arm stands ("
+    assert outcome.message.startswith(f"the scripted grab failed: {reference.message} (GraspGenX failed before the arm moved: {cause}")
+    assert outcome.message.endswith(f"): start_in_collision: {STARTS_IN_COLLISION})")
+    # The GraspGenX part puts the jaws back to 0.4, then the scripted grab runs.
+    graspgenx = ["grip", "describe", "add", "allow", "plan", "grip", "plan", "remove", "grip"]
+    assert robot.kinds() == graspgenx + [call[0] for call in scripted_calls]
+    assert robot.calls[len(graspgenx) - 1] == ("grip", "left_gripper", 0.4, 0.0)
+    assert any(line.startswith(FELL_BACK + cause) for line in grab_lines(log))
 
 
 @pytest.mark.parametrize("answer, words", [
@@ -338,7 +351,7 @@ async def test_the_second_path_fails_at_the_entry_when_the_planner_does_not_find
     assert robot.calls[-1] == ("grip", "left_gripper", 0.4, 0.0)
 
 
-async def test_a_move_in_that_fails_opens_the_jaws_and_goes_back_to_the_entry_point():
+async def test_a_move_in_that_fails_opens_the_jaws_goes_back_to_the_entry_point_and_does_not_fall_back():
     server = FakeServer(a_reply(graspgenx_grasp(HIGH_SIDE, rotation=SIDE_ROTATION)))
     manipulator, robot, store = await started(server)
     robot.moves.append(move_failed("the arm did not settle in 2.0 s", "settle_timeout"))
@@ -411,26 +424,33 @@ async def test_a_cancel_during_a_plan_removes_the_object_and_raises_cancelled():
     assert robot.kinds() == ["grip", "describe", "add", "allow", "plan", "remove"]
 
 
-async def test_a_planner_that_does_not_describe_the_arm_fails_the_grab_and_puts_the_jaws_back():
+async def test_a_planner_that_does_not_describe_the_arm_puts_the_jaws_back_and_falls_back():
     server = FakeServer(a_reply(graspgenx_grasp(FIRST)))
     manipulator, robot, store = await started(server)
     robot.described = ArmDescriptions(reason="describe_arms gave no answer: TimeoutError('no reply')")
     outcome = await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
-    assert outcome == Outcome(False, "the motion planner does not describe arm 'left_arm': describe_arms gave no answer: TimeoutError('no reply')")
-    assert robot.calls == [("grip", "left_gripper", 1.0, 0.0), ("describe",), ("grip", "left_gripper", 0.4, 0.0)]
+    undescribed = FakePlannerRobot()
+    undescribed.described = robot.described
+    reference, scripted_calls = await scripted_reference(undescribed)
+    cause = "the motion planner does not describe arm 'left_arm': describe_arms gave no answer: TimeoutError('no reply')"
+    assert outcome == Outcome(False, f"the scripted grab failed: {reference.message} (GraspGenX failed before the arm moved: {cause})")
+    assert robot.calls == [("grip", "left_gripper", 1.0, 0.0), ("describe",), ("grip", "left_gripper", 0.4, 0.0)] + scripted_calls
 
 
-async def test_no_grasp_the_arm_reaches_fails_the_grab_with_the_count_of_each_refusal_and_puts_the_jaws_back(caplog):
+async def test_no_grasp_the_arm_reaches_falls_back_with_the_count_of_each_refusal_and_puts_the_jaws_back_first(caplog):
     server = FakeServer(a_reply(graspgenx_grasp(FIRST), graspgenx_grasp(SECOND)))
     manipulator, robot, store = await started(server)
     robot.plans.extend([no_plan("no_path", "no path")] * 3 + [no_plan("unreachable", "inverse kinematics found no configuration")])
     with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
         outcome = await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
+    reference, scripted_calls = await scripted_reference(FakePlannerRobot())
     assert not outcome.success
-    assert outcome.message.startswith("the arm reaches none of the 2 GraspGenX grasps, each tried as it is and turned a half turn (")
-    assert outcome.message.endswith("): 3 no plan to the entry point (no_path), 1 no plan to the entry point (unreachable)")
-    assert robot.kinds() == ["grip", "describe", "add", "allow", "plan", "plan", "plan", "plan", "remove", "grip"]
-    assert robot.calls[-1] == ("grip", "left_gripper", 0.4, 0.0)
+    cause = "the arm reaches none of the 2 GraspGenX grasps, each tried as it is and turned a half turn ("
+    assert outcome.message.startswith(f"the scripted grab failed: {reference.message} (GraspGenX failed before the arm moved: {cause}")
+    assert outcome.message.endswith("): 3 no plan to the entry point (no_path), 1 no plan to the entry point (unreachable))")
+    graspgenx = ["grip", "describe", "add", "allow", "plan", "plan", "plan", "plan", "remove", "grip"]
+    assert robot.kinds() == graspgenx + [call[0] for call in scripted_calls]
+    assert robot.calls[len(graspgenx) - 1] == ("grip", "left_gripper", 0.4, 0.0)
     tests = [record.getMessage() for record in log.records if "reach test" in record.getMessage()]
     assert tests[0] == "GraspGenX reach test of grasp 1 of 2 for item 'lime_1-t0': no plan: no_path: no path (score 0.900, approach z -1.00, 2.3 cm above the surface)"
     assert tests[1].startswith("GraspGenX reach test of grasp 1, turned a half turn, of 2 for item 'lime_1-t0': no plan: no_path: no path")
@@ -439,6 +459,10 @@ async def test_no_grasp_the_arm_reaches_fails_the_grab_with_the_count_of_each_re
 
 @pytest.mark.parametrize("item, server, message", [
     (lime(points=None), FakeServer(a_reply(graspgenx_grasp(FIRST))), "item 'lime_1-t0' has no depth points for GraspGenX: identify it first"),
+    (
+        lime(points=POINTS[: MIN_POINTS - 1]), FakeServer(a_reply(graspgenx_grasp(FIRST))),
+        "item 'lime_1-t0' has 99 depth points, and GraspGenX takes 100 or more: the look saw too little of it",
+    ),
     (
         lime(), FakeServer(error=GraspGenXNoReply("the grasp service did not answer within 30.0 s")),
         "GraspGenX gave no answer: the grasp service did not answer within 30.0 s",
@@ -452,11 +476,37 @@ async def test_no_grasp_the_arm_reaches_fails_the_grab_with_the_count_of_each_re
         "GraspGenX gave no grasp of score 0.70 or more that does not come from below, of 2",
     ),
 ])
-async def test_a_grab_with_no_graspgenx_grasp_fails_with_the_cause_before_any_move(item, server, message):
+async def test_a_grab_with_no_graspgenx_grasp_runs_the_scripted_grab_and_gives_the_cause(caplog, item, server, message):
     manipulator, robot, store = await started(server)
-    outcome = await manipulator.grab(item, LEFT, 12.0, CancelToken(), QUIET_GRAB)
-    assert outcome == Outcome(False, message)
-    assert robot.calls == []
+    with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
+        outcome = await manipulator.grab(item, LEFT, 12.0, CancelToken(), QUIET_GRAB)
+    reference, scripted_calls = await scripted_reference(FakePlannerRobot())
+    # The GraspGenX part moved nothing: each call is one of the scripted grab.
+    assert robot.calls == scripted_calls
+    assert outcome == Outcome(False, f"the scripted grab failed: {reference.message} (GraspGenX failed before the arm moved: {message})")
+    assert FELL_BACK + message in grab_lines(log)
+    assert len(server.points) == (0 if item.points is None or len(item.points) < MIN_POINTS else 1)
+
+
+async def test_the_scripted_grab_that_holds_the_item_succeeds_and_its_message_gives_the_graspgenx_cause():
+    server = FakeServer(error=GraspGenXNoReply("the grasp service refused the connection: it does not run at its address"))
+    manipulator, robot, store = await started(server, robot=FakeRobot())
+    holding(robot, store)
+    outcome = await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
+    reference_robot = FakeRobot()
+    reference_store = LimbStateStore()
+    reference_robot.limb_states = reference_store
+    reference_store.add(limb_states_message(1.0, left_gripper=0.4))
+    holding(reference_robot, reference_store)
+    scripted = ScriptedManipulator(CentreProposer(), clock=FakeClock())
+    await scripted.start(Senses(reference_robot, reference_store, None, None, None))
+    reference = await scripted.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
+    assert reference.success and outcome.success
+    assert outcome.closed_at == reference.closed_at and robot.calls == reference_robot.calls
+    assert outcome.message == (
+        "the scripted grab took the item (GraspGenX failed before the arm moved: GraspGenX gave no answer: "
+        "the grasp service refused the connection: it does not run at its address)"
+    )
 
 
 async def test_without_the_planner_a_grab_checks_then_moves_to_the_entry_and_into_the_grasp():
@@ -481,7 +531,7 @@ async def test_without_the_planner_the_refusals_are_counted_by_the_point_check_a
     robot.checks.extend([MoveCheck(True, "", 1.0), MoveCheck(False, "no configuration", 0.0), MoveCheck(False, "no configuration", 0.0)])
     outcome = await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
     assert not outcome.success
-    assert outcome.message.endswith("): 1 no move to the grasp point, 1 no move to the entry point")
+    assert "): 1 no move to the grasp point, 1 no move to the entry point)" in outcome.message
 
 
 @pytest.mark.parametrize("plans, rank, turned", [([], 1, ""), ([no_plan("no_path", "no path")] * 3, 2, ", turned a half turn")])
