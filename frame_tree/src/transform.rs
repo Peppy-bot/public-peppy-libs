@@ -136,6 +136,17 @@ impl TryFrom<&nalgebra::Isometry3<f64>> for Transform {
     }
 }
 
+/// nalgebra's isometry of the transform: its position as the translation, and its rotation.
+#[cfg(feature = "nalgebra")]
+impl From<&Transform> for nalgebra::Isometry3<f64> {
+    fn from(transform: &Transform) -> Self {
+        Self::from_parts(
+            nalgebra::Translation3::from(transform.position()),
+            nalgebra::UnitQuaternion::from(transform.orientation()),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +360,20 @@ mod tests {
         let (up, down) = (pitched(1.0), pitched(-1.0));
         assert_eq!(yaw_of_quaternion(up), 2.0 * up[1].atan2(up[0]));
         assert_eq!(yaw_of_quaternion(down), -2.0 * down[1].atan2(down[0]));
+    }
+
+    // nalgebra's isometry of a pose places a point where the pose does, and the transform of
+    // that isometry is the pose again.
+    #[cfg(feature = "nalgebra")]
+    #[test]
+    fn a_pose_converts_to_nalgebra_s_isometry_and_back() {
+        let pose = tilted();
+        let isometry = nalgebra::Isometry3::from(&pose);
+        let point = [0.3, -1.2, 0.8];
+        let placed = isometry * nalgebra::Point3::from(point);
+        assert!(close(placed.coords.into(), pose.apply(point), 1e-12));
+        let again = Transform::try_from(&isometry).expect("a finite isometry");
+        assert!(close(again.apply(point), pose.apply(point), 1e-12));
     }
 
     // The identity is the transform tf2 builds of no turn at the origin.

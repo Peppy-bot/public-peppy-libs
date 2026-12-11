@@ -1,22 +1,25 @@
 //! The time one 640x360 depth frame of a table scene in front of OpenArm v2 takes, on
-//! the machine that runs it, to deproject, to insert with both arms cut out, grown by a
-//! padding, and with nothing cut out, and the time the map's distance field takes after
-//! it. The chest camera sees the boxes on the table and both forearms, rendered from
-//! the arms' placed pieces, and the test prints how many of the frame's points the arms'
-//! mask holds: `cargo test --release --test insert_time -- --ignored --nocapture`
-//! prints them.
+//! the machine that runs it, to deproject, to insert with both arms cut out by MoveIt's
+//! mesh filter at the depth image updater's defaults and with nothing cut out, and the
+//! time the map's distance field takes after it. The chest camera sees the boxes on the
+//! table and both forearms, rendered from the arms' placed pieces, and the test prints
+//! how many of the frame's points the filter cuts out or ignores:
+//! `cargo test --release --test insert_time -- --ignored --nocapture` prints them.
 
 use std::time::{Duration, Instant};
 
 use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
 use chain_kinematics::Tree;
-use collision_geometry::chain::Padding;
 use collision_geometry::gjk::Placed;
+use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::FrameName;
 use frame_tree::Transform;
 use nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
-use occupancy_map::{Bounds, Cutout, DistanceField, RobotCutout, Scan, VoxelMap, depth_points};
+use occupancy_map::{
+    Bounds, DistanceField, DrawnMesh, MeshFilter, MeshFilterSettings, PointLabel, Scan, ScanFilter,
+    VoxelMap, depth_points,
+};
 use robot_description::states;
 
 #[path = "common/arms.rs"]
@@ -47,9 +50,9 @@ const DEPTH_UNIT: f32 = 0.001;
 /// The camera the test renders the frame of: OpenArm v2's chest camera.
 const CAMERA_NAME: &str = "chest";
 
-/// The fewest of the frame's points the arms' mask holds: the camera sees both
+/// The fewest of the frame's points the filter cuts out or ignores: the camera sees both
 /// forearms.
-const MIN_MASKED: usize = 1000;
+const MIN_FILTERED: usize = 1000;
 
 /// The shapes of the scene in the URDF root's frame: the floor, boxes on it, a ball at
 /// each arm's grasp point, and the arms' pieces where they stand.
@@ -187,8 +190,16 @@ fn time_one_640x360_frame() {
     let camera = Pinhole::parse(&CAMERA).expect("a valid model");
     let frame = render(&camera, &camera_in_root, &scene);
     let rays = PixelRays::of(&camera);
-    let padding = Padding::new(1.0, 0.03).expect("a valid padding");
-    let masks: Vec<_> = arms.iter().map(|arm| arm.mask(padding)).collect();
+    // MoveIt's depth image updater defaults (moveit2 2.15.2,
+    // `depth_image_octomap_updater.cpp:68-75`).
+    let settings = MeshFilterSettings::new(
+        PositiveFinite::parse(0.3).expect("positive"),
+        PositiveFinite::parse(5.0).expect("positive"),
+        NonNegativeFinite::parse(0.04).expect("0 or more"),
+        NonNegativeFinite::parse(0.02).expect("0 or more"),
+        NonNegativeFinite::parse(0.0).expect("0 or more"),
+    )
+    .expect("the near plane nearer than the far one");
     let empty_map = || {
         VoxelMap::new(
             root.clone(),
@@ -201,11 +212,10 @@ fn time_one_640x360_frame() {
         .expect("a valid map")
     };
     let max_range_m = PositiveFinite::parse(3.0).expect("positive");
-    let at_root = Transform::IDENTITY;
 
     let (mut deprojected, mut cut, mut bare, mut fields) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut points, mut masked) = (Vec::new(), 0);
+    let (mut points, mut filtered) = (Vec::new(), 0);
     for _ in 0..RUNS {
         let started = Instant::now();
         points = depth_points(&frame, &rays, DEPTH_UNIT, DepthModel::Z).expect("a frame");
@@ -219,17 +229,24 @@ fn time_one_640x360_frame() {
 
         let mut map = empty_map();
         let started = Instant::now();
-        let chains = masks
+        let meshes: Vec<DrawnMesh> = placed
             .iter()
-            .zip(&ready)
-            .map(|(mask, q)| mask.at(q))
+            .flat_map(|arm| arm.links())
+            .flat_map(|(link, pose)| {
+                let pose = *pose;
+                link.pieces().iter().map(move |piece| DrawnMesh {
+                    mesh: piece.filter_mesh(),
+                    pose,
+                })
+            })
             .collect();
-        let robot = RobotCutout::new(&root, at_root, chains);
-        map.insert(&scan, &[&robot]).expect("the map's frame");
+        let robot = MeshFilter::new(&root, &camera, &meshes, settings);
+        map.insert(&scan, Some(&robot)).expect("the map's frame");
         cut.push(started.elapsed());
-        masked = points
+        filtered = robot
+            .labels(&optical, &points)
             .iter()
-            .filter(|point| robot.contains(optical.apply(point.map(f64::from))))
+            .filter(|label| **label != PointLabel::Hit)
             .count();
 
         let started = Instant::now();
@@ -240,15 +257,16 @@ fn time_one_640x360_frame() {
 
         let mut map = empty_map();
         let started = Instant::now();
-        map.insert(&scan, &[]).expect("the map's frame");
+        map.insert(&scan, None).expect("the map's frame");
         bare.push(started.elapsed());
     }
     assert!(
-        masked >= MIN_MASKED,
-        "the arms' mask holds {masked} of the frame's points"
+        filtered >= MIN_FILTERED,
+        "the filter cuts out or ignores {filtered} of the frame's points"
     );
     println!(
-        "640x360 frame, {} points, {masked} of them in the arms' mask, at 2 cm voxels, \
+        "640x360 frame, {} points, {filtered} of them cut out or ignored by the mesh filter, \
+         at 2 cm voxels, \
          median of {RUNS}: deprojected in {:?}, inserted in {:?} with both arms cut out \
          and {:?} with nothing cut out; distance field in {:?}",
         points.len(),
