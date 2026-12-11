@@ -62,7 +62,9 @@ pub struct DepthFrameSizeError {
     bytes: usize,
     width: u32,
     height: u32,
-    expected: usize,
+    /// The length of a frame of the size, in a type that holds the length of every
+    /// size a header carries.
+    expected: u128,
 }
 
 impl fmt::Display for DepthFrameSizeError {
@@ -85,8 +87,8 @@ impl std::error::Error for DepthFrameSizeError {}
 impl<'a> DepthFrame<'a> {
     /// `bytes` as a `width` by `height` frame.
     pub fn parse(bytes: &'a [u8], width: u32, height: u32) -> Result<Self, DepthFrameSizeError> {
-        let expected = width as usize * height as usize * 2;
-        if bytes.len() != expected {
+        let expected = u128::from(width) * u128::from(height) * 2;
+        if bytes.len() as u128 != expected {
             return Err(DepthFrameSizeError {
                 bytes: bytes.len(),
                 width,

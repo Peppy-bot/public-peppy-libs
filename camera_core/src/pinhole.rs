@@ -3,6 +3,7 @@
 //! which are OpenCV's. The center of the first pixel is (0, 0); the optical
 //! frame has +X to the right of the image, +Y down it and +Z along the view.
 
+use std::f64::consts::PI;
 use std::fmt;
 
 use crate::geometry::{Z_DEPTH_MODEL, pinhole_is_valid};
@@ -98,6 +99,9 @@ pub enum PinholeError {
         model: String,
         coefficients: Vec<f64>,
     },
+    /// A vertical field of view that is not above 0 and below a half turn,
+    /// which no pinhole image spans.
+    FieldOfView { fovy: f64 },
 }
 
 impl fmt::Display for PinholeError {
@@ -124,6 +128,11 @@ impl fmt::Display for PinholeError {
                 "unknown distortion '{model}' with coefficients {coefficients:?} (expected \
                  'none' with none, or 'plumb_bob' or 'inverse_plumb_bob' with the five \
                  numbers k1, k2, p1, p2, k3)"
+            ),
+            Self::FieldOfView { fovy } => write!(
+                f,
+                "a vertical field of view of {fovy} radians spans no pinhole image: give one \
+                 above 0 and below pi"
             ),
         }
     }
@@ -219,7 +228,11 @@ impl Pinhole {
     /// The model of an ideal pinhole with square pixels whose image of
     /// `width` by `height` pixels spans `fovy` radians vertically, its
     /// optical axis through the middle of the image: a rendered camera's.
+    /// A field of view not above 0 and below a half turn is refused.
     pub fn from_vertical_fov(fovy: f64, width: u32, height: u32) -> Result<Self, PinholeError> {
+        if !(fovy > 0.0 && fovy < PI) {
+            return Err(PinholeError::FieldOfView { fovy });
+        }
         let focal = f64::from(height) / 2.0 / (fovy / 2.0).tan();
         Self::parse(&Intrinsics {
             width,
@@ -660,7 +673,7 @@ mod tests {
         for fovy in [0.0, -1.0, f64::NAN] {
             assert!(matches!(
                 Pinhole::from_vertical_fov(fovy, 64, 48),
-                Err(PinholeError::Unusable { .. })
+                Err(PinholeError::FieldOfView { .. })
             ));
         }
     }
