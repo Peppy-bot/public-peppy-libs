@@ -114,3 +114,8 @@ def test_failed_attempts_from_the_feedback_of_a_task():
 
     assert op_latencies(events) == {"robot.move_arm": [1.5], "robot.capture": [0.2], "robot.move_gripper": [0.4]}
 
+
+def test_a_failed_planned_joint_move_is_a_failed_attempt():
+    operation = {"op": "robot.move_arm_planned_joints", "outcome": "failed", "failure_kind": "no_path", "elapsed_s": 2.0}
+    found = failed_attempts([{"event": "cell_ends", "details": json.dumps({"ok": True, "operations": [operation]})}])
+    assert found == [{"what": "failed_motion", "op": "robot.move_arm_planned_joints", "failure_kind": "no_path"}]

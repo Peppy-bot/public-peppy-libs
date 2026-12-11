@@ -49,6 +49,7 @@ MOTION_OPS = frozenset(
     {
         "robot.move_arm",
         "robot.move_arm_planned",
+        "robot.move_arm_planned_joints",
         "robot.move_arm_joints",
         "robot.move_gripper",
         "robot.move_to_ready",
