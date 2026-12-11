@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from control_core_py import halt
@@ -249,8 +249,10 @@ def feedback(change_kind: str, revision: int, halted_by: str | None) -> SimpleNa
 
 
 class ScriptedGoal:
-    """A `changes` goal that gives each of `feedback`, then fails with `end`, or waits on with no
-    end."""
+    """An accepted `changes` goal that gives each of `feedback`, then fails with `end`, or waits on
+    with no end."""
+
+    accepted = True
 
     def __init__(self, feedback: list[SimpleNamespace], end: str | None, cancels: list[str]):
         self._feedback = list(feedback)
@@ -268,11 +270,12 @@ class ScriptedGoal:
         self._cancels.append("cancelled")
 
 
-async def test_the_follow_counts_each_feedback_and_follows_again_after_an_end_or_a_failed_start(
-    capsys,
+async def test_the_follow_counts_each_feedback_and_follows_again_a_second_after_an_end_or_a_failed_start(
+    monkeypatch, capsys
 ):
     cancels: list[str] = []
     starts: list[ScriptedGoal | Exception] = [
+        RuntimeError("the daemon is not up"),
         ScriptedGoal(
             [feedback("listing", 1, None), feedback("halt", 2, BY), feedback("halt_start", 3, BY)],
             "the daemon ended it",
@@ -281,10 +284,9 @@ async def test_the_follow_counts_each_feedback_and_follows_again_after_an_end_or
         RuntimeError("the daemon is gone"),
         ScriptedGoal([feedback("listing", 4, None)], "the daemon ended it again", cancels),
     ]
-    happened: list[str] = []
-    edges: list[HoldEdge | None] = []
+    happened: list[str | float] = []
 
-    async def start() -> ScriptedGoal:
+    async def fire_goal(node_runner, daemon, timeout_s: float) -> ScriptedGoal:
         happened.append("start")
         if not starts:
             await asyncio.Event().wait()
@@ -293,20 +295,39 @@ async def test_the_follow_counts_each_feedback_and_follows_again_after_an_end_or
             raise next_start
         return next_start
 
-    async def pause() -> None:
-        happened.append("pause")
+    real_sleep = asyncio.sleep
+
+    async def wait(seconds: float) -> None:
+        happened.append(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(halt.asyncio, "sleep", wait)
+    changes = SimpleNamespace(
+        bound_producer=lambda node_runner: "fleet",
+        ActionHandle=SimpleNamespace(fire_goal=fire_goal),
+    )
+    peppygen = SimpleNamespace(
+        consumed_actions=SimpleNamespace(fleet=SimpleNamespace(changes=changes))
+    )
+    stopping = asyncio.Event()
+    token = SimpleNamespace(is_cancelled=stopping.is_set, cancelled=stopping.wait)
+    node_runner = SimpleNamespace(cancellation_token=lambda: token)
+    edges: list[HoldEdge | None] = []
 
     async def after_each(edge: HoldEdge | None) -> None:
         edges.append(edge)
 
     gate = HaltGate()
-    following = asyncio.ensure_future(halt._follow_changes(start, gate, after_each, pause))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    following.cancel()
-    assert happened == ["start", "pause", "start", "pause", "start", "pause", "start"], (
-        "a pause after the end of the first follow, after the failed start, and after the end of"
-        " the second follow"
+    following = asyncio.ensure_future(
+        halt.follow_fleet_changes(peppygen, node_runner, gate, after_each)
+    )
+    for _ in range(40):
+        await real_sleep(0)
+    stopping.set()
+    await following
+    assert happened == ["start", FOLLOW_RETRY_S] * 4 + ["start"], (
+        "a wait after the failed first start, after the end of the first follow, after the failed"
+        " start, and after the end of the second follow"
     )
     assert edges == [Cleared(), ENTERED_HALTED, None, Cleared(), Entered(NoListing())], (
         "the listing, the halt, the loss of the halted feed, the next listing and its loss; the"
@@ -319,10 +340,20 @@ async def test_the_follow_counts_each_feedback_and_follows_again_after_an_end_or
     assert sum(f"the fleet hold starts: {halt_reason(BY)}" in line for line in logged) == 1
     assert sum(f"the fleet hold starts: {NO_LISTING_REASON}" in line for line in logged) == 1
     assert sum("the fleet hold ends" in line for line in logged) == 2
-    assert sum("the follow of the fleet's changes failing" in line for line in logged) == 2, (
-        "the end and the failed start after it are one run, and the second follow's feedback"
-        " starts the next"
+    assert sum("the follow of the fleet's changes failing" in line for line in logged) == 3, (
+        "the failed first start, the end of the first follow, and the end of the second follow each"
+        " start a run, and the failed start after the first end is in its run"
     )
+    assert (
+        sum(
+            "the follow of the fleet's changes failing: the daemon did not start it: the daemon is"
+            " not up" in line
+            for line in logged
+        )
+        == 1
+    )
+    assert sum("the follow ended: the daemon ended it" in line for line in logged) == 2
+    assert sum("the daemon is gone" in line for line in logged) == 0
 
 
 async def answered(revision: int, failure_kind: str | None) -> tuple[int, str | None]:
@@ -379,24 +410,50 @@ class CheckWrite:
 
 Write = FeedEvent | CheckWrite
 
-readings = st.builds(HaltReading, st.integers(0, 8), st.sampled_from([None, BY, "peppy-cli"]))
+halted_bys = st.sampled_from([None, BY, "peppy-cli"])
+
+
+def last_listing(writes: list[Write]) -> int:
+    """Where the last listing among `writes` stands, 0 when none is a listing."""
+    return max((at for at, write in enumerate(writes) if isinstance(write, Listing)), default=0)
+
+
+def latest_revision(writes: list[Write]) -> int:
+    """The latest revision that `writes` name from their last listing on, 0 when they name none:
+    the revision a change or a check is drawn around."""
+    revisions = [
+        write.check.revision if isinstance(write, CheckWrite) else write.reading.revision
+        for write in writes[last_listing(writes) :]
+        if not isinstance(write, Lost)
+    ]
+    return max(revisions, default=0)
 
 
 @st.composite
 def write_sequences(draw) -> list[Write]:
+    """Up to 60 writes, each drawn after the ones before it: a listing at any revision, a loss, a
+    change one before, at or one after the latest revision since the last listing, or a check at
+    or one after that revision, a listing twice as often as a loss and a change or a check three
+    times as often, so the gate mostly has a listing and its follows run long. A check allows the
+    move or names each refusal kind as often as each other, and reads its ticket at any write
+    since the last listing as often as at any write."""
     writes: list[Write] = []
-    for at in range(draw(st.integers(0, 40))):
-        kind = draw(st.integers(0, 3))
-        if kind == 0:
-            writes.append(Listing(draw(readings)))
-        elif kind == 1:
-            writes.append(Change(draw(readings)))
+    for at in range(draw(st.integers(0, 60))):
+        latest = latest_revision(writes)
+        kind = draw(st.integers(0, 8))
+        if kind in (0, 1):
+            writes.append(Listing(HaltReading(draw(st.integers(0, 8)), draw(halted_bys))))
         elif kind == 2:
             writes.append(Lost())
+        elif kind in (3, 4, 5):
+            revision = max(latest + draw(st.integers(-1, 1)), 0)
+            writes.append(Change(HaltReading(revision, draw(halted_bys))))
         else:
             refused = draw(st.sampled_from([None, *MoveRefusalKind]))
-            check = MoveCheck(draw(st.integers(0, 8)), refused)
-            writes.append(CheckWrite(check, draw(st.integers(0, at))))
+            check = MoveCheck(latest + draw(st.integers(0, 1)), refused)
+            since_the_listing = st.integers(min(last_listing(writes) + 1, at), at)
+            asked_at = draw(st.one_of(since_the_listing, st.integers(0, at)))
+            writes.append(CheckWrite(check, asked_at))
     return writes
 
 
@@ -428,6 +485,7 @@ def state_of_writes(writes: list[Write]) -> HaltState:
 # only when its ticket was read since then, each write gives the edge of the change of the hold it
 # makes, with the state it holds in, and no other, and the first listing's wait returns once a
 # listing came.
+@settings(max_examples=200)
 @given(write_sequences())
 def test_the_gate_keeps_the_newest_reading_and_marks_each_change_of_its_hold(writes: list[Write]):
     gate = HaltGate()
