@@ -401,10 +401,16 @@ async def test_a_check_of_the_client_reads_its_lease_goal_and_how_its_lease_ende
         MoveRefusalKind.NOT_LEASED,
         "commander_inst holds no lease of robot `alpha`: its lease ended: a stack reset",
     )
+    other = fleet._lease_goal()
     goal.close()
     goal.close()
+    assert fleet._check_move(by_robot).refusal == ScriptedRefusal(
+        MoveRefusalKind.NOT_LEASED,
+        "commander_inst holds no lease of robot `alpha`: its lease ended: a stack reset",
+    ), "a second close of a goal changes nothing: the client's other goal runs"
+    other.close()
     assert fleet._check_move(by_robot).refusal is None, (
-        "the client is no lease holder once its goal ends"
+        "the client is no lease holder once its goals end"
     )
 
 
