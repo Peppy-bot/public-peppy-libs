@@ -10,8 +10,8 @@ A grab:
 
 1. sends the item's depth points (`Item.points`, robot frame, from the look
    that last saw it) to the grasp service, in a thread of its own so the
-   event loop runs on. A call has `client.CALL_TIMEOUT_S` (30 s). A stop
-   ends the wait at once;
+   event loop runs on. A call has `client.CALL_TIMEOUT_S` (30 s), its
+   retries of a busy service included. A stop ends the wait at once;
 2. keeps the grasps of score `min_score` or more whose approach does not
    point up (a grasp from below meets the table), the `count` of the
    highest score, the highest first: the direction of the approach gives no

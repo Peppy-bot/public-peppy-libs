@@ -1,6 +1,6 @@
 """The client of the grasp service against a stub HTTP service on
-127.0.0.1: the request, the answer, each status, and the service the
-environment names."""
+127.0.0.1: the request, the answer, each status, the retries of a busy
+service on a fake clock, and the service the environment names."""
 
 import base64
 import json
@@ -105,6 +105,21 @@ def closed_port():
     with socket.socket() as bound:
         bound.bind(("127.0.0.1", 0))
         yield bound.getsockname()[1]
+
+
+class FakeTime:
+    """A clock that moves only when the client waits."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.waits: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def wait(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self.now += seconds
 
 
 def json_answer(status: int, body, headers=None) -> tuple:
@@ -283,11 +298,13 @@ def test_a_413_and_a_500_fail_with_their_code(stub, status, code):
 
 
 @pytest.mark.parametrize("status, code", [(429, "queue_full"), (503, "queue_timeout"), (503, "gpu_out_of_memory")])
-def test_a_429_and_a_503_fail_with_their_code(stub, status, code):
-    stub.default = error_answer(status, code, "busy", {"Retry-After": "1"})
+@pytest.mark.parametrize("retry_after", [None, "soon", "1.5", "-1", ""])
+def test_a_429_or_a_503_with_no_retry_after_fails_with_its_code(stub, status, code, retry_after):
+    stub.default = error_answer(status, code, "busy", {} if retry_after is None else {"Retry-After": retry_after})
+    time = FakeTime()
     with pytest.raises(GraspGenXError, match=rf"^the grasp service failed \({status} {code}\)$"):
-        call(stub)
-    assert len(stub.requests) == 1
+        call(stub, wait=time.wait, clock=time.clock)
+    assert len(stub.requests) == 1 and time.waits == []
 
 
 def test_an_error_body_of_another_shape_fails_with_the_status(stub):
@@ -340,7 +357,7 @@ def test_a_timeout_raises_no_reply_and_the_next_call_still_works(stub, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(client, "_OPENER", opener)
         with pytest.raises(GraspGenXNoReply, match=r"^the grasp service did not answer within 30\.0 s$"):
-            call(stub)
+            call(stub, clock=FakeTime().clock)
     assert opener.timeouts == [30.0]
     stub.default = json_answer(200, grasps_body(1))
     assert len(call(stub).scores) == 1
@@ -370,6 +387,36 @@ def test_no_message_holds_the_base_or_the_key(stub, closed_port, monkeypatch):
     for message in messages:
         assert TEST_KEY not in message and "127.0.0.1" not in message and path not in message, message
 
+
+# The retries of a busy service, on a fake clock.
+
+
+@pytest.mark.parametrize("status, code", [(429, "queue_full"), (503, "queue_timeout")])
+def test_a_429_or_a_503_then_a_200_gives_the_grasps_after_one_wait_of_retry_after(stub, status, code):
+    stub.answers = [error_answer(status, code, "busy", {"Retry-After": "1"}), json_answer(200, grasps_body())]
+    time = FakeTime()
+    reply = call(stub, key=TEST_KEY, wait=time.wait, clock=time.clock)
+    assert len(reply.scores) == 3 and time.waits == [1]
+    assert len(stub.requests) == 2 and stub.requests[0].body == stub.requests[1].body
+    assert stub.requests[1].headers["Authorization"] == f"Bearer {TEST_KEY}"
+
+
+def test_a_line_of_429_answers_ends_at_the_deadline_with_no_reply(stub):
+    stub.default = error_answer(429, "queue_full", "busy", {"Retry-After": "1"})
+    time = FakeTime()
+    with pytest.raises(GraspGenXNoReply) as raised:
+        call(stub, timeout_s=5.0, wait=time.wait, clock=time.clock)
+    assert str(raised.value) == "the grasp service is busy (429 queue_full), and its wait of 1 s ends after the deadline of the call (5 s)"
+    # The fifth answer comes with 1 s left: its wait would end at the deadline.
+    assert time.waits == [1, 1, 1, 1] and len(stub.requests) == 5
+
+
+def test_a_retry_after_longer_than_the_time_left_ends_at_once(stub):
+    stub.default = error_answer(503, "gpu_out_of_memory", "busy", {"Retry-After": "60"})
+    time = FakeTime()
+    with pytest.raises(GraspGenXNoReply, match=r"^the grasp service is busy \(503 gpu_out_of_memory\), and its wait of 60 s"):
+        call(stub, wait=time.wait, clock=time.clock)
+    assert time.waits == [] and len(stub.requests) == 1
 
 
 # The service the environment names.

@@ -19,7 +19,9 @@ tcp pose of the gripper in the frame of the points: its position and its
 unit quaternion [x, y, z, w], +Z the approach, +Y the axis the jaws close
 on.
 
-A call (`infer_grasps`) has `CALL_TIMEOUT_S`. Each fault is a
+A call (`infer_grasps`) has one deadline, `CALL_TIMEOUT_S`, its retries
+included: a 429 or a 503 with a `Retry-After` of whole seconds waits that
+long and sends again while the deadline allows. Each fault is a
 `GraspGenXError` that says what is wrong; `GraspGenXNoReply` when no
 answer came. The client follows no redirect: urllib would send the
 Authorization header again to the target. No message holds the base or
@@ -37,8 +39,9 @@ import math
 import os
 import re
 import socket
+import time
 from dataclasses import dataclass, field
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import SplitResult, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -55,13 +58,17 @@ TOP_K = 100
 # The service refuses a cloud of fewer points, and by default one of more.
 MIN_POINTS = 100
 MAX_POINTS = 20_000
-# The time of a call: a request can wait 10 s in the line of the service,
-# then run one pass of 0.15 to 0.3 s.
+# One deadline for a call, its retries included: a request can wait 10 s in
+# the line of the service, then run one pass of 0.15 to 0.3 s, so 30 s
+# holds two full waits and their passes.
 CALL_TIMEOUT_S = 30.0
 # How far the length of a quaternion of an answer may be from 1.
 QUATERNION_TOLERANCE = 1e-3
 BASE_SCHEMES = ("http", "https")
 GRASPS_PATH = "/v1/grasps"
+# The statuses of a full line and of a wait or a pass that did not run.
+BUSY_STATUSES = (429, 503)
+_WHOLE_SECONDS = re.compile(r"[0-9]+")
 # A token the service takes: visible ASCII alone.
 _VISIBLE_ASCII = re.compile(r"[\x21-\x7e]+")
 _SPACE_OR_CONTROL = re.compile(r"[\x00-\x20\x7f]")
@@ -247,10 +254,15 @@ def infer_grasps(
     gripper_name: str = GRIPPER_NAME,
     top_k: int = TOP_K,
     timeout_s: float = CALL_TIMEOUT_S,
+    wait: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> GraspReply:
     """The grasps the service gives for `points` (`fit_points` cuts a large
-    cloud), in the frame of the points, within `timeout_s`. A ValueError
-    for points the service cannot take, before any call."""
+    cloud), in the frame of the points, within `timeout_s`. A 429 or a 503
+    with a `Retry-After` of whole seconds waits that long (`wait`) and
+    sends again; when that wait would end at or after the deadline, or no
+    time is left, a GraspGenXNoReply with the last status. A ValueError for
+    points the service cannot take, before any call."""
     cloud = fit_points(parse_points(points))
     body = json.dumps({
         "object_points": base64.b64encode(cloud.astype("<f4").tobytes()).decode("ascii"),
@@ -260,10 +272,19 @@ def infer_grasps(
     headers = {"Content-Type": "application/json"}
     if service.key is not None:
         headers["Authorization"] = f"Bearer {service.key}"
-    answer = _send(Request(service.url(GRASPS_PATH), data=body, headers=headers, method="POST"), timeout_s)
-    if answer.status != 200:
-        raise _status_error(answer)
-    return parse_reply(answer.body)
+    deadline = clock() + timeout_s
+    while True:
+        answer = _send(Request(service.url(GRASPS_PATH), data=body, headers=headers, method="POST"), deadline - clock())
+        if answer.status == 200:
+            return parse_reply(answer.body)
+        retry_after = answer.retry_after()
+        if answer.status not in BUSY_STATUSES or retry_after is None:
+            raise _status_error(answer)
+        if retry_after >= deadline - clock():
+            raise GraspGenXNoReply(
+                f"the grasp service is busy ({answer.describe()}), and its wait of {retry_after} s ends after the deadline of the call ({timeout_s:g} s)"
+            )
+        wait(retry_after)
 
 
 @dataclass(frozen=True)
@@ -273,6 +294,12 @@ class _Answer:
     status: int
     headers: Mapping[str, str]
     body: bytes
+
+    def retry_after(self) -> Optional[int]:
+        """The `Retry-After` header in whole seconds; none when the header
+        is not there or is not whole seconds."""
+        value = (self.headers.get("Retry-After") or "").strip()
+        return int(value) if _WHOLE_SECONDS.fullmatch(value) else None
 
     def error(self) -> Optional[dict]:
         """The error body of the service, `{"error": <code>, "message":
@@ -321,6 +348,8 @@ _OPENER = build_opener(_NoRedirect)
 def _send(request: Request, timeout_s: float) -> _Answer:
     """The answer to `request`, an error status included. A
     GraspGenXNoReply with the client's own words when no answer came."""
+    if timeout_s <= 0:
+        raise GraspGenXNoReply("the grasp service gave no answer before the deadline of the call")
     try:
         with _OPENER.open(request, timeout=timeout_s) as response:
             return _Answer(response.status, response.headers, response.read())

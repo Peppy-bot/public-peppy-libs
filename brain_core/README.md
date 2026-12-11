@@ -743,9 +743,10 @@ urllib would send the key again to the target of the redirect.
    `openarm_v2`, `top_k` 100, in a thread of its own so the event loop runs
    on. A cloud of more than 20000 points (the limit of the service by
    default) is cut to 20000 rows at an even stride, the same rows each
-   time. A call has 30 s. A 401 names `GRASP_SERVICE_API_KEY`; a 422 gives
-   the words of the service; each other error, a 429 and a 503 among them,
-   gives its code. A stop ends the wait at once.
+   time. A call has one deadline of 30 s, its retries included: a 429 or a
+   503 with a `Retry-After` of whole seconds waits that long and sends
+   again while the deadline allows. A 401 names `GRASP_SERVICE_API_KEY`; a
+   422 gives the words of the service. A stop ends the wait at once.
 2. It keeps the grasps of score `min_score` (0.7) or more whose approach
    does not point up, the `count` (20) of the highest score, the highest
    first. The direction of the approach gives no preference. Each grasp of
