@@ -1,14 +1,19 @@
-//! Parity with Nav2 1.5.2's map saver. For each grid of the map export scenarios,
-//! `OccupancyGrid::map_saver_files` gives the bytes of the image and the text of the
-//! description that `nav2_map_server::saveMapToFile` wrote as a trinary map, byte for byte.
-//! The map saver writes text and whole pixels, with no arithmetic that rounds by
-//! architecture, so the test compares on every architecture.
+//! Parity with Nav2 1.5.2's map saver and map server. For each grid of the map export
+//! scenarios, `OccupancyGrid::map_saver_files` gives the bytes of the image and the text of
+//! the description that `nav2_map_server::saveMapToFile` wrote as a trinary map, byte for
+//! byte, and the grid that map_server's loader (`loadMapFromYaml`) reads back from those
+//! files holds the saved grid's cells, cell for cell, and lies where the saved grid lies
+//! within the description's three decimals. The map saver writes text and whole pixels, and
+//! the loader reads them, with no arithmetic that rounds by architecture, so the test
+//! compares on every architecture.
 
 use mapping_core::{CellState, OccupancyGrid};
-use ros_reference::map_export::{Cases, Grid};
+use ros_reference::map_export::{Cases, Grid, cells_digest};
 
 /// The image file that the reference's description names.
 const IMAGE_FILE: &str = "map.pgm";
+/// How far the description's three decimals put a number from the one it rounds.
+const DESCRIPTION_ROUNDING: f64 = 5e-4;
 
 fn occupancy_grid(name: &str, grid: &Grid) -> OccupancyGrid {
     let [x, y, yaw] = grid.origin;
@@ -56,6 +61,52 @@ fn each_grid_exports_as_the_map_saver_writes_it() {
                 "{} grid {index}: the image",
                 cases.name
             );
+        }
+    }
+}
+
+// The loader reads back each saved grid's cells, a cell for each of the scenario's, and its
+// size; its resolution and origin are the saved grid's to the description's three decimals.
+#[test]
+fn each_saved_map_loads_back_as_its_grid() {
+    let all = Cases::load_all();
+    assert!(!all.is_empty(), "the harness holds a map export scenario");
+    for cases in all {
+        for (index, (grid, export)) in cases.maps.iter().enumerate() {
+            let what = format!("{} grid {index}", cases.name);
+            let saved = occupancy_grid(&cases.name, grid);
+            let cells: Vec<i8> = (0..saved.height())
+                .flat_map(|y| (0..saved.width()).map(move |x| (x, y)))
+                .map(|(x, y)| saved.cell(x, y).expect("a cell of the grid").occupancy())
+                .collect();
+            assert_eq!(
+                cells, grid.cells,
+                "{what}: the saved grid holds the scenario's cells"
+            );
+            let loaded = &export.loaded;
+            assert_eq!(
+                loaded.cells_sha256,
+                cells_digest(&cells),
+                "{what}: the loader read the saved grid's cells"
+            );
+            assert_eq!(
+                (loaded.width, loaded.height),
+                (saved.width(), saved.height()),
+                "{what}: the loaded size"
+            );
+            let [x, y] = saved.origin();
+            let placed = [
+                (loaded.resolution, saved.resolution()),
+                (loaded.origin[0], x),
+                (loaded.origin[1], y),
+                (loaded.origin[2], 0.0),
+            ];
+            for (read, held) in placed {
+                assert!(
+                    (read - held).abs() <= DESCRIPTION_ROUNDING,
+                    "{what}: the loader read {read} for {held}"
+                );
+            }
         }
     }
 }

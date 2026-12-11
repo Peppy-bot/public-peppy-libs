@@ -22,7 +22,8 @@
 //! heading of the plan; while the carrot lies more than
 //! `rotate_to_heading_min_angle_rad` off the base's heading, it turns in
 //! place towards the carrot. Otherwise the base drives the arc at
-//! `max_linear_vel_m_s`, slowed by the arc's curvature below
+//! `max_linear_vel_m_s`, or the speed limit set in its place
+//! ([`PurePursuit::set_speed_limit`]), slowed by the arc's curvature below
 //! `regulated_linear_scaling_min_radius_m`, by the cost under the base
 //! within `cost_scaling_dist_m` of an obstacle, the distance read from the
 //! cost through the grid's inflation scaling factor and inscribed radius, and
@@ -216,6 +217,10 @@ pub struct PurePursuit {
     /// below 0.
     inflation_cost_scaling_factor: Option<PositiveFinite>,
     control_duration_s: f64,
+    /// The forward speed of a straight arc far from obstacles, in m/s
+    /// (`max_linear_vel`): the speed limit, or `max_linear_vel_m_s` with none
+    /// (`base_max_linear_vel`).
+    max_linear_vel_m_s: PositiveFinite,
 }
 
 impl PurePursuit {
@@ -232,6 +237,7 @@ impl PurePursuit {
     pub fn new(params: PurePursuitParams, inflation: &Inflation) -> Self {
         Self {
             control_duration_s: 1.0 / params.controller_frequency_hz.get(),
+            max_linear_vel_m_s: params.max_linear_vel_m_s,
             params,
             footprint: inflation.footprint().clone(),
             inflation_cost_scaling_factor: PositiveFinite::parse(
@@ -239,6 +245,13 @@ impl PurePursuit {
             )
             .ok(),
         }
+    }
+
+    /// `setSpeedLimit` (regulated_pure_pursuit_controller.cpp:408-426) with
+    /// an absolute limit: `limit` replaces `max_linear_vel_m_s` from the next
+    /// command on, and none restores it.
+    pub fn set_speed_limit(&mut self, limit: Option<PositiveFinite>) {
+        self.max_linear_vel_m_s = limit.unwrap_or(self.params.max_linear_vel_m_s);
     }
 
     /// `computeVelocityCommands`: the command for a base at `pose` moving
@@ -333,7 +346,7 @@ impl PurePursuit {
         pose_cost: f64,
         local: &[PlanarPose],
     ) -> f64 {
-        let max_linear_vel = self.params.max_linear_vel_m_s.get();
+        let max_linear_vel = self.max_linear_vel_m_s.get();
         let curvature_vel = curvature_constraint(
             max_linear_vel,
             curvature,

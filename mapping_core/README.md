@@ -38,7 +38,12 @@ or messaging dependencies; the library takes 2-D scans and names no sensor.
   temporary directory, flushing it and renaming it over the claim; it loads a map; and it
   removes one by renaming its directory before deleting it. A listing gives a whole map of a
   name or none; a save that stops before its rename leaves a claimed directory, which lists
-  no map, refuses a load and holds the name until a removal frees it.
+  no map, refuses a load and holds the name until a removal frees it. A map's zones are the
+  file `zones.json` in the map's directory, each zone of the caller's serde type, such as
+  navigation_core's `Zone`: `replace_zones` writes them, in their order, into a temporary
+  file, flushes it and renames it over the file, no zones removing it; `zones` reads them,
+  each parsed by its type, none for a map with no file; and they go with the map when it
+  is removed.
 - `Localization` keeps the base's pose in a map as slam_toolbox does in its localization
   mode: each scan added to the graph, linked and its loops closed, and the oldest added
   scan beyond the buffer dropped. It starts from an `InitialPose` with a search radius and a
@@ -151,7 +156,8 @@ let localization = loop {
 `tests/ros_reference_laser_projection.rs` projects the clouds of the ROS reference
 harness and compares every scan with the one pointcloud_to_laserscan wrote, bit for bit on
 amd64. `tests/ros_reference_map_export.rs` exports the grids of the harness and compares
-each image and description with those Nav2's map saver wrote, byte for byte.
+each image and description with those Nav2's map saver wrote, byte for byte, and the
+grid that map_server's loader reads back from them with the saved grid, cell for cell.
 `tests/ros_reference_amcl_global_localization.rs` searches the maps of the drawn rooms of
 the harness, whose grids are karto's of the same scans cell for cell, and compares each
 answer with the `amcl_pose` that Nav2's AMCL published after the same scan, within the

@@ -7,13 +7,16 @@
 # buffer (tf2) with the transforms it takes (geometry_msgs),
 # pointcloud_to_laserscan, slam_toolbox, Nav2's AMCL, behavior tree nodes
 # (nav2_behavior_tree) with BehaviorTree.CPP (behaviortree_cpp), cost map
-# (nav2_costmap_2d), map server (nav2_map_server), Smac planner (nav2_smac_planner),
+# (nav2_costmap_2d) with its filters, map server (nav2_map_server) with its vector object
+# server, Smac planner (nav2_smac_planner),
 # regulated pure pursuit
 # controller (nav2_regulated_pure_pursuit_controller), controller server plugins
 # (nav2_controller), collision monitor (nav2_collision_monitor) and velocity smoother
 # (nav2_velocity_smoother) with nav2_common, which their CMake packages find, the diff
-# drive controller of ros2_controllers (diff_drive_controller), and libpng, which reads
-# the depth frames of the datasets, and the reference program and its plugins built
+# drive controller of ros2_controllers (diff_drive_controller), libpng, which reads
+# the depth frames of the datasets, with OpenSSL's libcrypto, which those packages install
+# with its headers (libssl-dev) and which takes the digest of a map the map server loads,
+# and the reference program and its plugins built
 # against them, for amd64 and arm64. Developers run it through run.sh, and the parity
 # tests read the outputs that it wrote.
 #

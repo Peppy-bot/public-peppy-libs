@@ -1,5 +1,12 @@
 {
   "kind": "map_export",
+  "loaded": [
+    {"cells_sha256":"e9ea25f0dcb35f7cc22b402a2a6c0277cbb19e23cb2dc151234a2fb24d49b78a","height":1,"origin":[0,0,0],"resolution":0.05000000074505806,"width":3},
+    {"cells_sha256":"6d935d206ea265b105749bbd700c3ae73510785f2c21ce6f7309e39c2f5fb6da","height":7,"origin":[-3.262,1,0],"resolution":0.05000000074505806,"width":13},
+    {"cells_sha256":"df2b29139558ae06d6401ebf7013a5d20b992425484fdedac7f31d8a9af8ace1","height":3,"origin":[-0,12.346,0],"resolution":0.02500000037252903,"width":2},
+    {"cells_sha256":"eb49fde0f5fbc98a4df8b825e6d884c0fe821466857a654fd47b29ae5685d90e","height":2,"origin":[1234.568,-0.5,0],"resolution":0.10000000149011612,"width":2},
+    {"cells_sha256":"12a3ae445661ce5dee78d0650d33362dec29c4f82af05e7e57fb595bbbacf0ca","height":2,"origin":[-1,-1,0],"resolution":0.05000000074505806,"width":4}
+  ],
   "maps": [
     {"description":"image: map.pgm\nmode: trinary\nresolution: 0.050\norigin: [0.000, 0.000, 0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196","image":[80,53,10,51,32,49,10,50,53,53,10,205,254,0]},
     {"description":"image: map.pgm\nmode: trinary\nresolution: 0.050\norigin: [-3.262, 1.000, 0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196","image":[80,53,10,49,51,32,55,10,50,53,53,10,0,254,205,205,205,205,254,205,205,0,254,0,0,0,205,205,254,205,0,254,0,254,254,205,254,205,0,0,254,205,0,205,205,0,0,0,205,205,254,0,205,254,0,0,205,0,254,205,0,205,0,0,0,0,254,205,205,205,0,254,254,205,0,0,205,205,0,0,205,205,0,205,254,0,205,0,0,0,205,254,254,254,205,254,205,0,254,254,254,0,0]},
