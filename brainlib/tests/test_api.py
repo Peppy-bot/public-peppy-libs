@@ -260,7 +260,7 @@ def test_cell_namespace():
     for name in ("robot", "brain", "vlm", "show", "progress", "RobotError", "Frame", "np", "cv2", "math", "time"):
         assert name in namespace, name
     assert namespace["robot"] is api.robot and namespace["np"] is np
-    for name in ("geometry", "perception", "skills"):
+    for name in ("geometry", "perception", "skills", "policies"):
         assert (name in namespace) != (name in errors)
 
 

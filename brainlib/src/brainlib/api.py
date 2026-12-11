@@ -800,7 +800,7 @@ vlm = Vlm()
 
 # The cell namespace
 
-_OPTIONAL_MODULES = ("geometry", "perception", "skills")
+_OPTIONAL_MODULES = ("geometry", "perception", "skills", "policies")
 
 
 def cell_namespace(import_errors: dict[str, str] | None = None) -> dict:
@@ -808,7 +808,7 @@ def cell_namespace(import_errors: dict[str, str] | None = None) -> dict:
 
     The names: robot, brain, vlm, show, progress, RobotError, Frame,
     Intrinsics, np (numpy), cv2, math, time, and the brainlib modules
-    geometry, perception and skills when they import. A module that is
+    geometry, perception, skills and policies when they import. A module that is
     missing or fails to import is left out, and when `import_errors` is
     given it gets the module's name and the error text.
     """

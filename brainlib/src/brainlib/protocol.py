@@ -120,7 +120,7 @@ def _from_wire(kind: type, payload: Any, what: str) -> Any:
     malformed message is."""
     try:
         return kind.from_wire(payload)
-    except (KeyError, TypeError, ValueError, AttributeError) as error:
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
         raise ProtocolError(f"malformed {what} payload: {error!r}") from error
 
 
@@ -181,9 +181,14 @@ def loads(line: bytes) -> dict:
         raw = json.loads(line)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ProtocolError(f"a line that is not JSON: {error}") from error
+    except RecursionError as error:
+        raise ProtocolError("a line nested too deeply") from error
     if not isinstance(raw, dict):
         raise ProtocolError("a message must be a JSON object")
-    message = decode_value(raw)
+    try:
+        message = decode_value(raw)
+    except RecursionError as error:
+        raise ProtocolError("a message nested too deeply") from error
     validate(message)
     return message
 

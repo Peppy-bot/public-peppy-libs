@@ -189,6 +189,7 @@ def test_non_json_line():
         ({"__frame__": {"camera": 3}}, "malformed frame"),
         ({"__intrinsics__": {}}, "malformed intrinsics"),
         ({"__intrinsics__": "not a mapping"}, "malformed intrinsics"),
+        ({"__frame__": {"camera": "c", "frame_id": "f", "robot_frame": "r", "timestamp": "t", "capture_index": float("inf")}}, "malformed frame"),
     ],
 )
 def test_a_malformed_tagged_value_is_a_protocol_error(tagged, match):
@@ -197,4 +198,12 @@ def test_a_malformed_tagged_value_is_a_protocol_error(tagged, match):
     # malformed line, never with an error the worker host does not handle.
     line = json.dumps({"type": "request", "id": 1, "op": "robot.capture", "args": {"camera": tagged}}).encode() + b"\n"
     with pytest.raises(protocol.ProtocolError, match=match):
+        protocol.loads(line)
+
+
+def test_a_line_nested_too_deeply_is_a_protocol_error():
+    # A cell can write a raw line to the pipe: nesting past the recursion
+    # limit must fail that line, not the host.
+    line = b'{"type": "request", "id": 1, "op": "robot.state", "args": {"x": ' + b"[" * 100000 + b"]" * 100000 + b"}}\n"
+    with pytest.raises(protocol.ProtocolError, match="nested too deeply"):
         protocol.loads(line)
