@@ -15,8 +15,7 @@ A grab:
    not point up (a grasp from below meets the table), the `count` of the
    highest score, the highest first: the direction of the approach gives no
    preference. Each becomes the tcp pose (`frames.T_FIX`). It logs each
-   kept grasp and, when GRASPGENX_RECORD_DIR names a folder, writes the
-   record of the call (`record.py`);
+   kept grasp;
 3. opens the jaws fully: GraspGenX proposes grasps for the open gripper;
 4. takes the first kept grasp the arm reaches, each tried as it is and then
    turned a half turn about its approach (a gripper with two fingers holds
@@ -108,7 +107,6 @@ from .client import (
     infer_grasps,
 )
 from .frames import MIN_SCORE, TOP_COUNT, Candidate, best_candidates
-from .record import record_dir_from, write_record
 
 logger = logging.getLogger(__name__)
 
@@ -152,11 +150,9 @@ class GraspGenXManipulator(ScriptedManipulator):
         self,
         *,
         infer: Optional[Callable[..., GraspReply]] = None,
-        record_dir=None,
         min_score: float = MIN_SCORE,
         count: int = TOP_COUNT,
         entry_m: float = ENTRY_M,
-        now_ns: Callable[[], int] = time.time_ns,
         **scripted,
     ) -> None:
         # The scripted base takes a proposer for its own grab, which this
@@ -167,7 +163,6 @@ class GraspGenXManipulator(ScriptedManipulator):
             # refuses the model before any grab.
             infer = partial(infer_grasps, address=address_from())
         self._infer = infer
-        self._record_dir = record_dir if record_dir is not None else record_dir_from()
         # The warm-up call that start() sends, and whether the server has
         # answered a call yet.
         self._warming: Optional[asyncio.Future] = None
@@ -175,7 +170,6 @@ class GraspGenXManipulator(ScriptedManipulator):
         self._min_score = min_score
         self._count = count
         self._entry_m = entry_m
-        self._now_ns = now_ns
 
     async def start(self, senses: Senses) -> None:
         """Starts the scripted base, then sends the server a warm-up call in
@@ -245,8 +239,8 @@ class GraspGenXManipulator(ScriptedManipulator):
             raise
 
     async def _ask_graspgenx(self, item: Item, gripper: Gripper, cancel: CancelToken) -> list[Candidate]:
-        """The kept grasps of `item`, the highest score first, each logged,
-        and the record of the call written. A `_Failed` with the cause when
+        """The kept grasps of `item`, the highest score first, each logged.
+        A `_Failed` with the cause when
         the item has no points, the server does not answer, or no grasp is
         kept. A grab while the warm-up call runs waits for it. The call of
         a grab gets
@@ -279,7 +273,6 @@ class GraspGenXManipulator(ScriptedManipulator):
         )
         for rank, candidate in enumerate(candidates, start=1):
             logger.info("GraspGenX grasp %d of %d for item '%s' (robot frame, tcp): %s", rank, len(candidates), item.item_id, candidate.describe())
-        self._write_record(item, gripper, points, reply, candidates)
         if not candidates:
             raise _Failed(
                 f"GraspGenX gave no grasp of score {self._min_score:.2f} or more that does not come from below, of {len(reply.grasps)}"
@@ -314,17 +307,6 @@ class GraspGenXManipulator(ScriptedManipulator):
     def _ask_server(self, points: np.ndarray, timeout_ms: int) -> GraspReply:
         """The blocking call to the server, for a thread of its own."""
         return self._infer(points, timeout_ms=timeout_ms)
-
-    def _write_record(self, item: Item, gripper: Gripper, points, reply: GraspReply, candidates: list[Candidate]) -> None:
-        """Writes the record of the call when GRASPGENX_RECORD_DIR names a
-        folder."""
-        if self._record_dir is None:
-            return
-        try:
-            path = write_record(self._record_dir, self._now_ns(), item.item_id, gripper.name, points, reply, candidates)
-            logger.info("GraspGenX record of item '%s': %s", item.item_id, path)
-        except OSError as error:
-            logger.warning("GraspGenX record of item '%s' not written: %s", item.item_id, error)
 
     async def _first_reachable(
         self, item: Item, gripper: Gripper, candidates: list[Candidate], cancel: CancelToken, notes: list[str],

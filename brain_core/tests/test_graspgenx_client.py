@@ -1,5 +1,4 @@
-"""The GraspGenX client against a fake REP server, the tcp conversion and
-the record of a call."""
+"""The GraspGenX client against a fake REP server, and the tcp conversion."""
 
 import math
 import threading
@@ -14,7 +13,6 @@ from control_core_py.geometry import rotate
 from brain_core.manipulators.graspgenx.client import (
     GraspGenXError,
     GraspGenXNoReply,
-    GraspReply,
     address_from,
     infer_grasps,
     parse_address,
@@ -22,7 +20,6 @@ from brain_core.manipulators.graspgenx.client import (
     parse_reply,
 )
 from brain_core.manipulators.graspgenx.frames import T_FIX, best_candidates, pose_of, tcp_poses
-from brain_core.manipulators.graspgenx.record import record_dir_from, write_record
 
 POINTS = np.array([[0.30, 0.10, 0.45], [0.31, 0.11, 0.46], [0.29, 0.09, 0.44]], dtype=np.float32)
 
@@ -222,23 +219,3 @@ def test_the_kept_grasps_are_the_best_at_or_above_the_score_best_first():
     assert best_candidates(grasps, scores, min_score=0.96) == best_candidates(grasps, scores)[:1]
     assert best_candidates(grasps, np.full(7, 0.1)) == []
 
-
-def test_a_record_holds_the_request_and_the_raw_reply_and_leaves_no_partial_file(tmp_path):
-    reply = GraspReply(np.repeat(np.eye(4, dtype=np.float32)[None], 2, axis=0), np.array([0.9, 0.8], dtype=np.float32), 5.0)
-    top = best_candidates(reply.grasps, reply.confidences)
-    path = write_record(tmp_path / "records", 42, "lime_1-t0", "left_gripper", POINTS, reply, top)
-    assert path.name == "42_lime_1-t0.npz"
-    assert [p.name for p in path.parent.iterdir()] == [path.name]
-    saved = np.load(path)
-    np.testing.assert_array_equal(saved["points"], POINTS)
-    np.testing.assert_array_equal(saved["grasps"], reply.grasps)
-    np.testing.assert_array_equal(saved["confidences"], reply.confidences)
-    np.testing.assert_allclose(saved["tcp_poses"], tcp_poses(reply.grasps))
-    assert list(saved["top"]) == [0, 1]
-    assert str(saved["item_id"]) == "lime_1-t0" and str(saved["gripper"]) == "left_gripper"
-
-
-def test_the_record_folder_is_the_one_graspgenx_record_dir_names_and_none_when_unset(tmp_path):
-    assert record_dir_from({"GRASPGENX_RECORD_DIR": str(tmp_path)}) == tmp_path
-    assert record_dir_from({}) is None
-    assert record_dir_from({"GRASPGENX_RECORD_DIR": ""}) is None
