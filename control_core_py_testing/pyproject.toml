@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "control_core_py_testing"
 version = "0.1.0"
-description = "The helpers the harness tests of the Python robot nodes share: the fleet of robot_leases:v1 that a test scripts by the daemon's rules, the stack it lists with its robots, their leases, the halt and the hold of the feed, and the node under test as the stack's client, which takes, releases, opens and closes leases and whose `lease` goal gives the end of each of them; served member by member on the generated mock of the node's daemon target, with the builders of a `changes` and a `lease` feedback for a test that sends its own. A server takes the generated peppygen package of the node under test; no peppygen here. control_core's test_support::fleet in Python."
+description = "The helpers the harness tests of the Python robot nodes share: the fleet of robot_leases:v1 that a test scripts by the daemon's rules, the stack it lists with its robot, the robot's lease, the halt and the hold of the feed; its `changes` and its `check_move` served on the generated mock of the node's daemon target, with the builders of a `changes` and a `lease` feedback for a test that sends its own. A server takes the generated peppygen package of the node under test; no peppygen here. control_core's test_support::fleet in Python, as far as the suites of the Python nodes use it."
 requires-python = ">=3.12,<3.14"
 dependencies = [
     # The change kinds and the refusal kinds of robot_leases.
