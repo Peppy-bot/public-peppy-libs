@@ -840,10 +840,38 @@ move_kinds = st.sampled_from(["timeout", "attempt_failed", "unreachable", "leade
 openings = st.one_of(st.sampled_from([0.0, HOLD - 1e-9, HOLD, 0.3, 1.0]), st.floats(min_value=0.0, max_value=1.0))
 # A snapshot after a move, captured before the latest one, with it, or after.
 snapshots = st.one_of(st.none(), st.tuples(st.sampled_from([0.5, 1.0, 2.0, 3.0]), openings))
-# Whether a move or a grip that did not complete was stopped: a stop
-# cancelled it, or a halt of the stack had the backbone refuse it.
-stops = mostly(4).map(lambda go_on: not go_on)
+# How a move or a grip that does not complete ends, each end as often as
+# the others: a stop cancels it, a halt of the stack has the backbone refuse
+# it with `halted`, or it fails with a kind.
+unfinished_ends = st.sampled_from(["cancelled", "halted", "failed"])
 cancels = mostly(25).map(lambda go_on: not go_on)
+
+
+def drawn_move(data, call: tuple) -> MoveResult:
+    """The answer of the arm move `call`: completed but one time in 12, and
+    otherwise ended as `unfinished_ends` draws."""
+    if data.draw(mostly(12), label="completed"):
+        return arrived(call[1], call[2])
+    end = data.draw(unfinished_ends, label="end")
+    if end == "cancelled":
+        return MoveResult(MoveEnd.CANCELLED, "stopped", "", call[1], call[2])
+    if end == "halted":
+        return move_halted()
+    return move_failed("failed", data.draw(move_kinds))
+
+
+def drawn_grip(data) -> GripResult:
+    """The answer of a gripper move: completed but one time in 12, and
+    otherwise ended as `unfinished_ends` draws."""
+    if data.draw(mostly(12), label="completed"):
+        # A completed move_gripper result always carries its opening.
+        return gripped(data.draw(openings))
+    end = data.draw(unfinished_ends, label="end")
+    if end == "cancelled":
+        return GripResult(MoveEnd.CANCELLED, "stopped", "", False, data.draw(openings))
+    if end == "halted":
+        return GripResult(MoveEnd.REFUSED, HALT, "halted")
+    return grip_failed("failed", data.draw(move_kinds))
 
 
 def answering_drawn(robot: FakeRobot, store: LimbStateStore, data, cancel: CancelToken, record: dict) -> None:
@@ -857,13 +885,7 @@ def answering_drawn(robot: FakeRobot, store: LimbStateStore, data, cancel: Cance
         if kind == "check":
             robot.checks.append(data.draw(checks))
         elif kind == "move":
-            if data.draw(mostly(12), label="completed"):
-                robot.moves.append(arrived(call[1], call[2]))
-            elif data.draw(stops, label="stopped"):
-                cancelled = MoveResult(MoveEnd.CANCELLED, "stopped", "", call[1], call[2])
-                robot.moves.append(data.draw(st.sampled_from([cancelled, move_halted()]), label="stop"))
-            else:
-                robot.moves.append(move_failed("failed", data.draw(move_kinds)))
+            robot.moves.append(drawn_move(data, call))
             record["latest_before_last_move"] = store.latest.timestamp
             snapshot = data.draw(snapshots)
             if snapshot is not None:
@@ -871,14 +893,7 @@ def answering_drawn(robot: FakeRobot, store: LimbStateStore, data, cancel: Cance
                 asyncio.get_running_loop().call_soon(store.add, message)
             record["after_last_move"] = snapshot
         else:
-            if data.draw(mostly(12), label="completed"):
-                # A completed move_gripper result always carries its opening.
-                grip = gripped(data.draw(openings))
-            elif data.draw(stops, label="stopped"):
-                cancelled = GripResult(MoveEnd.CANCELLED, "stopped", "", False, data.draw(openings))
-                grip = data.draw(st.sampled_from([cancelled, GripResult(MoveEnd.REFUSED, HALT, "halted")]), label="stop")
-            else:
-                grip = grip_failed("failed", data.draw(move_kinds))
+            grip = drawn_grip(data)
             robot.grips.append(grip)
             record["last_grip"] = grip
         queued = {"check": robot.checks, "move": robot.moves, "grip": robot.grips}[kind]
@@ -922,18 +937,27 @@ def test_a_grab_returns_an_outcome_or_raises_cancelled_holds_only_when_both_open
     asyncio.run(scenario())
 
 
+def ended_by_a_stop(answer) -> bool:
+    """Whether a stop ended the arm or gripper move that gave `answer`: a
+    cancel, or the backbone's refusal with `halted` while the stack is
+    halted. No other end stops a move."""
+    return answer.end is MoveEnd.CANCELLED or (answer.end is MoveEnd.REFUSED and answer.failure_kind == "halted")
+
+
 def assert_a_failed_grab_retreats_only_once_down_and_unstopped(robot: FakeRobot, answers: list, outcome: Outcome) -> None:
-    """A failed grab: an answer that a stop or a halt ended is the last
-    call. Else, an open of the jaws that failed is the only call; one that
-    failed after the open and before the descent was sent ends with the
-    jaws put back to the opening of the first snapshot, 1, and the outcome
-    says why a put back stopped short; one that failed once the descent was
-    sent ends with the retreat, the gripper opened and the arm sent back to
-    the pre-grasp point, and the outcome says why a retreat stopped short."""
+    """A failed grab: an answer that a stop or a halt ended
+    (`ended_by_a_stop`) is the last call, and the only such answer. Else, an
+    open of the jaws that failed is the only call; one that failed after the
+    open and before the descent was sent ends with the jaws put back to the
+    opening of the first snapshot, 1, and the outcome says why a put back
+    stopped short; one that failed once the descent was sent ends with the
+    retreat, the gripper opened and the arm sent back to the pre-grasp
+    point, and the outcome says why a retreat stopped short."""
     calls = robot.calls
-    if any(answer.stopped for answer in answers if not isinstance(answer, MoveCheck)):
+    stopped_at = [index for index, answer in enumerate(answers) if not isinstance(answer, MoveCheck) and ended_by_a_stop(answer)]
+    if stopped_at:
         event("a stop or a halt ended a step")
-        assert answers[-1].stopped
+        assert stopped_at == [len(answers) - 1]
         return
     moves = [index for index, call in enumerate(calls) if call[0] == "move"]
     if len(moves) < 2:
