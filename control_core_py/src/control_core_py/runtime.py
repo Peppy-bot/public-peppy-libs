@@ -1,6 +1,7 @@
 """Asyncio plumbing shared by Python peppy nodes' stream tasks: logging,
 pacing, subscription receive, gated wire-input consumption, service serving,
-asking another node until it answers, and wire timestamps."""
+an await that the node's stop ends, asking another node until it answers, and
+wire timestamps."""
 
 from __future__ import annotations
 
@@ -220,7 +221,7 @@ async def serve(node_runner, service_module, handler, label: str) -> None:
         await asyncio.sleep(_SERVICE_RETRY_S)
 
 
-async def _unless_cancelled(
+async def unless_cancelled(
     start: Callable[[], Awaitable[_Answer]], token: CancellationToken
 ) -> tuple[bool, _Answer | None]:
     """Await what `start` gives unless the token cancels first: (True, its
@@ -253,12 +254,12 @@ async def ask(
     failing = Latch()
     while True:
         try:
-            answered, answer = await _unless_cancelled(ask_once, token)
+            answered, answer = await unless_cancelled(ask_once, token)
         except Exception as e:
             failing.trip(f"{question} failing: {e!r}")
         else:
             return answer if answered else None
-        waited, _ = await _unless_cancelled(lambda: asyncio.sleep(_ASK_RETRY_S), token)
+        waited, _ = await unless_cancelled(lambda: asyncio.sleep(_ASK_RETRY_S), token)
         if not waited:
             return None
 

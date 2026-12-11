@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ from control_core_py.halt import (
     Lost,
     MoveCheck,
     NoListing,
+    SecondFollow,
     halt_reason,
     hold_reason,
     parse_feed_event,
@@ -273,6 +275,59 @@ class ScriptedGoal:
         self._cancels.append("cancelled")
 
 
+class Token:
+    """A cancellation token that the test cancels, as the node's stop cancels the node's."""
+
+    def __init__(self) -> None:
+        self._cancelled = asyncio.Event()
+
+    def is_cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    async def cancelled(self) -> None:
+        await self._cancelled.wait()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+
+def scripted_fleet(
+    starts: list[ScriptedGoal | Exception], happened: list[str | float]
+) -> SimpleNamespace:
+    """A node's generated package whose `changes` starts take, in turn, each of `starts`: an
+    accepted goal, or the error a start raises; a start past the last waits. Each start is noted
+    in `happened`."""
+
+    async def fire_goal(node_runner, daemon, timeout_s: float) -> ScriptedGoal:
+        happened.append("start")
+        if not starts:
+            await asyncio.Event().wait()
+        next_start = starts.pop(0)
+        if isinstance(next_start, Exception):
+            raise next_start
+        return next_start
+
+    changes = SimpleNamespace(
+        bound_producer=lambda node_runner: "fleet",
+        ActionHandle=SimpleNamespace(fire_goal=fire_goal),
+    )
+    return SimpleNamespace(consumed_actions=SimpleNamespace(fleet=SimpleNamespace(changes=changes)))
+
+
+def node_runner_of(token: Token) -> SimpleNamespace:
+    """A node runner whose stop cancels `token`."""
+    return SimpleNamespace(cancellation_token=lambda: token)
+
+
+# Enough turns of the event loop for every ready task to run up to its next wait.
+SETTLE_YIELDS = 40
+
+
+async def settle() -> None:
+    for _ in range(SETTLE_YIELDS):
+        await asyncio.sleep(0)
+
+
 async def test_the_follow_counts_each_feedback_and_follows_again_a_second_after_an_end_or_a_failed_start(
     monkeypatch, capsys
 ):
@@ -288,16 +343,6 @@ async def test_the_follow_counts_each_feedback_and_follows_again_a_second_after_
         ScriptedGoal([feedback("listing", 4, None)], "the daemon ended it again", cancels),
     ]
     happened: list[str | float] = []
-
-    async def fire_goal(node_runner, daemon, timeout_s: float) -> ScriptedGoal:
-        happened.append("start")
-        if not starts:
-            await asyncio.Event().wait()
-        next_start = starts.pop(0)
-        if isinstance(next_start, Exception):
-            raise next_start
-        return next_start
-
     real_sleep = asyncio.sleep
 
     async def wait(seconds: float) -> None:
@@ -305,16 +350,7 @@ async def test_the_follow_counts_each_feedback_and_follows_again_a_second_after_
         await real_sleep(0)
 
     monkeypatch.setattr(halt.asyncio, "sleep", wait)
-    changes = SimpleNamespace(
-        bound_producer=lambda node_runner: "fleet",
-        ActionHandle=SimpleNamespace(fire_goal=fire_goal),
-    )
-    peppygen = SimpleNamespace(
-        consumed_actions=SimpleNamespace(fleet=SimpleNamespace(changes=changes))
-    )
-    stopping = asyncio.Event()
-    token = SimpleNamespace(is_cancelled=stopping.is_set, cancelled=stopping.wait)
-    node_runner = SimpleNamespace(cancellation_token=lambda: token)
+    token = Token()
     edges: list[HoldEdge | None] = []
 
     async def after_each(edge: HoldEdge | None) -> None:
@@ -322,11 +358,13 @@ async def test_the_follow_counts_each_feedback_and_follows_again_a_second_after_
 
     gate = HaltGate()
     following = asyncio.ensure_future(
-        halt.follow_fleet_changes(peppygen, node_runner, gate, after_each)
+        halt.follow_fleet_changes(
+            scripted_fleet(starts, happened), node_runner_of(token), gate, after_each
+        )
     )
     for _ in range(40):
         await real_sleep(0)
-    stopping.set()
+    token.cancel()
     await following
     assert happened == ["start", FOLLOW_RETRY_S] * 4 + ["start"], (
         "a wait after the failed first start, after the end of the first follow, after the failed"
@@ -399,8 +437,109 @@ async def test_a_confirm_with_no_answer_or_an_unknown_kind_leaves_the_gate_as_it
     assert logged.count("check_move refusal kind 'rejected' is none of robot_leases'") == 1
 
 
+@pytest.mark.parametrize("gate", [listed(3, None), HaltGate()], ids=["clear", "no listing"])
+async def test_a_confirm_asks_nothing_while_the_gate_does_not_read_the_stack_halted(gate):
+    state = gate.state()
+    asked: list[str] = []
+
+    def ask() -> Awaitable[tuple[int, str | None]]:
+        asked.append("asked")
+        return answered(5, None)
+
+    assert await halt._confirm(gate, ask) is None
+    assert asked == []
+    assert gate.state() == state
+
+
 def test_the_follow_waits_a_second_before_it_follows_again():
     assert FOLLOW_RETRY_S == 1.0
+
+
+def test_a_gate_takes_one_follow_and_refuses_a_second():
+    package = scripted_fleet([], [])
+    node_runner = node_runner_of(Token())
+
+    async def after_each(edge: HoldEdge | None) -> None:
+        pass
+
+    gate = HaltGate()
+    first = halt.follow_fleet_changes(package, node_runner, gate, after_each)
+    with pytest.raises(SecondFollow) as second:
+        halt.follow_fleet_changes(package, node_runner, gate, after_each)
+    assert str(second.value) == (
+        "this halt gate follows the fleet's changes already: follow them once per node process,"
+        " and share that one gate with every task that reads the halt"
+    )
+    another = halt.follow_fleet_changes(package, node_runner, HaltGate(), after_each)
+    for follow in (first, another):
+        follow.close()
+
+
+async def test_an_error_of_after_each_ends_the_follow_with_it(capsys):
+    happened: list[str | float] = []
+    starts: list[ScriptedGoal | Exception] = [
+        ScriptedGoal([feedback("listing", 1, None)], "the daemon ended it", [])
+    ]
+
+    async def after_each(edge: HoldEdge | None) -> None:
+        raise RuntimeError("the node's callback fails")
+
+    token = Token()
+    following = asyncio.ensure_future(
+        halt.follow_fleet_changes(
+            scripted_fleet(starts, happened), node_runner_of(token), HaltGate(), after_each
+        )
+    )
+    await settle()
+    token.cancel()
+    assert following.done(), "the error ends the follow"
+    with pytest.raises(RuntimeError, match="the node's callback fails"):
+        following.result()
+    assert happened == ["start"], "no follow starts after the error"
+    assert "the follow ended" not in capsys.readouterr().out
+
+
+async def test_the_servers_run_from_the_first_fleet_listing_until_the_node_stops():
+    gate = HaltGate()
+    token = Token()
+    running: list[str] = []
+    ended: list[str] = []
+
+    async def serve() -> None:
+        running.append("servers")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.append("servers")
+
+    serving = asyncio.ensure_future(halt.serve_once_listed(token, gate, serve))
+    gate.follow(Lost())
+    await settle()
+    assert running == [], "a loss of the feed before the first listing starts nothing"
+
+    gate.follow(listing(1, "peppy-cli"))
+    await settle()
+    assert running == ["servers"], (
+        "a listing of a halted stack starts the servers too: they refuse the goals"
+    )
+    assert not serving.done()
+
+    token.cancel()
+    await settle()
+    assert serving.done() and ended == ["servers"], "the stop ends the serving"
+
+
+async def test_a_node_that_stops_before_its_first_listing_starts_no_server():
+    token = Token()
+    started: list[str] = []
+
+    async def serve() -> None:
+        started.append("servers")
+
+    token.cancel()
+    serving = asyncio.ensure_future(halt.serve_once_listed(token, HaltGate(), serve))
+    await settle()
+    assert serving.done() and started == []
 
 
 @dataclass(frozen=True)

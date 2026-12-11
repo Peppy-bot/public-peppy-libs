@@ -22,19 +22,19 @@ of the next follow, as a lock of ROS twist_mux counts as locked before its first
 its topic is silent for its timeout (twist_mux a8225e2
 `include/twist_mux/topic_handle.hpp:85, 109-113, 285-288`). Each write that starts or ends the
 hold gives its `HoldEdge`, the start with the state it holds in, so the backbone acts once at
-each, and `HaltGate.first_listing` returns at the first listing, for a backbone that serves
-nothing before it.
+each, and `serve_once_listed` starts a node's servers at the gate's first listing
+(`HaltGate.first_listing`), for a backbone that serves nothing before it.
 
-`follow_fleet_changes` follows `changes` into the gate, again FOLLOW_RETRY_S after a start that
-failed and after each follow that ended, and `confirm_fleet_halt` asks `check_move` by the node's
-own instance and counts the answer under the ticket read before the ask, each through the node's
-generated package.
+`follow_fleet_changes` follows `changes` into the gate, again a second after a start that failed
+and after each follow that ended, and a gate takes one follow (SecondFollow); `confirm_fleet_halt`
+asks `check_move` by the node's own instance while the gate reads the stack halted, and counts the
+answer under the follow it was asked under, each through the node's generated package.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from types import ModuleType
@@ -46,10 +46,10 @@ from control_core_py.robot_leases import (
     UnknownChangeKind,
     UnknownMoveRefusalKind,
 )
-from control_core_py.runtime import Latch, _unless_cancelled, log
+from control_core_py.runtime import CancellationToken, Latch, log, unless_cancelled
 
 # Why a backbone holds its robot while it has no fleet listing: the message of the
-# `resource_unavailable` refusal that limb_motion, postures and base_motion state.
+# `resource_unavailable` refusal that robot_stop's fleet hold states.
 NO_LISTING_REASON = (
     "the backbone has no fleet listing: it holds the robot until the daemon answers; after a"
     " restart of the coordinator's daemon, launch the robot on its machine again from the"
@@ -195,7 +195,7 @@ class HoldRefusal:
 def refusal(state: HaltState) -> HoldRefusal | None:
     """The refusal of a goal while the gate holds in `state`: `halted` while the stack is halted
     and `resource_unavailable` with NO_LISTING_REASON while the gate has no listing, as
-    limb_motion, postures and base_motion state; None while the stack is clear."""
+    robot_stop's fleet hold states; None while the stack is clear."""
     match state:
         case Clear():
             return None
@@ -279,15 +279,29 @@ def _edge_between(held: bool, feed: _Feed) -> HoldEdge | None:
             return None
 
 
+class SecondFollow(RuntimeError):
+    """A second follow of `changes` into one gate, which the gate refuses: the daemon keeps one
+    follow of `changes` per node process (peppy `FleetBook::follow`), so a second follow of the
+    same process ends the first."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "this halt gate follows the fleet's changes already: follow them once per node"
+            " process, and share that one gate with every task that reads the halt"
+        )
+
+
 class HaltGate:
     """The halt gate that a node's tasks share: its follow of `changes` and its goal handlers
     write it, and its goal handlers and loops read it. A new gate has no listing, so it holds the
-    robot."""
+    robot, and it takes one follow of `changes` for its life (`follow_fleet_changes`)."""
 
     def __init__(self) -> None:
         self._feed = _Feed()
         # Set at the first listing since the gate's start.
         self._listed = asyncio.Event()
+        # Whether a follow of `changes` feeds the gate.
+        self._followed = False
 
     def follow(self, event: FeedEvent) -> HoldEdge | None:
         """Counts `event` of the follow of `changes`, and gives the edge of the hold it
@@ -319,6 +333,12 @@ class HaltGate:
         had one, whatever came after it."""
         await self._listed.wait()
 
+    def _take_follow(self) -> None:
+        """Takes the gate's one follow of `changes`. Raises SecondFollow once a follow took it."""
+        if self._followed:
+            raise SecondFollow()
+        self._followed = True
+
     def _step(self, feed: _Feed) -> HoldEdge | None:
         held = self._feed.holds()
         self._feed = feed
@@ -339,6 +359,33 @@ class _NotStarted(Exception):
     """The daemon refused a follow, for the reason the message gives."""
 
 
+async def _count_feedback(
+    goal: Any,
+    gate: HaltGate,
+    after_each: Callable[[HoldEdge | None], Awaitable[None]],
+    failing: Latch,
+) -> Exception:
+    """Counts each feedback of the accepted `changes` goal `goal` in `gate` until the follow ends,
+    and gives the error that ended it. A feedback whose change robot_leases does not name is
+    logged and skipped; `after_each` runs after each feedback the gate counts, with the edge of
+    the hold it crossed, and an error of it propagates."""
+    while True:
+        try:
+            feedback = await goal.on_next_feedback_message()
+        except Exception as ended:
+            return ended
+        failing.clear()
+        listing = feedback.listing
+        try:
+            event = parse_feed_event(
+                feedback.change, feedback.revision, listing.halted, listing.halted_by
+            )
+        except UnknownChangeKind as unknown:
+            log(f"the follow of the fleet's changes: {unknown}")
+            continue
+        await after_each(_logged(gate.follow(event)))
+
+
 async def _follow_changes(
     start: Callable[[], Awaitable[Any]],
     gate: HaltGate,
@@ -348,8 +395,9 @@ async def _follow_changes(
     of a follow, then the loss of the feed and the cancel of the goal when it ends, and a new
     follow FOLLOW_RETRY_S after a follow ended or a start failed. A feedback whose change
     robot_leases does not name is logged and skipped. `after_each` runs after each feedback and
-    each loss the gate counts, with the edge of the hold it crossed, which is logged once; a start
-    that fails and a follow that ends are logged once per run."""
+    each loss the gate counts, with the edge of the hold it crossed, which is logged once, and an
+    error of it ends the follow and propagates; a start that fails and a follow that ends are
+    logged once per run."""
     failing = Latch()
     while True:
         try:
@@ -357,21 +405,8 @@ async def _follow_changes(
         except Exception as e:
             failing.trip(f"the follow of the fleet's changes failing: the daemon did not start it: {e}")
         else:
-            try:
-                while True:
-                    feedback = await goal.on_next_feedback_message()
-                    failing.clear()
-                    listing = feedback.listing
-                    try:
-                        event = parse_feed_event(
-                            feedback.change, feedback.revision, listing.halted, listing.halted_by
-                        )
-                    except UnknownChangeKind as unknown:
-                        log(f"the follow of the fleet's changes: {unknown}")
-                        continue
-                    await after_each(_logged(gate.follow(event)))
-            except Exception as e:
-                failing.trip(f"the follow of the fleet's changes failing: the follow ended: {e}")
+            ended = await _count_feedback(goal, gate, after_each, failing)
+            failing.trip(f"the follow of the fleet's changes failing: the follow ended: {ended}")
             await after_each(_logged(gate.follow(Lost())))
             try:
                 await goal.cancel_goal(FOLLOW_CALL_TIMEOUT_S)
@@ -380,22 +415,25 @@ async def _follow_changes(
         await asyncio.sleep(FOLLOW_RETRY_S)
 
 
-async def follow_fleet_changes(
+def follow_fleet_changes(
     peppygen: ModuleType,
     node_runner: Any,
     gate: HaltGate,
     after_each: Callable[[HoldEdge | None], Awaitable[None]],
-) -> None:
-    """Follows the daemon's `changes` into `gate` until the node stops, on the daemon target
-    `fleet` of the node whose generated package is `peppygen`, again FOLLOW_RETRY_S after a start
-    that failed and after each follow that ended. A feedback whose change robot_leases does not
-    name is logged and skipped; `after_each` runs after each feedback and each loss the gate
-    counts, with the edge of the hold it crossed, which is logged once.
+) -> Coroutine[Any, Any, None]:
+    """The follow of the daemon's `changes` into `gate` until the node stops, on the daemon target
+    `fleet` of the node whose generated package is `peppygen`, again a second after a start that
+    failed and after each follow that ended; it takes the gate's one follow, and raises
+    SecondFollow once another follow took it. A feedback whose change robot_leases does not name
+    is logged and skipped; `after_each` runs after each feedback and each loss the gate counts,
+    with the edge of the hold it crossed, which is logged once, and an error of it ends the follow
+    and propagates. Gives the coroutine that follows.
 
-    Run it once per node process and share its gate: the daemon keeps one follow of `changes` per
-    process (peppy `FleetBook::follow`), so a second follow of the same process, this one's or any
-    other, ends the first, and each restart FOLLOW_RETRY_S later ends the other, the gate falling
-    to `NoListing` at each turn."""
+    The daemon keeps one follow of `changes` per process (peppy `FleetBook::follow`), so a second
+    follow of the same process, this one's or any other, ends the first, and each restart a
+    second later ends the other, the gate falling to `NoListing` at each turn: follow once per
+    node process, and share the gate."""
+    gate._take_follow()
     changes = peppygen.consumed_actions.fleet.changes
     daemon = changes.bound_producer(node_runner)
 
@@ -405,19 +443,40 @@ async def follow_fleet_changes(
             raise _NotStarted(f"the daemon refused it: {goal.refusal}")
         return goal
 
-    await _unless_cancelled(
-        lambda: _follow_changes(start, gate, after_each),
-        node_runner.cancellation_token(),
-    )
+    async def follow() -> None:
+        await unless_cancelled(
+            lambda: _follow_changes(start, gate, after_each), node_runner.cancellation_token()
+        )
+
+    return follow()
+
+
+async def serve_once_listed(
+    token: CancellationToken, gate: HaltGate, serve: Callable[[], Awaitable[None]]
+) -> None:
+    """Serves from the first listing of `gate` on, a listing of a halted stack too, until the
+    node stops: awaits `serve()`, the servers of a node that moves or stops its robot, whose goal
+    handlers refuse each goal while the gate holds; a stop cancels it. Starts nothing when the node
+    stops first, and returns once `serve()` ends or the node stops; an error of `serve()`
+    propagates."""
+    listed, _ = await unless_cancelled(gate.first_listing, token)
+    if not listed:
+        return
+    log("the first fleet listing came: the node serves")
+    await unless_cancelled(serve, token)
 
 
 async def _confirm(
     gate: HaltGate, ask: Callable[[], Awaitable[tuple[int, str | None]]]
 ) -> HoldEdge | None:
-    """Counts in `gate` the `check_move` answer that `ask` gives, as the revision it reads and the
-    failure kind of its refusal, under the ticket read before the ask, and gives the edge of the
-    hold it crosses, which is logged once. An ask with no answer, or an answer whose failure kind
-    robot_leases does not name, is logged and leaves the gate as it is."""
+    """While `gate` reads the stack halted, counts in it the `check_move` answer that `ask` gives,
+    as the revision it reads and the failure kind of its refusal, under the follow it was asked
+    under, and gives the edge of the hold it crosses, which is logged once: a goal sent after a
+    clear that the follow has not given yet is then admitted. While the gate reads the stack clear
+    or has no listing, it asks nothing and gives None. An ask with no answer, or an answer whose
+    failure kind robot_leases does not name, is logged and leaves the gate as it is."""
+    if not isinstance(gate.state(), Halted):
+        return None
     ticket = gate.ticket()
     try:
         revision, failure_kind = await ask()
@@ -433,10 +492,11 @@ async def _confirm(
 
 
 async def confirm_fleet_halt(peppygen: ModuleType, node_runner: Any, gate: HaltGate) -> HoldEdge | None:
-    """Asks the daemon's `check_move` whether the robot of the node whose generated package is
-    `peppygen` may move, by the node's own instance, within FOLLOW_CALL_TIMEOUT_S, and counts the
-    answer in `gate` under the ticket read before the ask: the edge of the hold it crosses. A call
-    with no answer leaves the gate as it is."""
+    """While `gate` reads the stack halted, asks the daemon's `check_move` whether the robot of
+    the node whose generated package is `peppygen` may move, by the node's own instance, within
+    FOLLOW_CALL_TIMEOUT_S, and counts the answer in `gate` under the follow it was asked under:
+    the edge of the hold it crosses, None with no ask while the gate does not read the stack
+    halted. A call with no answer leaves the gate as it is."""
     check_move = peppygen.consumed_services.fleet.check_move
 
     async def ask() -> tuple[int, str | None]:
