@@ -14,12 +14,20 @@ pub const WINDOW_NS: i64 = 500_000_000;
 /// from each setpoint until more than [`WINDOW_NS`] pass with no setpoint.
 pub const LEADER_STREAM: StreamWindow<i64> = StreamWindow::new(WINDOW_NS);
 
+/// Why follow_state fleet_hold holds the base, as each reader of drive_states
+/// says it.
+pub const FLEET_HOLD_CAUSES: &str =
+    "the stack is halted, or the base's node has no fleet listing: peppy fleet list tells which";
+
 /// drive_states' follow_state: the first hold of the base that holds, or
 /// `Following` when none does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FollowState {
     /// The base follows the leader, or would follow its next setpoint.
     Following,
+    /// The fleet hold of robot_stop on the follower's node holds the base:
+    /// the stack is halted, or that node has no fleet listing.
+    FleetHold,
     /// A mode other than standing and moving holds the base.
     BaseMode,
     /// A silence of the base's motion sensing holds it.
@@ -40,8 +48,9 @@ pub struct UnknownFollowState(pub String);
 
 impl FollowState {
     /// Every value, in drive_link's order.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Following,
+        Self::FleetHold,
         Self::BaseMode,
         Self::BaseSilence,
         Self::RobotStop,
@@ -52,6 +61,7 @@ impl FollowState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Following => "following",
+            Self::FleetHold => "fleet_hold",
             Self::BaseMode => "base_mode",
             Self::BaseSilence => "base_silence",
             Self::RobotStop => "robot_stop",
@@ -78,6 +88,7 @@ mod tests {
             FollowState::ALL.map(FollowState::as_str),
             [
                 "following",
+                "fleet_hold",
                 "base_mode",
                 "base_silence",
                 "robot_stop",
@@ -93,8 +104,17 @@ mod tests {
         }
         assert_eq!(
             FollowState::parse("resting").unwrap_err().to_string(),
-            "follow_state 'resting' is none of drive_link's: following, base_mode, \
-             base_silence, robot_stop, follower_goal"
+            "follow_state 'resting' is none of drive_link's: following, fleet_hold, \
+             base_mode, base_silence, robot_stop, follower_goal"
+        );
+    }
+
+    #[test]
+    fn the_fleet_hold_names_both_its_causes_and_how_to_tell_them_apart() {
+        assert_eq!(
+            FLEET_HOLD_CAUSES,
+            "the stack is halted, or the base's node has no fleet listing: peppy fleet list \
+             tells which"
         );
     }
 

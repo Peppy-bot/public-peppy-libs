@@ -8,7 +8,7 @@ from collections import deque
 from typing import Callable, Optional
 
 import pytest
-from conftest import QUIET_CARRY, QUIET_GRAB, records_of
+from conftest import HALT, QUIET_CARRY, QUIET_GRAB, records_of
 from fake_peppygen import LEFT_AT_REST, limb_states_message
 from hypothesis import event, given, settings
 from hypothesis import strategies as st
@@ -91,6 +91,16 @@ def move_refused(message: str, kind: str = "precondition_failed") -> MoveResult:
 def move_stopped(reason: str) -> MoveResult:
     """An arm move that a stop ended: cancelled, with the stop's reason."""
     return MoveResult(MoveEnd.CANCELLED, reason)
+
+
+def move_halted() -> MoveResult:
+    """An arm move that the backbone refused while the stack is halted."""
+    return move_refused(HALT, "halted")
+
+
+def check_halted() -> MoveCheck:
+    """A check that the backbone refused while the stack is halted."""
+    return MoveCheck(False, f"check_arm_move failed with halted: {HALT}", failure_kind="halted")
 
 
 def gripped(opening: float) -> GripResult:
@@ -431,13 +441,15 @@ async def test_a_retreat_whose_climb_fails_adds_why():
     assert robot.calls[-2:] == RETREAT
 
 
-async def test_a_step_a_stop_ended_retreats_from_nothing():
-    """The stop service ends a goal as cancelled whoever called it: the arm
-    stays where the stop left it."""
+@pytest.mark.parametrize("ended", [move_stopped("stopped: the operator asked"), move_halted()])
+async def test_a_step_a_stop_or_a_halt_ended_retreats_from_nothing(ended):
+    """The stop service ends a goal as cancelled whoever called it, and the
+    backbone refuses a goal with `halted` while the stack is halted: the arm
+    stays where the stop or the halt left it."""
     manipulator, robot, store = await started()
-    robot.moves.extend([arrived(), move_stopped("stopped: the operator asked")])
+    robot.moves.extend([arrived(), ended])
     outcome = await manipulator.grab(cup(), LEFT, 0.0, CancelToken(), QUIET_GRAB)
-    assert outcome == Outcome(False, "stopped: the operator asked")
+    assert outcome == Outcome(False, ended.message)
     assert robot.calls[-1] == ("move", GRASP, DOWN[0])
 
 
@@ -557,14 +569,18 @@ async def test_a_grab_that_fails_after_the_arm_moved_leaves_jaws_narrower_than_b
     )
 
 
-async def test_a_put_back_that_a_stop_ended_ends_the_grab_as_a_stop(caplog):
+@pytest.mark.parametrize("put_back", [
+    GripResult(MoveEnd.CANCELLED, "stopped: the operator asked"),
+    GripResult(MoveEnd.REFUSED, HALT, "halted"),
+])
+async def test_a_put_back_that_a_stop_or_a_halt_ended_ends_the_grab_as_a_stop(caplog, put_back):
     manipulator, robot, store = await started(opening=0.4)
     robot.checks.extend([MoveCheck(False, "no plan")] * len(DOWN))
-    robot.grips.extend([gripped(1.0), GripResult(MoveEnd.CANCELLED, "stopped: the operator asked")])
+    robot.grips.extend([gripped(1.0), put_back])
     with records_of(caplog, "brain_core.manipulators.scripted.manipulator") as log:
         outcome = await manipulator.grab(cup(), LEFT, 0.0, CancelToken(), QUIET_GRAB)
-    assert outcome.message.endswith(": no plan; putting the jaws back to 0.40 was stopped: stopped: the operator asked")
-    assert "putting the jaws back to 0.40 was stopped: stopped: the operator asked" in log.records[-1].getMessage()
+    assert outcome.message.endswith(f": no plan; putting the jaws back to 0.40 was stopped: {put_back.message}")
+    assert f"putting the jaws back to 0.40 was stopped: {put_back.message}" in log.records[-1].getMessage()
 
 
 async def test_a_brain_without_a_planner_takes_no_second_path():
@@ -829,9 +845,38 @@ move_kinds = st.sampled_from(["timeout", "attempt_failed", "unreachable", "leade
 openings = st.one_of(st.sampled_from([0.0, HOLD - 1e-9, HOLD, 0.3, 1.0]), st.floats(min_value=0.0, max_value=1.0))
 # A snapshot after a move, captured before the latest one, with it, or after.
 snapshots = st.one_of(st.none(), st.tuples(st.sampled_from([0.5, 1.0, 2.0, 3.0]), openings))
-# Whether a failed move or grip ended as cancelled, by a stop.
-stops = mostly(4).map(lambda go_on: not go_on)
+# How a move or a grip that does not complete ends, each end as often as
+# the others: a stop cancels it, a halt of the stack has the backbone refuse
+# it with `halted`, or it fails with a kind.
+unfinished_ends = st.sampled_from(["cancelled", "halted", "failed"])
 cancels = mostly(25).map(lambda go_on: not go_on)
+
+
+def drawn_move(data, call: tuple) -> MoveResult:
+    """The answer of the arm move `call`: completed but one time in 12, and
+    otherwise ended as `unfinished_ends` draws."""
+    if data.draw(mostly(12), label="completed"):
+        return arrived(call[1], call[2])
+    end = data.draw(unfinished_ends, label="end")
+    if end == "cancelled":
+        return MoveResult(MoveEnd.CANCELLED, "stopped", "", call[1], call[2])
+    if end == "halted":
+        return move_halted()
+    return move_failed("failed", data.draw(move_kinds))
+
+
+def drawn_grip(data) -> GripResult:
+    """The answer of a gripper move: completed but one time in 12, and
+    otherwise ended as `unfinished_ends` draws."""
+    if data.draw(mostly(12), label="completed"):
+        # A completed move_gripper result always carries its opening.
+        return gripped(data.draw(openings))
+    end = data.draw(unfinished_ends, label="end")
+    if end == "cancelled":
+        return GripResult(MoveEnd.CANCELLED, "stopped", "", False, data.draw(openings))
+    if end == "halted":
+        return GripResult(MoveEnd.REFUSED, HALT, "halted")
+    return grip_failed("failed", data.draw(move_kinds))
 
 
 def answering_drawn(robot: FakeRobot, store: LimbStateStore, data, cancel: CancelToken, record: dict) -> None:
@@ -845,12 +890,7 @@ def answering_drawn(robot: FakeRobot, store: LimbStateStore, data, cancel: Cance
         if kind == "check":
             robot.checks.append(data.draw(checks))
         elif kind == "move":
-            if data.draw(mostly(12), label="completed"):
-                robot.moves.append(arrived(call[1], call[2]))
-            elif data.draw(stops, label="stopped"):
-                robot.moves.append(MoveResult(MoveEnd.CANCELLED, "stopped", "", call[1], call[2]))
-            else:
-                robot.moves.append(move_failed("failed", data.draw(move_kinds)))
+            robot.moves.append(drawn_move(data, call))
             record["latest_before_last_move"] = store.latest.timestamp
             snapshot = data.draw(snapshots)
             if snapshot is not None:
@@ -858,13 +898,7 @@ def answering_drawn(robot: FakeRobot, store: LimbStateStore, data, cancel: Cance
                 asyncio.get_running_loop().call_soon(store.add, message)
             record["after_last_move"] = snapshot
         else:
-            if data.draw(mostly(12), label="completed"):
-                # A completed move_gripper result always carries its opening.
-                grip = gripped(data.draw(openings))
-            elif data.draw(stops, label="stopped"):
-                grip = GripResult(MoveEnd.CANCELLED, "stopped", "", False, data.draw(openings))
-            else:
-                grip = grip_failed("failed", data.draw(move_kinds))
+            grip = drawn_grip(data)
             robot.grips.append(grip)
             record["last_grip"] = grip
         queued = {"check": robot.checks, "move": robot.moves, "grip": robot.grips}[kind]
@@ -908,18 +942,27 @@ def test_a_grab_returns_an_outcome_or_raises_cancelled_holds_only_when_both_open
     asyncio.run(scenario())
 
 
+def ended_by_a_stop(answer) -> bool:
+    """Whether a stop ended the arm or gripper move that gave `answer`: a
+    cancel, or the backbone's refusal with `halted` while the stack is
+    halted. No other end stops a move."""
+    return answer.end is MoveEnd.CANCELLED or (answer.end is MoveEnd.REFUSED and answer.failure_kind == "halted")
+
+
 def assert_a_failed_grab_retreats_only_once_down_and_unstopped(robot: FakeRobot, answers: list, outcome: Outcome) -> None:
-    """A failed grab: an answer that a stop ended is the last call. Else,
-    an open of the jaws that failed is the only call; one that failed after
-    the open and before the descent was sent ends with the jaws put back to
-    the opening of the first snapshot, 1, and the outcome says why a put
-    back stopped short; one that failed once the descent was sent ends with
-    the retreat, the gripper opened and the arm sent back to the pre-grasp
+    """A failed grab: an answer that a stop or a halt ended
+    (`ended_by_a_stop`) is the last call, and the only such answer. Else, an
+    open of the jaws that failed is the only call; one that failed after the
+    open and before the descent was sent ends with the jaws put back to the
+    opening of the first snapshot, 1, and the outcome says why a put back
+    stopped short; one that failed once the descent was sent ends with the
+    retreat, the gripper opened and the arm sent back to the pre-grasp
     point, and the outcome says why a retreat stopped short."""
     calls = robot.calls
-    if any(answer.cancelled for answer in answers if not isinstance(answer, MoveCheck)):
-        event("a stop ended a step")
-        assert answers[-1].cancelled
+    stopped_at = [index for index, answer in enumerate(answers) if not isinstance(answer, MoveCheck) and ended_by_a_stop(answer)]
+    if stopped_at:
+        event("a stop or a halt ended a step")
+        assert stopped_at == [len(answers) - 1]
         return
     moves = [index for index, call in enumerate(calls) if call[0] == "move"]
     if len(moves) < 2:

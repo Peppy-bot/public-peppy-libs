@@ -6,6 +6,8 @@ from dataclasses import fields
 from types import SimpleNamespace
 
 import pytest
+from control_core_py.halt import NO_LISTING_REASON
+from conftest import HALT
 from fake_peppygen import CollisionShape as CollisionShapeRequest
 from fake_peppygen import (
     ApplyAttachedCollisionObjectRequest,
@@ -43,6 +45,7 @@ from brain_core.robot import (
     GripResult,
     JointPlan,
     MoveCheck,
+    Moved,
     MoveEnd,
     MoveResult,
     ObjectOperation,
@@ -306,7 +309,20 @@ async def test_a_check_that_fails_is_not_reachable_and_names_its_kind():
     robot, _, _, check = backbone_with_check()
     check.enqueue(check.Failure("leader_streaming", "a leader streams left_arm"))
     failed = await robot.check_arm_move("left_arm", POSITION, ORIENTATION, **PLAN)
-    assert failed == MoveCheck(False, "check_arm_move failed with leader_streaming: a leader streams left_arm")
+    assert failed == MoveCheck(
+        False, "check_arm_move failed with leader_streaming: a leader streams left_arm", failure_kind="leader_streaming"
+    )
+    assert not failed.stopped
+
+
+async def test_a_check_the_backbone_refuses_halted_is_stopped():
+    """While the stack is halted the backbone answers each check with an
+    error of kind `halted`."""
+    robot, _, _, check = backbone_with_check()
+    check.enqueue(check.Failure("halted", HALT))
+    halted = await robot.check_arm_move("left_arm", POSITION, ORIENTATION, **PLAN)
+    assert halted == MoveCheck(False, f"check_arm_move failed with halted: {HALT}", failure_kind="halted")
+    assert halted.stopped
 
 
 async def test_a_check_with_no_answer_is_reported_as_having_none():
@@ -606,6 +622,48 @@ async def test_a_refused_run_says_why():
     assert await robot.execute_joint_path("left_arm", A_PLAN, **RUN_BARS) == PathResult(
         MoveEnd.REFUSED, "a leader streams left_arm", "leader_streaming"
     )
+
+
+async def test_an_arm_move_a_gripper_move_and_a_run_the_backbone_refuses_halted_are_stopped():
+    """While the stack is halted the backbone refuses each move with
+    `halted`."""
+    planner = fake_planner()
+    robot, move_arm, move_gripper = backbone(planner=planner)
+    for client in (move_arm, move_gripper, planner.execute_joint_path):
+        client.refuse_next("halted", HALT)
+    ends = [
+        await robot.move_arm("left_arm", POSITION, ORIENTATION, duration_s=0.0, **BARS),
+        await robot.set_gripper("left_gripper", 0.5, max_effort=0.0, settle_timeout_s=0.8),
+        await robot.execute_joint_path("left_arm", A_PLAN, **RUN_BARS),
+    ]
+    assert [(end.end, end.message, end.failure_kind, end.stopped) for end in ends] == [
+        (MoveEnd.REFUSED, HALT, "halted", True)
+    ] * 3
+
+
+@pytest.mark.parametrize("moved, stopped", [
+    (Moved(MoveEnd.CANCELLED, "aborted: operator"), True),
+    (Moved(MoveEnd.REFUSED, HALT, "halted"), True),
+    (Moved(MoveEnd.COMPLETED), False),
+    (Moved(MoveEnd.REFUSED, "a leader streams left_arm", "leader_streaming"), False),
+    (Moved(MoveEnd.REFUSED, NO_LISTING_REASON, "resource_unavailable"), False),
+    (Moved(MoveEnd.FAILED, "no plan reaches the target", "unreachable"), False),
+    (Moved(MoveEnd.LOST, "move_arm gave no result"), False),
+])
+def test_a_cancel_and_a_refusal_halted_stop_a_move_and_no_other_end_does(moved, stopped):
+    assert moved.stopped is stopped
+
+
+@pytest.mark.parametrize("check, stopped", [
+    (MoveCheck(False, f"check_arm_move failed with halted: {HALT}", failure_kind="halted"), True),
+    (MoveCheck(True, "", 1.0), False),
+    (MoveCheck(False, "goal pose not planned"), False),
+    (MoveCheck(False, "check_arm_move failed with leader_streaming: a leader streams left_arm", failure_kind="leader_streaming"), False),
+    (MoveCheck(False, f"check_arm_move failed with resource_unavailable: {NO_LISTING_REASON}", failure_kind="resource_unavailable"), False),
+    (MoveCheck(False, "check_arm_move gave no answer: TimeoutError('no reply')"), False),
+])
+def test_a_refusal_halted_stops_a_check_and_no_other_answer_does(check, stopped):
+    assert check.stopped is stopped
 
 
 # The planner's two services that give an answer: the arms and the scene.
