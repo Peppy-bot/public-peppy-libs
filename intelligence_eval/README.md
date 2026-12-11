@@ -9,20 +9,19 @@ The evaluator is an MCP client (`mcp.py`) of these endpoints, each on the loopba
 | Endpoint | Default | Use |
 |---|---|---|
 | `simulation:v1` | `http://127.0.0.1:8902/simulation/v1/mcp` (`--sim`) | worlds, ground truth, disruptions; the evaluator alone |
-| `robot_control:v1` | `http://127.0.0.1:8900/robot_control/v1/mcp` (`--robot-endpoint`) | chest pictures, the cleanup before an episode, the dry-run reach probe |
-| `task_controls:v1` | `http://127.0.0.1:8905/task_controls/v1/mcp` (`--task-endpoint`) | the Brain's tasks |
+| `robot_control:v1` | `http://127.0.0.1:8900/robot_control/v1/mcp` (`--robot-endpoint`) | the Brain's tasks (`task_director.*` of the robot), chest pictures, the cleanup before an episode, the dry-run reach probe |
 | `workflow_controls:v1` | `http://127.0.0.1:8904/workflow_controls/v1/mcp` | the runs of the Studio Chat workflow baseline |
 
 ## A Brain episode
 
-`task_client.py` runs each task with `task.run` inside the call, as Studio Chat does: the arguments are the instruction, the robot, the options as JSON text and `started_by` `evaluation`. The Brain refuses an unknown option or a value of the wrong kind; `--options key=value` gives them (for example `mode=direct_tools`, `max_wall_s=600`, `brain_backend=off`).
+`task_client.py` runs each task with `task_director.run` of the robot inside the call: the arguments are the robot, the instruction, the options as JSON text and `started_by` `evaluation`. The Brain refuses an unknown option or a value of the wrong kind; `--options key=value` gives them (for example `mode=direct_tools`, `max_wall_s=600`, `brain_backend=off`).
 
-- Each progress event of the call is one feedback message of the task (`task`, `event`, `message`, `details`). The evaluator stores each one as a line of `episodes/<episode>.events.jsonl`.
-- The result of the episode is the task's result.json: from the answer of the call for a verdict or a cancelled task, and from the details of the last event, `task_ends`, for a failed goal. The failure of the goal (`failure_kind` and `message`) goes to the record too.
-- When the evaluator's time limit passes (the task's `max_wall_s`, else 900 s, plus a grace of 120 s), the evaluator stops the task with `task.stop` and waits for the call to end. When the call breaks, it reads `task.status` until the task ended, and stops the task at the time limit.
-- A task that gives no event, a request the Brain refuses as `rejected`, and a task that ends `task_refused` (another client leases the robot, the stack is halted, the fleet lists no such robot, or the director has no model) are infrastructure failures: the Brain never moved the robot.
+- Each progress event of the call is one feedback message of the task (`task`, `event`, `activity`, `details`). The evaluator stores each one as a line of `episodes/<episode>.events.jsonl`.
+- The call completes only for the outcome success; every other verdict fails it with `task_partial`, `task_failed`, `task_infeasible` or `task_uncertain`, an abort with `task_stopped`. Such a failure is an ended task, judged as any other: the result of the episode is the task's result record, from the answer of a success or a cancelled task, and otherwise from the details of the last event, `task_ends`. The failure of the goal (`failure_kind` and `message`) goes to the record too.
+- When the evaluator's time limit passes (the task's `max_wall_s`, else 900 s, plus a grace of 120 s), the evaluator aborts the task with `task_director.abort` and waits for the call to end. When the call breaks before `task_ends`, it reads `task_director.get_state` until the robot no longer runs the task, aborting it at the time limit; the world is then judged, and the missing result makes the episode an infrastructure failure.
+- A task that gives no event, a request the endpoint refuses as `rejected`, and a task that ends `task_refused` (a task runs already, or the director has no model or cannot run code in isolation) are infrastructure failures: the Brain never moved the robot.
 
-The Studio Chat workflow baseline (`baseline.py`) runs the same episodes through the platform's eval program instead, and never reaches the Brain: a configuration of the eval program that names `task_controls` is refused.
+The Studio Chat workflow baseline (`baseline.py`) runs the same episodes through the platform's eval program instead. The robots' endpoint also serves the robot's task director, so a session whose workflow calls `task_director` is an infrastructure failure, not a baseline result.
 
 ## Commands
 
@@ -59,4 +58,4 @@ The evaluation directory (held-out seeds, results) is `--eval-root`, else `$INTE
 uv run pytest -q
 ```
 
-The tests run offline against in-process fakes of the simulation, the robot endpoint and the Brain's task_controls endpoint.
+The tests run offline against in-process fakes of the simulation, the robot endpoint and the robot's task director.
