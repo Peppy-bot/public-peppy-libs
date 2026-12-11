@@ -305,13 +305,15 @@ def test_a_take_on_a_stack_with_no_client_fails_the_test():
         ScriptedFleet(ROBOT)._take(ROBOT, "the KER")
 
 
-async def test_a_release_ends_the_clients_lease_with_no_event_and_is_refused_without_one():
+async def test_a_release_ends_the_clients_lease_with_its_event_and_is_refused_without_one():
     fleet = of_the_client()
     goal = fleet._lease_goal()
     fleet._take(ROBOT, "the KER")
     assert fleet._release(ROBOT) is None
     assert fleet.now().leases == ()
-    assert await events_now(goal) == []
+    assert await events_now(goal) == [
+        (LeaseEventKind.LEASE_END, ROBOT, "commander_inst released it")
+    ]
     assert fleet._release(ROBOT) == refused(
         LeaseRefusalKind.NOT_LEASED,
         "commander_inst holds no lease of robot `alpha`: its lease ended: commander_inst "
@@ -506,13 +508,6 @@ def test_a_robot_that_leaves_with_a_lease_fails_the_test():
 
 
 TEST_ARM = ScriptedDocument("test_arm", "v1", "1" * 64, "{ contract: 'test_arm' }")
-
-
-def test_a_contract_gives_the_document_the_stack_lists_of_its_name_and_tag():
-    fleet = ScriptedFleet.launch(ScriptedStack(documents=(TEST_ARM,)), [ScriptedRobot.named(ROBOT)])
-    assert fleet._contract("test_arm", "v1") == TEST_ARM
-    assert fleet._contract("test_arm", "v2") is None
-    assert fleet._contract("locations", "v1") is None
 
 
 async def test_the_wait_for_a_state_ends_once_the_fleet_stands_so():

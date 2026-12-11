@@ -4,8 +4,8 @@ fleet book (peppy `crates/core-node-internal/src/services/fleet/book.rs`): the s
 moves on; and the stack's client, the node under test, whose calls of robot_leases:v1 it answers.
 control_core::test_support::fleet in Python. One server per member serves it on the fleet mock of
 the node's harness: `serve_fleet_changes`, `serve_fleet_check_move`, `serve_fleet_take`,
-`serve_fleet_release`, `serve_fleet_open`, `serve_fleet_close`, `serve_fleet_lease`,
-`serve_fleet_list` and `serve_fleet_contract`.
+`serve_fleet_release`, `serve_fleet_open`, `serve_fleet_close`, `serve_fleet_lease` and
+`serve_fleet_list`.
 
 Each follow of `changes` gives the listing of the fleet as it stands, then each later step in
 order. A loss (`ScriptedFleet.lose_follow`) ends each follow that runs once it has given the steps
@@ -18,9 +18,9 @@ follow as lost.
 
 The client takes, releases, opens and closes leases by the daemon's rules, and each `lease` goal
 of the client gives the end of each of its leases that the fleet ends: a halt ends every lease,
-and `ScriptedFleet.end_lease` one. A release ends the client's lease with no event. The fleet
-keeps each call of the client in order (`ScriptedFleet.calls`), and each request of `check_move`
-(`ScriptedFleet.asked`).
+and `ScriptedFleet.end_lease` one, and a release of the client ends its lease with the event the
+daemon sends the releaser. The fleet keeps each call of the client in order
+(`ScriptedFleet.calls`), and each request of `check_move` (`ScriptedFleet.asked`).
 
 Each server takes `peppygen`, the generated package of the node under test, and builds each
 message from its modules at link id `fleet`, as do `changes_feedback` and `lease_feedback`, which
@@ -118,8 +118,7 @@ class ScriptedRobot:
 
 @dataclass(frozen=True)
 class ScriptedDocument:
-    """The document of a contract the stack lists: its name, tag and pin, and its text, which
-    `contract` gives."""
+    """The document of a contract the stack lists: its name, tag and pin, and its text."""
 
     name: str
     tag: str
@@ -589,12 +588,13 @@ class ScriptedFleet:
         return None
 
     def _release(self, robot: str) -> LeaseRefusal | None:
-        """Serves the client's release of `robot`: its lease ends with no event; refused with
-        `not_leased` when the client holds no lease of it. None for a yes."""
+        """Serves the client's release of `robot`: its lease ends, and its `lease` goals give the
+        end, as the daemon tells the releaser; refused with `not_leased` when the client holds no
+        lease of it. None for a yes."""
         self._calls.append(f"release {robot}")
         refusal = self._held(robot)
         if refusal is None:
-            self._end_lease(robot, f"{self._client_id()} released it", told=False)
+            self._end_lease(robot, f"{self._client_id()} released it", told=True)
         return refusal
 
     def _open_by_the_client(self, robot: str) -> LeaseRefusal | None:
@@ -618,12 +618,6 @@ class ScriptedFleet:
         if refusal is None:
             self.close_lease(robot)
         return refusal
-
-    def _contract(self, name: str, tag: str) -> ScriptedDocument | None:
-        """The document of the contract `name` at `tag` that the stack lists."""
-        return next(
-            (doc for doc in self._stack.documents if doc.name == name and doc.tag == tag), None
-        )
 
     def _client_id(self) -> str:
         """The client: the node under test."""
@@ -1135,29 +1129,3 @@ async def _serve_list(peppygen: ModuleType, list_: Any, fleet: ScriptedFleet) ->
             return
         with contextlib.suppress(*_MESSAGING_ERRORS):
             await responder.respond(_listing(types, stack, fleet.now()))
-
-
-def serve_fleet_contract(peppygen: ModuleType, contract: Any, fleet: ScriptedFleet) -> asyncio.Task:
-    """Serves the `contract` of `fleet` on `contract`, the service of the fleet mock of the node's
-    harness (`mocks.deps.fleet.contract`), until the mock stops: each request gets the document of
-    the contract it names that the stack lists, or fails `resource_unavailable` when the stack
-    lists none. Gives the task that serves."""
-    return asyncio.get_running_loop().create_task(_serve_contract(peppygen, contract, fleet))
-
-
-async def _serve_contract(peppygen: ModuleType, contract: Any, fleet: ScriptedFleet) -> None:
-    messages = peppygen.consumed_services.fleet.contract
-    while True:
-        try:
-            request, responder = await contract.next_request(IDLE_S)
-        except _MESSAGING_ERRORS:
-            return
-        listed = fleet._contract(request.name, request.tag)
-        with contextlib.suppress(*_MESSAGING_ERRORS):
-            if listed is None:
-                await responder.respond_failure(
-                    messages.FailureKind.RESOURCE_UNAVAILABLE,
-                    f"the stack lists no contract `{request.name}:{request.tag}`",
-                )
-            else:
-                await responder.respond(messages.ResponseData(document=listed.document))
