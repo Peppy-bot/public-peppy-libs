@@ -761,8 +761,10 @@ grab does not wait for it. `check_service` asks the same and raises a
    each kept grasp.
 3. It opens the jaws fully, and takes the first kept grasp that the arm
    reaches, each tried as it is and then turned a half turn about its
-   approach. A pose whose open gripper would stand less than 0.5 cm above
-   the item's lowest depth point is refused before any plan: GraspGenX
+   approach. It logs the grasp it takes, with its rank among the kept
+   grasps and its pose (`GraspGenX grasp taken for item ...`). A pose
+   whose open gripper would stand less than 0.5 cm above the item's lowest
+   depth point is refused before any plan: GraspGenX
    does not know the table. With the motion planner, that is a plan to the
    entry point, `entry_m` (6 cm) back along the grasp's approach, and a
    reach test of the line from there into the grasp and up to the lifted point, with the

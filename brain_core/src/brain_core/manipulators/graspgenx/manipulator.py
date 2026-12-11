@@ -24,7 +24,8 @@ A grab:
 4. takes the first kept grasp the arm reaches, each tried as it is and then
    turned a half turn about its approach (a gripper with two fingers holds
    the same grasp after a half turn, and the arm can reach one of the two
-   and not the other). A pose is refused first when the boxes around the
+   and not the other), and logs the grasp it takes, with its rank and its
+   pose. A pose is refused first when the boxes around the
    open gripper (`frames.GRIPPER_BOXES`) would stand less than
    `SURFACE_MARGIN_M` above the item's lowest depth point, which stands
    above the surface under it: GraspGenX does not know the table, since
@@ -136,12 +137,14 @@ SURFACE_REFUSAL = -1
 
 @dataclass(frozen=True)
 class _GraspReach:
-    """A kept grasp the arm reaches: the pose it reaches, the entry point
-    `entry_m` back along its approach, the move that takes the arm to the
-    entry point (the plan, or one move_arm without the planner), and what
-    undoes the planning scene."""
+    """A kept grasp the arm reaches: the pose it reaches, its rank among
+    the kept grasps (1 the best), the entry point `entry_m` back along its
+    approach, the move that takes the arm to the entry point (the plan, or
+    one move_arm without the planner), and what undoes the planning
+    scene."""
 
     candidate: Candidate
+    rank: int
     entry: Vec3
     go_to_entry: Callable[[CancelToken], Awaitable[None]]
     abandon: Callable[[], Awaitable[None]]
@@ -221,6 +224,9 @@ class GraspGenXManipulator(ScriptedManipulator):
         except _Failed as failure:
             # The arm has not moved: the jaws go back as they were.
             raise await self._put_jaws_back(failure, gripper, opening_before, cancel, notes) from None
+        logger.info(
+            "GraspGenX grasp taken for item '%s': grasp %d of %d: %s", item.item_id, reach.rank, len(candidates), reach.candidate.describe(),
+        )
         point, orientation = reach.candidate.position, reach.candidate.orientation
         lift = lifted(point, self.lift_m)
         try:
@@ -316,7 +322,7 @@ class GraspGenXManipulator(ScriptedManipulator):
         arm = await self._planner_arm(gripper) if planner else None
         object_id = await self._add_item_object(item, arm) if planner else None
         try:
-            candidate, entry, plan, jaws_closed = await self._first_reached_with_jaws(item, gripper, arm, candidates, cancel, notes)
+            candidate, rank, entry, plan, jaws_closed = await self._first_reached_with_jaws(item, gripper, arm, candidates, cancel, notes)
         except (_Failed, Cancelled):
             await self._remove_item_object(object_id)
             raise
@@ -329,12 +335,12 @@ class GraspGenXManipulator(ScriptedManipulator):
             if jaws_closed:
                 await self._open_at_entry(arm, gripper, entry, candidate.orientation, cancel, notes)
 
-        return _GraspReach(candidate, entry, go_to_entry, lambda: self._remove_item_object(object_id))
+        return _GraspReach(candidate, rank, entry, go_to_entry, lambda: self._remove_item_object(object_id))
 
     async def _first_reached_with_jaws(
         self, item: Item, gripper: Gripper, arm: Optional[ArmDescription], candidates: list[Candidate], cancel: CancelToken,
         notes: list[str],
-    ) -> tuple[Candidate, Vec3, Optional[JointPlan], bool]:
+    ) -> tuple[Candidate, int, Vec3, Optional[JointPlan], bool]:
         """`_first_reached` with the jaws open, and true when the jaws closed.
         When the planner refuses the start with the jaws open, the second
         path of the scripted grab: the jaws close, as a grab takes a
@@ -379,10 +385,11 @@ class GraspGenXManipulator(ScriptedManipulator):
     async def _first_reached(
         self, item: Item, gripper: Gripper, arm: Optional[ArmDescription], candidates: list[Candidate], cancel: CancelToken,
         notes: list[str],
-    ) -> tuple[Candidate, Vec3, Optional[JointPlan]]:
+    ) -> tuple[Candidate, int, Vec3, Optional[JointPlan]]:
         """The reach test of each of `candidates` in order, each as it is and
-        then turned a half turn: the first pose that passes, its entry point
-        and its plan (none without the planner). A pose whose open gripper
+        then turned a half turn: the first pose that passes, its rank (1 the
+        first of `candidates`), its entry point and its plan (none without
+        the planner). A pose whose open gripper
         would stand less than `SURFACE_MARGIN_M` above the surface under the
         item is refused before any plan. Each test is logged. A `_Failed`
         with the count of each kind of refusal when none passes, and at once
@@ -404,7 +411,7 @@ class GraspGenXManipulator(ScriptedManipulator):
             )
             if refused is None:
                 notes.append(f"GraspGenX {name} planned, {_numbers(pose.orientation)} ({checks})")
-                return pose, entry, plan
+                return pose, rank, entry, plan
             if refused.start_refused:
                 raise _NoReach(f"the planner refuses the start where the arm stands ({checks}): {refused.words}", start_refused=True)
             kind = refusal_kind(refused, planned=arm is not None)

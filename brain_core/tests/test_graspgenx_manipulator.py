@@ -559,6 +559,24 @@ async def test_without_the_planner_the_refusals_are_counted_by_the_point_check_a
     assert outcome.message.endswith("): 1 no move to the grasp point, 1 no move to the entry point")
 
 
+@pytest.mark.parametrize("plans, rank, turned", [([], 1, ""), ([no_plan("no_path", "no path")] * 3, 2, ", turned a half turn")])
+async def test_the_grasp_that_the_arm_takes_is_logged_with_its_rank_and_its_pose(caplog, plans, rank, turned):
+    server = FakeServer(a_reply(graspgenx_grasp(FIRST), graspgenx_grasp(SECOND)))
+    manipulator, robot, store = await started(server)
+    robot.plans.extend(plans)
+    holds_after_the_lift(robot, store)
+    with records_of(caplog, "brain_core.manipulators.graspgenx.manipulator") as log:
+        assert (await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)).success
+    [taken] = [line for line in grab_lines(log) if "grasp taken" in line]
+    point = FIRST if rank == 1 else SECOND
+    score = 0.9 if rank == 1 else 0.85
+    assert taken.startswith(
+        f"GraspGenX grasp taken for item 'lime_1-t0': grasp {rank} of 2: score {score:.3f}{turned}, "
+        f"position [{point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}], approach [0.00, 0.00, -1.00], quaternion [x, y, z, w] ["
+    )
+    moved_in = [call for call in robot.calls if call[0] == "move"][0]
+    assert close(moved_in[1], point)
+
 
 def test_the_approach_up_of_a_grasp_is_the_z_of_its_tcp_z_axis():
     tilted = np.array([[np.cos(0.4), 0.0, np.sin(0.4)], [0.0, 1.0, 0.0], [-np.sin(0.4), 0.0, np.cos(0.4)]])
