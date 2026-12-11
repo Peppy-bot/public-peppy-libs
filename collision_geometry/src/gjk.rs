@@ -88,7 +88,8 @@ pub struct Hull {
 }
 
 /// Result of a GJK query: signed surface distance (negative is penetration of
-/// the rounded shapes) and the closest point on each surface.
+/// the rounded shapes) and the closest point on each surface; at a core contact
+/// with no `normal`, the point where the cores touch on each core.
 #[derive(Debug, Clone)]
 pub struct GjkDistance {
     pub distance: f64,
@@ -430,12 +431,9 @@ pub fn distance(a: &impl Support, b: &impl Support) -> GjkDistance {
     // `v` points from b's core witness toward a's: the separating direction,
     // whether the rounded surfaces are clear or in shallow overlap.
     let (on_a, on_b, normal) = if core_dist > ORIGIN_EPS2.sqrt() {
-        let n = v / core_dist;
-        (
-            core_a - n * ra,
-            core_b + n * rb,
-            Some(Unit::new_unchecked(n)),
-        )
+        let n = Unit::new_unchecked(v / core_dist);
+        let (on_a, on_b) = rounded_witnesses(core_a, core_b, n, ra, rb);
+        (on_a, on_b, Some(n))
     } else {
         (core_a, core_b, None)
     };
@@ -656,12 +654,22 @@ fn epa_result(
     let on_a = Point3::from(pa.a.coords * l0 + pb.a.coords * l1 + pc.a.coords * l2);
     let on_b = Point3::from(pa.b.coords * l0 + pb.b.coords * l1 + pc.b.coords * l2);
     // The face normal deepens the overlap for a; a separates along its negation.
-    (
-        -face.dist - ra - rb,
-        on_a - face.normal * ra,
-        on_b + face.normal * rb,
-        Unit::new_unchecked(-face.normal),
-    )
+    let n = Unit::new_unchecked(-face.normal);
+    let (on_a, on_b) = rounded_witnesses(on_a, on_b, n, ra, rb);
+    (-face.dist - ra - rb, on_a, on_b, n)
+}
+
+/// The witnesses on the rounded surfaces of a pair whose core witnesses are `core_a` and
+/// `core_b` and which separates along `n`, from b toward a: each core witness pushed by
+/// its radius toward the other body.
+fn rounded_witnesses(
+    core_a: Point3<f64>,
+    core_b: Point3<f64>,
+    n: Unit<Vector3<f64>>,
+    ra: f64,
+    rb: f64,
+) -> (Point3<f64>, Point3<f64>) {
+    (core_a - n.into_inner() * ra, core_b + n.into_inner() * rb)
 }
 
 /// Barycentric coordinates of `p` in triangle `abc` (Ericson 3.4).
@@ -1123,16 +1131,81 @@ mod tests {
         );
     }
 
+    /// The half edge of the rounded boxes of the witness tests.
+    const HALF_EDGE: f64 = 0.5;
+    /// The rounding radius of box a of the witness tests.
+    const RADIUS_A: f64 = 0.1;
+    /// The rounding radius of box b of the witness tests.
+    const RADIUS_B: f64 = 0.2;
+
+    /// Box a at the origin rounded by `RADIUS_A` against box b centered at `x` on the x
+    /// axis rounded by `RADIUS_B`.
+    fn rounded_boxes_with_b_at(x: f64) -> GjkDistance {
+        distance(
+            &box_hull(pt(0.0, 0.0, 0.0), HALF_EDGE, RADIUS_A),
+            &box_hull(pt(x, 0.0, 0.0), HALF_EDGE, RADIUS_B),
+        )
+    }
+
+    /// Asserts that `r` measures `expected` with a separating along -x and each witness at
+    /// the point of its rounded surface deepest toward the other box: a's face pushed out
+    /// by `RADIUS_A`, b's by `RADIUS_B`.
+    fn assert_deepest_witnesses(r: &GjkDistance, b_x: f64, expected: f64) {
+        assert!(
+            (r.distance - expected).abs() < 1e-6,
+            "expected {expected}, got {}",
+            r.distance
+        );
+        let normal = r.normal.expect("an overlap along x has a direction");
+        assert!(
+            (normal.into_inner() + Vector3::x()).norm() < 1e-6,
+            "{normal:?}"
+        );
+        let (on_a_x, on_b_x) = (HALF_EDGE + RADIUS_A, b_x - HALF_EDGE - RADIUS_B);
+        assert!(
+            (r.on_a.x - on_a_x).abs() < 1e-6 && (r.on_b.x - on_b_x).abs() < 1e-6,
+            "witness x expected a {on_a_x}, b {on_b_x}; got a {}, b {}",
+            r.on_a.x,
+            r.on_b.x
+        );
+    }
+
+    #[test]
+    fn cores_apart_with_overlapping_radii_put_the_witnesses_deepest() {
+        // Core faces 0.05 apart; the radii overlap the rounded surfaces by 0.25.
+        let b_x = 2.0 * HALF_EDGE + 0.05;
+        let r = rounded_boxes_with_b_at(b_x);
+        assert_deepest_witnesses(&r, b_x, 0.05 - RADIUS_A - RADIUS_B);
+    }
+
     #[test]
     fn epa_penetration_runs_through_the_radii() {
         // Cores overlap 0.7 on x; radii 0.1 + 0.2 deepen it to 1.0.
-        let a = box_hull(pt(0.0, 0.0, 0.0), 0.5, 0.1);
-        let b = box_hull(pt(0.3, 0.0, 0.0), 0.5, 0.2);
-        let r = distance(&a, &b);
+        let b_x = 0.3;
+        assert_deepest_witnesses(&rounded_boxes_with_b_at(b_x), b_x, -1.0);
+    }
+
+    #[test]
+    fn epa_puts_the_witnesses_deepest_when_the_cores_overlap_less_than_the_radii() {
+        let b_x = 2.0 * HALF_EDGE - 0.05;
+        let r = rounded_boxes_with_b_at(b_x);
+        assert_deepest_witnesses(&r, b_x, -0.05 - RADIUS_A - RADIUS_B);
+    }
+
+    #[test]
+    fn the_witnesses_move_with_b_as_the_cores_come_into_contact() {
+        // b moves 2 * NEAR across core contact, from GJK's case to EPA's.
+        const NEAR: f64 = 1e-4;
+        let apart = rounded_boxes_with_b_at(2.0 * HALF_EDGE + NEAR);
+        let overlapping = rounded_boxes_with_b_at(2.0 * HALF_EDGE - NEAR);
+        let most = 2.0 * NEAR + 1e-6;
         assert!(
-            (r.distance + 1.0).abs() < 1e-6,
-            "expected -1.0, got {}",
-            r.distance
+            (apart.on_a.x - overlapping.on_a.x).abs() <= most,
+            "{apart:?} {overlapping:?}"
+        );
+        assert!(
+            (apart.on_b.x - overlapping.on_b.x).abs() <= most,
+            "{apart:?} {overlapping:?}"
         );
     }
 
