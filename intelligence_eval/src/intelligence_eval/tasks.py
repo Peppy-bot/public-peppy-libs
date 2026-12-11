@@ -2,7 +2,7 @@
 
 A scenario is drawn from its family, its seed and a layout attempt number:
 the same three always give the same scenario. The hidden check (`check`)
-stays with the evaluator: the Brain receives the instruction alone.
+stays with the evaluator: the director receives the instruction alone.
 
 Families (group in brackets):
 
@@ -122,7 +122,7 @@ class Scenario:
     attempt: int
     instruction: str
     placements: list[Placement]
-    # The hidden check: what the judge verifies. Never sent to the Brain.
+    # The hidden check: what the judge verifies. Never sent to the director.
     check: dict
     # T6: the disruption the evaluator injects during the episode.
     disruption: dict | None = None

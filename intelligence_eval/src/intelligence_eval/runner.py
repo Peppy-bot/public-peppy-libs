@@ -1,7 +1,7 @@
 """Episodes: stand a scenario's world up, give the system under test its
 instruction, judge the outcome from ground truth, keep a record.
 
-The system is the Brain, through `task_director.run` of the robot's task
+The system is the task director, through `task_director.run` of the robot's task
 director on the robots' MCP endpoint robot_control (`system` "brain", see
 `task_client`), or the Studio Chat
 workflow baseline, through the platform's eval program (`system`
@@ -9,7 +9,7 @@ workflow baseline, through the platform's eval program (`system`
 
 One rollout per scenario. A world whose layout the simulation does not stand
 up as planned (the apply fails, or objects do not settle upright on the table
-where the layout put them) is rejected before the Brain sees it, and the next
+where the layout put them) is rejected before the director sees it, and the next
 layout attempt of the same seed is drawn; each rejection is recorded. The
 reach probe's planner boxes carry objects' ground-truth centres and sizes:
 after the layout stands, every one still in the planner's scene is removed,
@@ -56,7 +56,7 @@ HELD_SETUP_KINDS = ("claimed", "leased", "halted")
 FIXED_LAYOUT_TRIES = 3
 DRIFT_M = 0.03
 FEASIBLE_TILT_DEG = 10.0
-# The Brain's own default wall budget; the evaluator stops a task this much
+# The director's own default wall budget; the evaluator stops a task this much
 # after the budget the task was given.
 DEFAULT_MAX_WALL_S = 900.0
 OUTER_GRACE_S = 120.0
@@ -325,8 +325,8 @@ class EpisodeConfig:
 
     @property
     def outer_timeout_s(self) -> float:
-        """The task's wall budget (its `max_wall_s` option, else the Brain's
-        default) plus the grace the Brain needs to stop and report."""
+        """The task's wall budget (its `max_wall_s` option, else the director's
+        default) plus the grace the director needs to stop and report."""
         return float(self.options.get("max_wall_s", DEFAULT_MAX_WALL_S)) + self.grace_s
 
 
@@ -429,7 +429,7 @@ async def wait_task_over(brain: TaskClient, robot: str, follow: dict, remaining_
 
 async def run_studio_task(sim: Sim, scenario: Scenario, world_text: str, episode_id: str, config: EpisodeConfig, record: dict) -> bool:
     """Run the episode through the Studio Chat workflow path; fills
-    `record["brain"]` with a result of the Brain's shape and the baseline's
+    `record["brain"]` with a result of the director's shape and the baseline's
     own record. True when the run finished (not killed for time)."""
     assert config.studio is not None
     work_dir = config.out / "episodes" / f"{episode_id}.studio"
@@ -622,7 +622,7 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
         record["brain"]["result_missing"] = f"the call ended before task_ends ({why}): the task's result is missing, and the task " + ("ended" if over else "still runs after its abort")
     failure = record["brain"]["failure"] or {}
     if failure.get("failure_kind") in NOT_STARTED_KINDS:
-        # The Brain never moved the robot: an infrastructure failure, not the Brain's.
+        # The director never moved the robot: an infrastructure failure, not the director's.
         record["status"] = "infrastructure_failure"
         record["infrastructure_failure"] = {"stage": NOT_STARTED_STAGE[failure["failure_kind"]], "message": str(failure.get("message"))[:400]}
     return record["brain"]["status"] != "finished"

@@ -3,7 +3,7 @@
 The planner's scene, the robot brain backend's memory and the grippers
 outlive a task and a world.apply. A task that ends while it holds an object
 leaves behind the planner objects it added, one of them attached to a
-hand. This happens with a Brain task (`brainlib/…` ids) or with a workflow
+hand. This happens with a task of the robot's task director (`brainlib/…` ids) or with a workflow
 or test of the robot brain backend `vlm_router_brain` (`brain/…` ids, plus
 the backend's held-item memory and closed jaws). Every pick that the reach
 probe and the system under test plan afterwards meets them. In final-batch1,

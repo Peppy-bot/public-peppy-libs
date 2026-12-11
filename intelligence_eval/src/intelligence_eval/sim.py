@@ -2,7 +2,7 @@
 
 The evaluator reaches the simulation's MCP endpoint
 (`/simulation/v1/mcp`, 127.0.0.1:8902) to stand worlds up, read ground truth
-and inject disruptions. The Brain never gets this endpoint.
+and inject disruptions. The director never gets this endpoint.
 """
 
 from __future__ import annotations

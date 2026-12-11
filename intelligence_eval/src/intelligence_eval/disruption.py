@@ -1,5 +1,5 @@
 """The controlled disruptions of T6, injected by the evaluator through the
-simulation while the Brain works.
+simulation while the director works.
 
 The evaluator watches the task's item at about 5 Hz. When the item first
 stands `lift_threshold_m` over its start (the robot lifted it), it waits

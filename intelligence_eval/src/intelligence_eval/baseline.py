@@ -1,5 +1,5 @@
 """The Studio Chat workflow baseline: an episode run through the existing
-workflow path instead of the Brain.
+workflow path instead of the robot's task director.
 
 The path is that of a Studio Chat robot session (phase 2): the session's
 model writes a workflow of the task brief (`propose_run`), and once the user
@@ -23,7 +23,7 @@ episode's time budget (then aborts each run of the episode that the director
 still runs), and reads its `report.json`. The runs of the episode are those
 that the director did not list before the eval program started; when that
 listing failed, they are unknown and no run is aborted. `studio_result` turns that report into a result of the
-same shape as a Brain task's result, so that `report` summarizes both. A
+same shape as a task director's result, so that `report` summarizes both. A
 session with a workflow that calls the robot's task director, which the
 robots' endpoint also serves, is an infrastructure failure: that run is the
 system under test, not the baseline.
@@ -51,7 +51,7 @@ SECRETS_FILE = Path.home() / ".config" / "peppy" / "anthropic.env"
 # Text that marks a failure of the robot brain's model provider (its quota),
 # not of the baseline.
 QUOTA_PATTERNS = (re.compile(r"RESOURCE_EXHAUSTED"), re.compile(r"\b429\b"), re.compile(r"quota", re.IGNORECASE))
-# How a run of the director ended, as the Brain names a task's outcome.
+# How a run of the Workflow Director ended, as the task director names a task's outcome.
 ENDING_OUTCOME = {
     "completed": "success",
     "degraded": "success",
@@ -310,7 +310,7 @@ def _reason(summary: dict) -> str:
 
 
 def studio_result(record: dict, model_name: str | None = None) -> tuple[dict, dict | None]:
-    """A result of the shape of a Brain task's result, and the
+    """A result of the shape of a task director's result, and the
     infrastructure failure (None when the baseline itself ran)."""
     report = record.get("report")
     summary = summarize_run(report, record.get("conversation"))

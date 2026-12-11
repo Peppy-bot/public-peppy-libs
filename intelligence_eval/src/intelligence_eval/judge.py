@@ -4,7 +4,7 @@ A judgement compares the final snapshot (taken after the world settled, see
 `runner`) with the initial one and with a snapshot one simulated second
 earlier, and reports each check with what it measured. Every position is the
 centre of the object's world-frame bounding box, every height its bounds;
-the judges never use the Brain's own report.
+the judges never use the director's own report.
 
 Tolerances (metres and degrees):
 

@@ -1,6 +1,6 @@
 """The numbers of an evaluation run, per system: the model use, latencies,
 tool failures and recovery of every episode, from the episode records
-(each holds the Brain's own result.json) and the judge's verdicts.
+(each holds the director's own result.json) and the judge's verdicts.
 
 `intelligence-eval numbers RUN_DIR [--system NAME] [--json FILE] [--markdown FILE]`
 
@@ -172,7 +172,7 @@ def markdown(label: str, numbers: dict[str, dict]) -> str:
     lines.append(row("Director s per model call", lambda n: median_p90(n["director_s_per_call"], 2)))
     lines += ["", "## Model usage", "", *header]
     lines.append(row("models", lambda n: "; ".join(f"{k} x{v}" for k, v in n["models"].items()) or "n/a"))
-    lines.append(row("episodes with a Brain result", lambda n: f"{n['with_brain_result']} of {n['episodes']}"))
+    lines.append(row("episodes with a director result", lambda n: f"{n['with_brain_result']} of {n['episodes']}"))
     for part in ("director_usage", "vlm_usage"):
         for key in (*USAGE_KEYS, "seconds"):
             lines.append(row(f"{part.split('_')[0]} {key} (total)", lambda n, part=part, key=key: fmt(n[part].get(key, 0), 0)))
@@ -191,7 +191,7 @@ def markdown(label: str, numbers: dict[str, dict]) -> str:
         n = numbers[system]
         lines.append(
             f"- {system}: judge success {n['judge_success']} of {n['judged']} tasks meant to succeed ({n['episodes']} episodes); "
-            f"Brain outcomes {dict(n['outcomes'])}; end reasons {dict(n['reasons'])}; infrastructure {dict(n['infrastructure'])}"
+            f"director outcomes {dict(n['outcomes'])}; end reasons {dict(n['reasons'])}; infrastructure {dict(n['infrastructure'])}"
         )
         recovered = n["recovered_after_failed_cells"]
         lines.append(
@@ -199,6 +199,6 @@ def markdown(label: str, numbers: dict[str, dict]) -> str:
             f"{n['after_failed_cells']} tasks with a failed cell: {', '.join(item['episode'] for item in recovered) or 'none'}"
         )
         if n["disrupted"]:
-            lines.append("  - disrupted episodes: " + "; ".join(f"{item['episode']} ({item['disruption']}): Brain {item['brain']}, judge {'pass' if item['judge'] else 'fail'}" for item in n["disrupted"]))
+            lines.append("  - disrupted episodes: " + "; ".join(f"{item['episode']} ({item['disruption']}): director {item['brain']}, judge {'pass' if item['judge'] else 'fail'}" for item in n["disrupted"]))
     return "\n".join(lines) + "\n"
 

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "intelligence_eval"
 version = "0.1.0"
-description = "The trusted evaluator of the Real-time Intelligence Brain: seeded tabletop scenarios in Waldo, episodes through the Brain's task_controls MCP endpoint, independent ground-truth judges and reports."
+description = "The trusted evaluator of the robot's task director on robot_control:v1: seeded tabletop scenarios in Waldo, episodes through task_director.run of the robot, independent ground-truth judges and reports."
 requires-python = ">=3.12,<3.14"
 dependencies = [
     # The MCP client (Streamable HTTP) of the simulation, robot and task endpoints.

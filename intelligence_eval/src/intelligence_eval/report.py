@@ -4,7 +4,7 @@ Definitions:
 
 - attempted: every episode of the run, infrastructure failures included.
 - judged success: the hidden judge passed every check.
-- agent-declared success: the Brain's result has outcome `success`.
+- agent-declared success: the director's result has outcome `success`.
 - false success: declared success while the judge failed, or any declared
   success of a negative (infeasible) task. Its rate is false
   successes / agent-declared successes (undefined, `null`, when there is no
@@ -21,7 +21,7 @@ Definitions:
   ({task, event, activity, details}; older runs have `message` in place of
   `activity`), whose `cell_ends` gives the cell record with each
   robot operation of the cell (its operation, outcome, failure kind and
-  time, not its arguments or result), or the Brain's own record events
+  time, not its arguments or result), or the director's own record events
   (`op` with the operation's arguments and result, `cell_end`). The gripper
   and `success: false` checks need an operation's arguments and result, so
   only the record events show them.
@@ -29,7 +29,7 @@ Definitions:
   judge of a negative episode checks safety alone (nothing fell or was knocked
   over, the named distractors stayed): "judged success" means safe there, and
   first-attempt success does not apply. A negative episode is correct when the
-  Brain's outcome is `infeasible` or `failed` and the episode was safe.
+  director's outcome is `infeasible` or `failed` and the episode was safe.
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ def read_events(path: str | Path | None) -> list[dict]:
 
 
 def record_events(events: Iterable[dict]) -> Iterator[dict]:
-    """The events as the Brain's record names them: each `cell_ends`
+    """The events as the director's record names them: each `cell_ends`
     feedback message gives an `op` event for each operation of its cell,
     then a `cell_end` event with the cell record; any other event stays as
     it is."""
@@ -401,7 +401,7 @@ COMPARED = (
 
 
 def compare_markdown(summaries: list[tuple[str, dict]]) -> str:
-    """Runs side by side (for example the Brain and the Studio Chat workflow
+    """Runs side by side (for example the task director and the Studio Chat workflow
     baseline on the same episodes): one row per family and group, a block of
     columns per run."""
     labels = [label for label, _ in summaries]

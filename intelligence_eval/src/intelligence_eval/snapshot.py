@@ -1,6 +1,6 @@
 """Ground-truth snapshots of the simulated world, as the trusted evaluator
 reads them: one pose and one world-frame bounding box per object, at one
-simulated instant. Only the evaluator holds them; the Brain never sees one."""
+simulated instant. Only the evaluator holds them; the director never sees one."""
 
 from __future__ import annotations
 

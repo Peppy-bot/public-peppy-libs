@@ -1,9 +1,9 @@
 """Dry-run reach probe of a scenario: can an arm grasp each object the task
 must pick, and reach above each place target?
 
-Each pick is probed the way the Brain's `skills.pick` (brainlib.skills,
+Each pick is probed the way the director's `skills.pick` (brainlib.skills,
 `_grasp_heights`, `_grasp_yaws`, `_configuration_for_line` and `pick`)
-tries it, with the planner tools of robot_control that the Brain's dry runs
+tries it, with the planner tools of robot_control that the director's dry runs
 call (`planner.plan_joint_path` with the settings of `robot.plan_arm_move`,
 `planner.plan_cartesian_path`) and its scene tools: a box for the object in the planner's scene (which clears the
 object's cubes from the planner's depth map) with the grippers allowed to
@@ -73,7 +73,7 @@ LINE_REACH_MARGIN_M = 0.005
 MIN_GRASP_DEPTH_M = 0.02
 PLACE_CLEARANCE_M = 0.12
 PLANNING_TIME_S = 3.0
-# The planner settings of the Brain's dry-run plan (`robot.plan_arm_move`).
+# The planner settings of the director's dry-run plan (`robot.plan_arm_move`).
 PLAN_POSITION_TOLERANCE_M = 0.005
 PLAN_ORIENTATION_TOLERANCE_RAD = 0.05
 PLANNER = "rrt_connect"
@@ -288,7 +288,7 @@ class ReachProbe:
         return {"reachable": False, "error": True, "failure_kind": "precondition_failed", "message": "the planner's depth map did not fill again"}
 
     async def _plan_arm_move(self, arm: str, position: list[float], orientation: list[float], free_axis: str, planning_time_s: float) -> dict:
-        """The Brain's dry-run plan (`robot.plan_arm_move`): the collision-aware
+        """The director's dry-run plan (`robot.plan_arm_move`): the collision-aware
         path that brings the arm's grasp link to the pose
         (`planner.plan_joint_path`), never executed. A plan the planner could
         not make (outcome `failed`) is an answer, `reachable` false; a refusal

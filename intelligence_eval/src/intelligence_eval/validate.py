@@ -1,4 +1,4 @@
-"""Live validation of the scenarios and judges, without the Brain.
+"""Live validation of the scenarios and judges, without the director.
 
 For each scenario of a suite:
 

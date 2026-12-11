@@ -1,4 +1,4 @@
-"""`intelligence-eval`: run, validate and report the Brain's evaluation.
+"""`intelligence-eval`: run, validate and report the evaluation of the robot's task director.
 
     intelligence-eval run --suite dev|final|negative|unseen|all [--families T1,T2] [--seeds 0,1]
         --out DIR [--system brain|studio_workflow] [--robot-endpoint URL] [--options key=value ...]
@@ -17,14 +17,14 @@
 task director with `task_director.run` of the robots' MCP endpoint
 robot_control (`--robot-endpoint`); `--options`
 go to the task as its options (for example `mode=direct_tools` for the
-direct-tools ablation, `max_wall_s=600`); the Brain refuses an unknown option
+direct-tools ablation, `max_wall_s=600`); the director refuses an unknown option
 or a value of the wrong kind. `run --system studio_workflow` runs
 each episode through the Studio Chat workflow baseline (`baseline`) with the
-same world, instruction and `max_wall_s` budget, and never calls the Brain.
+same world, instruction and `max_wall_s` budget, and never calls the director.
 
 `full` runs, on the episodes of one suite (`all` by default: the held-out
 T1-T6 with T6's disruptions, the negatives and the unseen compositions): the
-Brain, the Studio Chat workflow baseline, and the direct-tools ablation
+task director, the Studio Chat workflow baseline, and the direct-tools ablation
 (`mode=direct_tools`) on the T1-T6 episodes; then it writes one summary.json
 and summary.md under `<eval root>/<label>/`, each run in its own directory.
 
@@ -106,21 +106,21 @@ def _live(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="intelligence-eval", description="Trusted evaluation of the Real-time Intelligence Brain.")
+    parser = argparse.ArgumentParser(prog="intelligence-eval", description="Trusted evaluation of the robot's task director (task_director on robot_control:v1).")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    run = commands.add_parser("run", help="run episodes through the Brain's task service and judge them")
+    run = commands.add_parser("run", help="run episodes through the robot's task director and judge them")
     _common(run)
     _live(run)
     run.add_argument("--out", type=Path, required=True)
-    run.add_argument("--options", nargs="*", default=[], help="Brain task options, key=value")
+    run.add_argument("--options", nargs="*", default=[], help="the director's task options, key=value")
     run.add_argument("--label", default="")
     run.add_argument("--system", choices=("brain", "studio_workflow"), default="brain", help="the system under test")
     run.add_argument("--studio-eval-bin", type=Path, help="the studio-chat eval program (default: <workspace>/baseline/platform/target/debug/eval)")
     run.add_argument("--studio-config", type=Path, help="its configuration (default: <workspace>/baseline/studio-chat.eval.json5)")
     run.add_argument("--layout-from", type=Path, help="a run directory: each episode uses the layout attempt that run accepted for it (same scene and instruction); the reach probe runs but does not reject")
 
-    validate = commands.add_parser("validate", help="validate scenarios and judges in the simulation (no Brain)")
+    validate = commands.add_parser("validate", help="validate scenarios and judges in the simulation (no director)")
     _common(validate)
     _live(validate)
     validate.add_argument("--out", type=Path, help="report directory (default: <eval root>/validation/<suite>)")
@@ -130,16 +130,16 @@ def build_parser() -> argparse.ArgumentParser:
     report = commands.add_parser("report", help="re-aggregate a run's episodes into summary.json and summary.md")
     report.add_argument("--out", type=Path, required=True)
 
-    compare = commands.add_parser("compare", help="put the summaries of runs side by side (for example Brain and baseline)")
+    compare = commands.add_parser("compare", help="put the summaries of runs side by side (for example the director and the baseline)")
     compare.add_argument("runs", nargs="+", type=Path, help="run directories, each with summary.json")
     compare.add_argument("--out", type=Path, help="markdown file to write (default: print)")
 
-    full = commands.add_parser("full", help="the whole evaluation: Brain, Studio Chat workflow baseline and direct-tools ablation, compared")
+    full = commands.add_parser("full", help="the whole evaluation: the task director, the Studio Chat workflow baseline and direct-tools ablation, compared")
     _common(full)
     _live(full)
     full.set_defaults(suite="all")
     full.add_argument("--label", help="results go to <eval root>/<label>/ (default: full-<suite>-batch<N>-<time>)")
-    full.add_argument("--options", nargs="*", default=[], help="Brain task options, key=value (the baseline takes max_wall_s alone)")
+    full.add_argument("--options", nargs="*", default=[], help="the director's task options, key=value (the baseline takes max_wall_s alone)")
     full.add_argument("--skip-baseline", action="store_true", help="leave the Studio Chat workflow baseline out")
     full.add_argument("--skip-ablation", action="store_true", help="leave the direct-tools ablation out")
     full.add_argument("--ablation-families", help="families of the ablation (default: T1-T6 of the suite)")
@@ -229,7 +229,7 @@ async def run_system(
         sim, robot = open_clients(sim_endpoint, robot_endpoint)
         try:
             # The robot brain backend's models (vlm_router_brain), which the
-            # Studio Chat workflows and the backend option of the Brain call.
+            # Studio Chat workflows and the director's backend option call.
             try:
                 frozen["robot_brain_model"] = await robot.run_tool("brain.get_model", {"robot": ROBOT}, deadline_s=30.0)
             except Exception as error:  # recorded, not fatal
