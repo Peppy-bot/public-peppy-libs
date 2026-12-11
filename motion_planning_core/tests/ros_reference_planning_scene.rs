@@ -19,9 +19,7 @@
 //! that this crate's fails is tallied by where it fails; a path MoveIt's dense probe finds
 //! clear past a margin passes. Of the paths MoveIt's check passes with its links padded by
 //! the launch clearance, this crate's check at that clearance passes one where the object
-//! the left hand holds comes nearer than it to its own arm. At a scale of 1, the objects'
-//! cut-out holds a probe MoveIt's shape mask does not only within a mesh's padding, and
-//! each probe the mask holds alone lies in its sharper growth.
+//! the left hand holds comes nearer than it to its own arm.
 
 mod arm_scenes;
 mod common;
@@ -30,9 +28,8 @@ mod openarm_v2;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use collision_geometry::chain::{ChainGeometry, Padding, Rider};
-use collision_geometry::gjk::{Hull, Placed};
-use collision_geometry::hull::exact_hull;
+use collision_geometry::chain::{ChainGeometry, Rider};
+use collision_geometry::gjk::Placed;
 use collision_geometry::shapes::{PlacedShape, ShapeKind};
 use motion_planning_core::{
     Arm, Arms, AttachRequest, AttachedObjectFields, CheckRequest, Contact, ObjectFields, Objects,
@@ -1123,124 +1120,6 @@ fn objects_one_arm_carries_are_never_checked_against_each_other() {
                 !read.contains(&sorted(a.clone(), b.clone())),
                 "{name}: `Surroundings` checks {a} against {b}"
             );
-        }
-    }
-}
-
-/// Whether `point` lies inside `shape` grown by sharp planes at `offset` with a scale of 1:
-/// a box's half sides and a cylinder's radius and half height the offset longer, as
-/// MoveIt's shape mask grows them, a sphere's radius the offset longer, and a mesh's convex
-/// hull with each face moved out by the offset, which holds the mask's growth of the hull,
-/// each of whose vertices it moves the offset out from the hull's center.
-fn inside_sharp_growth(shape: &PlacedShape, point: &Point3<f64>, offset: f64) -> bool {
-    let local = shape.pose().inverse_transform_point(point);
-    match shape.shape().kind() {
-        ShapeKind::Box { size } => (0..3).all(|i| local[i].abs() <= size[i] / 2.0 + offset),
-        ShapeKind::Sphere { radius } => local.coords.norm() <= radius + offset,
-        ShapeKind::Cylinder { radius, height } => {
-            local.x.hypot(local.y) <= radius + offset && local.z.abs() <= height / 2.0 + offset
-        }
-        ShapeKind::Mesh { vertices, .. } => {
-            let hull =
-                Hull::new(&exact_hull(vertices).expect("a mesh's hull"), 0.0).expect("a hull");
-            hull.planes().iter().all(|(normal, plane)| {
-                normal.dot(&local.coords) - plane <= offset + GROWTH_ROUNDING_M
-            })
-        }
-    }
-}
-
-/// How far past a plane of MoveIt's growth a point that MoveIt's shape mask holds may lie:
-/// the rounding of the hull's planes and of placing the point in the shape's frame.
-const GROWTH_ROUNDING_M: f64 = 1e-9;
-
-/// What this crate's cut-out of the objects holds of the probes against MoveIt's shape
-/// mask, at one padding.
-#[derive(Debug, Default)]
-struct CutOutTally {
-    both: usize,
-    neither: usize,
-    /// Probes MoveIt's sharper growth holds and this crate's rounded one does not.
-    moveit_only: usize,
-    /// Probes this crate's growth holds and MoveIt's does not: at a scale of 1, within the
-    /// offset of a mesh, whose hull's faces MoveIt's growth moves out by less than the
-    /// offset.
-    ours_only: usize,
-}
-
-// At each padding of each scenario, the probes the objects the calls leave hold, standing
-// or attached, grown by this crate's rule (`PlacedShape::contains`) and by MoveIt's shape
-// mask, which the planning scene monitor fills with both. At a
-// scale of 1, each probe this crate's cut-out holds and MoveIt's does not lies within the
-// offset of a mesh, whose hull MoveIt's mask grows by moving each vertex the offset out
-// from the hull's center, so that a face moves out by less; and each probe MoveIt's holds
-// alone lies inside the sharp growth of a shape, past this crate's rounded one: beyond a
-// box's or a cylinder's edge, or inside a mesh's convex hull out of the mesh. The tally of
-// each padding says how many.
-#[test]
-fn the_cut_out_of_the_objects_departs_from_moveits_at_edges_and_meshes_alone() {
-    for (cases, robot) in &scenarios() {
-        let name = &cases.name;
-        let (scene, called, ..) = scene_after(cases, robot, AS_CALLED);
-        // The objects where they stand or another arm holds them, and the objects the left
-        // arm carries where the calls leave it: the riders an intake cuts out with them.
-        let left_grasp = openarm_v2::arm(LEFT).grasp_link.as_str();
-        let objects = scene.for_arms(&[left_grasp], |link| grasp_pose(robot, link, &called));
-        let riders = scene.riders(left_grasp, &robot.arms[LEFT]);
-        let arms = Arms::new(
-            vec![
-                Arm::new(&openarm_v2::arm(LEFT).name, &robot.arms[LEFT])
-                    .riding(&riders)
-                    .expect("the objects ride the hand"),
-            ],
-            None,
-        );
-        let bodies = arms.bodies(&positions_of(&robot.arms[LEFT], &called));
-        let standing: Vec<&PlacedShape> = objects
-            .obstacles()
-            .iter()
-            .flat_map(|obstacle| obstacle.shapes())
-            .chain(bodies.iter().filter_map(|body| body.body.shape()))
-            .collect();
-        for (padding, theirs) in cases.cut_out.paddings.iter().zip(&cases.cut_out.inside) {
-            let grown = Padding::new(padding.scale, padding.offset).expect("a padding");
-            let mut tally = CutOutTally::default();
-            for (probe, &moveit) in cases.cut_out.probes.iter().zip(theirs) {
-                let point = Point3::from(*probe);
-                let ours = standing.iter().any(|shape| shape.contains(&point, grown));
-                match (ours, moveit) {
-                    (true, true) => tally.both += 1,
-                    (false, false) => tally.neither += 1,
-                    (false, true) => tally.moveit_only += 1,
-                    (true, false) => tally.ours_only += 1,
-                }
-                if padding.scale == 1.0 && moveit && !ours {
-                    assert!(
-                        standing.iter().any(|shape| inside_sharp_growth(
-                            shape,
-                            &point,
-                            padding.offset
-                        )),
-                        "{name}: MoveIt's mask holds {probe:?} at {padding:?}, inside no sharp \
-                         growth"
-                    );
-                }
-                if padding.scale == 1.0 && ours && !moveit {
-                    assert!(
-                        standing.iter().any(|shape| matches!(
-                            shape.shape().kind(),
-                            ShapeKind::Mesh { .. }
-                        ) && shape.contains(&point, grown)),
-                        "{name}: the cut-out holds {probe:?} at {padding:?}, which MoveIt's mask \
-                         does not, outside the padding of every mesh"
-                    );
-                }
-            }
-            assert!(
-                tally.both > 0 && tally.neither > 0,
-                "{name}: {padding:?} {tally:?}"
-            );
-            println!("{name}: the cut-out at {padding:?} against MoveIt's mask: {tally:?}");
         }
     }
 }

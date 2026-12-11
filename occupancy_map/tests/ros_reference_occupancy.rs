@@ -13,10 +13,9 @@
 //! A scenario's body is a sphere, which the test cuts out as a [`Ball`], a filter that
 //! labels a point cut out when it lies nearer the center than the radius, the strict
 //! test MoveIt's robot filter makes of a body's bounding sphere, which for a sphere is
-//! the sphere. The test runs neither the mesh filter nor collision_geometry's robot
-//! filter. The ball and MoveIt disagree only on the sphere's surface, where the rounding
-//! of the frame that a point is judged in decides: MoveIt judges a point in the sensor's
-//! frame, the map in its own. Every point of a scenario within the range lies farther
+//! the sphere. The test runs no mesh filter. The ball and MoveIt disagree only on the
+//! sphere's surface, where the rounding of the frame that a point is judged in decides:
+//! MoveIt judges a point in the sensor's frame, the map in its own. Every point of a scenario within the range lies farther
 //! than [`SURFACE_CLEARANCE`] from that surface, which the test checks, so no point lies
 //! where the frames disagree.
 

@@ -111,26 +111,26 @@ A robot's node and a replay of its recorded frames, such as the example
 
 - `DepthCamera` holds the depth stream of a camera the robot carries: its depth optical
   frame in the robot frame, the color optical frame's pose there composed with the depth
-  frame's offset in it (`DepthCamera::new`), its lens and the rays of the lens's pixels,
-  which its caller makes one time (`camera_core::pinhole::PixelRays`), its depth model and
-  meters per count.
-  `DepthCamera::points` reads a z16 frame's points in the depth optical frame, a sample
-  of 0 making none (`occupancy_map::depth_points`).
+  frame's offset in it (`DepthCamera::new`), the rays of its lens's pixels, which its
+  caller makes one time (`camera_core::pinhole::PixelRays`), its depth model and meters
+  per count. `DepthCamera::points` reads a z16 frame's points in the depth optical frame,
+  a sample of 0 making none (`occupancy_map::depth_points`).
 - `JointHistory` keeps the robot's measured positions over a span longer than the
   camera's delay, `N` values each, such as both arms' joints and the grippers' openings,
   and reads them at any instant inside it, interpolated between the measurements around
   it; a measurement no newer than the newest is dropped.
 - `RobotMeshes` is the robot at the frame's stamp as MoveIt's mesh filter draws it, each
   mesh placed in the frame of the URDF root (`collision_geometry::filter_mesh`): each
-  chain's links at its joint positions (`PosedChain`), the bodies its links carry, such
-  as a gripper's fingers at the gripper's opening and the shapes of the objects attached
-  to its grasp link (`PlanningScene::riders`), and the body fixed around the chains;
+  chain's links at its joint positions (`PosedChain`), the bodies its links carry, such as
+  a gripper's fingers at the gripper's opening and the shapes of the objects attached to
+  its grasp link (`PlanningScene::riders`), and the body fixed around the chains;
   `RobotMeshes::with_objects` adds the shapes of the objects no link carries where they
   stand (`PlanningScene::standing_shapes`). `insert_cut_out` inserts the scan into the
-  voxel map with the meshes drawn into the camera's image by `occupancy_map::MeshFilter`
-  at the settings it is given, the URDF root at the origin of the scan's frame: each point
-  goes in by the label the filter gives it, a hit marking its voxel, a point cut out
-  clearing its ray and its voxel, and a point ignored changing nothing.
+  voxel map with the meshes drawn into the image of the depth stream of the lens it is
+  given by `occupancy_map::MeshFilter` at the settings it is given, the URDF root at the
+  origin of the scan's frame: each point goes in by the label the filter gives it, a hit
+  marking its voxel, a point cut out clearing its ray and its voxel, and a point ignored
+  changing nothing.
 
 ## A valid state
 
@@ -744,11 +744,3 @@ The departures from MoveIt, measured on that scenario:
   paths that MoveIt's dense probe, a state every 1e-3 rad, finds in contact nowhere and 2
   cm or more from the objects and the octomap passes this crate's check: the 16.6 mm a
   link reads nearer than FCL, and the 1 mm the check holds, rounded up.
-- MoveIt's shape mask grows a box and a cylinder by sharp planes, and a mesh as its convex
-  hull with each vertex moved the offset out from the hull's center, so a face moves out
-  by less than the offset; this crate rounds a primitive's edges, keeps a mesh concave and
-  grows it by the offset all round. At a scale of 1, a probe this crate's cut-out holds
-  and MoveIt's does not lies within the offset of a mesh. Of the scenario's 132 probes,
-  MoveIt's mask holds 3 that this crate's cut-out does not and this crate's none that
-  MoveIt's does not at no padding, none and 4 at an offset of 4 cm, and 1 and 2 at a scale
-  of 1.2 and an offset of 2 cm.

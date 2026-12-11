@@ -4,8 +4,8 @@
 //! wound and normal facing out; an STL element's vertices merge within 0.1 mm as MoveIt
 //! merges a link's, each triangle keeping its winding; a mesh element stands where its
 //! surface does, scaled and moved by its origin; a mirrored mesh element winds outward;
-//! and each piece of a chain, of a part it carries and of the body, and each shape, holds
-//! the mesh of its element, a shape's unmerged.
+//! and each piece of a chain and of a part it carries, each link of the body, and each
+//! shape, holds the mesh of its element, a shape's unmerged.
 
 use chain_kinematics::{ChainSpec, JointSelection};
 use collision_geometry::chain::{BodyGeometry, ChainGeometry};

@@ -1,10 +1,8 @@
 //! The collision geometry of an arm. The reference is MoveIt: its robot model names the
-//! links with collision geometry that the arm carries and the center it grows each of
-//! their bodies about, its robot state, posed at each configuration of the arm, gives the
-//! global transform of each carried link, and its robot filter, the bodies of those links
-//! grown by a padding, tells whether each probe point lies inside them; CHOMP's collision
-//! checker gives the collision spheres of each carried link at each of the scenario's
-//! sphere paddings.
+//! links with collision geometry that the arm carries, its robot state, posed at each
+//! configuration of the arm, gives the global transform of each carried link, and CHOMP's
+//! collision checker gives the collision spheres of each carried link at each of the
+//! scenario's sphere paddings.
 
 use crate::{Kind, LinkPose, Robot, read_reference, read_robot, read_scenario, scenario_names};
 use robot_description::Arm;
@@ -18,28 +16,17 @@ enum ThisKind {
     ChainCollision,
 }
 
-/// A robot, the paddings to grow its links by, the paddings of their collision spheres,
-/// and the arms of it to pose.
+/// A robot, the paddings of its links' collision spheres, and the arms of it to pose.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scenario {
     kind: ThisKind,
     /// The robot's model directory, relative to the repository root.
     description: String,
-    paddings: Vec<Padding>,
     /// The paddings, in meters, that CHOMP's collision checker grows each link's bodies
     /// by before it places their collision spheres.
     sphere_paddings: Vec<f64>,
     arms: Vec<ArmPosed>,
-}
-
-/// How the robot filter grows each link: MoveIt's padding scale, and its padding offset
-/// in meters.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Padding {
-    pub scale: f64,
-    pub offset: f64,
 }
 
 /// The arm `name` of the description, and the configurations to pose it at, each with
@@ -55,20 +42,10 @@ struct ArmPosed {
 #[serde(deny_unknown_fields)]
 struct Posed {
     positions: Vec<f64>,
-    points: Vec<Probe>,
-}
-
-/// A probe point, in the frame of `link`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Probe {
-    pub link: String,
-    pub position: [f64; 3],
 }
 
 /// For each arm of the scenario, in its order, and each of its configurations: the global
-/// transform of each link the arm carries, in the order of the links, and for each padding,
-/// in its order, whether each probe point lies inside the grown links.
+/// transform of each link the arm carries, in the order of the links.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reference {
@@ -76,26 +53,15 @@ struct Reference {
     arms: Vec<ArmOutput>,
 }
 
-/// An arm's output: the links with collision geometry that MoveIt's arm carries, the
-/// center of each of their bodies, their collision spheres, and one output per
-/// configuration.
+/// An arm's output: the links with collision geometry that MoveIt's arm carries, their
+/// collision spheres, and one output per configuration.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ArmOutput {
     name: String,
     links: Vec<String>,
-    bodies: Vec<Body>,
     spheres: Vec<Vec<Vec<Sphere>>>,
     configurations: Vec<PosedOutput>,
-}
-
-/// A body of MoveIt's robot filter: its link, and the point in the link's frame that
-/// MoveIt grows it about, the mean of a convex mesh's vertices or a primitive's origin.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Body {
-    pub link: String,
-    pub center: [f64; 3],
 }
 
 /// A collision sphere of a link, its center in the link's frame.
@@ -110,7 +76,6 @@ pub struct Sphere {
 #[serde(deny_unknown_fields)]
 struct PosedOutput {
     links: Vec<LinkPose>,
-    inside: Vec<Vec<bool>>,
 }
 
 /// A chain collision scenario paired with its reference output.
@@ -118,42 +83,35 @@ pub struct Cases {
     /// The scenario's file name under `scenarios/`, without `.json`.
     pub name: String,
     pub robot: Robot,
-    pub paddings: Vec<Padding>,
     pub sphere_paddings: Vec<f64>,
     pub arms: Vec<ArmCase>,
 }
 
 /// An arm of the robot, the chain from the URDF root to its grasp link that its joints
 /// drive in their order, which carries `links`, the links with collision geometry that
-/// MoveIt's arm carries, whose bodies, in the order of the links and of each link's
-/// collision elements, are `bodies`.
+/// MoveIt's arm carries.
 pub struct ArmCase {
     pub arm: Arm,
     pub links: Vec<String>,
-    pub bodies: Vec<Body>,
     /// For each sphere padding, in its order, the collision spheres of each link, in the
     /// order of the links.
     pub spheres: Vec<Vec<Vec<Sphere>>>,
     pub configurations: Vec<Configuration>,
 }
 
-/// One configuration of an arm, its probe points, and MoveIt's answers at it.
+/// One configuration of an arm, and the pose MoveIt gives each link the arm carries at it.
 pub struct Configuration {
     /// One position per joint of the arm, in its order.
     pub positions: Vec<f64>,
     /// The pose of each link the arm carries, in the order of its links.
     pub links: Vec<LinkPose>,
-    pub probes: Vec<Probe>,
-    /// For each padding, in its order, whether each probe lies inside the grown links.
-    pub inside: Vec<Vec<bool>>,
 }
 
 impl Cases {
     /// Every chain collision scenario under `scenarios/`, in the order of their names,
-    /// each paired with its reference output: each arm's output names a body of a carried
-    /// link with each center, holds the spheres of each link for each sphere padding, and
-    /// one output per arm and per configuration, which holds one pose per carried link and
-    /// one answer per padding and per probe.
+    /// each paired with its reference output: each arm's output holds the spheres of each
+    /// link for each sphere padding, and one output per arm and per configuration, which
+    /// holds one pose per carried link.
     pub fn load_all() -> Vec<Self> {
         scenario_names(Kind::ChainCollision)
             .into_iter()
@@ -165,7 +123,6 @@ impl Cases {
         let Scenario {
             kind: ThisKind::ChainCollision,
             description,
-            paddings,
             sphere_paddings,
             arms,
         } = read_scenario(&name);
@@ -180,14 +137,12 @@ impl Cases {
             .zip(outputs)
             .map(|(posed, output)| {
                 let arm = robot.arm(&name, &posed.name);
-                let counts = (paddings.len(), sphere_paddings.len());
-                pair(&name, counts, arm, posed, output)
+                pair(&name, sphere_paddings.len(), arm, posed, output)
             })
             .collect();
         Cases {
             name,
             robot,
-            paddings,
             sphere_paddings,
             arms,
         }
@@ -195,11 +150,10 @@ impl Cases {
 }
 
 /// The arm `arm` of the scenario `name`, posed as `posed`, paired with its output: one
-/// answer per padding of the scenario's `paddings` and one set of spheres per sphere
-/// padding of its `sphere_paddings`.
+/// set of spheres per sphere padding of the scenario's `sphere_paddings`.
 fn pair(
     name: &str,
-    (paddings, sphere_paddings): (usize, usize),
+    sphere_paddings: usize,
     arm: Arm,
     posed: ArmPosed,
     output: ArmOutput,
@@ -210,13 +164,6 @@ fn pair(
         "{context}: the arms are in one order"
     );
     let links = output.links;
-    for body in &output.bodies {
-        assert!(
-            links.contains(&body.link),
-            "{context}: the body of {} belongs to a carried link",
-            body.link
-        );
-    }
     assert_eq!(
         output.spheres.len(),
         sphere_paddings,
@@ -248,30 +195,15 @@ fn pair(
             );
             let linked: Vec<&str> = output.links.iter().map(|pose| pose.link.as_str()).collect();
             assert_eq!(linked, links, "{context}: one pose per carried link");
-            assert_eq!(
-                output.inside.len(),
-                paddings,
-                "{context}: one answer per padding"
-            );
-            for answers in &output.inside {
-                assert_eq!(
-                    answers.len(),
-                    posed.points.len(),
-                    "{context}: one answer per probe"
-                );
-            }
             Configuration {
                 positions: posed.positions,
                 links: output.links,
-                probes: posed.points,
-                inside: output.inside,
             }
         })
         .collect();
     ArmCase {
         arm,
         links,
-        bodies: output.bodies,
         spheres: output.spheres,
         configurations,
     }
@@ -281,7 +213,7 @@ fn pair(
 mod tests {
     use super::*;
 
-    /// SO-101's arm, and a configuration of it posing one probe.
+    /// SO-101's arm, and its zero configuration.
     fn so101_arm() -> (Arm, ArmPosed) {
         let arm = robot_description::model("so101")
             .expect("a bundled model")
@@ -292,35 +224,16 @@ mod tests {
             name: arm.name.clone(),
             configurations: vec![Posed {
                 positions: vec![0.0; arm.joints.len()],
-                points: vec![Probe {
-                    link: "l".into(),
-                    position: [0.0; 3],
-                }],
             }],
         };
         (arm, posed)
-    }
-
-    /// An output of `arm` at its configuration of `so101_arm`, which answers `inside` for
-    /// each padding.
-    fn output_of(arm: &Arm, inside: Vec<Vec<bool>>) -> ArmOutput {
-        ArmOutput {
-            name: arm.name.clone(),
-            links: vec![],
-            bodies: vec![],
-            spheres: vec![],
-            configurations: vec![PosedOutput {
-                links: vec![],
-                inside,
-            }],
-        }
     }
 
     #[test]
     fn a_scenario_of_another_kind_is_refused() {
         let scenario = |kind: &str| {
             format!(
-                r#"{{"kind": "{kind}", "description": "d", "paddings": [], "sphere_paddings": [], "arms": []}}"#
+                r#"{{"kind": "{kind}", "description": "d", "sphere_paddings": [], "arms": []}}"#
             )
         };
         assert!(serde_json::from_str::<Scenario>(&scenario("forward_kinematics")).is_err());
@@ -328,25 +241,16 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "one answer per probe")]
-    fn an_output_missing_an_answer_does_not_pair() {
-        let (arm, posed) = so101_arm();
-        let output = output_of(&arm, vec![vec![]]);
-        pair("scenario", (1, 0), arm, posed, output);
-    }
-
-    #[test]
-    #[should_panic(expected = "the body of l belongs to a carried link")]
-    fn a_body_of_a_link_the_arm_does_not_carry_does_not_pair() {
+    #[should_panic(expected = "one pose per carried link")]
+    fn an_output_missing_a_pose_does_not_pair() {
         let (arm, posed) = so101_arm();
         let output = ArmOutput {
-            bodies: vec![Body {
-                link: "l".into(),
-                center: [0.0; 3],
-            }],
-            ..output_of(&arm, vec![vec![true]])
+            name: arm.name.clone(),
+            links: vec!["l".into()],
+            spheres: vec![],
+            configurations: vec![PosedOutput { links: vec![] }],
         };
-        pair("scenario", (1, 0), arm, posed, output);
+        pair("scenario", 0, arm, posed, output);
     }
 
     #[test]
