@@ -98,6 +98,11 @@ def move_halted() -> MoveResult:
     return move_refused(HALT, "halted")
 
 
+def check_halted() -> MoveCheck:
+    """A check that the backbone refused while the stack is halted."""
+    return MoveCheck(False, f"check_arm_move failed with halted: {HALT}", failure_kind="halted")
+
+
 def gripped(opening: float) -> GripResult:
     """A gripper move that completed, the jaws standing at `opening`."""
     return GripResult(MoveEnd.COMPLETED, settled=True, final_opening=opening)

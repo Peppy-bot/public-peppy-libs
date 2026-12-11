@@ -42,8 +42,15 @@ CANCEL_TIMEOUT_S = 3.0
 CHECK_TIMEOUT_S = 5.0
 # The time each service of the planner gets to answer.
 PLANNER_SERVICE_TIMEOUT_S = 5.0
-# The kind limb_motion refuses a move with while the stack is halted.
+# The kind limb_motion refuses a move and a check with while the stack is
+# halted.
 HALTED = "halted"
+
+
+def _refused_halted(failure_kind: str) -> bool:
+    """Whether the limb_motion `failure_kind` of a refusal says that a halt
+    of the stack refused it: a move or a check it ends is stopped."""
+    return failure_kind == HALTED
 
 
 class MoveEnd(StrEnum):
@@ -91,8 +98,8 @@ class Moved:
     def stopped(self) -> bool:
         """A stop or a halt of the stack ended the move: a cancel ended it,
         or the backbone refused it with `halted` while the stack is
-        halted."""
-        return self.cancelled or self.failure_kind == HALTED
+        halted (`_refused_halted`)."""
+        return self.cancelled or _refused_halted(self.failure_kind)
 
     @property
     def words(self) -> str:
@@ -173,11 +180,20 @@ class MoveCheck:
     """check_arm_move's answer: whether a move_arm goal with the same
     fields has a plan from where the arm is commanded now, why it has none,
     and the time the move would take. A check that failed or got no answer
-    is not reachable, and `reason` says why."""
+    is not reachable, and `reason` says why. `failure_kind` is the
+    limb_motion kind of a check that failed, such as "halted", and empty
+    otherwise."""
 
     reachable: bool
     reason: str = ""
     duration_s: float = 0.0
+    failure_kind: str = ""
+
+    @property
+    def stopped(self) -> bool:
+        """A halt of the stack ended the check: the backbone refused it with
+        `halted` (`_refused_halted`)."""
+        return _refused_halted(self.failure_kind)
 
 
 @dataclass(frozen=True)
@@ -430,7 +446,9 @@ class Robot:
         """Whether `move_arm` with the same pose and duration has a plan from
         where the arm is commanded now. A check that fails, or that
         gets no answer within `CHECK_TIMEOUT_S`, is reported as not
-        reachable, with the reason."""
+        reachable, with the reason; one that fails keeps its kind, and the
+        backbone's refusal with `halted` while the stack is halted is
+        `stopped`."""
         request = self._check_arm_move.Request(
             **self._arm_move_fields(self._check_arm_move.RequestTarget, arm, position, orientation, duration_s)
         )
@@ -439,7 +457,8 @@ class Robot:
                 self._node_runner, self._check_arm_move.bound_producer(self._node_runner), request, CHECK_TIMEOUT_S
             )
         except self._check_arm_move.Failure as failure:
-            return MoveCheck(False, f"check_arm_move failed with {failure.kind.value}: {failure.message}")
+            kind = failure.kind.value
+            return MoveCheck(False, f"check_arm_move failed with {kind}: {failure.message}", failure_kind=kind)
         except Exception as error:
             return MoveCheck(False, f"check_arm_move gave no answer: {error!r}")
         data = answer.data
