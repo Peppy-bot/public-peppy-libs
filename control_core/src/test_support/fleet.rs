@@ -1,27 +1,44 @@
-//! The fleet of robot_leases.v1 that a node's harness tests script, as the
-//! node's follow of `changes` and its `check_move` read it: one robot, the
-//! halt, and the lease of the robot by another client, at a revision that
-//! each step moves on, as the daemon's fleet book moves it (peppy
-//! `crates/core-node-internal/src/services/fleet/book.rs`). The macros
-//! [`serve_fleet_changes!`](crate::serve_fleet_changes) and
-//! [`serve_fleet_check_move!`](crate::serve_fleet_check_move) serve it on the
-//! fleet mock of the node's harness.
+//! The fleet of robot_leases.v1 that a node's harness tests script, by the
+//! rules of the daemon's fleet book (peppy
+//! `crates/core-node-internal/src/services/fleet/book.rs`): the stack it
+//! lists ([`ScriptedStack`]), its robots, the lease of each robot and the
+//! halt, at a revision that each step moves on; and the stack's client, the
+//! node under test, whose calls of robot_leases.v1 it answers. One macro per
+//! member serves it on the fleet mock of the node's harness:
+//! [`serve_fleet_changes!`](crate::serve_fleet_changes),
+//! [`serve_fleet_check_move!`](crate::serve_fleet_check_move),
+//! [`serve_fleet_take!`](crate::serve_fleet_take),
+//! [`serve_fleet_release!`](crate::serve_fleet_release),
+//! [`serve_fleet_open!`](crate::serve_fleet_open),
+//! [`serve_fleet_close!`](crate::serve_fleet_close),
+//! [`serve_fleet_lease!`](crate::serve_fleet_lease),
+//! [`serve_fleet_list!`](crate::serve_fleet_list) and
+//! [`serve_fleet_contract!`](crate::serve_fleet_contract).
 //!
 //! Each follow of `changes` gives the listing of the fleet as it stands, then
 //! each later step in order. A loss ([`ScriptedFleet::lose_follow`]) ends
 //! each follow that runs once it has given the steps the feed lets through,
 //! and the node's next goal starts a follow at the listing of that moment. A
 //! hold of the feed ([`ScriptedFleet::hold_feed`]) keeps the steps made under
-//! it from every follow that runs until its release, and `check_move`
+//! it from every follow that runs until its release, and every other member
 //! answers from the newest step: a test holds the feed to make a change the
 //! node has not heard. A silent fleet ([`ScriptedFleet::silence`]) gives each follow it
 //! starts nothing, until it answers again
 //! ([`ScriptedFleet::answer_again`]) and ends each such follow as lost.
-//! `check_move` keeps each request it answers ([`ScriptedFleet::asked`]).
+//!
+//! The client takes, releases, opens and closes leases by the daemon's
+//! rules, and each `lease` goal of the client gives the end of each of its
+//! leases that the fleet ends: a halt ends every lease, and
+//! [`ScriptedFleet::end_lease`] one. A release ends the client's lease with
+//! no event. The fleet keeps each call of the client in order
+//! ([`ScriptedFleet::calls`]), and each request of `check_move`
+//! ([`ScriptedFleet::asked`]).
+
+use std::collections::BTreeMap;
 
 use tokio::sync::watch;
 
-use crate::robot_leases::{ChangeKind, MoveRefusalKind};
+use crate::robot_leases::{ChangeKind, LeaseEventKind, MoveRefusalKind};
 
 /// How long a mock waits for the next request or goal of the node: longer
 /// than any test.
@@ -33,20 +50,170 @@ pub const FOLLOW_LOST: &str = "the scripted fleet lost the follow";
 /// The reason the fleet ends a follow that the node cancels with.
 pub const FOLLOW_CANCELLED: &str = "the node cancelled the follow";
 
-/// The lease of the robot by another client: its holder and its name.
+/// The reason each `lease` goal of the client ends cancelled with at
+/// [`ScriptedFleet::end_lease_goal`], as a daemon that starts again ends
+/// the goals of its clients.
+pub const LEASE_GOAL_ENDED: &str = "the daemon ended the lease goal (by tests)";
+
+/// The reason the fleet ends a `lease` goal that the node cancels with.
+pub const LEASE_GOAL_CANCELLED: &str = "the node cancelled the lease goal";
+
+/// The message of each close that the fleet refuses after
+/// [`ScriptedFleet::refuse_closes`], as `attempt_failed`.
+pub const CLOSE_REFUSED: &str = "the daemon did not close the lease";
+
+/// Whether a robot is a physical one or a simulation of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RobotKind {
+    Simulated,
+    Physical,
+}
+
+impl RobotKind {
+    /// The value the listing names it by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Simulated => "simulated",
+            Self::Physical => "physical",
+        }
+    }
+}
+
+/// An instance a robot runs: its name in the copy of the robot, its id, and
+/// its node with the node's tag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptedInstance {
+    pub name: String,
+    pub id: String,
+    pub node: String,
+    pub node_tag: String,
+}
+
+/// A contract a robot implements: its name, tag and pin, and the names of
+/// the instances that implement it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptedContract {
+    pub name: String,
+    pub tag: String,
+    pub sha256: String,
+    pub instances: Vec<String>,
+}
+
+/// A robot the fleet lists, on the wall clock and running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptedRobot {
+    pub name: String,
+    pub kind: RobotKind,
+    pub instances: Vec<ScriptedInstance>,
+    pub contracts: Vec<ScriptedContract>,
+}
+
+impl ScriptedRobot {
+    /// The simulated robot `name`, with no instance and no contract.
+    pub fn named(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind: RobotKind::Simulated,
+            instances: Vec::new(),
+            contracts: Vec::new(),
+        }
+    }
+
+    /// Whether the robot runs the instance `id`.
+    fn runs(&self, id: &str) -> bool {
+        self.instances.iter().any(|instance| instance.id == id)
+    }
+}
+
+/// The document of a contract the stack lists: its name, tag and pin, and
+/// its text, which `contract` gives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptedDocument {
+    pub name: String,
+    pub tag: String,
+    pub sha256: String,
+    pub document: String,
+}
+
+/// A node the stack runs on its one machine: its name and tag, and the
+/// manifest pin and the commit of its build there. The listing gives it each
+/// instance of its name and tag that a robot runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptedNode {
+    pub name: String,
+    pub tag: String,
+    pub manifest_sha256: String,
+    pub commit: String,
+}
+
+/// What the stack launched, which no step changes: the machine of its
+/// daemon, of its robots and of every client, the peppy version it runs, its
+/// client (the id of the node under test, which takes leases), and the
+/// documents and nodes it lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptedStack {
+    pub core_node: String,
+    pub version: String,
+    pub client: Option<String>,
+    pub documents: Vec<ScriptedDocument>,
+    pub nodes: Vec<ScriptedNode>,
+}
+
+impl Default for ScriptedStack {
+    /// The stack of the launcher `tests` on the machine `tests`, a peppy
+    /// build that is no release (`unknown`), with no client, document or
+    /// node.
+    fn default() -> Self {
+        Self {
+            core_node: "tests".to_owned(),
+            version: "unknown".to_owned(),
+            client: None,
+            documents: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+}
+
+/// The lease of `robot`, held by the client `holder` under `name`, which the
+/// holder opened for any client to move the robot when `open`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptedLease {
+    pub robot: String,
     pub holder: String,
     pub name: String,
+    pub open: bool,
 }
 
 /// How the fleet stands: its revision, the client that halted the stack
-/// while it is halted, and the lease of the robot by another client.
+/// while it is halted, the robots it lists, and their leases.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FleetState {
     pub revision: u64,
     pub halted_by: Option<String>,
-    pub lease: Option<ScriptedLease>,
+    pub robots: Vec<ScriptedRobot>,
+    pub leases: Vec<ScriptedLease>,
+}
+
+impl FleetState {
+    /// The lease of `robot`, if one is held.
+    pub fn lease_of(&self, robot: &str) -> Option<&ScriptedLease> {
+        self.leases.iter().find(|lease| lease.robot == robot)
+    }
+
+    /// The robot of a request of `check_move`: the robot it names, or the
+    /// robot that runs the instance it names. A harness binds the node under
+    /// test outside any copy, so a fleet of one robot answers every instance
+    /// for that robot.
+    fn robot_of(&self, ask: &MoveAsk) -> Option<String> {
+        match (ask, self.robots.as_slice()) {
+            (MoveAsk::Robot(robot), _) => Some(robot.clone()),
+            (MoveAsk::Instance(_), [only]) => Some(only.name.clone()),
+            (MoveAsk::Instance(id), robots) => robots
+                .iter()
+                .find(|robot| robot.runs(id))
+                .map(|robot| robot.name.clone()),
+        }
+    }
 }
 
 /// A feedback of `changes`: the change, its robot (empty for the listing
@@ -72,6 +239,24 @@ pub struct ScriptedRefusal {
     pub message: String,
 }
 
+/// The failure kind of a refusal of a take, a release, an open or a close
+/// of the client, by robot_leases' failure kinds of those members.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseRefusalKind {
+    Halted,
+    Leased,
+    NotLeased,
+    AttemptFailed,
+}
+
+/// A refusal of a take, a release, an open or a close of the client: its
+/// failure kind and its message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseRefusal {
+    pub kind: LeaseRefusalKind,
+    pub message: String,
+}
+
 /// A request of `check_move`: the instance or the robot it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MoveAsk {
@@ -94,6 +279,13 @@ impl MoveAsk {
             ),
         }
     }
+
+    /// The instance or the robot it names.
+    fn target(&self) -> &str {
+        match self {
+            Self::Instance(target) | Self::Robot(target) => target,
+        }
+    }
 }
 
 /// An answer of `check_move`: its refusal, `None` when it allows the move,
@@ -104,9 +296,26 @@ pub struct MoveAnswer {
     pub revision: u64,
 }
 
+/// A feedback of the client's `lease` goal: its event, its robot, and its
+/// cause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseEvent {
+    pub event: LeaseEventKind,
+    pub robot: String,
+    pub cause: String,
+}
+
+/// What a `lease` goal of the client gives next: an event, or the end of
+/// the goal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseGoalStep {
+    Event(LeaseEvent),
+    Ended,
+}
+
 #[derive(Debug)]
 struct Script {
-    robot: String,
+    stack: ScriptedStack,
     /// Every step since the fleet opened, its opening listing first.
     steps: Vec<FleetStep>,
     /// The first step that a hold of the feed keeps from the follows, while
@@ -122,6 +331,20 @@ struct Script {
     answers: u64,
     /// Each request of `check_move` so far, in order.
     asks: Vec<MoveAsk>,
+    /// Each call of the client so far, in order.
+    calls: Vec<String>,
+    /// How the client's last lease of each robot ended, by robot.
+    endings: BTreeMap<String, String>,
+    /// Every event for the client's `lease` goals, in order.
+    lease_events: Vec<LeaseEvent>,
+    /// The ends of the client's `lease` goals so far.
+    lease_goal_ends: u64,
+    /// The client's `lease` goals that run.
+    lease_goals: u64,
+    /// Whether the fleet refuses each close.
+    closes_refused: bool,
+    /// Whether each lease the client takes ends right after its take.
+    leases_end_at_take: bool,
 }
 
 impl Script {
@@ -137,6 +360,93 @@ impl Script {
             .expect("the fleet opens with its listing")
             .state
     }
+
+    /// The client: the node under test.
+    fn client(&self) -> &str {
+        self.stack
+            .client
+            .as_deref()
+            .expect("the stack of a fleet that serves the client's calls names its client")
+    }
+
+    /// Makes the step of `change` to `robot` that `after` gives from the
+    /// newest state, at the next revision.
+    fn step(&mut self, change: ChangeKind, robot: &str, after: impl FnOnce(&mut FleetState)) {
+        let mut state = self.newest().clone();
+        after(&mut state);
+        state.revision += 1;
+        self.steps.push(FleetStep {
+            change,
+            robot: robot.to_owned(),
+            state,
+        });
+    }
+
+    /// Ends the lease of `robot` for `cause`; a lease of the client ends
+    /// with an event of its `lease` goals when `told`.
+    fn end_lease(&mut self, robot: &str, cause: &str, told: bool) {
+        let holder = self
+            .newest()
+            .lease_of(robot)
+            .unwrap_or_else(|| panic!("robot `{robot}` has no lease to end"))
+            .holder
+            .clone();
+        if self.stack.client.as_deref() == Some(holder.as_str()) {
+            self.endings
+                .insert(robot.to_owned(), format!("its lease ended: {cause}"));
+            if told {
+                self.lease_events.push(LeaseEvent {
+                    event: LeaseEventKind::LeaseEnd,
+                    robot: robot.to_owned(),
+                    cause: cause.to_owned(),
+                });
+            }
+        }
+        self.step(ChangeKind::LeaseEnd, robot, |state| {
+            state.leases.retain(|lease| lease.robot != robot);
+        });
+    }
+
+    /// The refusal of the client, which holds no lease of `robot`, with how
+    /// its last lease of the robot ended.
+    fn not_leased(&self, robot: &str) -> String {
+        let how = self
+            .endings
+            .get(robot)
+            .map_or("it never held the lease", String::as_str);
+        format!("{} holds no lease of robot `{robot}`: {how}", self.client())
+    }
+
+    /// The refusal of `what` during a halt, in the daemon's words.
+    fn halted(&self, what: &str) -> Option<LeaseRefusal> {
+        let by = self.newest().halted_by.as_ref()?;
+        Some(LeaseRefusal {
+            kind: LeaseRefusalKind::Halted,
+            message: format!(
+                "the stack is halted (by {by}), so {what} is refused until the halt is cleared"
+            ),
+        })
+    }
+
+    /// The client's lease of `robot`, or the refusal that it holds none.
+    fn held(&self, robot: &str) -> Result<&ScriptedLease, LeaseRefusal> {
+        self.newest()
+            .lease_of(robot)
+            .filter(|lease| lease.holder == self.client())
+            .ok_or_else(|| LeaseRefusal {
+                kind: LeaseRefusalKind::NotLeased,
+                message: self.not_leased(robot),
+            })
+    }
+}
+
+/// The refusal of a move of `robot` by a client other than the holder of
+/// `lease`, in the daemon's words.
+fn leased_by_another(robot: &str, lease: &ScriptedLease) -> String {
+    format!(
+        "robot `{robot}` is leased by {} under the name `{}`",
+        lease.holder, lease.name
+    )
 }
 
 /// The fleet of a test. Clones share one fleet.
@@ -144,20 +454,27 @@ impl Script {
 pub struct ScriptedFleet(watch::Sender<Script>);
 
 impl ScriptedFleet {
-    /// The fleet of `robot` at its first revision, with no halt and no
-    /// lease.
+    /// The fleet of `robot` on [`ScriptedStack::default`], at its first
+    /// revision, with no halt and no lease.
     pub fn open(robot: &str) -> Self {
+        Self::launch(ScriptedStack::default(), vec![ScriptedRobot::named(robot)])
+    }
+
+    /// The fleet of `robots` on `stack`, at its first revision, with no halt
+    /// and no lease.
+    pub fn launch(stack: ScriptedStack, robots: Vec<ScriptedRobot>) -> Self {
         let opening = FleetStep {
             change: ChangeKind::Listing,
             robot: String::new(),
             state: FleetState {
                 revision: 1,
                 halted_by: None,
-                lease: None,
+                robots,
+                leases: Vec::new(),
             },
         };
         Self(watch::Sender::new(Script {
-            robot: robot.to_owned(),
+            stack,
             steps: vec![opening],
             held_from: None,
             losses: 0,
@@ -165,67 +482,211 @@ impl ScriptedFleet {
             silent: false,
             answers: 0,
             asks: Vec::new(),
+            calls: Vec::new(),
+            endings: BTreeMap::new(),
+            lease_events: Vec::new(),
+            lease_goal_ends: 0,
+            lease_goals: 0,
+            closes_refused: false,
+            leases_end_at_take: false,
         }))
     }
 
-    /// The robot of the fleet.
+    /// The first robot of the fleet.
     pub fn robot(&self) -> String {
-        self.0.borrow().robot.clone()
+        self.now()
+            .robots
+            .first()
+            .expect("the fleet lists a robot")
+            .name
+            .clone()
+    }
+
+    /// What the stack launched.
+    pub fn stack(&self) -> ScriptedStack {
+        self.0.borrow().stack.clone()
     }
 
     /// How the fleet stands now, the steps the feed holds included.
-    fn now(&self) -> FleetState {
+    pub fn now(&self) -> FleetState {
         self.0.borrow().newest().clone()
     }
 
-    /// Halts the stack for `by`, which ends the lease of the robot after
-    /// it; a halted stack changes nothing.
+    /// Resolves once the fleet stands as `condition` holds, with how it
+    /// stands then.
+    pub async fn stands(&self, condition: impl Fn(&FleetState) -> bool) -> FleetState {
+        self.0
+            .subscribe()
+            .wait_for(|script| condition(script.newest()))
+            .await
+            .map(|script| script.newest().clone())
+            .expect("the fleet holds the sender of the receiver it waits on")
+    }
+
+    /// Halts the stack for `by`, which ends every lease after it, each
+    /// lease of the client with an event of its `lease` goals; a halted
+    /// stack changes nothing.
     pub fn halt(&self, by: &str) {
-        if self.now().halted_by.is_some() {
-            return;
-        }
-        self.step(ChangeKind::HaltStart, |state| FleetState {
-            halted_by: Some(by.to_owned()),
-            ..state
-        });
-        if self.now().lease.is_some() {
-            self.step(ChangeKind::LeaseEnd, |state| FleetState {
-                lease: None,
-                ..state
+        self.0.send_modify(|script| {
+            if script.newest().halted_by.is_some() {
+                return;
+            }
+            script.step(ChangeKind::HaltStart, "", |state| {
+                state.halted_by = Some(by.to_owned());
             });
-        }
+            let cause = format!("the stack is halted (by {by})");
+            let robots: Vec<String> = script
+                .newest()
+                .leases
+                .iter()
+                .map(|lease| lease.robot.clone())
+                .collect();
+            for robot in robots {
+                script.end_lease(&robot, &cause, true);
+            }
+        });
     }
 
     /// Ends the halt; a stack that is not halted changes nothing.
     pub fn clear_halt(&self) {
-        if self.now().halted_by.is_none() {
-            return;
-        }
-        self.step(ChangeKind::HaltEnd, |state| FleetState {
-            halted_by: None,
-            ..state
+        self.0.send_modify(|script| {
+            if script.newest().halted_by.is_none() {
+                return;
+            }
+            script.step(ChangeKind::HaltEnd, "", |state| state.halted_by = None);
         });
     }
 
-    /// Another client, `holder`, takes the lease of the robot under `name`.
+    /// Another client, `holder`, takes the lease of the first robot under
+    /// `name` ([`ScriptedFleet::start_lease_of`]).
+    pub fn start_lease(&self, holder: &str, name: &str) {
+        self.start_lease_of(&self.robot(), holder, name);
+    }
+
+    /// Another client, `holder`, takes the lease of `robot` under `name`.
     /// The daemon refuses every lease during a halt, and a lease while
     /// another one holds changes holder, so a test that scripts either
     /// fails.
-    pub fn start_lease(&self, holder: &str, name: &str) {
-        let now = self.now();
-        assert!(
-            now.halted_by.is_none(),
-            "the daemon refuses every lease during a halt"
-        );
-        assert!(now.lease.is_none(), "the robot's lease is held already");
-        let lease = ScriptedLease {
-            holder: holder.to_owned(),
-            name: name.to_owned(),
-        };
-        self.step(ChangeKind::LeaseStart, |state| FleetState {
-            lease: Some(lease),
-            ..state
+    pub fn start_lease_of(&self, robot: &str, holder: &str, name: &str) {
+        self.0.send_modify(|script| {
+            let now = script.newest();
+            assert!(
+                now.halted_by.is_none(),
+                "the daemon refuses every lease during a halt"
+            );
+            assert!(
+                now.lease_of(robot).is_none(),
+                "the robot's lease is held already"
+            );
+            let lease = ScriptedLease {
+                robot: robot.to_owned(),
+                holder: holder.to_owned(),
+                name: name.to_owned(),
+                open: false,
+            };
+            script.step(ChangeKind::LeaseStart, robot, |state| {
+                state.leases.push(lease);
+            });
         });
+    }
+
+    /// The holder of the lease of `robot` opens it for any client to move
+    /// the robot; an open lease changes nothing.
+    pub fn open_lease(&self, robot: &str) {
+        self.set_open(robot, true);
+    }
+
+    /// The holder of the lease of `robot` closes it; a closed lease changes
+    /// nothing.
+    pub fn close_lease(&self, robot: &str) {
+        self.set_open(robot, false);
+    }
+
+    fn set_open(&self, robot: &str, open: bool) {
+        self.0.send_modify(|script| {
+            let lease = script
+                .newest()
+                .lease_of(robot)
+                .unwrap_or_else(|| panic!("robot `{robot}` has no lease to open or close"));
+            if lease.open == open {
+                return;
+            }
+            let change = match open {
+                true => ChangeKind::LeaseOpen,
+                false => ChangeKind::LeaseClose,
+            };
+            script.step(change, robot, |state| {
+                state
+                    .leases
+                    .iter_mut()
+                    .filter(|lease| lease.robot == robot)
+                    .for_each(|lease| lease.open = open);
+            });
+        });
+    }
+
+    /// Ends the lease of `robot` for `cause`, as a stack reset does: a lease
+    /// of the client ends with an event of its `lease` goals. A test that
+    /// ends a lease no client holds fails.
+    pub fn end_lease(&self, robot: &str, cause: &str) {
+        self.0
+            .send_modify(|script| script.end_lease(robot, cause, true));
+    }
+
+    /// `robot` joins the stack. A robot of the same name on the stack fails
+    /// the test.
+    pub fn join(&self, robot: ScriptedRobot) {
+        self.0.send_modify(|script| {
+            let name = robot.name.clone();
+            assert!(
+                script
+                    .newest()
+                    .robots
+                    .iter()
+                    .all(|listed| listed.name != name),
+                "robot `{name}` is on the stack already"
+            );
+            script.step(ChangeKind::Join, &name, |state| state.robots.push(robot));
+        });
+    }
+
+    /// The robot `name` leaves the stack. A test that removes a robot it
+    /// does not list, or one with a lease, fails.
+    pub fn leave(&self, name: &str) {
+        self.0.send_modify(|script| {
+            let now = script.newest();
+            assert!(
+                now.robots.iter().any(|robot| robot.name == name),
+                "robot `{name}` is not on the stack"
+            );
+            assert!(
+                now.lease_of(name).is_none(),
+                "robot `{name}` leaves with no lease: end its lease first"
+            );
+            script.step(ChangeKind::Removal, name, |state| {
+                state.robots.retain(|robot| robot.name != name);
+            });
+        });
+    }
+
+    /// The fleet refuses each close of the client from now on, with
+    /// [`CLOSE_REFUSED`].
+    pub fn refuse_closes(&self) {
+        self.0.send_modify(|script| script.closes_refused = true);
+    }
+
+    /// Each lease the client takes from now on ends right after its take
+    /// with no event, as a removal of its robot ends it before the client
+    /// hears of it.
+    pub fn end_leases_at_take(&self) {
+        self.0
+            .send_modify(|script| script.leases_end_at_take = true);
+    }
+
+    /// Ends each `lease` goal of the client that runs, cancelled with
+    /// [`LEASE_GOAL_ENDED`], once it has given its events.
+    pub fn end_lease_goal(&self) {
+        self.0.send_modify(|script| script.lease_goal_ends += 1);
     }
 
     /// Keeps each step made from now on from every follow that runs until
@@ -298,35 +759,67 @@ impl ScriptedFleet {
             .expect("the fleet holds the sender of the receiver it waits on");
     }
 
-    /// Keeps `ask` and gives the answer of `check_move` now, for the robot
-    /// of the fleet whatever `ask` names: refused with `halted` during a
-    /// halt, with `leased` while another client holds the lease of the
-    /// robot, in the daemon's words, and allowed otherwise, at the newest
-    /// revision.
+    /// Starts a `lease` goal of the client: it gives each event for the
+    /// client from now on, until [`ScriptedFleet::end_lease_goal`]. The
+    /// client is a lease holder while one runs.
+    pub fn lease_goal(&self) -> LeaseGoal {
+        let mut started = None;
+        self.0.send_modify(|script| {
+            script.lease_goals += 1;
+            started = Some(LeaseGoal {
+                fleet: self.clone(),
+                next_event: script.lease_events.len(),
+                ends: script.lease_goal_ends,
+            });
+        });
+        started.expect("the goal starts in the step above")
+    }
+
+    /// Keeps `ask` and gives the answer of `check_move` now, at the newest
+    /// revision, by the daemon's rules and in its words: refused with
+    /// `halted` during a halt; for the robot that `ask` names, or that runs
+    /// the instance it names (every instance, in a fleet of one robot),
+    /// allowed under an open lease or one of the client, refused with
+    /// `leased` under any other lease, and, with no lease, refused with
+    /// `not_leased` while a `lease` goal of the client runs and allowed
+    /// otherwise; allowed for an instance that no robot runs.
     pub fn check_move(&self, ask: MoveAsk) -> MoveAnswer {
-        self.0.send_modify(|script| script.asks.push(ask));
-        let script = self.0.borrow();
-        let now = script.newest();
-        let refusal = match (&now.halted_by, &now.lease) {
-            (Some(by), _) => Some(ScriptedRefusal {
-                kind: MoveRefusalKind::Halted,
-                message: format!(
-                    "the stack is halted (by {by}): no move until the halt is cleared"
-                ),
-            }),
-            (None, Some(lease)) => Some(ScriptedRefusal {
-                kind: MoveRefusalKind::Leased,
-                message: format!(
-                    "robot `{}` is leased by {} under the name `{}`",
-                    script.robot, lease.holder, lease.name
-                ),
-            }),
-            (None, None) => None,
-        };
-        MoveAnswer {
-            refusal,
-            revision: now.revision,
-        }
+        let mut answer = None;
+        self.0.send_modify(|script| {
+            script.calls.push(format!("check_move {}", ask.target()));
+            let now = script.newest();
+            let refusal = match (&now.halted_by, now.robot_of(&ask)) {
+                (Some(by), _) => Some(ScriptedRefusal {
+                    kind: MoveRefusalKind::Halted,
+                    message: format!(
+                        "the stack is halted (by {by}): no move until the halt is cleared"
+                    ),
+                }),
+                (None, None) => None,
+                (None, Some(robot)) => match now.lease_of(&robot) {
+                    Some(lease)
+                        if lease.open || script.stack.client.as_ref() == Some(&lease.holder) =>
+                    {
+                        None
+                    }
+                    Some(lease) => Some(ScriptedRefusal {
+                        kind: MoveRefusalKind::Leased,
+                        message: leased_by_another(&robot, lease),
+                    }),
+                    None if script.lease_goals > 0 => Some(ScriptedRefusal {
+                        kind: MoveRefusalKind::NotLeased,
+                        message: script.not_leased(&robot),
+                    }),
+                    None => None,
+                },
+            };
+            answer = Some(MoveAnswer {
+                refusal,
+                revision: now.revision,
+            });
+            script.asks.push(ask);
+        });
+        answer.expect("the check answers in the step above")
     }
 
     /// Each request of `check_move` so far, in order.
@@ -334,25 +827,122 @@ impl ScriptedFleet {
         self.0.borrow().asks.clone()
     }
 
-    /// Makes the step of `change` that `after` gives from the newest state,
-    /// at the next revision.
-    fn step(&self, change: ChangeKind, after: impl FnOnce(FleetState) -> FleetState) {
-        self.0.send_modify(|script| {
-            let state = after(script.newest().clone());
-            let robot = match change {
-                ChangeKind::HaltStart | ChangeKind::HaltEnd => String::new(),
-                _ => script.robot.clone(),
-            };
-            script.steps.push(FleetStep {
-                change,
-                robot,
-                state: FleetState {
-                    revision: state.revision + 1,
-                    ..state
-                },
-            });
-        });
+    /// Each call of the client so far, in order: `take <robot> <name>`,
+    /// `release <robot>`, `open <robot>`, `close <robot>`, and
+    /// `check_move <instance or robot>`.
+    pub fn calls(&self) -> Vec<String> {
+        self.0.borrow().calls.clone()
     }
+
+    /// Serves the client's take of `robot` under `name`, by the daemon's
+    /// rules and in its words: refused with `halted` during a halt and with
+    /// `leased` under another client's lease; a lease of the client changes
+    /// nothing, and a free robot's lease starts.
+    pub fn take(&self, robot: &str, name: &str) -> Result<(), LeaseRefusal> {
+        let mut taken = Ok(());
+        self.0.send_modify(|script| {
+            script.calls.push(format!("take {robot} {name}"));
+            taken = take_by_the_client(script, robot, name);
+        });
+        taken
+    }
+
+    /// Serves the client's release of `robot`: its lease ends with no
+    /// event; refused with `not_leased` when the client holds no lease of
+    /// it.
+    pub fn release(&self, robot: &str) -> Result<(), LeaseRefusal> {
+        let mut released = Ok(());
+        self.0.send_modify(|script| {
+            script.calls.push(format!("release {robot}"));
+            released = script.held(robot).map(drop);
+            if released.is_ok() {
+                let cause = format!("{} released it", script.client());
+                script.end_lease(robot, &cause, false);
+            }
+        });
+        released
+    }
+
+    /// Serves the client's open of its lease of `robot`, by the daemon's
+    /// rules: refused with `halted` during a halt and with `not_leased`
+    /// when the client holds no lease of it.
+    pub fn open_by_the_client(&self, robot: &str) -> Result<(), LeaseRefusal> {
+        let mut opened = Ok(());
+        self.0.send_modify(|script| {
+            script.calls.push(format!("open {robot}"));
+            let what = format!("opening the lease of robot `{robot}`");
+            opened = match script.halted(&what) {
+                Some(refusal) => Err(refusal),
+                None => script.held(robot).map(drop),
+            };
+        });
+        opened?;
+        self.open_lease(robot);
+        Ok(())
+    }
+
+    /// Serves the client's close of its lease of `robot`: refused with
+    /// `not_leased` when the client holds no lease of it, and with
+    /// [`CLOSE_REFUSED`] after [`ScriptedFleet::refuse_closes`].
+    pub fn close_by_the_client(&self, robot: &str) -> Result<(), LeaseRefusal> {
+        let mut closed = Ok(());
+        self.0.send_modify(|script| {
+            script.calls.push(format!("close {robot}"));
+            closed = match script.closes_refused {
+                true => Err(LeaseRefusal {
+                    kind: LeaseRefusalKind::AttemptFailed,
+                    message: CLOSE_REFUSED.to_owned(),
+                }),
+                false => script.held(robot).map(drop),
+            };
+        });
+        closed?;
+        self.close_lease(robot);
+        Ok(())
+    }
+
+    /// The document of the contract `name` at `tag` that the stack lists.
+    pub fn contract(&self, name: &str, tag: &str) -> Option<ScriptedDocument> {
+        self.0
+            .borrow()
+            .stack
+            .documents
+            .iter()
+            .find(|document| document.name == name && document.tag == tag)
+            .cloned()
+    }
+}
+
+/// The client's take of `robot` under `name` in `script`.
+fn take_by_the_client(script: &mut Script, robot: &str, name: &str) -> Result<(), LeaseRefusal> {
+    if let Some(refusal) = script.halted(&format!("a lease of robot `{robot}`")) {
+        return Err(refusal);
+    }
+    let client = script.client().to_owned();
+    match script.newest().lease_of(robot) {
+        Some(lease) if lease.holder == client => return Ok(()),
+        Some(lease) => {
+            return Err(LeaseRefusal {
+                kind: LeaseRefusalKind::Leased,
+                message: leased_by_another(robot, lease),
+            });
+        }
+        None => {}
+    }
+    let lease = ScriptedLease {
+        robot: robot.to_owned(),
+        holder: client,
+        name: name.to_owned(),
+        open: false,
+    };
+    script.endings.remove(robot);
+    script.step(ChangeKind::LeaseStart, robot, |state| {
+        state.leases.push(lease)
+    });
+    if script.leases_end_at_take {
+        script.end_lease(robot, &format!("robot `{robot}` left the stack"), false);
+    }
+    Ok(())
 }
 
 /// One follow of `changes`: its listing, then each later step the feed lets
@@ -404,16 +994,169 @@ impl Follow {
     }
 }
 
+/// One `lease` goal of the client: each event for the client after its
+/// start, until the fleet ends it. The client is no lease holder once every
+/// such goal is dropped.
+#[derive(Debug)]
+pub struct LeaseGoal {
+    fleet: ScriptedFleet,
+    /// The event this goal gives next.
+    next_event: usize,
+    /// The ends of the client's goals before this one started.
+    ends: u64,
+}
+
+impl LeaseGoal {
+    /// The next event for the client, once there is one; the end once the
+    /// fleet ended the goal and the goal has given every event.
+    pub async fn next(&mut self) -> LeaseGoalStep {
+        let (next_event, ends) = (self.next_event, self.ends);
+        let mut script = self.fleet.0.subscribe();
+        let script = script
+            .wait_for(|script| {
+                script.lease_events.len() > next_event || script.lease_goal_ends > ends
+            })
+            .await
+            .expect("the goal holds the sender of the receiver it waits on");
+        let Some(event) = script.lease_events.get(next_event).cloned() else {
+            return LeaseGoalStep::Ended;
+        };
+        drop(script);
+        self.next_event += 1;
+        LeaseGoalStep::Event(event)
+    }
+}
+
+impl Drop for LeaseGoal {
+    fn drop(&mut self) {
+        self.fleet.0.send_modify(|script| script.lease_goals -= 1);
+    }
+}
+
+/// The listing of `state` on `stack`, as the generated type `$listing` of
+/// the node that expands it, built of the generated types of its items: each
+/// robot on the wall clock and running, with its instances and contracts;
+/// every machine, the stack's; and each node with the instances of its name
+/// and tag that the robots run.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __scripted_listing {
+    ($stack:expr, $state:expr, $listing:ident {
+        $robot:ident, $instance:ident, $contract:ident, $lease:ident,
+        $document:ident, $node:ident, $machine:ident, $node_instance:ident $(,)?
+    }) => {{
+        let stack: &$crate::test_support::fleet::ScriptedStack = $stack;
+        let state: &$crate::test_support::fleet::FleetState = $state;
+        let core_node = || ::std::clone::Clone::clone(&stack.core_node);
+        $listing {
+            version: stack.version.clone(),
+            core_node: core_node(),
+            launcher: "tests".to_owned(),
+            halted: state.halted_by.is_some(),
+            halted_by: state.halted_by.clone().unwrap_or_default(),
+            robots: state
+                .robots
+                .iter()
+                .map(|robot| $robot {
+                    name: robot.name.clone(),
+                    option: "tests".to_owned(),
+                    core_node: core_node(),
+                    kind: robot.kind.as_str().to_owned(),
+                    clock: "wall".to_owned(),
+                    software: "running".to_owned(),
+                    robot_commander: ::std::string::String::new(),
+                    instances: robot
+                        .instances
+                        .iter()
+                        .map(|instance| $instance {
+                            name: instance.name.clone(),
+                            instance: instance.id.clone(),
+                            core_node: core_node(),
+                            node: instance.node.clone(),
+                            node_tag: instance.node_tag.clone(),
+                        })
+                        .collect(),
+                    contracts: robot
+                        .contracts
+                        .iter()
+                        .map(|contract| $contract {
+                            name: contract.name.clone(),
+                            tag: contract.tag.clone(),
+                            sha256: contract.sha256.clone(),
+                            instances: contract.instances.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            leases: state
+                .leases
+                .iter()
+                .map(|lease| $lease {
+                    robot: lease.robot.clone(),
+                    holder: lease.holder.clone(),
+                    holder_core_node: core_node(),
+                    name: lease.name.clone(),
+                    open: lease.open,
+                    giver: ::std::string::String::new(),
+                    giver_core_node: ::std::string::String::new(),
+                    receiver: ::std::string::String::new(),
+                    receiver_core_node: ::std::string::String::new(),
+                })
+                .collect(),
+            options: ::std::vec::Vec::new(),
+            documents: stack
+                .documents
+                .iter()
+                .map(|document| $document {
+                    name: document.name.clone(),
+                    tag: document.tag.clone(),
+                    sha256: document.sha256.clone(),
+                    document: document.document.clone(),
+                })
+                .collect(),
+            nodes: stack
+                .nodes
+                .iter()
+                .map(|node| $node {
+                    name: node.name.clone(),
+                    tag: node.tag.clone(),
+                    machines: ::std::vec![$machine {
+                        core_node: core_node(),
+                        manifest_sha256: node.manifest_sha256.clone(),
+                        commit: node.commit.clone(),
+                    }],
+                    instances: state
+                        .robots
+                        .iter()
+                        .flat_map(|robot| {
+                            robot
+                                .instances
+                                .iter()
+                                .filter(|instance| {
+                                    instance.node == node.name && instance.node_tag == node.tag
+                                })
+                                .map(|instance| $node_instance {
+                                    instance: instance.id.clone(),
+                                    core_node: core_node(),
+                                    robot: robot.name.clone(),
+                                })
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }};
+}
+
 /// Serves the `changes` of the [`ScriptedFleet`] `fleet` on `changes`, the
 /// action of the fleet mock of the harness of the node that expands it
 /// (`peppygen::mock::deps::fleet::Mock::changes`), until the mock stops.
 /// Each goal of the node starts a follow ([`ScriptedFleet::follow`]), whose
-/// feedback is each step it gives, its listing first: a listing lists the
-/// robot, simulated, running on the wall clock and with no instance, and its
-/// lease, on the machine `tests` of the launcher `tests`. A
-/// silent fleet accepts the goal and gives it nothing. A loss fails the goal
-/// with `resource_unavailable` and [`FOLLOW_LOST`]; a cancel of the node
-/// ends it cancelled for [`FOLLOW_CANCELLED`]. Gives the task that serves.
+/// feedback is each step it gives, its listing first: a listing of the
+/// fleet's [`ScriptedStack`]. A silent fleet accepts the goal and gives it
+/// nothing. A loss fails the goal with `resource_unavailable` and
+/// [`FOLLOW_LOST`]; a cancel of the node ends it cancelled for
+/// [`FOLLOW_CANCELLED`]. Gives the task that serves.
 ///
 /// ```ignore
 /// let fleet = ScriptedFleet::open("alpha");
@@ -424,62 +1167,31 @@ macro_rules! serve_fleet_changes {
     ($changes:expr, $fleet:expr $(,)?) => {{
         use peppygen::consumed_actions::fleet::changes::{
             FeedbackMessage, RobotLeasesChangesActionFeedbackMessageListing as Listing,
+            RobotLeasesChangesActionFeedbackMessageListingDocumentsItem as ListedDocument,
             RobotLeasesChangesActionFeedbackMessageListingLeasesItem as ListedLease,
+            RobotLeasesChangesActionFeedbackMessageListingNodesItem as ListedNode,
+            RobotLeasesChangesActionFeedbackMessageListingNodesItemInstancesItem as ListedNodeInstance,
+            RobotLeasesChangesActionFeedbackMessageListingNodesItemMachinesItem as ListedMachine,
             RobotLeasesChangesActionFeedbackMessageListingRobotsItem as ListedRobot,
+            RobotLeasesChangesActionFeedbackMessageListingRobotsItemContractsItem as ListedContract,
+            RobotLeasesChangesActionFeedbackMessageListingRobotsItemInstancesItem as ListedInstance,
         };
         use peppygen::mock::deps::fleet::changes::FailureKind;
         use $crate::test_support::fleet::{
             FOLLOW_CANCELLED, FOLLOW_LOST, FleetStep, FollowStep, IDLE, ScriptedFleet,
         };
 
-        /// The launcher of the listed stack, the option of its robot, and the
-        /// machine of its daemon, of its robot and of each lease holder.
-        const LISTED: &str = "tests";
-
         let mut changes = $changes;
         let fleet: ScriptedFleet = ::std::clone::Clone::clone($fleet);
-        let robot = fleet.robot();
+        let stack = fleet.stack();
         let feedback = move |step: &FleetStep| FeedbackMessage {
             change: step.change.as_str().to_owned(),
             robot: step.robot.clone(),
             revision: step.state.revision,
-            listing: Listing {
-                version: "unknown".to_owned(),
-                core_node: LISTED.to_owned(),
-                launcher: LISTED.to_owned(),
-                halted: step.state.halted_by.is_some(),
-                halted_by: step.state.halted_by.clone().unwrap_or_default(),
-                robots: ::std::vec![ListedRobot {
-                    name: robot.clone(),
-                    option: LISTED.to_owned(),
-                    core_node: LISTED.to_owned(),
-                    kind: "simulated".to_owned(),
-                    clock: "wall".to_owned(),
-                    software: "running".to_owned(),
-                    robot_commander: ::std::string::String::new(),
-                    instances: ::std::vec::Vec::new(),
-                    contracts: ::std::vec::Vec::new(),
-                }],
-                leases: step
-                    .state
-                    .lease
-                    .iter()
-                    .map(|lease| ListedLease {
-                        robot: robot.clone(),
-                        holder: lease.holder.clone(),
-                        holder_core_node: LISTED.to_owned(),
-                        name: lease.name.clone(),
-                        open: false,
-                        giver: ::std::string::String::new(),
-                        giver_core_node: ::std::string::String::new(),
-                        receiver: ::std::string::String::new(),
-                        receiver_core_node: ::std::string::String::new(),
-                    })
-                    .collect(),
-                options: ::std::vec::Vec::new(),
-                documents: ::std::vec::Vec::new(),
-                nodes: ::std::vec::Vec::new(),
-            },
+            listing: $crate::__scripted_listing!(&stack, &step.state, Listing {
+                ListedRobot, ListedInstance, ListedContract, ListedLease,
+                ListedDocument, ListedNode, ListedMachine, ListedNodeInstance,
+            }),
         };
         ::tokio::spawn(async move {
             while let Ok(pending) = changes.next_goal(IDLE).await {
@@ -543,12 +1255,250 @@ macro_rules! serve_fleet_check_move {
     }};
 }
 
+/// Serves each request of `$service`, the service `$member` of the fleet
+/// mock of the node that expands it, with `$call` on the fleet `$fleet` and
+/// the request `$request`: a yes, or the refusal it gives, whose kinds
+/// `$kind` the member names. Gives the task that serves.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __serve_fleet_lease_call {
+    ($member:ident, $service:expr, $fleet:expr, [$($kind:ident),+],
+     |$scripted:ident, $request:ident| $call:expr) => {{
+        use peppygen::mock::deps::fleet::$member::FailureKind;
+        use $crate::test_support::fleet::{IDLE, LeaseRefusalKind, ScriptedFleet};
+
+        let service = $service;
+        let $scripted: ScriptedFleet = ::std::clone::Clone::clone($fleet);
+        ::tokio::spawn(async move {
+            while let Ok(($request, responder)) = service.next_request(IDLE).await {
+                let _ = match $call {
+                    Ok(()) => responder.respond().await,
+                    Err(refusal) => {
+                        let kind = match refusal.kind {
+                            $(LeaseRefusalKind::$kind => FailureKind::$kind,)+
+                            other => ::std::unreachable!(
+                                "the fleet refuses a {} with {:?}, which it names no kind of",
+                                ::std::stringify!($member),
+                                other
+                            ),
+                        };
+                        responder.respond_failure(kind, refusal.message).await
+                    }
+                };
+            }
+        })
+    }};
+}
+
+/// Serves the `take` of the [`ScriptedFleet`] `fleet` on `take`, the service
+/// of the fleet mock of the harness of the node that expands it
+/// (`peppygen::mock::deps::fleet::Mock::take`), until the mock stops: each
+/// request gets [`ScriptedFleet::take`] of the robot and the name it gives.
+/// Gives the task that serves.
+#[macro_export]
+macro_rules! serve_fleet_take {
+    ($take:expr, $fleet:expr $(,)?) => {
+        $crate::__serve_fleet_lease_call!(
+            take,
+            $take,
+            $fleet,
+            [Halted, Leased],
+            |fleet, request| { fleet.take(&request.robot, &request.name) }
+        )
+    };
+}
+
+/// Serves the `release` of the [`ScriptedFleet`] `fleet` on `release`, as
+/// [`serve_fleet_take!`](crate::serve_fleet_take) serves `take`, with
+/// [`ScriptedFleet::release`].
+#[macro_export]
+macro_rules! serve_fleet_release {
+    ($release:expr, $fleet:expr $(,)?) => {
+        $crate::__serve_fleet_lease_call!(
+            release,
+            $release,
+            $fleet,
+            [NotLeased],
+            |fleet, request| { fleet.release(&request.robot) }
+        )
+    };
+}
+
+/// Serves the `open` of the [`ScriptedFleet`] `fleet` on `open`, as
+/// [`serve_fleet_take!`](crate::serve_fleet_take) serves `take`, with
+/// [`ScriptedFleet::open_by_the_client`].
+#[macro_export]
+macro_rules! serve_fleet_open {
+    ($open:expr, $fleet:expr $(,)?) => {
+        $crate::__serve_fleet_lease_call!(
+            open,
+            $open,
+            $fleet,
+            [Halted, NotLeased],
+            |fleet, request| fleet.open_by_the_client(&request.robot)
+        )
+    };
+}
+
+/// Serves the `close` of the [`ScriptedFleet`] `fleet` on `close`, as
+/// [`serve_fleet_take!`](crate::serve_fleet_take) serves `take`, with
+/// [`ScriptedFleet::close_by_the_client`].
+#[macro_export]
+macro_rules! serve_fleet_close {
+    ($close:expr, $fleet:expr $(,)?) => {
+        $crate::__serve_fleet_lease_call!(
+            close,
+            $close,
+            $fleet,
+            [NotLeased, AttemptFailed],
+            |fleet, request| fleet.close_by_the_client(&request.robot)
+        )
+    };
+}
+
+/// Serves the `lease` of the [`ScriptedFleet`] `fleet` on `lease`, the
+/// action of the fleet mock of the harness of the node that expands it
+/// (`peppygen::mock::deps::fleet::Mock::lease`), until the mock stops. Each
+/// goal of the node starts a `lease` goal of the client
+/// ([`ScriptedFleet::lease_goal`]), whose feedback is each event it gives;
+/// its end ends the goal cancelled for [`LEASE_GOAL_ENDED`], and a cancel of
+/// the node ends it cancelled for [`LEASE_GOAL_CANCELLED`]. Gives the task
+/// that serves.
+#[macro_export]
+macro_rules! serve_fleet_lease {
+    ($lease:expr, $fleet:expr $(,)?) => {{
+        use peppygen::consumed_actions::fleet::lease::FeedbackMessage;
+        use $crate::test_support::fleet::{
+            IDLE, LEASE_GOAL_CANCELLED, LEASE_GOAL_ENDED, LeaseGoalStep, ScriptedFleet,
+        };
+
+        let mut lease = $lease;
+        let fleet: ScriptedFleet = ::std::clone::Clone::clone($fleet);
+        ::tokio::spawn(async move {
+            while let Ok(pending) = lease.next_goal(IDLE).await {
+                let Ok(goal) = pending.accept().await else {
+                    continue;
+                };
+                let mut events = fleet.lease_goal();
+                loop {
+                    let next = ::tokio::select! {
+                        () = goal.cancel_signal() => {
+                            let _ = goal.complete_cancelled(LEASE_GOAL_CANCELLED).await;
+                            break;
+                        }
+                        next = events.next() => next,
+                    };
+                    let LeaseGoalStep::Event(event) = next else {
+                        let _ = goal.complete_cancelled(LEASE_GOAL_ENDED).await;
+                        break;
+                    };
+                    let feedback = FeedbackMessage {
+                        event: event.event.as_str().to_owned(),
+                        robot: event.robot,
+                        giver: ::std::string::String::new(),
+                        giver_core_node: ::std::string::String::new(),
+                        cause: event.cause,
+                    };
+                    if goal.publish_feedback(&feedback).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+    }};
+}
+
+/// Serves the `list` of the [`ScriptedFleet`] `fleet` on `list`, the service
+/// of the fleet mock of the harness of the node that expands it
+/// (`peppygen::mock::deps::fleet::Mock::list`), until the mock stops: each
+/// request gets the listing of the fleet as it stands now, as
+/// [`serve_fleet_changes!`](crate::serve_fleet_changes) lists it. Gives the
+/// task that serves.
+#[macro_export]
+macro_rules! serve_fleet_list {
+    ($list:expr, $fleet:expr $(,)?) => {{
+        use peppygen::consumed_services::fleet::list::{
+            ResponseData, ResponseDataDocumentsItem, ResponseDataLeasesItem, ResponseDataNodesItem,
+            ResponseDataNodesItemInstancesItem, ResponseDataNodesItemMachinesItem,
+            ResponseDataRobotsItem, ResponseDataRobotsItemContractsItem,
+            ResponseDataRobotsItemInstancesItem,
+        };
+        use $crate::test_support::fleet::{IDLE, ScriptedFleet};
+
+        let list = $list;
+        let fleet: ScriptedFleet = ::std::clone::Clone::clone($fleet);
+        let stack = fleet.stack();
+        ::tokio::spawn(async move {
+            while let Ok(responder) = list.next_request(IDLE).await {
+                let listing = $crate::__scripted_listing!(
+                    &stack,
+                    &fleet.now(),
+                    ResponseData {
+                        ResponseDataRobotsItem,
+                        ResponseDataRobotsItemInstancesItem,
+                        ResponseDataRobotsItemContractsItem,
+                        ResponseDataLeasesItem,
+                        ResponseDataDocumentsItem,
+                        ResponseDataNodesItem,
+                        ResponseDataNodesItemMachinesItem,
+                        ResponseDataNodesItemInstancesItem,
+                    }
+                );
+                let _ = responder.respond(listing).await;
+            }
+        })
+    }};
+}
+
+/// Serves the `contract` of the [`ScriptedFleet`] `fleet` on `contract`, the
+/// service of the fleet mock of the harness of the node that expands it
+/// (`peppygen::mock::deps::fleet::Mock::contract`), until the mock stops:
+/// each request gets the document of the contract it names that the stack
+/// lists ([`ScriptedFleet::contract`]), or fails `resource_unavailable` when
+/// the stack lists none. Gives the task that serves.
+#[macro_export]
+macro_rules! serve_fleet_contract {
+    ($contract:expr, $fleet:expr $(,)?) => {{
+        use peppygen::consumed_services::fleet::contract::ResponseData;
+        use peppygen::mock::deps::fleet::contract::FailureKind;
+        use $crate::test_support::fleet::{IDLE, ScriptedFleet};
+
+        let contract = $contract;
+        let fleet: ScriptedFleet = ::std::clone::Clone::clone($fleet);
+        ::tokio::spawn(async move {
+            while let Ok((request, responder)) = contract.next_request(IDLE).await {
+                let _ = match fleet.contract(&request.name, &request.tag) {
+                    Some(listed) => {
+                        responder
+                            .respond(ResponseData {
+                                document: listed.document,
+                            })
+                            .await
+                    }
+                    None => {
+                        let missing = ::std::format!(
+                            "the stack lists no contract `{}:{}`",
+                            request.name,
+                            request.tag
+                        );
+                        responder
+                            .respond_failure(FailureKind::ResourceUnavailable, missing)
+                            .await
+                    }
+                };
+            }
+        })
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const ROBOT: &str = "alpha";
     const BY: &str = "mcp_inst";
+    const CLIENT: &str = "commander_inst";
+    const DIRECTOR: &str = "director_inst";
 
     /// What `follow` gives at the first poll, `None` when it waits: a test
     /// reads a follow with no wait, so a follow that gives nothing fails it.
@@ -574,12 +1524,72 @@ mod tests {
         given
     }
 
+    /// The event and the robot of each event `goal` gives now, its end as
+    /// `None`, until it has none to give now.
+    async fn events_now(goal: &mut LeaseGoal) -> Vec<Option<(LeaseEventKind, String, String)>> {
+        let mut given = Vec::new();
+        loop {
+            let next = tokio::select! {
+                biased;
+                next = goal.next() => next,
+                () = std::future::ready(()) => return given,
+            };
+            let LeaseGoalStep::Event(event) = next else {
+                given.push(None);
+                return given;
+            };
+            given.push(Some((event.event, event.robot, event.cause)));
+        }
+    }
+
     fn halted_refusal() -> ScriptedRefusal {
         ScriptedRefusal {
             kind: MoveRefusalKind::Halted,
             message: "the stack is halted (by mcp_inst): no move until the halt is cleared"
                 .to_owned(),
         }
+    }
+
+    /// The fleet of alpha and bravo on a stack whose client is [`CLIENT`],
+    /// bravo running the instance `bravo_arm`.
+    fn of_the_client() -> ScriptedFleet {
+        let bravo = ScriptedRobot {
+            instances: vec![ScriptedInstance {
+                name: "arm".to_owned(),
+                id: "bravo_arm".to_owned(),
+                node: "arm_node".to_owned(),
+                node_tag: "v1".to_owned(),
+            }],
+            ..ScriptedRobot::named("bravo")
+        };
+        let stack = ScriptedStack {
+            client: Some(CLIENT.to_owned()),
+            ..ScriptedStack::default()
+        };
+        ScriptedFleet::launch(stack, vec![ScriptedRobot::named(ROBOT), bravo])
+    }
+
+    fn lease(robot: &str, holder: &str, name: &str, open: bool) -> ScriptedLease {
+        ScriptedLease {
+            robot: robot.to_owned(),
+            holder: holder.to_owned(),
+            name: name.to_owned(),
+            open,
+        }
+    }
+
+    fn refused(kind: LeaseRefusalKind, message: &str) -> Result<(), LeaseRefusal> {
+        Err(LeaseRefusal {
+            kind,
+            message: message.to_owned(),
+        })
+    }
+
+    fn move_refused(kind: MoveRefusalKind, message: &str) -> Option<ScriptedRefusal> {
+        Some(ScriptedRefusal {
+            kind,
+            message: message.to_owned(),
+        })
     }
 
     #[test]
@@ -590,19 +1600,17 @@ mod tests {
             FleetState {
                 revision: 1,
                 halted_by: None,
-                lease: None
+                robots: vec![ScriptedRobot::named(ROBOT)],
+                leases: Vec::new(),
             }
         );
         fleet.start_lease("director_inst", "run 7");
         assert_eq!(fleet.now().revision, 2);
         fleet.halt(BY);
+        let halted = fleet.now();
         assert_eq!(
-            fleet.now(),
-            FleetState {
-                revision: 4,
-                halted_by: Some(BY.to_owned()),
-                lease: None
-            },
+            (halted.revision, halted.halted_by.as_deref(), halted.leases),
+            (4, Some(BY), Vec::new()),
             "the halt, then the end of the lease"
         );
         fleet.halt("peppy-cli");
@@ -610,14 +1618,8 @@ mod tests {
         assert_eq!(fleet.now().halted_by.as_deref(), Some(BY));
         fleet.clear_halt();
         fleet.clear_halt();
-        assert_eq!(
-            fleet.now(),
-            FleetState {
-                revision: 5,
-                halted_by: None,
-                lease: None
-            }
-        );
+        let cleared = fleet.now();
+        assert_eq!((cleared.revision, cleared.halted_by), (5, None));
     }
 
     #[test]
@@ -679,11 +1681,10 @@ mod tests {
         assert_eq!(
             fleet.check_move(ask_of("backbone_inst")),
             MoveAnswer {
-                refusal: Some(ScriptedRefusal {
-                    kind: MoveRefusalKind::Leased,
-                    message: "robot `alpha` is leased by director_inst under the name `run 7`"
-                        .to_owned(),
-                }),
+                refusal: move_refused(
+                    MoveRefusalKind::Leased,
+                    "robot `alpha` is leased by director_inst under the name `run 7`"
+                ),
                 revision: 2
             }
         );
@@ -707,6 +1708,398 @@ mod tests {
         fleet.check_move(ask_of("backbone_inst"));
         fleet.check_move(by_robot.clone());
         assert_eq!(fleet.asked(), [ask_of("backbone_inst"), by_robot]);
+        assert_eq!(
+            fleet.calls(),
+            ["check_move backbone_inst", "check_move alpha"]
+        );
+    }
+
+    #[test]
+    fn a_take_is_refused_during_a_halt_and_under_another_clients_lease_and_holds_otherwise() {
+        let fleet = of_the_client();
+        fleet.start_lease_of("bravo", DIRECTOR, "run 7");
+        assert_eq!(fleet.take(ROBOT, "the KER"), Ok(()));
+        assert_eq!(fleet.now().revision, 3);
+        assert_eq!(
+            fleet.now().lease_of(ROBOT),
+            Some(&lease(ROBOT, CLIENT, "the KER", false))
+        );
+        assert_eq!(fleet.take(ROBOT, "again"), Ok(()));
+        assert_eq!(
+            fleet.now().revision,
+            3,
+            "a take of the client's own lease changes nothing"
+        );
+        assert_eq!(
+            fleet.take("bravo", "the KER"),
+            refused(
+                LeaseRefusalKind::Leased,
+                "robot `bravo` is leased by director_inst under the name `run 7`"
+            )
+        );
+        fleet.halt("operator");
+        assert_eq!(
+            fleet.take(ROBOT, "the KER"),
+            refused(
+                LeaseRefusalKind::Halted,
+                "the stack is halted (by operator), so a lease of robot `alpha` is refused \
+                 until the halt is cleared"
+            )
+        );
+        assert_eq!(
+            fleet.calls(),
+            [
+                "take alpha the KER",
+                "take alpha again",
+                "take bravo the KER",
+                "take alpha the KER"
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "names its client")]
+    fn a_take_on_a_stack_with_no_client_fails_the_test() {
+        let _ = ScriptedFleet::open(ROBOT).take(ROBOT, "the KER");
+    }
+
+    #[tokio::test]
+    async fn a_release_ends_the_clients_lease_with_no_event_and_is_refused_without_one() {
+        let fleet = of_the_client();
+        let mut goal = fleet.lease_goal();
+        fleet.take(ROBOT, "the KER").unwrap();
+        assert_eq!(fleet.release(ROBOT), Ok(()));
+        assert_eq!(fleet.now().leases, []);
+        assert_eq!(events_now(&mut goal).await, []);
+        assert_eq!(
+            fleet.release(ROBOT),
+            refused(
+                LeaseRefusalKind::NotLeased,
+                "commander_inst holds no lease of robot `alpha`: its lease ended: \
+                 commander_inst released it"
+            )
+        );
+        fleet.start_lease_of("bravo", DIRECTOR, "run 7");
+        assert_eq!(
+            fleet.release("bravo"),
+            refused(
+                LeaseRefusalKind::NotLeased,
+                "commander_inst holds no lease of robot `bravo`: it never held the lease"
+            ),
+            "another client's lease is no lease of the client"
+        );
+        assert_eq!(
+            fleet.calls(),
+            [
+                "take alpha the KER",
+                "release alpha",
+                "release alpha",
+                "release bravo"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_client_opens_and_closes_only_its_own_lease_and_no_lease_during_a_halt() {
+        let fleet = of_the_client();
+        assert_eq!(
+            fleet.open_by_the_client(ROBOT),
+            refused(
+                LeaseRefusalKind::NotLeased,
+                "commander_inst holds no lease of robot `alpha`: it never held the lease"
+            )
+        );
+        fleet.take(ROBOT, "run 7").unwrap();
+        assert_eq!(fleet.open_by_the_client(ROBOT), Ok(()));
+        assert_eq!(fleet.open_by_the_client(ROBOT), Ok(()));
+        assert_eq!(
+            fleet.now().lease_of(ROBOT).map(|lease| lease.open),
+            Some(true)
+        );
+        assert_eq!(fleet.now().revision, 3, "a second open changes nothing");
+        assert_eq!(fleet.close_by_the_client(ROBOT), Ok(()));
+        assert_eq!(
+            fleet.now().lease_of(ROBOT).map(|lease| lease.open),
+            Some(false)
+        );
+        fleet.refuse_closes();
+        fleet.open_by_the_client(ROBOT).unwrap();
+        assert_eq!(
+            fleet.close_by_the_client(ROBOT),
+            refused(LeaseRefusalKind::AttemptFailed, CLOSE_REFUSED)
+        );
+        assert_eq!(
+            fleet.now().lease_of(ROBOT).map(|lease| lease.open),
+            Some(true),
+            "a refused close leaves the lease open"
+        );
+        fleet.halt("operator");
+        assert_eq!(
+            fleet.open_by_the_client(ROBOT),
+            refused(
+                LeaseRefusalKind::Halted,
+                "the stack is halted (by operator), so opening the lease of robot `alpha` is \
+                 refused until the halt is cleared"
+            )
+        );
+        assert_eq!(
+            fleet.calls(),
+            [
+                "open alpha",
+                "take alpha run 7",
+                "open alpha",
+                "open alpha",
+                "close alpha",
+                "open alpha",
+                "close alpha",
+                "open alpha"
+            ]
+        );
+    }
+
+    #[test]
+    fn another_clients_lease_opens_and_closes_as_its_holder_says() {
+        let fleet = ScriptedFleet::open(ROBOT);
+        fleet.start_lease(DIRECTOR, "run 7");
+        fleet.open_lease(ROBOT);
+        fleet.open_lease(ROBOT);
+        assert_eq!(
+            fleet.now().lease_of(ROBOT),
+            Some(&lease(ROBOT, DIRECTOR, "run 7", true))
+        );
+        assert_eq!(fleet.now().revision, 3);
+        assert_eq!(fleet.check_move(ask_of("backbone_inst")).refusal, None);
+        fleet.close_lease(ROBOT);
+        assert_eq!(fleet.now().revision, 4);
+        assert_eq!(
+            fleet
+                .check_move(ask_of("backbone_inst"))
+                .refusal
+                .map(|refusal| refusal.kind),
+            Some(MoveRefusalKind::Leased)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_of_the_client_reads_its_lease_goal_and_how_its_lease_ended() {
+        let fleet = of_the_client();
+        let by_robot = MoveAsk::Robot(ROBOT.to_owned());
+        assert_eq!(
+            fleet.check_move(by_robot.clone()).refusal,
+            None,
+            "a client with no lease goal is no lease holder"
+        );
+        let goal = fleet.lease_goal();
+        assert_eq!(
+            fleet.check_move(by_robot.clone()).refusal,
+            move_refused(
+                MoveRefusalKind::NotLeased,
+                "commander_inst holds no lease of robot `alpha`: it never held the lease"
+            )
+        );
+        fleet.take(ROBOT, "the KER").unwrap();
+        assert_eq!(
+            fleet.check_move(by_robot.clone()).refusal,
+            None,
+            "its own lease"
+        );
+        fleet.end_lease(ROBOT, "a stack reset");
+        assert_eq!(
+            fleet.check_move(by_robot.clone()).refusal,
+            move_refused(
+                MoveRefusalKind::NotLeased,
+                "commander_inst holds no lease of robot `alpha`: its lease ended: a stack reset"
+            )
+        );
+        drop(goal);
+        assert_eq!(
+            fleet.check_move(by_robot).refusal,
+            None,
+            "the client is no lease holder once its goal ends"
+        );
+    }
+
+    #[test]
+    fn a_check_of_an_instance_reads_the_robot_that_runs_it() {
+        let fleet = of_the_client();
+        fleet.start_lease_of("bravo", DIRECTOR, "run 7");
+        assert_eq!(
+            fleet
+                .check_move(ask_of("bravo_arm"))
+                .refusal
+                .map(|refusal| refusal.kind),
+            Some(MoveRefusalKind::Leased)
+        );
+        assert_eq!(
+            fleet.check_move(ask_of("elsewhere_inst")).refusal,
+            None,
+            "an instance that no robot runs moves no robot"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_halt_ends_every_lease_and_the_clients_goal_gives_the_end_of_its_own() {
+        let fleet = of_the_client();
+        let mut goal = fleet.lease_goal();
+        fleet.take(ROBOT, "the KER").unwrap();
+        fleet.start_lease_of("bravo", DIRECTOR, "run 7");
+        let mut follow = fleet.follow();
+        fleet.halt(BY);
+        assert_eq!(fleet.now().leases, []);
+        assert_eq!(
+            given(&mut follow).await,
+            [
+                Some((ChangeKind::Listing, 3)),
+                Some((ChangeKind::HaltStart, 4)),
+                Some((ChangeKind::LeaseEnd, 5)),
+                Some((ChangeKind::LeaseEnd, 6))
+            ]
+        );
+        assert_eq!(
+            events_now(&mut goal).await,
+            [Some((
+                LeaseEventKind::LeaseEnd,
+                ROBOT.to_owned(),
+                "the stack is halted (by mcp_inst)".to_owned()
+            ))],
+            "the end of the client's lease alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_end_of_a_lease_tells_its_holder_alone() {
+        let fleet = of_the_client();
+        let mut goal = fleet.lease_goal();
+        fleet.start_lease_of("bravo", DIRECTOR, "run 7");
+        fleet.end_lease("bravo", "a stack reset");
+        fleet.take(ROBOT, "the KER").unwrap();
+        fleet.end_lease(ROBOT, "a stack reset");
+        assert_eq!(fleet.now().leases, []);
+        assert_eq!(
+            events_now(&mut goal).await,
+            [Some((
+                LeaseEventKind::LeaseEnd,
+                ROBOT.to_owned(),
+                "a stack reset".to_owned()
+            ))]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "robot `alpha` has no lease to end")]
+    fn an_end_of_no_lease_fails_the_test() {
+        ScriptedFleet::open(ROBOT).end_lease(ROBOT, "a stack reset");
+    }
+
+    #[tokio::test]
+    async fn a_lease_goal_gives_the_events_after_its_start_until_the_fleet_ends_it() {
+        let fleet = of_the_client();
+        fleet.take(ROBOT, "the KER").unwrap();
+        fleet.end_lease(ROBOT, "before the goal");
+        let mut goal = fleet.lease_goal();
+        fleet.take(ROBOT, "the KER").unwrap();
+        fleet.end_lease(ROBOT, "a stack reset");
+        fleet.end_lease_goal();
+        assert_eq!(
+            events_now(&mut goal).await,
+            [
+                Some((
+                    LeaseEventKind::LeaseEnd,
+                    ROBOT.to_owned(),
+                    "a stack reset".to_owned()
+                )),
+                None
+            ]
+        );
+        let mut later = fleet.lease_goal();
+        assert_eq!(events_now(&mut later).await, [], "a later goal runs on");
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_ends_at_its_take_gives_its_start_and_its_end_and_no_event() {
+        let fleet = of_the_client();
+        let mut goal = fleet.lease_goal();
+        let mut follow = fleet.follow();
+        fleet.end_leases_at_take();
+        assert_eq!(fleet.take(ROBOT, "run r1"), Ok(()));
+        assert_eq!(
+            given(&mut follow).await,
+            [
+                Some((ChangeKind::Listing, 1)),
+                Some((ChangeKind::LeaseStart, 2)),
+                Some((ChangeKind::LeaseEnd, 3))
+            ]
+        );
+        assert_eq!(events_now(&mut goal).await, []);
+    }
+
+    #[tokio::test]
+    async fn a_robot_joins_and_leaves_the_stack_in_steps() {
+        let fleet = ScriptedFleet::open(ROBOT);
+        let mut follow = fleet.follow();
+        fleet.leave(ROBOT);
+        assert_eq!(fleet.now().robots, []);
+        let physical = ScriptedRobot {
+            kind: RobotKind::Physical,
+            ..ScriptedRobot::named(ROBOT)
+        };
+        fleet.join(physical.clone());
+        assert_eq!(fleet.now().robots, [physical]);
+        assert_eq!(
+            given(&mut follow).await,
+            [
+                Some((ChangeKind::Listing, 1)),
+                Some((ChangeKind::Removal, 2)),
+                Some((ChangeKind::Join, 3))
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "robot `alpha` is on the stack already")]
+    fn a_join_of_a_listed_robot_fails_the_test() {
+        ScriptedFleet::open(ROBOT).join(ScriptedRobot::named(ROBOT));
+    }
+
+    #[test]
+    #[should_panic(expected = "robot `alpha` leaves with no lease")]
+    fn a_robot_that_leaves_with_a_lease_fails_the_test() {
+        let fleet = ScriptedFleet::open(ROBOT);
+        fleet.start_lease(DIRECTOR, "run 7");
+        fleet.leave(ROBOT);
+    }
+
+    #[test]
+    fn a_contract_gives_the_document_the_stack_lists_of_its_name_and_tag() {
+        let document = ScriptedDocument {
+            name: "test_arm".to_owned(),
+            tag: "v1".to_owned(),
+            sha256: "1".repeat(64),
+            document: "{ contract: 'test_arm' }".to_owned(),
+        };
+        let stack = ScriptedStack {
+            documents: vec![document.clone()],
+            ..ScriptedStack::default()
+        };
+        let fleet = ScriptedFleet::launch(stack, vec![ScriptedRobot::named(ROBOT)]);
+        assert_eq!(fleet.contract("test_arm", "v1"), Some(document));
+        assert_eq!(fleet.contract("test_arm", "v2"), None);
+        assert_eq!(fleet.contract("locations", "v1"), None);
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_a_state_ends_once_the_fleet_stands_so() {
+        let fleet = ScriptedFleet::open(ROBOT);
+        let waiting = tokio::spawn({
+            let fleet = fleet.clone();
+            async move { fleet.stands(|state| state.halted_by.is_some()).await }
+        });
+        fleet.start_lease(DIRECTOR, "run 7");
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        fleet.halt(BY);
+        let halted = waiting.await.expect("the wait ends");
+        assert_eq!(halted.revision, 4);
     }
 
     #[tokio::test]
@@ -722,7 +2115,8 @@ mod tests {
                 state: FleetState {
                     revision: 2,
                     halted_by: Some(BY.to_owned()),
-                    lease: None
+                    robots: vec![ScriptedRobot::named(ROBOT)],
+                    leases: Vec::new(),
                 }
             }))
         );

@@ -112,8 +112,10 @@
 //!   shared by its leaders and its follower.
 //! - `test_support` (feature `test_support`): the log of a node a test binary
 //!   runs in process, kept for its tests to read, and the fleet that a node's
-//!   harness tests script, which `serve_fleet_changes!` and
-//!   `serve_fleet_check_move!` serve on the node's fleet mock.
+//!   harness tests script by the daemon's rules, its stack, robots, leases
+//!   and halt and the node under test as the stack's client, which a
+//!   `serve_fleet_<member>!` macro per member of robot_leases.v1 serves on
+//!   the node's fleet mock.
 //! - [`robot_leases`]: the events of a `lease` goal's feedback, the changes
 //!   of a `changes` goal's feedback and the failure kinds of a `check_move`
 //!   refusal, shared by robot_leases' clients.
