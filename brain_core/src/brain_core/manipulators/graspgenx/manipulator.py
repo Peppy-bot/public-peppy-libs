@@ -1,18 +1,22 @@
 """The GraspGenX manipulator: `manipulation_model: "graspgenx"`. No model
-call of the brain's own: a grab asks a GraspGenX server for grasps on the
-item's depth points and moves the arm straight to one of them.
+call of the brain's own: a grab asks the GraspGenX grasp service for grasps
+on the item's depth points and moves the arm straight to one of them.
+
+The service (`client.service_from`) comes from GRASP_SERVICE_API_BASE and
+GRASP_SERVICE_API_KEY, read once when the manipulator is built: a value it
+cannot take is a ValueError there.
 
 A grab:
 
 1. sends the item's depth points (`Item.points`, robot frame, from the look
-   that last saw it) to the GraspGenX server, in a thread of its own so
-   the event loop runs on. A call gets `client.TIMEOUT_MS` (30 s). A stop
+   that last saw it) to the grasp service, in a thread of its own so the
+   event loop runs on. A call has `client.CALL_TIMEOUT_S` (30 s). A stop
    ends the wait at once;
-2. keeps the grasps of confidence `min_score` or more whose approach does
-   not point up (a grasp from below meets the table), the `count` of the
+2. keeps the grasps of score `min_score` or more whose approach does not
+   point up (a grasp from below meets the table), the `count` of the
    highest score, the highest first: the direction of the approach gives no
-   preference. Each becomes the tcp pose (`frames.T_FIX`). It logs each
-   kept grasp;
+   preference. Each grasp of the service is the tcp pose already. It logs
+   each kept grasp;
 3. opens the jaws fully: GraspGenX proposes grasps for the open gripper;
 4. takes the first kept grasp the arm reaches, each tried as it is and then
    turned a half turn about its approach (a gripper with two fingers holds
@@ -45,7 +49,8 @@ There is no search of rolls beyond the half turn and no alignment. A step that f
 close, the lift) opens the jaws and goes back the way the arm came in, to
 the entry point; a slip after the lift opens them at the lifted point. The
 grab fails, and its message gives the cause, when the item has fewer depth
-points than the server takes (`client.MIN_POINTS`), the server does not answer, no grasp is kept, or the arm reaches no
+points than the service takes (`client.MIN_POINTS`), the service does not
+answer or answers with an error, no grasp is kept, or the arm reaches no
 kept grasp (the count of each kind of refusal, the jaws put back as they
 were). It never becomes a grab of another kind. Its outcome has no step
 records: the steps of the scripted grab (the carry, the align step, the
@@ -55,8 +60,8 @@ A place and a drop are the scripted ones, with no aligner, so no model is
 called in a grab, a place or a drop. They go from above: an item that the
 hand took from the side turns with the hand.
 
-`client.GRIPPER_NAME` and `frames.T_FIX` are of the OpenArm v2 gripper
-alone.
+`client.GRIPPER_NAME` and `frames.GRIPPER_BOXES` are of the OpenArm v2
+gripper alone.
 """
 
 from __future__ import annotations
@@ -67,6 +72,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional
 
 import numpy as np
+from control_core_py.geometry import rotate
 
 from ...perception.perceiver import in_daemon_thread
 from ...ports import Cancelled, CancelToken, Gripper, Item, Outcome, Quat, Vec3
@@ -92,19 +98,22 @@ from ..scripted.manipulator import (
     line_down_duration_s,
 )
 from .client import (
+    MAX_POINTS,
     MIN_POINTS,
     GraspGenXError,
     GraspReply,
-    address_from,
     infer_grasps,
+    service_from,
 )
 from .frames import MIN_SCORE, TOP_COUNT, Candidate, best_candidates
 
 logger = logging.getLogger(__name__)
 
-# The highest share of the approach that may point up: 0 keeps grasps from
-# above and from the side.
-MAX_APPROACH_UP = 0.0
+# The highest share of the approach that may point up: it keeps grasps from
+# above and from the side. It is not 0: the approach comes from the
+# quaternion of the grasp, and a level approach gets a rounding error of
+# about 1e-16 there.
+MAX_APPROACH_UP = 1e-6
 # How far back along its approach from the grasp pose the plan ends: more
 # than the planner's clearance, 4.1 cm, from what is under the item.
 ENTRY_M = 0.06
@@ -136,19 +145,20 @@ class GraspGenXManipulator(ScriptedManipulator):
     def __init__(
         self,
         *,
-        infer: Optional[Callable[..., GraspReply]] = None,
+        infer: Optional[Callable[[np.ndarray], GraspReply]] = None,
         min_score: float = MIN_SCORE,
         count: int = TOP_COUNT,
         entry_m: float = ENTRY_M,
         **scripted,
     ) -> None:
+        """`infer` gives the grasps of a cloud, a blocking call; the grasp
+        service of the environment (`service_from`) gives it when it is not
+        passed. A ValueError there refuses the model before any grab."""
         # The scripted base takes a proposer for its own grab, which this
         # class replaces (`_grab`): the CentreProposer is never asked.
         super().__init__(CentreProposer(), **scripted)
         if infer is None:
-            # A ValueError here, for a GRASPGENX_ADDRESS ZMQ cannot take,
-            # refuses the model before any grab.
-            infer = partial(infer_grasps, address=address_from())
+            infer = partial(infer_grasps, service=service_from())
         self._infer = infer
         self._min_score = min_score
         self._count = count
@@ -204,10 +214,10 @@ class GraspGenXManipulator(ScriptedManipulator):
 
     async def _ask_graspgenx(self, item: Item, gripper: Gripper, cancel: CancelToken) -> list[Candidate]:
         """The kept grasps of `item`, the highest score first, each logged.
-        A `_Failed` with the cause when
-        the item has no points, the server does not answer, or no grasp is
+        A `_Failed` with the cause when the item has too few points, the
+        service does not answer or answers with an error, or no grasp is
         kept. A cancel ends the wait at once, the thread of the call left
-        to end by itself."""
+        to end by itself, at the latest at the deadline of the call."""
         if item.points is None or len(item.points) == 0:
             raise _Failed(f"item '{item.item_id}' has no depth points for GraspGenX: identify it first")
         points = item.points
@@ -216,23 +226,23 @@ class GraspGenXManipulator(ScriptedManipulator):
                 f"item '{item.item_id}' has {len(points)} depth points, and GraspGenX takes {MIN_POINTS} or more: the look saw too little of it"
             )
         try:
-            reply = await until(cancel.wait(), in_daemon_thread(self._ask_server, points))
+            reply = await until(cancel.wait(), in_daemon_thread(self._ask_service, points))
         except (GraspGenXError, ValueError) as error:
             raise _Failed(f"GraspGenX gave no answer: {error}") from None
         cancel.check()
-        upright = np.array([approach_up(grasp) <= MAX_APPROACH_UP for grasp in reply.grasps], dtype=bool)
-        scores = np.where(upright, reply.confidences, -1.0)
-        candidates = best_candidates(reply.grasps, scores, min_score=self._min_score, count=self._count)
+        upright = np.array([approach_up(orientation) <= MAX_APPROACH_UP for orientation in reply.orientations], dtype=bool)
+        scores = np.where(upright, reply.scores, -1.0)
+        candidates = best_candidates(reply.positions, reply.orientations, scores, min_score=self._min_score, count=self._count)
         logger.info(
             "GraspGenX for item '%s': %d points sent, %d grasps back in %.0f ms, %d of score %.2f or more not from below, %d kept",
-            item.item_id, len(points), len(reply.grasps), reply.infer_ms,
-            int(((reply.confidences >= self._min_score) & upright).sum()), self._min_score, len(candidates),
+            item.item_id, min(len(points), MAX_POINTS), len(reply.scores), reply.infer_ms,
+            int(((reply.scores >= self._min_score) & upright).sum()), self._min_score, len(candidates),
         )
         for rank, candidate in enumerate(candidates, start=1):
             logger.info("GraspGenX grasp %d of %d for item '%s' (robot frame, tcp): %s", rank, len(candidates), item.item_id, candidate.describe())
         if not candidates:
             raise _Failed(
-                f"GraspGenX gave no grasp of score {self._min_score:.2f} or more that does not come from below, of {len(reply.grasps)}"
+                f"GraspGenX gave no grasp of score {self._min_score:.2f} or more that does not come from below, of {len(reply.scores)}"
             )
         return candidates
 
@@ -248,8 +258,8 @@ class GraspGenXManipulator(ScriptedManipulator):
         on_contact = ", on contact" if moved.ended_on_contact else ""
         notes.append(f"moved in {_offset_cm(moved.final_position, point)} from the grasp point{on_contact}")
 
-    def _ask_server(self, points: np.ndarray) -> GraspReply:
-        """The blocking call to the server, for a thread of its own."""
+    def _ask_service(self, points: np.ndarray) -> GraspReply:
+        """The blocking call to the grasp service, for a thread of its own."""
         return self._infer(points)
 
     async def _first_reachable(
@@ -403,7 +413,8 @@ def refusal_kind(refused: _Refused, *, planned: bool) -> str:
     return f"no plan to the entry point ({refused.kind})" if refused.kind else "no plan to the entry point"
 
 
-def approach_up(grasp: np.ndarray) -> float:
-    """How much the approach of a GraspGenX grasp, its +Z, points up: the z
-    of the unit approach in the frame of the grasp."""
-    return float(np.asarray(grasp)[2, 2])
+def approach_up(orientation) -> float:
+    """How much the approach of a grasp, the tcp +Z, points up: the z of the
+    unit approach that the quaternion [x, y, z, w] `orientation` gives, in
+    the frame of the grasp."""
+    return float(rotate(tuple(float(value) for value in orientation), (0.0, 0.0, 1.0))[2])

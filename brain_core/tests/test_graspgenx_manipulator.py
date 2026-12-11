@@ -12,13 +12,12 @@ from conftest import QUIET_GRAB, Reports, records_of
 from fake_peppygen import limb_states_message
 from test_planned_transit import AT_PRE, GRIPPER_LINKS, LEFT, NOT_CLEAR_AT_PRE, STARTS_IN_COLLISION, FakePlannerRobot, no_plan, reached
 from test_scripted import FakeClock, FakeRobot, arrived, gripped, line_down_bars, move_failed
-from control_core_py.geometry import quaternion_of
+from control_core_py.geometry import quaternion_of, rotate
 
 from brain_core.limb_state import LimbStateStore
 from brain_core.manipulators.graspgenx import GraspGenXManipulator
-from brain_core.manipulators.graspgenx.client import MIN_POINTS, GraspGenXError, GraspReply
-from brain_core.manipulators.graspgenx.manipulator import ENTRY_M
-from brain_core.manipulators.graspgenx.frames import T_FIX
+from brain_core.manipulators.graspgenx.client import MIN_POINTS, GraspGenXError, GraspGenXNoReply, GraspReply
+from brain_core.manipulators.graspgenx.manipulator import ENTRY_M, approach_up
 from brain_core.manipulators.scripted.manipulator import LIFT_M
 from brain_core.ports import Cancelled, CancelToken, Item, ItemShape, Outcome, Senses
 from brain_core.robot import ArmDescriptions, CartesianPath, JointPlan, MoveCheck, MoveEnd
@@ -36,12 +35,14 @@ HIGH_SIDE = (0.41, 0.09, 0.52)
 SIDE_ROTATION = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]) @ DOWN_ROTATION  # approach along the robot's -x
 
 
-def graspgenx_grasp(tcp_point, rotation=DOWN_ROTATION) -> np.ndarray:
-    """The GraspGenX grasp whose tcp stands at `tcp_point` in `rotation`."""
-    tcp = np.eye(4)
-    tcp[:3, :3] = rotation
-    tcp[:3, 3] = tcp_point
-    return tcp @ np.linalg.inv(T_FIX)
+def quaternion(rotation) -> tuple:
+    return tuple(float(v) for v in quaternion_of(tuple(tuple(float(x) for x in row) for row in rotation)))
+
+
+def graspgenx_grasp(tcp_point, rotation=DOWN_ROTATION) -> tuple:
+    """The grasp of the service whose tcp stands at `tcp_point` in
+    `rotation`: its position and its quaternion [x, y, z, w]."""
+    return tuple(tcp_point), quaternion(rotation)
 
 
 def lifted(point):
@@ -92,7 +93,9 @@ class SilentServer(FakeServer):
 
 def a_reply(*grasps, scores=None) -> GraspReply:
     scores = scores if scores is not None else [0.9 - 0.05 * i for i in range(len(grasps))]
-    return GraspReply(np.asarray(grasps, dtype=np.float32), np.asarray(scores, dtype=np.float32), 7.0)
+    positions = np.array([position for position, _ in grasps], dtype=np.float64).reshape(-1, 3)
+    orientations = np.array([orientation for _, orientation in grasps], dtype=np.float64).reshape(-1, 4)
+    return GraspReply(positions, orientations, np.asarray(scores, dtype=np.float64), 7.0)
 
 
 def lime(points=POINTS) -> Item:
@@ -127,9 +130,9 @@ def holds_after_the_lift(robot, store, closed: float = 0.3, after: float = 0.3, 
     robot.on_call = on_call
 
 
-def test_a_graspgenx_address_zmq_cannot_take_refuses_the_manipulator_when_it_is_built(monkeypatch):
-    monkeypatch.setenv("GRASPGENX_ADDRESS", "localhost:5556")
-    with pytest.raises(ValueError, match="^GRASPGENX_ADDRESS 'localhost:5556' is not tcp://<host>:<port>"):
+def test_a_base_address_it_cannot_take_refuses_the_manipulator_when_it_is_built(monkeypatch):
+    monkeypatch.setenv("GRASP_SERVICE_API_BASE", "localhost:8600")
+    with pytest.raises(ValueError, match="^GRASP_SERVICE_API_BASE must be an http:// or https:// address with a host"):
         GraspGenXManipulator()
 
 
@@ -437,8 +440,12 @@ async def test_no_grasp_the_arm_reaches_fails_the_grab_with_the_count_of_each_re
 @pytest.mark.parametrize("item, server, message", [
     (lime(points=None), FakeServer(a_reply(graspgenx_grasp(FIRST))), "item 'lime_1-t0' has no depth points for GraspGenX: identify it first"),
     (
-        lime(), FakeServer(error=GraspGenXError("the GraspGenX server at tcp://localhost:5556 did not answer within 30000 ms")),
-        "GraspGenX gave no answer: the GraspGenX server at tcp://localhost:5556 did not answer within 30000 ms",
+        lime(), FakeServer(error=GraspGenXNoReply("the grasp service did not answer within 30.0 s")),
+        "GraspGenX gave no answer: the grasp service did not answer within 30.0 s",
+    ),
+    (
+        lime(), FakeServer(error=GraspGenXError("the grasp service refused the call as unauthorized (401): GRASP_SERVICE_API_KEY is not set")),
+        "GraspGenX gave no answer: the grasp service refused the call as unauthorized (401): GRASP_SERVICE_API_KEY is not set",
     ),
     (
         lime(), FakeServer(a_reply(graspgenx_grasp(FIRST), graspgenx_grasp(SECOND), scores=[0.6, 0.5])),
@@ -475,3 +482,13 @@ async def test_without_the_planner_the_refusals_are_counted_by_the_point_check_a
     outcome = await manipulator.grab(lime(), LEFT, 12.0, CancelToken(), QUIET_GRAB)
     assert not outcome.success
     assert outcome.message.endswith("): 1 no move to the grasp point, 1 no move to the entry point")
+
+
+
+def test_the_approach_up_of_a_grasp_is_the_z_of_its_tcp_z_axis():
+    tilted = np.array([[np.cos(0.4), 0.0, np.sin(0.4)], [0.0, 1.0, 0.0], [-np.sin(0.4), 0.0, np.cos(0.4)]])
+    for rotation in (np.eye(3), DOWN_ROTATION, SIDE_ROTATION, tilted, tilted @ DOWN_ROTATION):
+        q = quaternion(rotation)
+        assert approach_up(q) == pytest.approx(rotation[2, 2], abs=1e-12)
+        assert approach_up(q) == pytest.approx(rotate(q, (0.0, 0.0, 1.0))[2], abs=1e-12)
+    assert approach_up(DOWN_Q) == pytest.approx(-1.0)

@@ -113,7 +113,7 @@ the starting model of each role, `perception_model` and
 | `handlers` | One module per exposed member |
 | `serve`, `waiting` | The loop of an exposed action or service, and the one way a part waits unless a stop comes first |
 | `perception` | The `Perceiver` (frames in, world detections out, each with its shape for the motion planner, which the look's log line names), `item_points` (the depth readings inside a box, less the surface under the item, the group that holds the reading nearest the box's centre) and `item_box` (the upright box around them, turned to the smallest rectangle from above, from the surface to the highest point: an `ItemShape`), the frame store, the camera model, the intrinsics learner and the `Placer` (the robot frame from sensor_mounts; the frame a picture names at its capture time, and a goal's target at its timestamp, placed in it by transform_lookup), `in_daemon_thread` for a detector whose model blocks, `NoneDetector`; `wrist`, the newest frame of each arm's wrist camera, the wait for one captured after a move, and the period of each camera as its frames arrive |
-| `manipulators` | The `Manipulator` port (started with the `Senses`; `grab`, `drop`, `place`, each given the reports of its goal, `stop`, `why_unavailable` and `starting`); `none`, the `NoneManipulator`; `scripted`, the `ScriptedManipulator`, a grab from above through a fixed sequence of moves, with the `CentreProposer`, the grasp from the item's position, the geometry (`grasp`: the orientations workspace_core tries, the pre-grasp and lifted points, the turn about the vertical, `Grasp` and the `GraspProposer` port) and the `Aligner` port (`aligning`) of the step a node may put between the move above the item and the descent, given the reports of the goal; `graspgenx`, the `GraspGenXManipulator`, a grab at a grasp that a GraspGenX server gives for the item's depth points (`client`, the ZMQ client; `frames`, the grasp as the tcp and the order of the grasps), a grab that fails with its cause when it has no grasp |
+| `manipulators` | The `Manipulator` port (started with the `Senses`; `grab`, `drop`, `place`, each given the reports of its goal, `stop`, `why_unavailable` and `starting`); `none`, the `NoneManipulator`; `scripted`, the `ScriptedManipulator`, a grab from above through a fixed sequence of moves, with the `CentreProposer`, the grasp from the item's position, the geometry (`grasp`: the orientations workspace_core tries, the pre-grasp and lifted points, the turn about the vertical, `Grasp` and the `GraspProposer` port) and the `Aligner` port (`aligning`) of the step a node may put between the move above the item and the descent, given the reports of the goal; `graspgenx`, the `GraspGenXManipulator`, a grab at a grasp that the GraspGenX grasp service gives for the item's depth points (`client`, the HTTP client of the service; `frames`, the grasps as candidates, the boxes around the open gripper and the order of the grasps), a grab that fails with its cause when it has no grasp |
 | `bindings`, `node` | The generated modules a node passes in, and the shared entry |
 
 ## Tests
@@ -303,7 +303,7 @@ A node implements `ModelSource`, and its models implement `Detector` or
 with none; `ScriptedManipulator` is a manipulator any node can offer, built
 on a `GraspProposer`, as it is or with an `Aligner` of the node's own;
 `GraspGenXManipulator` is one too, a scripted manipulator whose grab takes
-its grasp from a GraspGenX server.
+its grasp from the GraspGenX grasp service.
 
 ### A goal, from its arrival to its result
 
@@ -722,17 +722,36 @@ next step.
 model of the brain's own. Its place and its drop are the scripted ones with
 no aligner, so a grab, a place and a drop call no model.
 
+The grasp service is the HTTP service of `grasp_service/` in
+Peppy-bot/GraspGenX, whose `README.md` gives the contract. Two variables of
+the node's environment name it, read once when the manipulator is built:
+
+| Variable | Use | Not set |
+|---|---|---|
+| `GRASP_SERVICE_API_BASE` | The base address of the service, `http://` or `https://` with a host; a path is kept, and `/v1/grasps` goes after it | `http://localhost:8600` |
+| `GRASP_SERVICE_API_KEY` | The token of the service, sent as `Authorization: Bearer <token>` to `POST /v1/grasps` | No `Authorization` header |
+
+A key with no base, a base that is not such an address, a base that holds a
+user, a password, a query or a fragment, and a key that holds a character
+that is not visible ASCII are a ValueError when the manipulator is built.
+The message names the variable and never holds its value; no message and no
+log line holds the base or the key. The client follows no redirect, because
+urllib would send the key again to the target of the redirect.
+
 1. It sends the item's depth points (`Item.points`, robot frame, from the
-   look that last saw the item) to the GraspGenX server at
-   `GRASPGENX_ADDRESS` (`tcp://localhost:5556` when unset), gripper
-   `openarm_v2`, in a thread of its own so the event loop runs on. A call
-   may take 30 s. A stop ends the wait at once.
-2. It keeps the grasps of confidence `min_score` (0.7) or more whose approach
+   look that last saw the item) to `POST /v1/grasps`, gripper
+   `openarm_v2`, `top_k` 100, in a thread of its own so the event loop runs
+   on. A cloud of more than 20000 points (the limit of the service by
+   default) is cut to 20000 rows at an even stride, the same rows each
+   time. A call has 30 s. A 401 names `GRASP_SERVICE_API_KEY`; a 422 gives
+   the words of the service; each other error, a 429 and a 503 among them,
+   gives its code. A stop ends the wait at once.
+2. It keeps the grasps of score `min_score` (0.7) or more whose approach
    does not point up, the `count` (20) of the highest score, the highest
-   first. The direction of the approach gives no preference. Each grasp
-   becomes the tcp pose, `T_tcp = T_grasp @ T_FIX`, where `T_FIX` is the
-   gripper's base rotation times the URDF's tcp joint, 16 cm along the
-   approach. It logs each kept grasp.
+   first. The direction of the approach gives no preference. Each grasp of
+   the service is the tcp pose already: a position and a unit quaternion
+   `[x, y, z, w]`, +Z the approach, +Y the axis the jaws close on. It logs
+   each kept grasp.
 3. It opens the jaws fully, and takes the first kept grasp that the arm
    reaches, each tried as it is and then turned a half turn about its
    approach. A pose whose open gripper would stand less than 0.5 cm above
@@ -757,13 +776,15 @@ no aligner, so a grab, a place and a drop call no model.
    point.
 
 The grab fails, and its message gives the cause, when the item has fewer
-than 100 depth points (the server takes no fewer), the server does not answer, no grasp is kept, or the arm reaches no
+than 100 depth points (the service takes no fewer), the service does not
+answer or answers with an error, no grasp is kept, or the arm reaches no
 kept grasp (the count of each kind of refusal, the jaws put back as they
 were). A planner that refuses the start with the jaws open and closed
 fails the grab. It never becomes a grab of another kind.
 
 The place and the drop go from above: an item that the hand took from the
-side turns with the hand. The gripper name and `T_FIX` are of the OpenArm v2
+side turns with the hand. The gripper name and the boxes around the open
+gripper (`frames.GRIPPER_BOXES`, in the tcp frame) are of the OpenArm v2
 alone.
 
 ### Cancel, abort and shutdown

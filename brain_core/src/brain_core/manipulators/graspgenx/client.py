@@ -1,68 +1,80 @@
-"""The GraspGenX client: one `infer` request to a GraspGenX server over ZMQ
-REQ/REP, msgpack with msgpack-numpy, as `graspgenx/serving/zmq_server.py`
-of GraspGenX takes it.
+"""The client of the GraspGenX grasp service: `POST /v1/grasps` over HTTP
+with JSON, version 1 of the contract that `grasp_service/README.md` of
+Peppy-bot/GraspGenX gives.
 
-The request carries the item's points, (N, 3) float32 metres, and the name
-of the gripper; the reply carries the grasps, (K, 4, 4) float32, in the
-frame of the points, and their confidences, (K,) in [0, 1]. Each grasp is
-the pose of the GraspGenX gripper frame: the origin of the gripper base,
-+Z the approach, +X the axis the jaws close on.
+The service (`service_from`) comes from the node's environment:
+GRASP_SERVICE_API_BASE, the base address of the service, and
+GRASP_SERVICE_API_KEY, the token it checks. No base gives `DEFAULT_BASE`;
+no key sends no Authorization header. A key with no base, or a base that
+is not an http:// or https:// address with a host, is a ValueError. A
+value of spaces counts as not set, and each value is read without the
+spaces around it. A base keeps its path: the client adds `/v1/grasps`
+after it.
 
-Each call opens its own socket and closes it, so a reply that does not come
-in time leaves no REQ socket in a bad state for the next call. The call
-blocks: a caller in the event loop runs it in a thread of its own.
+A request carries the item's points, (N, 3) float32 metres as base64 of
+little-endian values, the name of the gripper and `top_k`. A cloud of more
+than `MAX_POINTS` points is cut to `MAX_POINTS` rows at an even stride
+(`fit_points`). The answer holds the grasps, best score first, each the
+tcp pose of the gripper in the frame of the points: its position and its
+unit quaternion [x, y, z, w], +Z the approach, +Y the axis the jaws close
+on.
 
-The grasp service (`service_from`) comes from the node's environment:
-GRASP_SERVICE_API_BASE, the base address of the HTTP grasp service of
-GraspGenX, and GRASP_SERVICE_API_KEY, the token it checks. No base gives
-`DEFAULT_BASE`; no key gives none. A key with no base, or a base that is
-not an http:// or https:// address with a host, is a ValueError. A value
-of spaces counts as not set, and each value is read without the spaces
-around it. A base keeps its path. Neither value is in a message or in the
-repr of the service.
+A call (`infer_grasps`) has `CALL_TIMEOUT_S`. Each fault is a
+`GraspGenXError` that says what is wrong; `GraspGenXNoReply` when no
+answer came. The client follows no redirect: urllib would send the
+Authorization header again to the target. No message holds the base or
+the key: the words of each fault are the client's own, never the text of a
+urllib error. The calls block: a caller in the event loop runs them in a
+thread of its own.
 """
 
 from __future__ import annotations
 
+import base64
+import http.client
+import json
+import math
 import os
 import re
+import socket
 from dataclasses import dataclass, field
 from typing import Mapping, Optional
+from urllib.error import HTTPError, URLError
 from urllib.parse import SplitResult, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-import msgpack
-import msgpack_numpy
 import numpy as np
-import zmq
 
-# The server on the VLA box, beside the brain; GRASPGENX_ADDRESS overrides it.
-DEFAULT_ADDRESS = "tcp://localhost:5556"
-GRIPPER_NAME = "openarm_v2"
-NUM_GRASPS = 200
-TOPK_NUM_GRASPS = 100
-# The time of one call. A call takes 150 to 270 ms on the VLA box; the
-# first after the server starts warms CUDA up and takes longer.
-TIMEOUT_MS = 30_000
-# The service refuses a cloud of fewer points, and by default one of more.
-MIN_POINTS = 100
-MAX_POINTS = 20_000
 BASE_VARIABLE = "GRASP_SERVICE_API_BASE"
 KEY_VARIABLE = "GRASP_SERVICE_API_KEY"
 # The service on the VLA box, beside the brain.
 DEFAULT_BASE = "http://localhost:8600"
+GRIPPER_NAME = "openarm_v2"
+# The grasps a call asks for: the service takes 1 to 200.
+TOP_K = 100
+# The service refuses a cloud of fewer points, and by default one of more.
+MIN_POINTS = 100
+MAX_POINTS = 20_000
+# The time of a call: a request can wait 10 s in the line of the service,
+# then run one pass of 0.15 to 0.3 s.
+CALL_TIMEOUT_S = 30.0
+# How far the length of a quaternion of an answer may be from 1.
+QUATERNION_TOLERANCE = 1e-3
 BASE_SCHEMES = ("http", "https")
+GRASPS_PATH = "/v1/grasps"
 # A token the service takes: visible ASCII alone.
 _VISIBLE_ASCII = re.compile(r"[\x21-\x7e]+")
 _SPACE_OR_CONTROL = re.compile(r"[\x00-\x20\x7f]")
 
 
 class GraspGenXError(Exception):
-    """The server did not answer in time, or answered with an error."""
+    """The grasp service answered with an error, or with an answer the
+    client cannot use."""
 
 
 class GraspGenXNoReply(GraspGenXError):
-    """No reply came back: the server did not answer in time, or ZMQ could
-    not send the request."""
+    """No answer came: no connection, a connection closed with no answer,
+    no answer in time, or a service busy until the deadline."""
 
 
 @dataclass(frozen=True)
@@ -79,12 +91,14 @@ class GraspService:
 
 @dataclass(frozen=True)
 class GraspReply:
-    """The grasps of one reply in the frame of the points sent, (K, 4, 4)
-    float32, their confidences, (K,) float32, and the server's time for the
-    inference (ms)."""
+    """The grasps of one answer, best score first, in the frame of the
+    points sent: the tcp positions, (K, 3) metres, the unit quaternions
+    [x, y, z, w], (K, 4), the scores, (K,), and the time of the model pass
+    (ms, NaN when the answer gives none)."""
 
-    grasps: np.ndarray
-    confidences: np.ndarray
+    positions: np.ndarray
+    orientations: np.ndarray
+    scores: np.ndarray
     infer_ms: float
 
 
@@ -135,34 +149,6 @@ def _http_address(base: str) -> Optional[SplitResult]:
     return parts
 
 
-def address_from(environ=os.environ) -> str:
-    """The server address GRASPGENX_ADDRESS gives, `DEFAULT_ADDRESS` when
-    unset, parsed (`parse_address`)."""
-    return parse_address(environ.get("GRASPGENX_ADDRESS", DEFAULT_ADDRESS))
-
-
-def parse_address(text: str) -> str:
-    """`text` as a ZMQ REQ socket connects to it: `tcp://<host>:<port>`
-    (an IPv6 host in brackets, not the bind wildcard `*`) or
-    `ipc://<path>`; a ValueError that says why for any other text."""
-    parts = urlsplit(text)
-    if (parts.scheme == "tcp" and parts.path) or parts.query or parts.fragment:
-        raise ValueError(f"GRASPGENX_ADDRESS '{text}' has a path, a query or a fragment after tcp://<host>:<port>")
-    if parts.scheme == "ipc":
-        if not (parts.netloc + parts.path):
-            raise ValueError(f"GRASPGENX_ADDRESS '{text}' names no ipc path")
-        return text
-    if parts.scheme != "tcp":
-        raise ValueError(f"GRASPGENX_ADDRESS '{text}' is not tcp://<host>:<port> or ipc://<path>")
-    try:
-        port = parts.port
-    except ValueError:
-        port = None
-    if not parts.hostname or parts.hostname == "*" or port is None or port == 0:
-        raise ValueError(f"GRASPGENX_ADDRESS '{text}' is not tcp://<host>:<port> with a port from 1 to 65535")
-    return text
-
-
 def parse_points(points) -> np.ndarray:
     """`points` as the request takes them, (N, 3) float32, C order; a
     ValueError for an empty cloud, another shape or a value that is not
@@ -185,78 +171,183 @@ def fit_points(cloud: np.ndarray, max_points: int = MAX_POINTS) -> np.ndarray:
     return cloud[rows]
 
 
-def parse_reply(reply: dict) -> GraspReply:
-    """The grasps and confidences of a reply; a GraspGenXError for a reply
-    that is not a map, the server's error, grasps that are not (K, 4, 4),
-    confidences that are not (K,), a value that is not finite, or a timing
-    that is not a map."""
-    if not isinstance(reply, dict):
-        raise GraspGenXError(f"the reply is a {type(reply).__name__}, not a map")
-    if not isinstance(reply.get("timing", {}), dict):
-        raise GraspGenXError("the reply's timing is not a map")
-    if "error" in reply:
-        raise GraspGenXError(f"the GraspGenX server failed: {reply['error']}")
-    try:
-        grasps = np.asarray(reply.get("grasps", ()), dtype=np.float32)
-        confidences = np.asarray(reply.get("confidences", ()), dtype=np.float32)
-    except (TypeError, ValueError) as error:
-        raise GraspGenXError(f"the reply holds arrays that are not numbers: {error}") from None
-    if grasps.size == 0 and confidences.size == 0:
-        return GraspReply(grasps.reshape(0, 4, 4), confidences.reshape(0), _infer_ms(reply))
-    if grasps.ndim != 3 or grasps.shape[1:] != (4, 4) or confidences.shape != grasps.shape[:1]:
-        raise GraspGenXError(f"the reply has grasps of shape {grasps.shape} and confidences of shape {confidences.shape}, not (K, 4, 4) and (K,)")
-    if not (np.isfinite(grasps).all() and np.isfinite(confidences).all()):
-        raise GraspGenXError("the reply holds a value that is not finite")
-    return GraspReply(grasps, confidences, _infer_ms(reply))
+def parse_reply(body: bytes) -> GraspReply:
+    """The grasps of the body of a 200. A GraspGenXError that says what is
+    wrong: a body that is not a JSON object, no list of grasps, a grasp
+    that is not an object, a position that is not 3 finite numbers, an
+    orientation that is not 4, a quaternion whose length is further than
+    `QUATERNION_TOLERANCE` from 1, a score that is not a finite number, or
+    scores that are not best first. Each quaternion is divided by its
+    length. `width_m` is not read."""
+    answer = _json_object(body, "grasp answer")
+    grasps = answer.get("grasps")
+    if not isinstance(grasps, list):
+        raise GraspGenXError("the grasp answer has no list of grasps")
+    positions, orientations, scores = [], [], []
+    for index, grasp in enumerate(grasps):
+        if not isinstance(grasp, dict):
+            raise GraspGenXError(f"grasp {index} of the answer is not an object")
+        positions.append(_numbers(grasp.get("position"), 3, f"the position of grasp {index}"))
+        orientations.append(_unit_quaternion(_numbers(grasp.get("orientation"), 4, f"the orientation of grasp {index}"), index))
+        scores.append(_numbers([grasp.get("score")], 1, f"the score of grasp {index}")[0])
+    if any(later > earlier for earlier, later in zip(scores, scores[1:])):
+        raise GraspGenXError("the scores of the grasp answer are not best first")
+    return GraspReply(
+        np.array(positions, dtype=np.float64).reshape(-1, 3),
+        np.array(orientations, dtype=np.float64).reshape(-1, 4),
+        np.array(scores, dtype=np.float64),
+        _infer_ms(answer),
+    )
 
 
-def _infer_ms(reply: dict) -> float:
-    """The server's time for the inference (ms), NaN when the reply gives
-    no number for it."""
+def _json_object(body: bytes, what: str) -> dict:
     try:
-        return float(reply.get("timing", {}).get("infer_ms", float("nan")))
-    except (TypeError, ValueError):
-        return float("nan")
+        answer = json.loads(body)
+    except ValueError:
+        # A UnicodeDecodeError is a ValueError too.
+        raise GraspGenXError(f"the {what} is not JSON") from None
+    if not isinstance(answer, dict):
+        raise GraspGenXError(f"the {what} is not a JSON object")
+    return answer
+
+
+def _numbers(values, count: int, what: str) -> list[float]:
+    """`values` as `count` finite floats; a GraspGenXError naming `what`
+    for anything else. A boolean is not a number here."""
+    if not isinstance(values, list) or len(values) != count:
+        raise GraspGenXError(f"{what} is not a list of {count} numbers")
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+        raise GraspGenXError(f"{what} holds a value that is not a number")
+    if not all(math.isfinite(value) for value in values):
+        raise GraspGenXError(f"{what} holds a value that is not finite")
+    return [float(value) for value in values]
+
+
+def _unit_quaternion(q: list[float], index: int) -> list[float]:
+    length = math.sqrt(sum(value * value for value in q))
+    if abs(length - 1.0) > QUATERNION_TOLERANCE:
+        raise GraspGenXError(f"the orientation of grasp {index} is not a unit quaternion: its length is {length:.4f}")
+    return [value / length for value in q]
+
+
+def _infer_ms(answer: dict) -> float:
+    """The time of the model pass (ms), NaN when the answer gives no number
+    for it."""
+    timing = answer.get("timing_ms")
+    inference = timing.get("inference") if isinstance(timing, dict) else None
+    if isinstance(inference, (int, float)) and not isinstance(inference, bool):
+        return float(inference)
+    return float("nan")
 
 
 def infer_grasps(
     points,
     *,
-    address: str = DEFAULT_ADDRESS,
+    service: GraspService,
     gripper_name: str = GRIPPER_NAME,
-    num_grasps: int = NUM_GRASPS,
-    topk_num_grasps: int = TOPK_NUM_GRASPS,
-    timeout_ms: int = TIMEOUT_MS,
+    top_k: int = TOP_K,
+    timeout_s: float = CALL_TIMEOUT_S,
 ) -> GraspReply:
-    """The grasps the server at `address` gives for `points`, in the frame
-    of the points. No threshold on the server: the caller keeps the grasps
-    it wants by their confidences."""
-    request = {
-        "action": "infer",
-        "point_cloud": parse_points(points),
-        "gripper_name": gripper_name,
-        "num_grasps": int(num_grasps),
-        "grasp_threshold": -1.0,
-        "topk_num_grasps": int(topk_num_grasps),
-    }
-    socket = zmq.Context.instance().socket(zmq.REQ)
+    """The grasps the service gives for `points` (`fit_points` cuts a large
+    cloud), in the frame of the points, within `timeout_s`. A ValueError
+    for points the service cannot take, before any call."""
+    cloud = fit_points(parse_points(points))
+    body = json.dumps({
+        "object_points": base64.b64encode(cloud.astype("<f4").tobytes()).decode("ascii"),
+        "gripper": gripper_name,
+        "top_k": int(top_k),
+    }).encode("ascii")
+    headers = {"Content-Type": "application/json"}
+    if service.key is not None:
+        headers["Authorization"] = f"Bearer {service.key}"
+    answer = _send(Request(service.url(GRASPS_PATH), data=body, headers=headers, method="POST"), timeout_s)
+    if answer.status != 200:
+        raise _status_error(answer)
+    return parse_reply(answer.body)
+
+
+@dataclass(frozen=True)
+class _Answer:
+    """An HTTP answer: its status, its headers and its body."""
+
+    status: int
+    headers: Mapping[str, str]
+    body: bytes
+
+    def error(self) -> Optional[dict]:
+        """The error body of the service, `{"error": <code>, "message":
+        <text>, ...}`; none for a body of another shape."""
+        try:
+            body = json.loads(self.body)
+        except ValueError:
+            return None
+        if isinstance(body, dict) and isinstance(body.get("error"), str) and isinstance(body.get("message"), str):
+            return body
+        return None
+
+    def describe(self) -> str:
+        """The status and the code of the error body, when it has one."""
+        error = self.error()
+        return f"{self.status} {error['error']}" if error else str(self.status)
+
+
+def _status_error(answer: _Answer) -> GraspGenXError:
+    """The fault of an answer that is not a 200: a 401 names the key
+    variable; a 422 gives the words of the service, and the known grippers
+    for `unknown_gripper`; a redirect says the client does not follow it;
+    each other status gives its code."""
+    if answer.status == 401:
+        return GraspGenXError(f"the grasp service refused the call as unauthorized (401): {KEY_VARIABLE} is not set, or is not its token")
+    if 300 <= answer.status < 400:
+        return GraspGenXError(f"the grasp service answered {answer.status}, a redirect, which the client does not follow")
+    error = answer.error()
+    if answer.status == 422 and error is not None:
+        known = error.get("known_grippers")
+        served = f"; it serves {', '.join(str(name) for name in known)}" if isinstance(known, list) else ""
+        return GraspGenXError(f"the grasp service refused the request ({answer.describe()}): {error['message']}{served}")
+    return GraspGenXError(f"the grasp service failed ({answer.describe()})")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Follows no redirect: the 3xx answer comes back as it is."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = build_opener(_NoRedirect)
+
+
+def _send(request: Request, timeout_s: float) -> _Answer:
+    """The answer to `request`, an error status included. A
+    GraspGenXNoReply with the client's own words when no answer came."""
     try:
-        socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
-        socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
-        socket.setsockopt(zmq.LINGER, 0)
-        # An IPv6 host connects only with IPv6 on.
-        socket.setsockopt(zmq.IPV6, 1)
-        socket.connect(address)
-        socket.send(msgpack.packb(request, default=msgpack_numpy.encode, use_bin_type=True))
-        raw = socket.recv()
-    except zmq.Again:
-        raise GraspGenXNoReply(f"the GraspGenX server at {address} did not answer within {timeout_ms} ms") from None
-    except zmq.ZMQError as error:
-        raise GraspGenXNoReply(f"the GraspGenX server at {address}: {error}") from None
-    finally:
-        socket.close(linger=0)
+        with _OPENER.open(request, timeout=timeout_s) as response:
+            return _Answer(response.status, response.headers, response.read())
+    except HTTPError as error:
+        with error:
+            return _Answer(error.code, error.headers, _body_of(error))
+    except (OSError, http.client.HTTPException) as error:
+        raise _no_reply(error, timeout_s) from None
+
+
+def _body_of(error: HTTPError) -> bytes:
     try:
-        reply = msgpack.unpackb(raw, object_hook=msgpack_numpy.decode, raw=False)
-    except Exception as error:  # noqa: BLE001 - msgpack and msgpack_numpy raise many kinds for a reply they cannot read
-        raise GraspGenXError(f"the GraspGenX server at {address} sent a reply that is not msgpack with numpy arrays: {error!r}") from None
-    return parse_reply(reply)
+        return error.read()
+    except (OSError, http.client.HTTPException):
+        return b""
+
+
+def _no_reply(error: BaseException, timeout_s: float) -> GraspGenXNoReply:
+    """The fault of a call with no answer, in fixed words for each kind:
+    the text of `error` can hold the address."""
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, TimeoutError):
+        return GraspGenXNoReply(f"the grasp service did not answer within {timeout_s:.1f} s")
+    if isinstance(reason, ConnectionRefusedError):
+        return GraspGenXNoReply("the grasp service refused the connection: it does not run at its address")
+    if isinstance(reason, socket.gaierror):
+        return GraspGenXNoReply("the host of the grasp service does not resolve")
+    if isinstance(reason, (ConnectionError, http.client.HTTPException)):
+        return GraspGenXNoReply("the grasp service closed the connection with no answer")
+    return GraspGenXNoReply("the grasp service cannot be reached")

@@ -1,15 +1,17 @@
-"""The GraspGenX client against a fake REP server, the tcp conversion, and
-the grasp service the environment names."""
+"""The client of the grasp service against a stub HTTP service on
+127.0.0.1: the request, the answer, each status, and the service the
+environment names."""
 
-import math
+import base64
+import json
+import socket
 import threading
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import URLError
 
-import msgpack
-import msgpack_numpy
 import numpy as np
 import pytest
-import zmq
-from control_core_py.geometry import rotate
 
 from brain_core.manipulators.graspgenx import client
 from brain_core.manipulators.graspgenx.client import (
@@ -17,116 +19,178 @@ from brain_core.manipulators.graspgenx.client import (
     GraspGenXNoReply,
     GraspService,
     fit_points,
-    address_from,
     infer_grasps,
-    parse_address,
     parse_points,
     parse_reply,
     service_from,
 )
-from brain_core.manipulators.graspgenx.frames import T_FIX, best_candidates, pose_of, tcp_poses
 
+POINTS = np.linspace(0.0, 1.0, 360, dtype=np.float32).reshape(120, 3)
 TEST_KEY = "test-key-not-real"
-POINTS = np.array([[0.30, 0.10, 0.45], [0.31, 0.11, 0.46], [0.29, 0.09, 0.44]], dtype=np.float32)
+# The answer of a stub that closes the connection with no answer.
+CLOSE = "close"
 
 
-class FakeServer:
-    """A REP socket on a free port of 127.0.0.1 that answers one request
-    with `reply`, msgpack with numpy arrays or the bytes as they are, and
-    keeps the request it got; with `reply` None no thread reads the socket,
-    so no request gets an answer."""
+@dataclass(frozen=True)
+class Received:
+    method: str
+    path: str
+    headers: object
+    body: bytes
 
-    def __init__(self, reply) -> None:
-        self.reply = reply
-        self.requests: list[dict] = []
-        self.socket = zmq.Context.instance().socket(zmq.REP)
-        self.socket.setsockopt(zmq.LINGER, 0)
-        port = self.socket.bind_to_random_port("tcp://127.0.0.1")
-        self.address = f"tcp://127.0.0.1:{port}"
-        if reply is not None:
-            self.thread = threading.Thread(target=self._serve_one, daemon=True)
-            self.thread.start()
 
-    def _serve_one(self) -> None:
-        raw = self.socket.recv()
-        self.requests.append(msgpack.unpackb(raw, object_hook=msgpack_numpy.decode, raw=False))
-        reply = self.reply if isinstance(self.reply, bytes) else msgpack.packb(self.reply, default=msgpack_numpy.encode, use_bin_type=True)
-        self.socket.send(reply)
+class StubService:
+    """An HTTP service on 127.0.0.1, on a port the system gives, in a thread
+    of its own. It keeps each request and answers it with the next of
+    `answers`, then with `default`: a (status, headers, body) or CLOSE."""
+
+    def __init__(self) -> None:
+        self.requests: list[Received] = []
+        self.answers: list = []
+        self.default = (200, {}, b"")
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _serve(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                stub.requests.append(Received(self.command, self.path, self.headers, body))
+                answer = stub.answers.pop(0) if stub.answers else stub.default
+                if answer == CLOSE:
+                    self.close_connection = True
+                    return
+                status, headers, payload = answer
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = _serve
+
+            def log_message(self, *args) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def reset(self) -> None:
+        self.requests.clear()
+        self.answers.clear()
+        self.default = (200, {}, b"")
 
     def close(self) -> None:
-        self.socket.close(linger=0)
+        self.server.shutdown()
+        self.server.server_close()
 
 
-def a_reply(count: int = 3) -> dict:
-    grasps = np.repeat(np.eye(4, dtype=np.float32)[None], count, axis=0)
-    grasps[:, 0, 3] = np.arange(count, dtype=np.float32) / 10
-    return {"grasps": grasps, "confidences": np.linspace(0.9, 0.5, count, dtype=np.float32), "timing": {"infer_ms": 12.5}}
+@pytest.fixture(scope="module")
+def running_stub():
+    stub = StubService()
+    yield stub
+    stub.close()
 
 
-def test_an_infer_request_carries_the_points_and_the_gripper_and_reads_the_grasps():
-    server = FakeServer(a_reply())
-    try:
-        reply = infer_grasps(POINTS, address=server.address, timeout_ms=5_000)
-    finally:
-        server.close()
-    [request] = server.requests
-    assert request["action"] == "infer"
-    assert request["gripper_name"] == "openarm_v2"
-    assert request["grasp_threshold"] == -1.0
-    assert (request["num_grasps"], request["topk_num_grasps"]) == (200, 100)
-    np.testing.assert_array_equal(request["point_cloud"], POINTS)
-    assert request["point_cloud"].dtype == np.float32
-    assert reply.grasps.shape == (3, 4, 4) and reply.grasps.dtype == np.float32
-    np.testing.assert_allclose(reply.confidences, [0.9, 0.7, 0.5])
-    assert reply.infer_ms == 12.5
+@pytest.fixture
+def stub(running_stub):
+    running_stub.reset()
+    return running_stub
 
 
-def test_an_error_reply_raises_with_the_servers_words():
-    server = FakeServer({"error": "ValueError: point_cloud must be (N, 3)"})
-    try:
-        with pytest.raises(GraspGenXError, match="point_cloud must be"):
-            infer_grasps(POINTS, address=server.address, timeout_ms=5_000)
-    finally:
-        server.close()
+@pytest.fixture
+def closed_port():
+    """A port of 127.0.0.1 that the test holds bound and that does not
+    listen: a connection to it is refused."""
+    with socket.socket() as bound:
+        bound.bind(("127.0.0.1", 0))
+        yield bound.getsockname()[1]
 
 
-@pytest.mark.parametrize("raw", [b"not msgpack", msgpack.packb(a_reply(), default=msgpack_numpy.encode, use_bin_type=True)[:-5]])
-def test_a_reply_that_is_not_msgpack_with_numpy_arrays_raises_a_graspgenx_error(raw):
-    server = FakeServer(raw)
-    try:
-        with pytest.raises(GraspGenXError, match="sent a reply that is not msgpack with numpy arrays") as raised:
-            infer_grasps(POINTS, address=server.address, timeout_ms=5_000)
-    finally:
-        server.close()
-    assert not isinstance(raised.value, GraspGenXNoReply)
+def json_answer(status: int, body, headers=None) -> tuple:
+    return status, {"Content-Type": "application/json", **(headers or {})}, json.dumps(body).encode()
 
 
-def test_a_server_that_never_answers_raises_and_the_next_call_still_works():
-    silent = FakeServer(None)
-    try:
-        with pytest.raises(GraspGenXNoReply, match="did not answer within 200 ms"):
-            infer_grasps(POINTS, address=silent.address, timeout_ms=200)
-    finally:
-        silent.close()
-    server = FakeServer(a_reply(1))
-    try:
-        assert len(infer_grasps(POINTS, address=server.address, timeout_ms=5_000).grasps) == 1
-    finally:
-        server.close()
+def error_answer(status: int, code: str, message: str, headers=None, **extra) -> tuple:
+    return json_answer(status, {"error": code, "message": message, **extra}, headers)
 
 
-@pytest.mark.parametrize("points", [np.zeros((0, 3)), np.zeros((4, 2)), np.array([[0.0, math.nan, 0.0]])])
-def test_points_the_server_cannot_take_are_refused_before_any_call(points):
+def grasps_body(count: int = 3) -> dict:
+    return {
+        "model": "graspgenx",
+        "gripper": "openarm_v2",
+        "grasps": [
+            {"position": [0.1 * i, 0.02, 0.5], "orientation": [0.0, 1.0, 0.0, 0.0], "width_m": 0.132, "score": 0.9 - 0.2 * i}
+            for i in range(count)
+        ],
+        "timing_ms": {"queued": 3.1, "inference": 12.5},
+    }
+
+
+def service(stub, key=None, path="") -> GraspService:
+    return GraspService(stub.base + path, key)
+
+
+def sent_points(request: Received) -> np.ndarray:
+    return np.frombuffer(base64.b64decode(json.loads(request.body)["object_points"]), dtype="<f4").reshape(-1, 3)
+
+
+def call(stub, key=None, path="", **options):
+    return infer_grasps(POINTS, service=service(stub, key, path), **options)
+
+
+# The request.
+
+
+def test_a_request_posts_the_points_the_gripper_and_top_k_to_v1_grasps(stub):
+    stub.default = json_answer(200, grasps_body())
+    call(stub)
+    [request] = stub.requests
+    assert (request.method, request.path) == ("POST", "/v1/grasps")
+    assert request.headers["Content-Type"] == "application/json"
+    body = json.loads(request.body)
+    assert set(body) == {"object_points", "gripper", "top_k"}
+    assert (body["gripper"], body["top_k"]) == ("openarm_v2", 100)
+    np.testing.assert_array_equal(sent_points(request), POINTS)
+
+
+def test_a_key_goes_in_the_authorization_header_and_no_key_sends_none(stub):
+    stub.default = json_answer(200, grasps_body())
+    call(stub, key=TEST_KEY)
+    call(stub)
+    assert stub.requests[0].headers["Authorization"] == f"Bearer {TEST_KEY}"
+    assert "Authorization" not in stub.requests[1].headers
+
+
+def test_a_base_with_a_path_keeps_its_path(stub):
+    stub.default = json_answer(200, grasps_body())
+    call(stub, path="/grasp")
+    call(stub, path="/grasp/")
+    assert [request.path for request in stub.requests] == ["/grasp/v1/grasps", "/grasp/v1/grasps"]
+
+
+@pytest.mark.parametrize("points", [np.zeros((0, 3)), np.zeros((4, 2)), np.array([[0.0, float("nan"), 0.0]])])
+def test_points_the_server_cannot_take_are_refused_before_any_call(stub, points):
     with pytest.raises(ValueError):
         parse_points(points)
+    with pytest.raises(ValueError):
+        infer_grasps(points, service=service(stub))
+    assert stub.requests == []
 
 
-def test_a_cloud_of_more_points_than_the_service_takes_is_cut_to_the_same_points_each_time():
+def test_a_cloud_of_more_points_than_the_service_takes_is_cut_to_the_same_points_each_time(stub):
     cloud = np.arange(25 * 3, dtype=np.float32).reshape(25, 3)
     cut = fit_points(cloud, max_points=10)
     # An even stride over the 25 rows, the first and the last among them.
     np.testing.assert_array_equal(cut, cloud[[0, 3, 5, 8, 11, 13, 16, 19, 21, 24]])
-    np.testing.assert_array_equal(fit_points(cloud, max_points=10), cut)
+    large = np.arange((client.MAX_POINTS + 7) * 3, dtype=np.float32).reshape(-1, 3)
+    stub.default = json_answer(200, grasps_body())
+    infer_grasps(large, service=service(stub))
+    infer_grasps(large, service=service(stub))
+    first, second = (sent_points(request) for request in stub.requests)
+    assert len(first) == client.MAX_POINTS
+    np.testing.assert_array_equal(first, second)
+    np.testing.assert_array_equal(first[[0, -1]], large[[0, -1]])
 
 
 def test_a_cloud_within_the_limit_goes_as_it_is():
@@ -134,109 +198,178 @@ def test_a_cloud_within_the_limit_goes_as_it_is():
     assert fit_points(cloud) is cloud
 
 
-def _rotation_y(angle: float) -> np.ndarray:
-    c, s = math.cos(angle), math.sin(angle)
-    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+# The answer.
 
 
-@pytest.mark.parametrize("address", ["tcp://localhost:5556", "tcp://127.0.0.1:5556", "tcp://[::1]:5556", "ipc:///tmp/graspgenx"])
-def test_a_zmq_address_parses_to_itself(address):
-    assert parse_address(address) == address
+def test_the_grasps_of_an_answer_keep_their_position_orientation_score_and_inference_time(stub):
+    stub.default = json_answer(200, grasps_body())
+    reply = call(stub)
+    np.testing.assert_allclose(reply.positions, [[0.0, 0.02, 0.5], [0.1, 0.02, 0.5], [0.2, 0.02, 0.5]])
+    np.testing.assert_allclose(reply.orientations, np.tile([0.0, 1.0, 0.0, 0.0], (3, 1)))
+    np.testing.assert_allclose(reply.scores, [0.9, 0.7, 0.5])
+    assert reply.infer_ms == 12.5
 
 
-@pytest.mark.parametrize("address", [
-    "localhost:5556", "", "tcp://localhost", "tcp://:5556", "tcp://localhost:0", "tcp://localhost:99999",
-    "tcp://localhost:port", "http://localhost:5556", "ipc://",
+def test_an_answer_with_no_grasps_is_an_empty_reply():
+    reply = parse_reply(json.dumps({"grasps": []}).encode())
+    assert reply.positions.shape == (0, 3) and reply.orientations.shape == (0, 4) and reply.scores.shape == (0,)
+    assert np.isnan(reply.infer_ms)
+
+
+def a_grasp(**change) -> dict:
+    return {"position": [0.0, 0.0, 0.5], "orientation": [0.0, 0.0, 0.0, 1.0], "score": 0.8, **change}
+
+
+@pytest.mark.parametrize("body, words", [
+    (b"<html>", "the grasp answer is not JSON"),
+    (b"\xff\xfe", "the grasp answer is not JSON"),
+    (b"[]", "the grasp answer is not a JSON object"),
+    (b"{}", "the grasp answer has no list of grasps"),
+    (json.dumps({"grasps": {"0": a_grasp()}}).encode(), "the grasp answer has no list of grasps"),
+    (json.dumps({"grasps": [[0.0, 0.0]]}).encode(), "grasp 0 of the answer is not an object"),
+    (json.dumps({"grasps": [a_grasp(position=[0.0, 0.5])]}).encode(), "the position of grasp 0 is not a list of 3 numbers"),
+    (json.dumps({"grasps": [a_grasp(orientation=[0.0, 0.0, 1.0])]}).encode(), "the orientation of grasp 0 is not a list of 4 numbers"),
+    (json.dumps({"grasps": [a_grasp(orientation=[0.0, 0.0, 0.0, 0.9])]}).encode(), "the orientation of grasp 0 is not a unit quaternion: its length is 0.9000"),
+    (b'{"grasps": [{"position": [0.0, NaN, 0.5], "orientation": [0, 0, 0, 1], "score": 0.8}]}', "the position of grasp 0 holds a value that is not finite"),
+    (json.dumps({"grasps": [a_grasp(position=[0.0, "0", 0.5])]}).encode(), "the position of grasp 0 holds a value that is not a number"),
+    (json.dumps({"grasps": [a_grasp(score=None)]}).encode(), "the score of grasp 0 holds a value that is not a number"),
+    (json.dumps({"grasps": [a_grasp(score=True)]}).encode(), "the score of grasp 0 holds a value that is not a number"),
+    (json.dumps({"grasps": [a_grasp(score=0.5), a_grasp(score=0.9)]}).encode(), "the scores of the grasp answer are not best first"),
 ])
-def test_an_address_zmq_cannot_take_is_refused_with_why(address):
-    with pytest.raises(ValueError, match=f"^GRASPGENX_ADDRESS '{address}' "):
-        parse_address(address)
+def test_a_bad_answer_is_refused_with_what_is_wrong(stub, body, words):
+    with pytest.raises(GraspGenXError, match=f"^{words}$") as raised:
+        parse_reply(body)
+    assert not isinstance(raised.value, GraspGenXNoReply)
+    stub.default = (200, {"Content-Type": "application/json"}, body)
+    with pytest.raises(GraspGenXError, match=f"^{words}$"):
+        call(stub)
 
 
-def test_the_address_comes_from_the_environment_or_the_default():
-    assert address_from({}) == "tcp://localhost:5556"
-    assert address_from({"GRASPGENX_ADDRESS": "tcp://10.0.0.2:6000"}) == "tcp://10.0.0.2:6000"
-    with pytest.raises(ValueError, match="localhost:5556"):
-        address_from({"GRASPGENX_ADDRESS": "localhost:5556"})
+def test_a_quaternion_within_the_tolerance_is_made_unit():
+    reply = parse_reply(json.dumps({"grasps": [a_grasp(orientation=[0.0, 0.0, 0.0, 1.0009]), a_grasp(orientation=[0.0, 0.0, 0.0, 0.9991])]}).encode())
+    np.testing.assert_allclose(reply.orientations, [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], atol=1e-15)
 
 
-def test_an_address_zmq_refuses_at_connect_raises_a_graspgenx_error():
-    with pytest.raises(GraspGenXError, match="^the GraspGenX server at localhost:5556: "):
-        infer_grasps(POINTS, address="localhost:5556", timeout_ms=200)
+# Each status.
 
 
-def test_a_reply_with_no_grasps_parses_to_empty_arrays():
-    reply = parse_reply({"grasps": [], "confidences": []})
-    assert reply.grasps.shape == (0, 4, 4) and reply.confidences.shape == (0,)
+def test_a_401_fails_at_once_and_names_the_key_variable(stub):
+    stub.default = error_answer(401, "unauthorized", "a token is needed", {"WWW-Authenticate": "Bearer"})
+    with pytest.raises(GraspGenXError, match="GRASP_SERVICE_API_KEY") as raised:
+        call(stub, key=TEST_KEY)
+    assert str(raised.value) == "the grasp service refused the call as unauthorized (401): GRASP_SERVICE_API_KEY is not set, or is not its token"
+    assert len(stub.requests) == 1
 
 
-NOT_K_SHAPES = r"not \(K, 4, 4\) and \(K,\)"
+def test_a_422_gives_the_message_of_the_service(stub):
+    stub.default = error_answer(422, "invalid_request", "the request is not valid", fields=[{"field": "object_points", "problem": "fewer than 100 points"}])
+    with pytest.raises(GraspGenXError, match=r"^the grasp service refused the request \(422 invalid_request\): the request is not valid$"):
+        call(stub)
 
 
-@pytest.mark.parametrize("grasps, confidences, words", [
-    (np.zeros((2, 16)), np.zeros(2), NOT_K_SHAPES),
-    (np.zeros((2, 4, 4)), np.zeros(3), NOT_K_SHAPES),
-    (np.zeros((2, 4, 4)), np.zeros((2, 1)), NOT_K_SHAPES),
-    (np.full((1, 4, 4), np.nan), np.zeros(1), "not finite"),
-    (np.zeros((1, 4, 4)), np.array([np.inf]), "not finite"),
-    ([["a"]], [0.5], "not numbers"),
-])
-def test_a_reply_with_bad_arrays_is_refused_with_a_graspgenx_error(grasps, confidences, words):
-    with pytest.raises(GraspGenXError, match=words):
-        parse_reply({"grasps": grasps, "confidences": confidences})
+def test_an_unknown_gripper_lists_the_known_grippers(stub):
+    stub.default = error_answer(422, "unknown_gripper", "the gripper is not served", known_grippers=["franka", "robotiq_2f_140"])
+    with pytest.raises(GraspGenXError) as raised:
+        call(stub)
+    assert str(raised.value) == "the grasp service refused the request (422 unknown_gripper): the gripper is not served; it serves franka, robotiq_2f_140"
 
 
-def test_t_fix_is_the_base_rotation_times_the_urdf_tcp_joint():
-    base_rotation = np.eye(4)
-    base_rotation[:3, :3] = [[0, 1, 0], [1, 0, 0], [0, 0, -1]]
-    ee_tcp = np.eye(4)
-    ee_tcp[:3, :3] = _rotation_y(math.pi)
-    ee_tcp[:3, 3] = (-0.0014, 0.0, -0.16)
-    np.testing.assert_allclose(base_rotation @ ee_tcp, T_FIX, atol=1e-12)
+@pytest.mark.parametrize("status, code", [(413, "body_too_large"), (500, "internal_error")])
+def test_a_413_and_a_500_fail_with_their_code(stub, status, code):
+    stub.default = error_answer(status, code, "a fixed message")
+    with pytest.raises(GraspGenXError, match=rf"^the grasp service failed \({status} {code}\)$") as raised:
+        call(stub)
+    assert not isinstance(raised.value, GraspGenXNoReply)
 
 
-def test_the_tcp_of_a_grasp_approaches_along_its_z_and_closes_along_its_x():
-    grasp = np.eye(4)
-    grasp[:3, :3] = _rotation_y(math.pi)  # pointing down
-    grasp[:3, 3] = (0.3, 0.1, 0.6)
-    [tcp] = tcp_poses(grasp[None])
-    position, q = pose_of(tcp)
-    np.testing.assert_allclose(rotate(q, (0, 0, 1)), grasp[:3, 2], atol=1e-9)
-    np.testing.assert_allclose(rotate(q, (0, 1, 0)), grasp[:3, 0], atol=1e-9)
-    # The grasp point stands 16 cm along the approach from the gripper base.
-    np.testing.assert_allclose(position, (0.3, 0.1 - 0.0014, 0.6 - 0.16), atol=1e-9)
+@pytest.mark.parametrize("status, code", [(429, "queue_full"), (503, "queue_timeout"), (503, "gpu_out_of_memory")])
+def test_a_429_and_a_503_fail_with_their_code(stub, status, code):
+    stub.default = error_answer(status, code, "busy", {"Retry-After": "1"})
+    with pytest.raises(GraspGenXError, match=rf"^the grasp service failed \({status} {code}\)$"):
+        call(stub)
+    assert len(stub.requests) == 1
 
 
-def test_a_half_turn_keeps_the_point_and_the_approach_and_turns_the_closing_axis():
-    [candidate] = best_candidates(np.eye(4)[None] @ np.linalg.inv(T_FIX), np.array([0.9]))
-    turned = candidate.half_turned()
-    assert turned.turned and not turned.half_turned().turned
-    np.testing.assert_allclose(turned.position, candidate.position, atol=1e-12)
-    np.testing.assert_allclose(turned.approach, candidate.approach, atol=1e-12)
-    np.testing.assert_allclose(turned.tcp[:3, 1], -candidate.tcp[:3, 1], atol=1e-12)
-    np.testing.assert_allclose(turned.half_turned().tcp, candidate.tcp, atol=1e-12)
+def test_an_error_body_of_another_shape_fails_with_the_status(stub):
+    stub.default = (502, {"Content-Type": "text/html"}, b"<html>bad gateway</html>")
+    with pytest.raises(GraspGenXError, match=r"^the grasp service failed \(502\)$"):
+        call(stub)
+    stub.default = json_answer(500, {"error": "internal_error"})
+    with pytest.raises(GraspGenXError, match=r"^the grasp service failed \(500\)$"):
+        call(stub)
 
 
-def test_the_lowest_point_of_the_open_gripper_from_above_is_its_finger_ends_and_from_the_side_its_half_width():
-    down = np.eye(4)
-    down[:3, :3] = np.diag([-1.0, 1.0, -1.0])
-    down[2, 3] = 0.5
-    [from_above] = best_candidates((down @ np.linalg.inv(T_FIX))[None], np.array([0.9]))
-    # The finger ends stand 0.16 - 0.1467 m back from the tcp along the approach.
-    assert from_above.lowest_z == pytest.approx(0.5 + 0.16 - 0.1467)
-    side = down.copy()
-    side[:3, :3] = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])  # approach +x, closing axis +z
-    [from_the_side] = best_candidates((side @ np.linalg.inv(T_FIX))[None], np.array([0.9]))
-    assert from_the_side.lowest_z == pytest.approx(0.5 - 0.0904, abs=2e-3)
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_a_redirect_is_refused_and_no_second_request_is_sent(stub, status):
+    stub.answers = [(status, {"Location": f"{stub.base}/elsewhere"}, b"")]
+    with pytest.raises(GraspGenXError, match=f"^the grasp service answered {status}, a redirect, which the client does not follow$"):
+        call(stub, key=TEST_KEY)
+    assert [request.path for request in stub.requests] == ["/v1/grasps"]
 
 
-def test_the_kept_grasps_are_the_best_at_or_above_the_score_best_first():
-    grasps = np.repeat(np.eye(4)[None], 7, axis=0)
-    scores = np.array([0.5, 0.95, 0.7, 0.8, 0.99, 0.69, 0.75])
-    kept = best_candidates(grasps, scores, min_score=0.7, count=5)
-    assert [candidate.index for candidate in kept] == [4, 1, 3, 6, 2]
-    assert best_candidates(grasps, scores, min_score=0.96) == best_candidates(grasps, scores)[:1]
-    assert best_candidates(grasps, np.full(7, 0.1)) == []
+# No answer.
+
+
+def test_a_refused_connection_raises_no_reply(closed_port):
+    with pytest.raises(GraspGenXNoReply, match="^the grasp service refused the connection: it does not run at its address$"):
+        infer_grasps(POINTS, service=GraspService(f"http://127.0.0.1:{closed_port}", None))
+
+
+def test_a_connection_closed_with_no_answer_raises_no_reply(stub):
+    stub.answers = [CLOSE]
+    with pytest.raises(GraspGenXNoReply, match="^the grasp service closed the connection with no answer$"):
+        call(stub)
+
+
+class TimingOut:
+    """An opener whose request gets no answer in time, as urllib raises it
+    at the connect (a URLError) or at the read (a TimeoutError)."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.timeouts: list[float] = []
+
+    def open(self, request, timeout):
+        self.timeouts.append(timeout)
+        raise self.error
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timed out"), URLError(TimeoutError("timed out"))])
+def test_a_timeout_raises_no_reply_and_the_next_call_still_works(stub, monkeypatch, error):
+    opener = TimingOut(error)
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "_OPENER", opener)
+        with pytest.raises(GraspGenXNoReply, match=r"^the grasp service did not answer within 30\.0 s$"):
+            call(stub)
+    assert opener.timeouts == [30.0]
+    stub.default = json_answer(200, grasps_body(1))
+    assert len(call(stub).scores) == 1
+
+
+def test_no_message_holds_the_base_or_the_key(stub, closed_port, monkeypatch):
+    path = "/secret-path"
+    messages = []
+
+    def failure(call_it) -> None:
+        with pytest.raises(GraspGenXError) as raised:
+            call_it()
+        messages.append(f"{raised.value} {raised.value!r}")
+
+    for answer in [
+        error_answer(401, "unauthorized", "no"), error_answer(422, "invalid_request", "no"), error_answer(500, "internal_error", "no"),
+        error_answer(429, "queue_full", "busy"), error_answer(503, "queue_timeout", "busy", {"Retry-After": "60"}),
+        (302, {"Location": f"{stub.base}/elsewhere"}, b""), (200, {}, b"not json"), CLOSE,
+    ]:
+        stub.answers = [answer]
+        failure(lambda: call(stub, key=TEST_KEY, path=path))
+    failure(lambda: infer_grasps(POINTS, service=GraspService(f"http://127.0.0.1:{closed_port}{path}", TEST_KEY)))
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "_OPENER", TimingOut(URLError(TimeoutError(f"{stub.base}{path}"))))
+        failure(lambda: call(stub, key=TEST_KEY, path=path))
+    assert len(messages) == 10
+    for message in messages:
+        assert TEST_KEY not in message and "127.0.0.1" not in message and path not in message, message
+
 
 
 # The service the environment names.
@@ -249,7 +382,7 @@ def test_no_base_gives_localhost_8600_and_no_key():
 def test_a_base_and_a_key_are_read_without_the_spaces_around_them():
     named = service_from({"GRASP_SERVICE_API_BASE": "  http://10.0.0.2:8600/grasp \n", "GRASP_SERVICE_API_KEY": f" {TEST_KEY}\t"})
     assert named == GraspService("http://10.0.0.2:8600/grasp", TEST_KEY)
-    assert named.url("/health") == "http://10.0.0.2:8600/grasp/health"
+    assert named.url("/v1/grasps") == "http://10.0.0.2:8600/grasp/v1/grasps"
 
 
 def test_a_value_of_spaces_counts_as_not_set():
