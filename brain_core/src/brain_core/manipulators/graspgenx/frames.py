@@ -40,19 +40,22 @@ T_FIX = np.array(
 # reached was the 6th of an apple's.
 MIN_SCORE = 0.7
 TOP_COUNT = 20
-# Two boxes around the open gripper in the GraspGenX gripper frame, each as
-# (min, max), from the vertices of `assets/proc_grippers/openarm_v2/
-# coll_mesh.obj` of GraspGenX: the body with the roots of the fingers, from
-# the base (z 0) to the end of ee_base_link (z 0.1106), and the ends of the
-# open fingers beyond it. The open fingers reach 14.7 cm along the approach;
-# they reach 17.0 cm only when they close on nothing (joint 6.8 cm, finger
-# 10.2 cm).
+# Two boxes around the open OpenArm v2 gripper in the tcp frame, each as
+# (min, max): the body with the roots of the fingers, and the ends of the
+# open fingers beyond it. They are the boxes around the vertices of
+# `assets/proc_grippers/openarm_v2/coll_mesh.obj` of GraspGenX, moved into
+# the tcp frame by `T_FIX`, the `base_to_grasp` of
+# `grasp_service/gripper_profiles/openarm_v2.toml` of GraspGenX: a point
+# (x, y, z) of the GraspGenX gripper frame stands at (-(y + 0.0014), x,
+# z - 0.16) in the tcp frame. The open fingers reach 1.33 cm short of the
+# tcp along the approach; they reach 1.0 cm beyond it only when they close
+# on nothing.
 GRIPPER_BOXES = (
-    ((-0.0827, -0.0319, 0.0), (0.0823, 0.0451, 0.1106)),
-    ((-0.0904, -0.0289, 0.1106), (0.0903, 0.0260, 0.1467)),
+    ((-0.0465, -0.0827, -0.16), (0.0305, 0.0823, -0.0494)),
+    ((-0.0274, -0.0904, -0.0494), (0.0275, 0.0903, -0.0133)),
 )
-# The corners of those boxes in the tcp frame, (4, 16) homogeneous.
-_BOX_CORNERS_TCP = np.linalg.inv(T_FIX) @ np.array(
+# The corners of those boxes, (4, 16) homogeneous.
+_BOX_CORNERS_TCP = np.array(
     [[x, y, z, 1.0] for low, high in GRIPPER_BOXES for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])]
 ).T
 # A half turn about the tcp +Z: a gripper with two fingers holds the same
