@@ -1128,6 +1128,7 @@ mod tests {
         let (logged, _capture) = Logged::capture();
         let changes = ScriptedChanges::default();
         lock_ignoring_poison(&changes.starts).extend([
+            Err("the daemon is not up"),
             Ok((
                 vec![
                     feedback("listing", 1, None),
@@ -1151,7 +1152,7 @@ mod tests {
                 std::future::ready(())
             }
         }));
-        tokio::time::sleep(FOLLOW_RETRY * 5).await;
+        tokio::time::sleep(FOLLOW_RETRY * 6).await;
         let started_at = lock_ignoring_poison(&changes.started_at).clone();
         let waits: Vec<Duration> = started_at
             .windows(2)
@@ -1159,9 +1160,9 @@ mod tests {
             .collect();
         assert_eq!(
             waits,
-            [FOLLOW_RETRY, FOLLOW_RETRY, FOLLOW_RETRY],
-            "after the end of the first follow, after the failed start, and after the end of \
-             the second follow"
+            [FOLLOW_RETRY, FOLLOW_RETRY, FOLLOW_RETRY, FOLLOW_RETRY],
+            "after the failed first start, after the end of the first follow, after the failed \
+             start, and after the end of the second follow"
         );
         assert_eq!(
             *lock_ignoring_poison(&edges),
@@ -1192,10 +1193,19 @@ mod tests {
         assert_eq!(logged.lines_holding("the fleet hold ends"), 2);
         assert_eq!(
             logged.lines_holding("the follow of the fleet's changes failing"),
-            2,
-            "the end and the failed start after it are one run, and the second follow's \
-             feedback starts the next"
+            3,
+            "the failed first start, the end of the first follow, and the end of the second \
+             follow each start a run, and the failed start after the first end is in its run"
         );
+        assert_eq!(
+            logged.lines_holding("the daemon did not start it: the daemon is not up"),
+            1
+        );
+        assert_eq!(
+            logged.lines_holding("the follow ended: the daemon ended it"),
+            2
+        );
+        assert_eq!(logged.lines_holding("the daemon is gone"), 0);
         following.abort();
     }
 
@@ -1207,30 +1217,76 @@ mod tests {
         Check { check: MoveCheck, asked_at: usize },
     }
 
-    fn draw_write(tc: &TestCase, at: usize) -> Write {
-        let revision = tc.draw(gs::integers::<u64>().max_value(8));
-        let draw_reading = || HaltReading {
-            revision,
-            halted_by: tc
-                .draw(gs::optional(gs::sampled_from(&[BY, "peppy-cli"][..])))
-                .map(str::to_string),
+    /// Where the last listing among `writes` stands, 0 when none is a
+    /// listing.
+    fn last_listing(writes: &[Write]) -> usize {
+        writes
+            .iter()
+            .rposition(|write| matches!(write, Write::Feed(FeedEvent::Listing(_))))
+            .unwrap_or(0)
+    }
+
+    /// The latest revision that `writes` name from their last listing on, 0
+    /// when they name none: the revision a change or a check is drawn around.
+    fn latest_revision(writes: &[Write]) -> u64 {
+        writes[last_listing(writes)..]
+            .iter()
+            .filter_map(|write| match write {
+                Write::Feed(FeedEvent::Listing(read) | FeedEvent::Change(read)) => {
+                    Some(read.revision)
+                }
+                Write::Check { check, .. } => Some(check.revision),
+                Write::Feed(FeedEvent::Lost) => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The write after `earlier`: a listing at any revision, a loss, a change
+    /// one before, at or one after the latest revision since the last
+    /// listing, or a check at or one after that revision, a listing twice as
+    /// often as a loss and a change or a check three times as often, so the
+    /// gate mostly has a listing and its follows run long. A check allows the
+    /// move or names each refusal kind as often as each other, and reads its
+    /// ticket at any write since the last listing as often as at any write.
+    fn draw_write(tc: &TestCase, earlier: &[Write]) -> Write {
+        let at = earlier.len();
+        let latest = latest_revision(earlier);
+        let draw_halted_by = || {
+            tc.draw(gs::optional(gs::sampled_from(&[BY, "peppy-cli"][..])))
+                .map(str::to_string)
         };
-        match tc.draw(gs::integers::<u8>().max_value(3)) {
-            0 => Write::Feed(FeedEvent::Listing(draw_reading())),
-            1 => Write::Feed(FeedEvent::Change(draw_reading())),
+        match tc.draw(gs::integers::<u8>().max_value(8)) {
+            0 | 1 => Write::Feed(FeedEvent::Listing(HaltReading {
+                revision: tc.draw(gs::integers::<u64>().max_value(8)),
+                halted_by: draw_halted_by(),
+            })),
             2 => Write::Feed(FeedEvent::Lost),
+            3..=5 => Write::Feed(FeedEvent::Change(HaltReading {
+                revision: (latest + tc.draw(gs::integers::<u64>().max_value(2))).saturating_sub(1),
+                halted_by: draw_halted_by(),
+            })),
             _ => Write::Check {
                 check: MoveCheck {
-                    revision,
-                    refusal: tc.draw(gs::optional(gs::sampled_from(
+                    revision: latest + tc.draw(gs::integers::<u64>().max_value(1)),
+                    refusal: tc.draw(gs::sampled_from(
                         &[
-                            MoveRefusalKind::Halted,
-                            MoveRefusalKind::Leased,
-                            MoveRefusalKind::NotLeased,
+                            None,
+                            Some(MoveRefusalKind::Halted),
+                            Some(MoveRefusalKind::Leased),
+                            Some(MoveRefusalKind::NotLeased),
                         ][..],
-                    ))),
+                    )),
                 },
-                asked_at: tc.draw(gs::integers::<usize>().max_value(at)),
+                asked_at: if tc.draw(gs::booleans()) {
+                    tc.draw(
+                        gs::integers::<usize>()
+                            .min_value((last_listing(earlier) + 1).min(at))
+                            .max_value(at),
+                    )
+                } else {
+                    tc.draw(gs::integers::<usize>().max_value(at))
+                },
             },
         }
     }
@@ -1280,10 +1336,14 @@ mod tests {
     // each write gives the edge of the change of the hold it makes, with the
     // state it holds in, and no other, and the first listing's wait resolves
     // once a listing came.
-    #[hegel::test]
+    #[hegel::test(test_cases = 200)]
     fn the_gate_keeps_the_newest_reading_and_marks_each_change_of_its_hold(tc: TestCase) {
-        let count = tc.draw(gs::integers::<usize>().max_value(40));
-        let writes: Vec<Write> = (0..count).map(|at| draw_write(&tc, at)).collect();
+        let count = tc.draw(gs::integers::<usize>().max_value(60));
+        let writes = (0..count).fold(Vec::new(), |mut writes, _| {
+            let write = draw_write(&tc, &writes);
+            writes.push(write);
+            writes
+        });
         let gate = HaltGate::default();
         let mut tickets = Vec::new();
         for (at, write) in writes.iter().enumerate() {
