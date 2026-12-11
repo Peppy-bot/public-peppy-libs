@@ -340,11 +340,10 @@ async def _follow_changes(
     start: Callable[[], Awaitable[Any]],
     gate: HaltGate,
     after_each: Callable[[HoldEdge | None], Awaitable[None]],
-    pause: Callable[[], Awaitable[None]],
 ) -> None:
     """Follows the `changes` goals that `start` gives into `gate` until cancelled: each feedback
     of a follow, then the loss of the feed and the cancel of the goal when it ends, and a new
-    follow after `pause` once a follow ended or a start failed. A feedback whose change
+    follow FOLLOW_RETRY_S after a follow ended or a start failed. A feedback whose change
     robot_leases does not name is logged and skipped. `after_each` runs after each feedback and
     each loss the gate counts, with the edge of the hold it crossed, which is logged once; a start
     that fails and a follow that ends are logged once per run."""
@@ -375,7 +374,7 @@ async def _follow_changes(
                 await goal.cancel_goal(FOLLOW_CALL_TIMEOUT_S)
             except Exception as e:
                 log(f"the ended follow of the fleet's changes could not be cancelled: {e}")
-        await pause()
+        await asyncio.sleep(FOLLOW_RETRY_S)
 
 
 async def follow_fleet_changes(
@@ -399,7 +398,7 @@ async def follow_fleet_changes(
         return goal
 
     await _unless_cancelled(
-        lambda: _follow_changes(start, gate, after_each, lambda: asyncio.sleep(FOLLOW_RETRY_S)),
+        lambda: _follow_changes(start, gate, after_each),
         node_runner.cancellation_token(),
     )
 
