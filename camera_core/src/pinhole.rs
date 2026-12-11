@@ -8,15 +8,32 @@ use std::fmt;
 
 use crate::geometry::{Z_DEPTH_MODEL, pinhole_is_valid};
 
-/// The most iterations of the fixed-point inverse of the Brown-Conrady
-/// polynomial, whichever way a model runs it; it stops sooner at the point
-/// it holds. A calibrated lens converges in a handful. Near where the
-/// polynomial turns back it converges slowly, as one over the iterations: on
-/// the lens k1 = -0.2 of a 64 by 48 image over 60 degrees, whose image
-/// reaches past that fold, 100 bring 128,212 points drawn inside the fold
-/// within 0.32 of a pixel, where 20 leave those from 97% of the fold's
-/// radius out more than half a pixel off.
-const UNDISTORT_ITERATIONS: usize = 100;
+/// The most steps of the search for the radius the radial part of a lens
+/// takes to a given one: a Newton step where it lands inside the bracket
+/// that holds the radius, a halving of the bracket where it does not. It
+/// stops sooner when a step stands still or the bracket closes. Halvings
+/// alone close a bracket of a unit radius to the spacing of floats in 53
+/// steps. Over every pixel of a 640 by 360 image with its principal point at
+/// (319.5, 179.5) and fx = fy = 369.0547 or 213.33, under the D4xx color
+/// lens [-0.055, 0.066, -0.0007, 0.0005, -0.021], the lenses
+/// [0.1, -0.25, 0.001, -0.0005, 0.1] and [-0.28, 0.07, 0.0002, 0.00002, 0]
+/// and the lens k1 = -0.2, the search takes at most 15 steps.
+const RADIUS_STEPS: usize = 100;
+
+/// The most Newton steps on the whole polynomial, tangential terms with the
+/// radial ones, from the point the radial search gives; it stops sooner at
+/// a point no step brings closer. Over the pixels above that the lenses
+/// reach it keeps at most 15 steps, the last of them moving the point by
+/// its rounding, and each pixel distorts back to within 2.3e-13 of a pixel;
+/// on a pixel past the reach of the D4xx lens at fx 213.33 it keeps all 20.
+const NEWTON_STEPS: usize = 20;
+
+/// The most times a Newton step is halved to find one that brings the
+/// polynomial's image of the point closer to the distorted point; the
+/// halving stops sooner at a step too small to move the point, and the
+/// search stops at a point no halved step improves. Halved 53 times, a step
+/// of a unit falls below the spacing of floats near a unit.
+const STEP_HALVINGS: usize = 53;
 
 /// How far, in pixels, the ray of the pixel a lens takes a point to may pass
 /// from the point for that pixel to show it: within the pixel. Past where a
@@ -44,8 +61,8 @@ pub struct Intrinsics<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Lens {
     None,
-    PlumbBob([f64; 5]),
-    InversePlumbBob([f64; 5]),
+    PlumbBob(BrownConrady),
+    InversePlumbBob(BrownConrady),
 }
 
 impl Lens {
@@ -56,10 +73,12 @@ impl Lens {
         match (model, coefficients) {
             ("none", []) => Some(Lens::None),
             ("plumb_bob", &[k1, k2, p1, p2, k3]) if numbers => {
-                Some(Lens::PlumbBob([k1, k2, p1, p2, k3]))
+                Some(Lens::PlumbBob(BrownConrady::new([k1, k2, p1, p2, k3])))
             }
             ("inverse_plumb_bob", &[k1, k2, p1, p2, k3]) if numbers => {
-                Some(Lens::InversePlumbBob([k1, k2, p1, p2, k3]))
+                Some(Lens::InversePlumbBob(BrownConrady::new([
+                    k1, k2, p1, p2, k3,
+                ])))
             }
             _ => None,
         }
@@ -131,8 +150,9 @@ impl fmt::Display for PinholeError {
             ),
             Self::FieldOfView { fovy } => write!(
                 f,
-                "a vertical field of view of {fovy} radians spans no pinhole image: give one \
-                 above 0 and below pi"
+                "a vertical field of view of {fovy} radians ({} degrees) spans no pinhole \
+                 image: give one above 0 and below pi radians (180 degrees)",
+                fovy.to_degrees()
             ),
         }
     }
@@ -251,8 +271,8 @@ impl Pinhole {
     pub fn intrinsics(&self) -> Intrinsics<'_> {
         let (distortion_model, distortion): (&str, &[f64]) = match &self.lens {
             Lens::None => ("none", &[]),
-            Lens::PlumbBob(k) => ("plumb_bob", k),
-            Lens::InversePlumbBob(k) => ("inverse_plumb_bob", k),
+            Lens::PlumbBob(lens) => ("plumb_bob", &lens.k),
+            Lens::InversePlumbBob(lens) => ("inverse_plumb_bob", &lens.k),
         };
         Intrinsics {
             width: self.width,
@@ -278,16 +298,21 @@ impl Pinhole {
 
     /// The ideal image point (x, y) at unit depth that pixel (u, v) shows:
     /// the pixel through fx, fy, cx, cy, then the distortion taken off.
+    /// Through a `plumb_bob` lens, a pixel past the reach of the stretch
+    /// inside the lens's first fold gets the point near that fold in its
+    /// direction where the search for it stops. A pixel whose ray lies more
+    /// than about 1e154 focal lengths off the axis, where the square of its
+    /// radius overflows, gets a ray that is a number but not the pixel's.
     pub fn ray(&self, u: f64, v: f64) -> (f64, f64) {
         let (xd, yd) = ((u - self.cx) / self.fx, (v - self.cy) / self.fy);
         match self.lens {
             Lens::None => (xd, yd),
             // The polynomial runs from the distorted point to the ideal one:
             // one application, nothing to invert.
-            Lens::InversePlumbBob(k) => apply(&k, xd, yd),
+            Lens::InversePlumbBob(lens) => apply(&lens.k, xd, yd),
             // It runs the other way, so the ideal point is found by
-            // iterating it from the distorted one.
-            Lens::PlumbBob(k) => invert(&k, xd, yd),
+            // solving it from the distorted one.
+            Lens::PlumbBob(lens) => lens.invert(xd, yd),
         }
     }
 
@@ -304,10 +329,10 @@ impl Pinhole {
         let (x, y) = (px / pz, py / pz);
         let (xd, yd) = match self.lens {
             Lens::None => (x, y),
-            Lens::PlumbBob(k) => apply(&k, x, y),
+            Lens::PlumbBob(lens) => apply(&lens.k, x, y),
             // Under the inverse model the polynomial undistorts, so the
-            // distorted point is the iteration, from the ideal one.
-            Lens::InversePlumbBob(k) => invert(&k, x, y),
+            // distorted point is solved for, from the ideal one.
+            Lens::InversePlumbBob(lens) => lens.invert(x, y),
         };
         let (u, v) = (self.fx * xd + self.cx, self.fy * yd + self.cy);
         let (xr, yr) = self.ray(u, v);
@@ -358,9 +383,10 @@ impl PixelRay {
 
 /// The ray of each pixel of one camera's image, computed one time from its
 /// model: the ray of a pixel is the same in each frame of the camera, and
-/// through a `plumb_bob` lens it takes up to [`UNDISTORT_ITERATIONS`]
-/// iterations to find. A caller that deprojects the frames of a camera makes
-/// the rays when it reads the camera's model, and keeps them.
+/// through a `plumb_bob` lens it takes a search of up to [`RADIUS_STEPS`]
+/// and [`NEWTON_STEPS`] steps to find. A caller that deprojects the frames
+/// of a camera makes the rays when it reads the camera's model, and keeps
+/// them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PixelRays {
     width: u32,
@@ -372,7 +398,8 @@ pub struct PixelRays {
 
 impl PixelRays {
     /// The ray of each pixel of `camera`'s image, as [`Pinhole::ray`] gives
-    /// it at the pixel's center.
+    /// it at the pixel's center, a pixel past the reach of a `plumb_bob`
+    /// lens among them.
     pub fn of(camera: &Pinhole) -> Self {
         let rays = (0..camera.height)
             .flat_map(|v| (0..camera.width).map(move |u| (u, v)))
@@ -418,27 +445,245 @@ fn apply(k: &[f64; 5], x: f64, y: f64) -> (f64, f64) {
     (x * radial + dx, y * radial + dy)
 }
 
-/// The point the polynomial takes to (xd, yd), found by iterating it from
-/// there: the fixed point of x = (xd - tangential) / radial.
-fn invert(k: &[f64; 5], xd: f64, yd: f64) -> (f64, f64) {
-    let (mut x, mut y) = (xd, yd);
-    for _ in 0..UNDISTORT_ITERATIONS {
-        let (radial, dx, dy) = distortion_terms(k, x, y);
-        let next = ((xd - dx) / radial, (yd - dy) / radial);
-        if next == (x, y) {
-            break;
+/// The Brown-Conrady polynomial of a lens, k1, k2, p1, p2, k3 as OpenCV
+/// orders them, with the radius at which its radial part folds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BrownConrady {
+    k: [f64; 5],
+    /// The radius at which the radial part r (1 + k1 r^2 + k2 r^4 + k3 r^6)
+    /// stops growing for the first time; infinite when it grows at every
+    /// radius.
+    fold_radius: f64,
+}
+
+impl BrownConrady {
+    fn new(k: [f64; 5]) -> Self {
+        Self {
+            k,
+            fold_radius: fold_radius(&k),
         }
-        (x, y) = next;
     }
-    (x, y)
+
+    /// The radial part at radius `r`, and its slope there.
+    fn radial(&self, r: f64) -> (f64, f64) {
+        let t = r * r;
+        (r * radial_factor(&self.k, t), radial_slope(&self.k, t))
+    }
+
+    /// The point the polynomial takes to (xd, yd): the radial part solved
+    /// along the direction of (xd, yd), then Newton's method on the whole
+    /// polynomial from there, each step halved until it brings the image of
+    /// the point closer without leaving the first fold. For a point no point
+    /// inside the first fold reaches, the search starts at the fold in that
+    /// direction, and the point is where it stops.
+    fn invert(&self, xd: f64, yd: f64) -> (f64, f64) {
+        let distorted = xd.hypot(yd);
+        if distorted == 0.0 {
+            return (xd, yd);
+        }
+        let scale = self.radius_to(distorted) / distorted;
+        let miss_at = |(x, y): (f64, f64)| {
+            let (xa, ya) = apply(&self.k, x, y);
+            (xa - xd, ya - yd)
+        };
+        let mut point = (xd * scale, yd * scale);
+        let mut miss = miss_at(point);
+        for _ in 0..NEWTON_STEPS {
+            let [[a, b], [c, d]] = jacobian(&self.k, point.0, point.1);
+            let det = a * d - b * c;
+            let step = (
+                (d * miss.0 - b * miss.1) / det,
+                (a * miss.1 - c * miss.0) / det,
+            );
+            let closer = std::iter::successors(Some(1.0), |share| Some(share / 2.0))
+                .take(STEP_HALVINGS)
+                .map(|share| (point.0 - share * step.0, point.1 - share * step.1))
+                .take_while(|next| *next != point)
+                .map(|next| (next, miss_at(next)))
+                // A step that is not a number fails this comparison too.
+                .find(|(next, next_miss)| {
+                    next.0.hypot(next.1) <= self.fold_radius
+                        && next_miss.0.hypot(next_miss.1) < miss.0.hypot(miss.1)
+                });
+            let Some((next, next_miss)) = closer else {
+                break;
+            };
+            (point, miss) = (next, next_miss);
+        }
+        point
+    }
+
+    /// The radius the radial part takes to `target`, the first it reaches
+    /// it at; the fold radius when it folds before reaching it. The radial
+    /// part grows from 0 at radius 0 up to the fold, so the radius lies in a
+    /// bracket that each step narrows: up to the fold, or for a radial part
+    /// that grows at every radius, between the powers of 2 around the
+    /// radius.
+    fn radius_to(&self, target: f64) -> f64 {
+        let mut high = self.fold_radius;
+        if high.is_finite() && self.radial(high).0 <= target {
+            return high;
+        }
+        let mut low = 0.0;
+        if high.is_infinite() {
+            high = 1.0;
+            while high.is_finite() && self.radial(high).0 < target {
+                low = high;
+                high *= 2.0;
+            }
+        }
+        let mut r = target.clamp(low, high);
+        for _ in 0..RADIUS_STEPS {
+            let (value, slope) = self.radial(r);
+            if value == target {
+                break;
+            }
+            if value < target {
+                low = r;
+            } else {
+                high = r;
+            }
+            let newton = r - (value - target) / slope;
+            if newton == r {
+                break;
+            }
+            let next = if newton > low && newton < high {
+                newton
+            } else {
+                low + (high - low) / 2.0
+            };
+            if next <= low || next >= high {
+                break;
+            }
+            r = next;
+        }
+        r
+    }
+}
+
+/// The factor 1 + k1 t + k2 t^2 + k3 t^3 by which the polynomial `k` scales
+/// a point whose radius squared is `t`.
+fn radial_factor(k: &[f64; 5], t: f64) -> f64 {
+    let [k1, k2, _, _, k3] = *k;
+    1.0 + t * (k1 + t * (k2 + t * k3))
+}
+
+/// The slope of the radial part of the polynomial `k` at the radius whose
+/// square is `t`: 1 + 3 k1 t + 5 k2 t^2 + 7 k3 t^3.
+fn radial_slope(k: &[f64; 5], t: f64) -> f64 {
+    let [k1, k2, _, _, k3] = *k;
+    1.0 + t * (3.0 * k1 + t * (5.0 * k2 + t * (7.0 * k3)))
+}
+
+/// The radius at which the radial part of `k` stops growing for the first
+/// time; infinite when it grows at every radius. Its slope, a cubic in the
+/// square of the radius, is 1 at 0 and runs one way between the turns of
+/// the cubic and past the bound on its roots, so the first place it reaches
+/// 0 lies in the first of those pieces whose far end has a slope of 0 or
+/// below, or one that is not a number.
+fn fold_radius(k: &[f64; 5]) -> f64 {
+    let [k1, k2, _, _, k3] = *k;
+    let turns = positive_roots(21.0 * k3, 10.0 * k2, 3.0 * k1);
+    let ends = turns
+        .into_iter()
+        .chain([slope_root_bound(k)])
+        .filter(|end| end.is_finite() && *end > 0.0);
+    let mut start = 0.0;
+    for end in ends {
+        // A slope that is not a number, where coefficients past a fifth of
+        // the largest float overflow against each other, counts as no
+        // growth.
+        let grows = radial_slope(k, end) > 0.0;
+        if !grows {
+            return last_growing(k, start, end).sqrt();
+        }
+        start = end;
+    }
+    f64::INFINITY
+}
+
+/// The last square of a radius found between `growing` and `folded` at
+/// which the radial part of `k` still grows, by halving the interval until
+/// it closes.
+fn last_growing(k: &[f64; 5], mut growing: f64, mut folded: f64) -> f64 {
+    loop {
+        let middle = growing + (folded - growing) / 2.0;
+        if middle <= growing || middle >= folded {
+            return growing;
+        }
+        if radial_slope(k, middle) > 0.0 {
+            growing = middle;
+        } else {
+            folded = middle;
+        }
+    }
+}
+
+/// The positive roots of a t^2 + b t + c, smallest first, with not a number
+/// for each one it lacks. The larger root in size is q / a, with
+/// q = -(b + sign(b) sqrt(b^2 - 4ac)) / 2 adding two numbers of one sign, and
+/// the other is c / q, so a small root keeps its digits where b^2 dwarfs 4ac.
+fn positive_roots(a: f64, b: f64, c: f64) -> [f64; 2] {
+    let roots = if a == 0.0 {
+        if b == 0.0 {
+            [f64::NAN; 2]
+        } else {
+            [-c / b, f64::NAN]
+        }
+    } else {
+        let q = -0.5 * (b + (b * b - 4.0 * a * c).sqrt().copysign(b));
+        if q == 0.0 {
+            // b and c are 0: a double root at 0.
+            [0.0; 2]
+        } else {
+            let (r1, r2) = (q / a, c / q);
+            [r1.min(r2), r1.max(r2)]
+        }
+    };
+    roots.map(|root| if root > 0.0 { root } else { f64::NAN })
+}
+
+/// A bound past every real root of the slope 1 + 3 k1 t + 5 k2 t^2 +
+/// 7 k3 t^3 of `k`: Cauchy's, 1 + the largest of the lower coefficients over
+/// the highest one that is not 0, held to the largest float; 1 for the slope
+/// 1, which has no root.
+fn slope_root_bound(k: &[f64; 5]) -> f64 {
+    let [k1, k2, _, _, k3] = *k;
+    let coefficients = [1.0, 3.0 * k1, 5.0 * k2, 7.0 * k3];
+    let degree = (1..coefficients.len())
+        .rev()
+        .find(|&i| coefficients[i] != 0.0)
+        .unwrap_or(0);
+    let lead = coefficients[degree].abs();
+    let bound = 1.0
+        + coefficients[..degree]
+            .iter()
+            .map(|c| c.abs() / lead)
+            .fold(0.0, f64::max);
+    bound.min(f64::MAX)
+}
+
+/// The derivatives of the polynomial `k` at (x, y): the rows are the
+/// distorted x and y, the columns the ideal x and y.
+fn jacobian(k: &[f64; 5], x: f64, y: f64) -> [[f64; 2]; 2] {
+    let [k1, k2, p1, p2, k3] = *k;
+    let r2 = x * x + y * y;
+    let radial = radial_factor(k, r2);
+    // Twice the derivative of the radial factor by r^2.
+    let growth = 2.0 * (k1 + r2 * (2.0 * k2 + 3.0 * k3 * r2));
+    let cross = growth * x * y + 2.0 * (p1 * x + p2 * y);
+    [
+        [radial + growth * x * x + 2.0 * p1 * y + 6.0 * p2 * x, cross],
+        [cross, radial + growth * y * y + 6.0 * p1 * y + 2.0 * p2 * x],
+    ]
 }
 
 /// The radial factor and the tangential shift the polynomial applies to the
 /// point (x, y), with k1, k2, p1, p2, k3 as OpenCV orders them.
 fn distortion_terms(k: &[f64; 5], x: f64, y: f64) -> (f64, f64, f64) {
-    let [k1, k2, p1, p2, k3] = *k;
+    let [_, _, p1, p2, _] = *k;
     let r2 = x * x + y * y;
-    let radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+    let radial = radial_factor(k, r2);
     let dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
     let dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
     (radial, dx, dy)
@@ -549,8 +794,8 @@ mod tests {
     fn a_point_just_inside_the_fold_of_a_strong_lens_shows_where_the_lens_takes_it() {
         // k1 = -0.2 turns back at r = 1 / sqrt(0.6), 1.2910, which this image of
         // 64 by 48 pixels over 60 degrees reaches on its diagonals. A point at r
-        // 1.2885, 30 degrees below the horizontal, converges slowly so near the
-        // fold, and shows at the pixel the lens takes it to.
+        // 1.2885, 30 degrees below the horizontal, lies where the radial part
+        // barely grows, and shows at the pixel the lens takes it to.
         let focal = 24.0 / 30f64.to_radians().tan();
         let strong = Pinhole::parse(&Intrinsics {
             width: 64,
@@ -707,7 +952,7 @@ mod tests {
     fn the_inverse_and_forward_models_agree_for_a_small_lens() {
         // To first order the inverse of the polynomial with coefficients c
         // is the polynomial with -c, so for a small lens the direct inverse
-        // model with -c and the iterated forward model with c agree on a
+        // model with -c and the solved forward model with c agree on a
         // ray, and a lens ten times smaller agrees a hundred times better.
         let lens = |scale: f64| [-0.5, 0.6, -0.07, 0.05, -0.2].map(|c| c * scale);
         let model = |distortion_model, distortion: &[f64]| {
@@ -781,6 +1026,48 @@ mod tests {
         }
         assert_eq!(ideal().project([0.0, 0.0, -1.0]), None);
         assert_eq!(ideal().project([0.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn the_fold_of_a_lens_is_where_its_radial_part_first_stops_growing() {
+        let half: f64 = 0.5;
+        for (k, fold) in [
+            // Slopes of 1 - 0.6 t, 1 - 0.5 t^2 and 1 - 0.07 t^3.
+            ([-0.2, 0.0, 0.0, 0.0, 0.0], 1.0 / 0.6f64.sqrt()),
+            ([0.0, -0.1, 0.0, 0.0, 0.0], 2f64.powf(0.25)),
+            ([0.0, 0.0, 0.0, 0.0, -0.01], (1.0 / 0.07f64).powf(1.0 / 6.0)),
+            // The slope 1 - 3 t + 2 t^2 = (1 - t)(1 - 2 t) first reaches 0 at
+            // t = 1/2, and a k3 far below the other coefficients leaves it
+            // there: the small turn of the slope at t = 3/4 keeps its digits.
+            ([-1.0, 0.4, 0.0, 0.0, 0.0], half.sqrt()),
+            ([-1.0, 0.4, 0.0, 0.0, 1e-20], half.sqrt()),
+            ([-1.0, 0.4, 0.0, 0.0, 1e-17], half.sqrt()),
+            // The slope 1 - 1.25 t^2 reaches 0 at t = sqrt(0.8), and a k3 of a
+            // subnormal size turns the slope back near the largest float,
+            // where t times 7 overflows before k3 scales it down.
+            (
+                [0.0, -0.25, 0.0, 0.0, 1.503_614_835_667_68e-309],
+                0.8f64.powf(0.25),
+            ),
+        ] {
+            let found = fold_radius(&k);
+            assert!(
+                (found - fold).abs() <= 1e-15 * fold,
+                "{k:?}: {found} against {fold}"
+            );
+        }
+        assert_eq!(fold_radius(&[0.0; 5]), f64::INFINITY);
+    }
+
+    #[test]
+    fn a_field_of_view_no_pinhole_spans_is_refused_in_radians_and_degrees() {
+        assert_eq!(
+            Pinhole::from_vertical_fov(PI, 64, 48)
+                .unwrap_err()
+                .to_string(),
+            "a vertical field of view of 3.141592653589793 radians (180 degrees) spans no \
+             pinhole image: give one above 0 and below pi radians (180 degrees)"
+        );
     }
 
     #[test]

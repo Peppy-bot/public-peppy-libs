@@ -48,6 +48,7 @@ fn a_frame_parses_exactly_when_its_length_is_its_sizes(tc: TestCase) {
 
 #[hegel::test]
 #[hegel::explicit_test_case(width = 2_147_483_649_u32, height = 4_294_967_295_u32, bytes = Vec::<u8>::new())]
+#[hegel::explicit_test_case(width = 4_294_836_226_u32, height = 2_147_549_185_u32, bytes = vec![0_u8; 4])]
 fn no_size_a_header_carries_overflows_the_length_check(tc: TestCase) {
     let width: u32 = tc.draw(gs::integers());
     let height: u32 = tc.draw(gs::integers());
@@ -69,8 +70,10 @@ fn each_sample_is_the_little_endian_pair_at_its_pixel(tc: TestCase) {
     let frame = DepthFrame::parse(&bytes, width, height).expect("a frame of its size");
     let samples: Vec<u16> = frame.samples().collect();
     let pairs: Vec<u16> = bytes
-        .chunks_exact(SAMPLE_BYTES)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<SAMPLE_BYTES>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
         .collect();
     assert_eq!(samples, pairs);
     let row_by_row = (0..height).flat_map(|v| (0..width).map(move |u| (u, v)));
