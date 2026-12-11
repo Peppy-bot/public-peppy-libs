@@ -166,7 +166,7 @@ pub fn occupied_at(map: &mut VoxelMap, origin: [f64; 3], points: &[[f64; 3]]) {
             points: &relative,
             max_range_m: PositiveFinite::parse(10.0).expect("positive"),
         },
-        &[],
+        None,
     )
     .expect("the scan stands in the map's frame");
 }

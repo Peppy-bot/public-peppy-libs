@@ -33,7 +33,8 @@ each chain.
   path, a `CheckRequest`, with the same checks.
 - The map's intake of a depth frame: `DepthCamera` reads its points, `JointHistory`
   gives the robot's joint positions at its stamp, and `insert_cut_out` inserts the
-  points with the robot there and the objects, a `RobotMask`, cut out.
+  points with the robot there and the objects, its `RobotMeshes`, cut out by MoveIt's
+  mesh filter.
 
 ## Quick start
 
@@ -110,26 +111,26 @@ A robot's node and a replay of its recorded frames, such as the example
 
 - `DepthCamera` holds the depth stream of a camera the robot carries: its depth optical
   frame in the robot frame, the color optical frame's pose there composed with the depth
-  frame's offset in it (`DepthCamera::new`), the rays of its lens's pixels, which its
-  caller makes one time (`camera_core::pinhole::PixelRays`), its depth model and meters per
-  count.
+  frame's offset in it (`DepthCamera::new`), its lens and the rays of the lens's pixels,
+  which its caller makes one time (`camera_core::pinhole::PixelRays`), its depth model and
+  meters per count.
   `DepthCamera::points` reads a z16 frame's points in the depth optical frame, a sample
   of 0 making none (`occupancy_map::depth_points`).
 - `JointHistory` keeps the robot's measured positions over a span longer than the
   camera's delay, `N` values each, such as both arms' joints and the grippers' openings,
   and reads them at any instant inside it, interpolated between the measurements around
   it; a measurement no newer than the newest is dropped.
-- `RobotMask` is the robot at the frame's stamp grown by a padding: each chain at its
-  joint positions (`PosedChain`), the bodies its links carry, such as a gripper's fingers
-  at the gripper's opening and the shapes of the objects attached to its grasp link
-  (`PlanningScene::riders`), and the body fixed around the chains, each piece grown as
-  `collision_geometry` grows it for MoveIt's distance rule; `RobotMask::with_objects`
-  adds the shapes of the objects no link carries where they stand
-  (`PlanningScene::standing_shapes`), each shape grown by the same padding and rule
-  (`PlacedShape::contains`). `insert_cut_out` inserts the scan into the voxel map with
-  the mask cut out (`occupancy_map::RobotCutout` and `ShapeCutout`), the URDF root at the
-  origin of the scan's frame: a point inside it marks nothing, and its ray clears the
-  space before it.
+- `RobotMeshes` is the robot at the frame's stamp as MoveIt's mesh filter draws it, each
+  mesh placed in the frame of the URDF root (`collision_geometry::filter_mesh`): each
+  chain's links at its joint positions (`PosedChain`), the bodies its links carry, such
+  as a gripper's fingers at the gripper's opening and the shapes of the objects attached
+  to its grasp link (`PlanningScene::riders`), and the body fixed around the chains;
+  `RobotMeshes::with_objects` adds the shapes of the objects no link carries where they
+  stand (`PlanningScene::standing_shapes`). `insert_cut_out` inserts the scan into the
+  voxel map with the meshes drawn into the camera's image by `occupancy_map::MeshFilter`
+  at the settings it is given, the URDF root at the origin of the scan's frame: each point
+  goes in by the label the filter gives it, a hit marking its voxel, a point cut out
+  clearing its ray and its voxel, and a point ignored changing nothing.
 
 ## A valid state
 
