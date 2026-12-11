@@ -443,7 +443,8 @@ class Released:
 
 def _failed_step(step: str, inputs: Mapping[str, object], failure: _Failed, kind: StepFailure = StepFailure.MOVE) -> StepRecord:
     """The record of `step` that `failure` ended: `kind`, or `STOPPED` when
-    a stop ended its goal."""
+    a stop or a halt of the stack ended its goal or its check
+    (`_Failed.stopped`)."""
     return StepRecord(step, inputs, failure=StepFailure.STOPPED if failure.stopped else kind, message=failure.message)
 
 

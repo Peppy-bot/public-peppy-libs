@@ -31,6 +31,7 @@ from enum import StrEnum
 from typing import Any, Optional, Sequence
 
 from control_core_py.geometry import Pose, quaternion_of_yaw
+from control_core_py.halt import HoldRefusalKind
 
 from .ports import ItemShape, Quat, Vec3
 
@@ -42,15 +43,12 @@ CANCEL_TIMEOUT_S = 3.0
 CHECK_TIMEOUT_S = 5.0
 # The time each service of the planner gets to answer.
 PLANNER_SERVICE_TIMEOUT_S = 5.0
-# The kind limb_motion refuses a move and a check with while the stack is
-# halted.
-HALTED = "halted"
 
 
 def _refused_halted(failure_kind: str) -> bool:
     """Whether the limb_motion `failure_kind` of a refusal says that a halt
     of the stack refused it: a move or a check it ends is stopped."""
-    return failure_kind == HALTED
+    return failure_kind == HoldRefusalKind.HALTED
 
 
 class MoveEnd(StrEnum):
