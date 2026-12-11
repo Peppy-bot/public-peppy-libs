@@ -11,9 +11,8 @@
 //! [`serve_fleet_release!`](crate::serve_fleet_release),
 //! [`serve_fleet_open!`](crate::serve_fleet_open),
 //! [`serve_fleet_close!`](crate::serve_fleet_close),
-//! [`serve_fleet_lease!`](crate::serve_fleet_lease),
-//! [`serve_fleet_list!`](crate::serve_fleet_list) and
-//! [`serve_fleet_contract!`](crate::serve_fleet_contract).
+//! [`serve_fleet_lease!`](crate::serve_fleet_lease) and
+//! [`serve_fleet_list!`](crate::serve_fleet_list).
 //!
 //! Each follow of `changes` gives the listing of the fleet as it stands, then
 //! each later step in order. A loss ([`ScriptedFleet::lose_follow`]) ends
@@ -29,8 +28,9 @@
 //! The client takes, releases, opens and closes leases by the daemon's
 //! rules, and each `lease` goal of the client gives the end of each of its
 //! leases that the fleet ends: a halt ends every lease, and
-//! [`ScriptedFleet::end_lease`] one. A release ends the client's lease with
-//! no event. The fleet keeps each call of the client in order
+//! [`ScriptedFleet::end_lease`] one, and a release of the client ends its
+//! lease with the event the daemon sends the releaser. The fleet keeps each
+//! call of the client in order
 //! ([`ScriptedFleet::calls`]), and each request of `check_move`
 //! ([`ScriptedFleet::asked`]).
 
@@ -126,7 +126,7 @@ impl ScriptedRobot {
 }
 
 /// The document of a contract the stack lists: its name, tag and pin, and
-/// its text, which `contract` gives.
+/// its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptedDocument {
     pub name: String,
@@ -847,9 +847,9 @@ impl ScriptedFleet {
         taken
     }
 
-    /// Serves the client's release of `robot`: its lease ends with no
-    /// event; refused with `not_leased` when the client holds no lease of
-    /// it.
+    /// Serves the client's release of `robot`: its lease ends, and its
+    /// `lease` goals give the end, as the daemon tells the releaser; refused
+    /// with `not_leased` when the client holds no lease of it.
     pub fn release(&self, robot: &str) -> Result<(), LeaseRefusal> {
         let mut released = Ok(());
         self.0.send_modify(|script| {
@@ -857,7 +857,7 @@ impl ScriptedFleet {
             released = script.held(robot).map(drop);
             if released.is_ok() {
                 let cause = format!("{} released it", script.client());
-                script.end_lease(robot, &cause, false);
+                script.end_lease(robot, &cause, true);
             }
         });
         released
@@ -899,17 +899,6 @@ impl ScriptedFleet {
         closed?;
         self.close_lease(robot);
         Ok(())
-    }
-
-    /// The document of the contract `name` at `tag` that the stack lists.
-    pub fn contract(&self, name: &str, tag: &str) -> Option<ScriptedDocument> {
-        self.0
-            .borrow()
-            .stack
-            .documents
-            .iter()
-            .find(|document| document.name == name && document.tag == tag)
-            .cloned()
     }
 }
 
@@ -1450,47 +1439,6 @@ macro_rules! serve_fleet_list {
     }};
 }
 
-/// Serves the `contract` of the [`ScriptedFleet`] `fleet` on `contract`, the
-/// service of the fleet mock of the harness of the node that expands it
-/// (`peppygen::mock::deps::fleet::Mock::contract`), until the mock stops:
-/// each request gets the document of the contract it names that the stack
-/// lists ([`ScriptedFleet::contract`]), or fails `resource_unavailable` when
-/// the stack lists none. Gives the task that serves.
-#[macro_export]
-macro_rules! serve_fleet_contract {
-    ($contract:expr, $fleet:expr $(,)?) => {{
-        use peppygen::consumed_services::fleet::contract::ResponseData;
-        use peppygen::mock::deps::fleet::contract::FailureKind;
-        use $crate::test_support::fleet::{IDLE, ScriptedFleet};
-
-        let contract = $contract;
-        let fleet: ScriptedFleet = ::std::clone::Clone::clone($fleet);
-        ::tokio::spawn(async move {
-            while let Ok((request, responder)) = contract.next_request(IDLE).await {
-                let _ = match fleet.contract(&request.name, &request.tag) {
-                    Some(listed) => {
-                        responder
-                            .respond(ResponseData {
-                                document: listed.document,
-                            })
-                            .await
-                    }
-                    None => {
-                        let missing = ::std::format!(
-                            "the stack lists no contract `{}:{}`",
-                            request.name,
-                            request.tag
-                        );
-                        responder
-                            .respond_failure(FailureKind::ResourceUnavailable, missing)
-                            .await
-                    }
-                };
-            }
-        })
-    }};
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1764,13 +1712,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_release_ends_the_clients_lease_with_no_event_and_is_refused_without_one() {
+    async fn a_release_ends_the_clients_lease_with_its_event_and_is_refused_without_one() {
         let fleet = of_the_client();
         let mut goal = fleet.lease_goal();
         fleet.take(ROBOT, "the KER").unwrap();
         assert_eq!(fleet.release(ROBOT), Ok(()));
         assert_eq!(fleet.now().leases, []);
-        assert_eq!(events_now(&mut goal).await, []);
+        assert_eq!(
+            events_now(&mut goal).await,
+            [Some((
+                LeaseEventKind::LeaseEnd,
+                ROBOT.to_owned(),
+                "commander_inst released it".to_owned()
+            ))]
+        );
         assert_eq!(
             fleet.release(ROBOT),
             refused(
@@ -2067,24 +2022,6 @@ mod tests {
         let fleet = ScriptedFleet::open(ROBOT);
         fleet.start_lease(DIRECTOR, "run 7");
         fleet.leave(ROBOT);
-    }
-
-    #[test]
-    fn a_contract_gives_the_document_the_stack_lists_of_its_name_and_tag() {
-        let document = ScriptedDocument {
-            name: "test_arm".to_owned(),
-            tag: "v1".to_owned(),
-            sha256: "1".repeat(64),
-            document: "{ contract: 'test_arm' }".to_owned(),
-        };
-        let stack = ScriptedStack {
-            documents: vec![document.clone()],
-            ..ScriptedStack::default()
-        };
-        let fleet = ScriptedFleet::launch(stack, vec![ScriptedRobot::named(ROBOT)]);
-        assert_eq!(fleet.contract("test_arm", "v1"), Some(document));
-        assert_eq!(fleet.contract("test_arm", "v2"), None);
-        assert_eq!(fleet.contract("locations", "v1"), None);
     }
 
     #[tokio::test]
