@@ -10,11 +10,13 @@ the node's harness: `serve_fleet_changes`, `serve_fleet_check_move`, `serve_flee
 Each follow of `changes` gives the listing of the fleet as it stands, then each later step in
 order. A loss (`ScriptedFleet.lose_follow`) ends each follow that runs once it has given the steps
 the feed lets through, and the node's next goal starts a follow at the listing of that moment. A
-hold of the feed (`ScriptedFleet.hold_feed`) keeps the steps made under it from every follow that
-runs until its release, and every other member answers from the newest step: a test holds the
-feed to make a change the node has not heard. A silent fleet (`ScriptedFleet.silence`) gives each
-follow it starts nothing, until it answers again (`ScriptedFleet.answer_again`) and ends each such
-follow as lost.
+later follow ends each follow that runs once it has given its listing, cancelled for
+FOLLOW_REPLACED, as the daemon keeps one follow of `changes` per process of the client (peppy
+`FleetBook::follow`). A hold of the feed (`ScriptedFleet.hold_feed`) keeps the steps made under it
+from every follow that runs until its release, and every other member answers from the newest
+step: a test holds the feed to make a change the node has not heard. A silent fleet
+(`ScriptedFleet.silence`) gives each follow it starts nothing, until it answers again
+(`ScriptedFleet.answer_again`) and ends each such follow as lost.
 
 The client takes, releases, opens and closes leases by the daemon's rules, and each `lease` goal
 of the client gives the end of each of its leases that the fleet ends: a halt ends every lease,
@@ -47,6 +49,10 @@ FOLLOW_LOST = "the scripted fleet lost the follow"
 
 # The reason the fleet ends a follow that the node cancels with.
 FOLLOW_CANCELLED = "the node cancelled the follow"
+
+# The reason the fleet ends a follow that a later follow of the node replaced with: the daemon's
+# own (peppy `crates/core-node-internal/src/services/daemon_interfaces/robot_leases.rs:339`).
+FOLLOW_REPLACED = "a later `changes` goal of the same process of the client replaced it"
 
 # The reason each `lease` goal of the client ends cancelled with at
 # `ScriptedFleet.end_lease_goal`, as a daemon that starts again ends the goals of its clients.
@@ -204,8 +210,13 @@ class FollowLost:
     """The loss of a follow."""
 
 
-# What a follow gives next: a step, or its loss.
-FollowStep = FleetStep | FollowLost
+@dataclass(frozen=True)
+class FollowReplaced:
+    """The end of a follow by a later follow of the node."""
+
+
+# What a follow gives next: a step, its loss, or its end by a later follow of the node.
+FollowStep = FleetStep | FollowLost | FollowReplaced
 
 
 @dataclass(frozen=True)
@@ -504,13 +515,13 @@ class ScriptedFleet:
     def _follow(self) -> _Follow:
         """Starts a follow of the node: its listing reads the fleet as it stands, the steps the
         feed holds included, and the steps after it follow. A silent fleet starts a follow that
-        gives nothing."""
+        gives nothing. It ends each follow that runs (FollowReplaced)."""
         self._follows += 1
         next_step = len(self._steps)
         listing = None if self._silent else FleetStep(ChangeKind.LISTING, "", self.now())
         silent_since = self._answers if self._silent else None
         self._notify()
-        return _Follow(self, listing, next_step, self._losses, silent_since)
+        return _Follow(self, self._follows, listing, next_step, self._losses, silent_since)
 
     async def followed(self, count: int) -> None:
         """Returns once the node has started `count` follows."""
@@ -691,17 +702,22 @@ class ScriptedFleet:
 
 class _Follow:
     """One follow of `changes`: its listing, then each later step the feed lets through, until a
-    loss; or, started by a silent fleet, nothing until the fleet answers again or a loss."""
+    loss or a later follow; or, started by a silent fleet, nothing until the fleet answers again, a
+    loss or a later follow."""
 
     def __init__(
         self,
         fleet: ScriptedFleet,
+        number: int,
         listing: FleetStep | None,
         next_step: int,
         losses: int,
         silent_since: int | None,
     ):
         self._fleet = fleet
+        # The follows the node started up to this one, this one included: a follow with a higher
+        # count replaces it.
+        self._number = number
         # The listing the follow gives first; None once given, and None for a silent follow.
         self._listing = listing
         # The step this follow gives next.
@@ -714,12 +730,16 @@ class _Follow:
     async def next(self) -> FollowStep:
         """The listing first, then the next step the feed lets through, once there is one; the
         loss once the fleet lost the follow and every step the feed lets through is given. A silent
-        follow gives the loss once the fleet answers again or loses it, and nothing before."""
+        follow gives the loss once the fleet answers again or loses it, and nothing before. Once
+        the node started a later follow, the end replaced, before any other step, as the daemon's
+        follow reads its replacement before its next change."""
         if self._listing is not None:
             listing, self._listing = self._listing, None
             return listing
         fleet = self._fleet
         await fleet._wait_until(self._ends_its_wait)
+        if fleet._follows > self._number:
+            return FollowReplaced()
         if self._silent_since is not None or fleet._let_through() <= self._next_step:
             return FollowLost()
         step = fleet._steps[self._next_step]
@@ -727,10 +747,10 @@ class _Follow:
         return step
 
     def _ends_its_wait(self) -> bool:
-        """Whether the follow has something to give: a loss, a step the feed lets through, or,
-        for a silent follow, the fleet's answer."""
+        """Whether the follow has something to give: its end by a later follow, a loss, a step
+        the feed lets through, or, for a silent follow, the fleet's answer."""
         fleet = self._fleet
-        if fleet._losses > self._losses:
+        if fleet._follows > self._number or fleet._losses > self._losses:
             return True
         if self._silent_since is not None:
             return fleet._answers > self._silent_since
@@ -940,33 +960,46 @@ def serve_fleet_changes(peppygen: ModuleType, changes: Any, fleet: ScriptedFleet
     harness (`mocks.deps.fleet.changes`), until the mock stops. Each goal of the node starts a
     follow, whose feedback is each step it gives (`changes_feedback`), its listing first. A silent
     fleet accepts the goal and gives it nothing. A loss fails the goal with `resource_unavailable`
-    and FOLLOW_LOST; a cancel of the node ends it cancelled for FOLLOW_CANCELLED. Gives the task
-    that serves."""
+    and FOLLOW_LOST; a cancel of the node ends it cancelled for FOLLOW_CANCELLED, and a later goal
+    of the node for FOLLOW_REPLACED: each goal runs while the next is taken, as the daemon takes
+    them. Gives the task that serves."""
     return asyncio.get_running_loop().create_task(_serve_changes(peppygen, changes, fleet))
 
 
 async def _serve_changes(peppygen: ModuleType, changes: Any, fleet: ScriptedFleet) -> None:
-    messages = peppygen.consumed_actions.fleet.changes
     stack = fleet.stack()
-    while True:
-        try:
-            pending = await changes.next_goal(IDLE_S)
-        except _MESSAGING_ERRORS:
-            return
-        try:
-            goal = await pending.accept()
-        except _MESSAGING_ERRORS:
-            continue
+    async with asyncio.TaskGroup() as goals:
+        while True:
+            try:
+                pending = await changes.next_goal(IDLE_S)
+            except _MESSAGING_ERRORS:
+                return
+            try:
+                goal = await pending.accept()
+            except _MESSAGING_ERRORS:
+                continue
+            goals.create_task(_serve_follow(peppygen, stack, goal, fleet._follow()))
 
-        async def give(step: FollowStep, goal: Any = goal) -> bool:
-            if isinstance(step, FollowLost):
-                await goal.fail(messages.FailureKind.RESOURCE_UNAVAILABLE, FOLLOW_LOST)
-                return False
-            await goal.publish_feedback(changes_feedback(peppygen, stack, step))
-            return True
 
-        with contextlib.suppress(*_MESSAGING_ERRORS):
-            await _give_until_an_end(goal, fleet._follow().next, give, FOLLOW_CANCELLED)
+async def _serve_follow(
+    peppygen: ModuleType, stack: ScriptedStack, goal: Any, follow: _Follow
+) -> None:
+    """Gives the `changes` goal `goal` each step of `follow`, listing `stack`, until the follow
+    ends or the node cancels the goal."""
+    messages = peppygen.consumed_actions.fleet.changes
+
+    async def give(step: FollowStep) -> bool:
+        if isinstance(step, FollowLost):
+            await goal.fail(messages.FailureKind.RESOURCE_UNAVAILABLE, FOLLOW_LOST)
+            return False
+        if isinstance(step, FollowReplaced):
+            await goal.complete_cancelled(FOLLOW_REPLACED)
+            return False
+        await goal.publish_feedback(changes_feedback(peppygen, stack, step))
+        return True
+
+    with contextlib.suppress(*_MESSAGING_ERRORS):
+        await _give_until_an_end(goal, follow.next, give, FOLLOW_CANCELLED)
 
 
 def serve_fleet_check_move(

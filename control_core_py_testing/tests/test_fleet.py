@@ -16,6 +16,7 @@ from control_core_py_testing.fleet import (
     FleetState,
     FleetStep,
     FollowLost,
+    FollowReplaced,
     FollowStep,
     LeaseGoalEnded,
     LeaseRefusal,
@@ -58,9 +59,13 @@ async def next_now(follow: _Follow) -> FollowStep | None:
 
 async def given(follow: _Follow) -> list[tuple[ChangeKind, int] | None]:
     """The change and the revision of each step `follow` gives now, its loss as None, until it
-    has none to give now."""
+    has none to give now. A follow that a later one replaced fails the test: a test reads that end
+    with `next_now`."""
     steps: list[tuple[ChangeKind, int] | None] = []
     while (step := await next_now(follow)) is not None:
+        assert not isinstance(step, FollowReplaced), (
+            f"a later follow replaced the follow after {steps}"
+        )
         if isinstance(step, FollowLost):
             return [*steps, None]
         steps.append((step.change, step.state.revision))
@@ -169,19 +174,47 @@ async def test_a_held_feed_keeps_its_steps_until_its_release():
     fleet.hold_feed()
     fleet.clear_halt()
     assert await given(follow) == [(ChangeKind.LISTING, 1)]
-    later = fleet._follow()
-    assert await given(later) == [(ChangeKind.LISTING, 3)], (
-        "a follow's listing reads the fleet as it stands"
-    )
     fleet.start_lease("director_inst", "run 7")
-    assert await given(later) == [], "the hold keeps a later step"
+    assert await given(follow) == [], "the hold keeps a later step"
     fleet.release_feed()
     assert await given(follow) == [
         (ChangeKind.HALT_START, 2),
         (ChangeKind.HALT_END, 3),
         (ChangeKind.LEASE_START, 4),
     ]
-    assert await given(later) == [(ChangeKind.LEASE_START, 4)]
+
+
+async def test_a_follows_listing_reads_the_steps_the_feed_holds():
+    fleet = ScriptedFleet(ROBOT)
+    fleet.hold_feed()
+    fleet.halt(BY)
+    follow = fleet._follow()
+    assert await given(follow) == [(ChangeKind.LISTING, 2)], (
+        "a follow's listing reads the fleet as it stands"
+    )
+    fleet.clear_halt()
+    assert await given(follow) == [], "the hold keeps a later step"
+    fleet.release_feed()
+    assert await given(follow) == [(ChangeKind.HALT_END, 3)]
+
+
+async def test_a_later_follow_ends_the_follow_that_runs_after_its_listing():
+    fleet = ScriptedFleet(ROBOT)
+    first = fleet._follow()
+    assert await given(first) == [(ChangeKind.LISTING, 1)]
+    unread = fleet._follow()
+    later = fleet._follow()
+    fleet.halt(BY)
+    assert await next_now(first) == FollowReplaced(), (
+        "a later follow ends the follow that runs before its next step"
+    )
+    assert isinstance(await next_now(unread), FleetStep), (
+        "a replaced follow gives its listing first"
+    )
+    assert await next_now(unread) == FollowReplaced()
+    assert await given(later) == [(ChangeKind.LISTING, 1), (ChangeKind.HALT_START, 2)], (
+        "the latest follow runs on"
+    )
 
 
 async def test_a_loss_ends_each_running_follow_after_the_steps_let_through():
@@ -204,14 +237,13 @@ async def test_a_silent_fleet_gives_its_follows_nothing_until_it_answers_again()
     running = fleet._follow()
     fleet.silence()
     fleet.halt(BY)
-    silent = fleet._follow()
-    assert await given(silent) == [], "no listing and no step"
     assert await given(running) == [(ChangeKind.LISTING, 1), (ChangeKind.HALT_START, 2)], (
         "a follow that runs gives on"
     )
+    silent = fleet._follow()
+    assert await given(silent) == [], "no listing and no step"
     fleet.answer_again()
     assert await given(silent) == [None]
-    assert await given(running) == [], "the running follow runs on"
     answered = fleet._follow()
     assert await given(answered) == [(ChangeKind.LISTING, 2)]
     fleet.answer_again()
