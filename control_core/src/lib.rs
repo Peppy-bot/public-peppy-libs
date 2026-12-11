@@ -122,11 +122,13 @@
 //! - [`halt`]: the gate that holds a robot while the stack is halted and
 //!   while its backbone has no fleet listing, fed by the follow of
 //!   robot_leases' `changes` and by `check_move` answers asked under the
-//!   follow they count in, the edges of its hold, the wait for its first
-//!   listing, the reason and the refusal each hold gives
-//!   ([`halt_reason`](halt::halt_reason)), and the follow of `changes` that
-//!   feeds it ([`follow_changes`](halt::follow_changes), run on a node's
-//!   generated types by `follow_fleet_changes!`).
+//!   follow they count in while it reads the stack halted, the edges of its
+//!   hold, the start of a node's servers at its first listing
+//!   ([`serve_once_listed`](halt::serve_once_listed)), the reason and the
+//!   refusal each hold gives ([`halt_reason`](halt::halt_reason)), and the
+//!   one follow of `changes` that feeds it
+//!   ([`follow_changes`](halt::follow_changes), run on a node's generated
+//!   types by `follow_fleet_changes!`).
 //! - [`requested_arms`]: the arms a request names, their places among the robot's arms in
 //!   the request's order, the place of an arm or a gripper it names by name, the limb a
 //!   node's parameter names by its place, and the waypoints every arm of a joint path

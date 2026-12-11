@@ -15,7 +15,7 @@
 //! with `halted` during a halt, and a `leased` or `not_leased` refusal
 //! answers for the robot's lease. A `halted` refusal names no client, and the
 //! feed gives the halt and the client that made it. A check counts only
-//! under the follow it was asked under ([`HaltGate::ticket`]): the revisions
+//! under the follow it was asked under: the revisions
 //! of a daemon start again at its boot (peppy
 //! `crates/core-node-internal/src/services/fleet/book.rs:173-174`), and
 //! peppy's MCP server drops a clearance whose follow changed
@@ -29,19 +29,25 @@
 //! `include/twist_mux/topic_handle.hpp:85, 109-113, 285-288`). Each write
 //! that starts or ends the hold gives its [`HoldEdge`], the start with the
 //! state it holds in, so the backbone acts once at each, and
-//! [`HaltGate::first_listing`] resolves at the first listing, for a backbone
-//! that serves nothing before it.
+//! [`serve_once_listed`] starts a node's servers at the gate's first listing
+//! ([`HaltGate::first_listing`]), for a backbone that serves nothing before
+//! it.
 //!
-//! [`follow_changes`] follows `changes` into the gate, again
-//! [`FOLLOW_RETRY`] after a start that failed and after each follow that
-//! ended; [`follow_fleet_changes!`](crate::follow_fleet_changes) runs it on a
-//! node's generated `fleet` types. [`confirm_halt`] asks `check_move` under a
-//! ticket and counts the answer; [`confirm_fleet_halt!`](crate::confirm_fleet_halt)
-//! asks it by the node's own instance.
+//! [`follow_changes`] follows `changes` into the gate, again a second after a
+//! start that failed and after each follow that ended, and a gate takes one
+//! follow ([`SecondFollow`]); [`follow_fleet_changes!`](crate::follow_fleet_changes)
+//! runs it on a node's generated `fleet` types. [`confirm_halt`] asks
+//! `check_move` while the gate reads the stack halted and counts the answer
+//! under the follow it was asked under;
+//! [`confirm_fleet_halt!`](crate::confirm_fleet_halt) asks it by the node's
+//! own instance.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -49,8 +55,8 @@ use crate::latched_log::LatchedLog;
 use crate::robot_leases::{ChangeKind, MoveRefusalKind, UnknownChangeKind, UnknownMoveRefusalKind};
 
 /// Why a backbone holds its robot while it has no fleet listing: the
-/// message of the `resource_unavailable` refusal that limb_motion, postures
-/// and base_motion state.
+/// message of the `resource_unavailable` refusal that robot_stop's fleet
+/// hold states.
 pub const NO_LISTING_REASON: &str = "the backbone has no fleet listing: it holds the robot until \
      the daemon answers; after a restart of the coordinator's daemon, launch the robot on its \
      machine again from the coordinator (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or \
@@ -64,7 +70,7 @@ pub const FOLLOW_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a follow of `changes` waits after a start that failed, and after
 /// a follow that ended, before it starts again.
-pub const FOLLOW_RETRY: Duration = Duration::from_secs(1);
+const FOLLOW_RETRY: Duration = Duration::from_secs(1);
 
 /// How a halt of the stack by the client `by` is said:
 /// `the stack is halted by <by> until peppy fleet clear-halt`, and
@@ -100,7 +106,7 @@ impl FeedEvent {
     /// The event of a `changes` feedback that names `change`, made at
     /// `revision` (for `listing`, the revision of the listing), with the
     /// `halted` and `halted_by` of the listing after it.
-    pub fn parse(
+    fn parse(
         change: &str,
         revision: u64,
         halted: bool,
@@ -120,18 +126,15 @@ impl FeedEvent {
 /// A `check_move` answer: the revision of the fleet it reads, and the kind
 /// of its refusal, `None` when it allows the move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MoveCheck {
-    pub revision: u64,
-    pub refusal: Option<MoveRefusalKind>,
+struct MoveCheck {
+    revision: u64,
+    refusal: Option<MoveRefusalKind>,
 }
 
 impl MoveCheck {
     /// The answer at `revision` whose refusal names `failure_kind`, `None`
     /// when it allows the move.
-    pub fn parse(
-        revision: u64,
-        failure_kind: Option<&str>,
-    ) -> Result<Self, UnknownMoveRefusalKind> {
+    fn parse(revision: u64, failure_kind: Option<&str>) -> Result<Self, UnknownMoveRefusalKind> {
         Ok(Self {
             revision,
             refusal: failure_kind.map(MoveRefusalKind::parse).transpose()?,
@@ -153,7 +156,7 @@ impl MoveCheck {
 /// its feed, each the start of a follow. A loss needs no count of its own: the
 /// gate has no reading after it until the listing of the next follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FollowTicket(u64);
+struct FollowTicket(u64);
 
 /// Whether the gate holds the robot, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,8 +174,8 @@ pub enum HaltState {
 impl HaltState {
     /// The refusal of a goal while the gate holds in this state: `halted`
     /// while the stack is halted and `resource_unavailable` with
-    /// [`NO_LISTING_REASON`] while the gate has no listing, as limb_motion,
-    /// postures and base_motion state; `None` while the stack is clear.
+    /// [`NO_LISTING_REASON`] while the gate has no listing, as robot_stop's
+    /// fleet hold states; `None` while the stack is clear.
     pub fn refusal(&self) -> Option<HoldRefusal> {
         match self {
             Self::Clear => None,
@@ -201,16 +204,6 @@ pub enum HoldRefusalKind {
     Halted,
     /// The gate has no fleet listing.
     ResourceUnavailable,
-}
-
-impl HoldRefusalKind {
-    /// The value the contracts name the failure kind by.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Halted => "halted",
-            Self::ResourceUnavailable => "resource_unavailable",
-        }
-    }
 }
 
 /// The refusal of a goal while the gate holds: its failure kind and its
@@ -318,13 +311,21 @@ fn newer(newest: HaltReading, reading: HaltReading) -> HaltReading {
 
 /// The halt gate that a node's tasks share: its follow of `changes` and its
 /// goal handlers write it, and its goal handlers and loops read it. Clones
-/// share one gate. A new gate has no listing, so it holds the robot.
+/// share one gate. A new gate has no listing, so it holds the robot, and it
+/// takes one follow of `changes` for its life ([`follow_changes`]).
 #[derive(Clone, Debug)]
-pub struct HaltGate(watch::Sender<Feed>);
+pub struct HaltGate {
+    feed: watch::Sender<Feed>,
+    /// Whether a follow of `changes` feeds the gate.
+    followed: Arc<AtomicBool>,
+}
 
 impl Default for HaltGate {
     fn default() -> Self {
-        Self(watch::Sender::new(Feed::default()))
+        Self {
+            feed: watch::Sender::new(Feed::default()),
+            followed: Arc::default(),
+        }
     }
 }
 
@@ -338,8 +339,8 @@ impl HaltGate {
 
     /// The follow a `check_move` asked now is asked under, for
     /// [`HaltGate::confirm`].
-    pub fn ticket(&self) -> FollowTicket {
-        FollowTicket(self.0.borrow().generation)
+    fn ticket(&self) -> FollowTicket {
+        FollowTicket(self.feed.borrow().generation)
     }
 
     /// Counts a `check_move` answer, asked under `ticket`, as a change at its
@@ -347,24 +348,24 @@ impl HaltGate {
     /// it did at the ticket, and gives the edge of the hold it crosses: a
     /// clear later than the newest reading ends the hold.
     #[must_use = "a node acts once at each edge of its hold"]
-    pub fn confirm(&self, ticket: FollowTicket, check: MoveCheck) -> Option<HoldEdge> {
+    fn confirm(&self, ticket: FollowTicket, check: MoveCheck) -> Option<HoldEdge> {
         self.step(|feed| feed.confirmed(ticket, check))
     }
 
     /// Whether the gate holds the robot now, and why.
     pub fn state(&self) -> HaltState {
-        self.0.borrow().state()
+        self.feed.borrow().state()
     }
 
     /// Whether the gate holds the robot now.
     pub fn holds(&self) -> bool {
-        self.0.borrow().holds()
+        self.feed.borrow().holds()
     }
 
     /// Resolves once the feed has given the gate its first listing, at once
     /// for a gate that has had one, whatever came after it.
     pub async fn first_listing(&self) {
-        self.0
+        self.feed
             .subscribe()
             .wait_for(|feed| feed.listed)
             .await
@@ -372,11 +373,20 @@ impl HaltGate {
             .expect("the gate holds the sender of the receiver it waits on");
     }
 
+    /// Takes the gate's one follow of `changes`; [`SecondFollow`] once a
+    /// follow took it.
+    fn take_follow(&self) -> Result<(), SecondFollow> {
+        if self.followed.swap(true, Ordering::SeqCst) {
+            return Err(SecondFollow);
+        }
+        Ok(())
+    }
+
     /// Steps the feed to `after` it, and gives the edge of the hold it
     /// crosses, with the state after it.
     fn step(&self, after: impl FnOnce(Feed) -> Feed) -> Option<HoldEdge> {
         let mut edge = None;
-        self.0.send_modify(|feed| {
+        self.feed.send_modify(|feed| {
             let held = feed.holds();
             *feed = after(std::mem::take(feed));
             edge = HoldEdge::between(held, feed);
@@ -416,14 +426,42 @@ pub trait ChangesFollow: Send {
     fn cancel(self) -> impl Future<Output = ()> + Send;
 }
 
-/// Follows `source` into `gate` until it is dropped: each feedback of a
+/// A second follow of `changes` into one gate, which the gate refuses: the
+/// daemon keeps one follow of `changes` per node process (peppy
+/// `FleetBook::follow`), so a second follow of the same process ends the
+/// first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[error(
+    "this halt gate follows the fleet's changes already: follow them once per node process, and \
+     share that one gate with every task that reads the halt"
+)]
+pub struct SecondFollow;
+
+/// The follow of `source` into `gate`, which takes the gate's one follow:
+/// the future that follows until it is dropped, or [`SecondFollow`] once
+/// another follow took the gate. The future counts each feedback of a
 /// follow, then the loss of the feed and the cancel of the follow when it
-/// ends, and a new follow [`FOLLOW_RETRY`] after a follow that ended or a
+/// ends, and starts a new follow a second after a follow that ended or a
 /// start that failed. A feedback whose change robot_leases does not name is
 /// logged and skipped. `after_each` runs after each feedback and each loss
 /// the gate counts, with the edge of the hold it crossed, which is logged
-/// once; a start that fails and a follow that ends are logged once per run.
-pub async fn follow_changes<S, F>(
+/// once, and a panic of it ends the follow; a start that fails and a follow
+/// that ends are logged once per run.
+pub fn follow_changes<S, F>(
+    source: S,
+    gate: HaltGate,
+    after_each: impl FnMut(Option<HoldEdge>) -> F + Send,
+) -> Result<impl Future<Output = ()> + Send, SecondFollow>
+where
+    S: ChangesSource,
+    F: Future<Output = ()> + Send,
+{
+    gate.take_follow()?;
+    Ok(follow(source, gate, after_each))
+}
+
+/// The follow of [`follow_changes`], of a gate it took.
+async fn follow<S, F>(
     source: S,
     gate: HaltGate,
     mut after_each: impl FnMut(Option<HoldEdge>) -> F + Send,
@@ -474,15 +512,21 @@ fn logged(edge: Option<HoldEdge>) -> Option<HoldEdge> {
     edge
 }
 
-/// Counts in `gate` the `check_move` answer that `ask` gives, as the revision
-/// it reads and the failure kind of its refusal, under the ticket read before
-/// the ask, and gives the edge of the hold it crosses, which is logged once.
-/// An ask with no answer, or an answer whose failure kind robot_leases does
-/// not name, is logged and leaves the gate as it is.
+/// While `gate` reads the stack halted, counts in it the `check_move` answer
+/// that `ask` gives, as the revision it reads and the failure kind of its
+/// refusal, under the follow it was asked under, and gives the edge of the
+/// hold it crosses, which is logged once: a goal sent after a clear that the
+/// follow has not given yet is then admitted. While the gate reads the stack
+/// clear or has no listing, it asks nothing and gives `None`. An ask with no
+/// answer, or an answer whose failure kind robot_leases does not name, is
+/// logged and leaves the gate as it is.
 pub async fn confirm_halt<F>(gate: &HaltGate, ask: impl FnOnce() -> F) -> Option<HoldEdge>
 where
     F: Future<Output = Result<(u64, Option<String>), String>>,
 {
+    if !matches!(gate.state(), HaltState::Halted { .. }) {
+        return None;
+    }
     let ticket = gate.ticket();
     let (revision, failure_kind) = match ask().await {
         Ok(answer) => answer,
@@ -500,12 +544,40 @@ where
     }
 }
 
-/// Asks the daemon's `check_move` whether the robot of the node that expands
-/// it may move, by the node's own instance, within [`FOLLOW_CALL_TIMEOUT`],
-/// through its generated `peppygen::consumed_services::fleet::check_move`, and
-/// counts the answer in the [`HaltGate`] `gate` ([`confirm_halt`]); `runner`
-/// is the node's `NodeRunner`, or an `Arc` of it. Gives the future that
-/// resolves to the edge of the hold the answer crosses.
+/// Serves from the first listing of `gate` on, a listing of a halted stack
+/// too, until `stopped` resolves: runs `serve()`, the servers of a node that
+/// moves or stops its robot, whose goal handlers refuse each goal while the
+/// gate holds. Starts nothing when `stopped` resolves first, and gives once
+/// `serve()` ends or `stopped` resolves.
+pub async fn serve_once_listed<F>(
+    stopped: impl Future<Output = ()>,
+    gate: &HaltGate,
+    serve: impl FnOnce() -> F,
+) where
+    F: Future<Output = ()>,
+{
+    let mut stopped = std::pin::pin!(stopped);
+    tokio::select! {
+        biased;
+        () = &mut stopped => return,
+        () = gate.first_listing() => {}
+    }
+    info!("the first fleet listing came: the node serves");
+    tokio::select! {
+        biased;
+        () = stopped => {}
+        () = serve() => {}
+    }
+}
+
+/// While the [`HaltGate`] `gate` reads the stack halted, asks the daemon's
+/// `check_move` whether the robot of the node that expands it may move, by
+/// the node's own instance, within [`FOLLOW_CALL_TIMEOUT`], through its
+/// generated `peppygen::consumed_services::fleet::check_move`, and counts the
+/// answer in `gate` ([`confirm_halt`]); `runner` is the node's `NodeRunner`,
+/// or an `Arc` of it. Gives the future that resolves to the edge of the hold
+/// the answer crosses, `None` with no ask while the gate does not read the
+/// stack halted.
 ///
 /// ```ignore
 /// let edge = control_core::confirm_fleet_halt!(runner, gate).await;
@@ -543,18 +615,20 @@ macro_rules! confirm_fleet_halt {
 /// expands it, through its generated `peppygen::consumed_actions::fleet::changes`;
 /// `runner` is the node's `Arc<peppygen::NodeRunner>`, and `after_each` runs
 /// after each feedback and each loss the gate counts, with the edge of the
-/// hold it crossed. Gives the future that follows.
+/// hold it crossed. Gives the future that follows, or `peppygen::Error::Node`
+/// of [`SecondFollow`] once another follow took the gate.
 ///
-/// Expand it once per node process and share its gate: the daemon keeps one
-/// follow of `changes` per process (peppy `FleetBook::follow`), so a second
-/// follow of the same process, this one's or any other, ends the first, and
-/// each restart [`FOLLOW_RETRY`] later ends the other, the gate falling to
-/// [`HaltState::NoListing`] at each turn.
+/// The daemon keeps one follow of `changes` per process (peppy
+/// `FleetBook::follow`), so a second follow of the same process, this one's
+/// or any other, ends the first, and each restart a second later ends the
+/// other, the gate falling to [`HaltState::NoListing`] at each turn: follow
+/// once per node process, and share the gate.
 ///
 /// ```ignore
-/// tokio::spawn(control_core::follow_fleet_changes!(runner.clone(), gate.clone(), |edge| async move {
+/// let following = control_core::follow_fleet_changes!(runner.clone(), gate.clone(), |edge| async move {
 ///     if let Some(HoldEdge::Entered(state)) = edge { /* end every move */ }
-/// }));
+/// })?;
+/// tokio::spawn(following);
 /// ```
 #[macro_export]
 macro_rules! follow_fleet_changes {
@@ -632,13 +706,14 @@ macro_rules! follow_fleet_changes {
             runner: ::std::sync::Arc::clone(&runner),
         };
         let stopping = ::std::clone::Clone::clone(runner.cancellation_token());
-        let follow = $crate::halt::follow_changes(source, $gate, $after_each);
-        async move {
-            ::tokio::select! {
-                () = stopping.cancelled() => {}
-                () = follow => {}
-            }
-        }
+        $crate::halt::follow_changes(source, $gate, $after_each)
+            .map(|follow| async move {
+                ::tokio::select! {
+                    () = stopping.cancelled() => {}
+                    () = follow => {}
+                }
+            })
+            .map_err(|second| peppygen::Error::Node(::std::boxed::Box::new(second)))
     }};
 }
 
@@ -747,14 +822,6 @@ mod tests {
         assert_eq!(
             HaltState::NoListing.hold_reason().as_deref(),
             Some(no_listing)
-        );
-        assert_eq!(
-            [
-                HoldRefusalKind::Halted,
-                HoldRefusalKind::ResourceUnavailable
-            ]
-            .map(HoldRefusalKind::as_str),
-            ["halted", "resource_unavailable"]
         );
     }
 
@@ -1128,9 +1195,131 @@ mod tests {
         assert_eq!(gate.state(), halted());
     }
 
+    #[tokio::test]
+    async fn a_confirm_asks_nothing_while_the_gate_does_not_read_the_stack_halted() {
+        for gate in [listed(3, None), HaltGate::default()] {
+            let state = gate.state();
+            let asked = Arc::new(Mutex::new(0));
+            let edge = confirm_halt(&gate, || {
+                *lock_ignoring_poison(&asked) += 1;
+                async { Ok((5, None)) }
+            })
+            .await;
+            assert_eq!(edge, None, "{state:?}");
+            assert_eq!(*lock_ignoring_poison(&asked), 0, "{state:?}");
+            assert_eq!(gate.state(), state);
+        }
+    }
+
     #[test]
     fn the_follow_waits_a_second_before_it_follows_again() {
         assert_eq!(FOLLOW_RETRY, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_gate_takes_one_follow_and_refuses_a_second() {
+        let follow_of = |gate: &HaltGate| {
+            follow_changes(ScriptedChanges::default(), gate.clone(), |_edge| {
+                std::future::ready(())
+            })
+        };
+        let gate = HaltGate::default();
+        assert!(follow_of(&gate).is_ok());
+        assert!(matches!(follow_of(&gate), Err(SecondFollow)));
+        assert!(
+            matches!(follow_of(&gate.clone()), Err(SecondFollow)),
+            "a clone shares the gate's one follow"
+        );
+        assert!(
+            follow_of(&HaltGate::default()).is_ok(),
+            "another gate takes a follow of its own"
+        );
+        assert_eq!(
+            SecondFollow.to_string(),
+            "this halt gate follows the fleet's changes already: follow them once per node \
+             process, and share that one gate with every task that reads the halt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_of_after_each_ends_the_follow_with_it() {
+        let changes = ScriptedChanges::default();
+        lock_ignoring_poison(&changes.starts).extend([Ok((
+            vec![feedback("listing", 1, None)],
+            Some("the daemon ended it"),
+        ))]);
+        let follow = follow_changes(
+            changes.clone(),
+            HaltGate::default(),
+            |_edge| -> std::future::Ready<()> { panic!("the node's callback fails") },
+        );
+        let following = tokio::spawn(follow.expect("a new gate takes its follow"));
+        let ended = tokio::time::timeout(FOLLOW_RETRY * 10, following)
+            .await
+            .expect("the panic ends the follow")
+            .expect_err("the follow ends in the panic");
+        assert!(ended.is_panic());
+        assert_eq!(
+            lock_ignoring_poison(&changes.started_at).len(),
+            1,
+            "no follow starts after the panic"
+        );
+    }
+
+    /// A start of servers that serve until they are dropped, which marks
+    /// `started`.
+    fn marking(started: &Arc<AtomicBool>) -> impl FnOnce() -> std::future::Pending<()> + use<> {
+        let started = Arc::clone(started);
+        move || {
+            started.store(true, Ordering::SeqCst);
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_servers_run_from_the_first_fleet_listing_until_the_node_stops() {
+        let gate = HaltGate::default();
+        let started = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn({
+            let (gate, start) = (gate.clone(), marking(&started));
+            async move {
+                let stopped = async {
+                    let _ = stopped.await;
+                };
+                serve_once_listed(stopped, &gate, start).await;
+            }
+        });
+        tokio::task::yield_now().await;
+        let _ = gate.follow(FeedEvent::Lost);
+        tokio::task::yield_now().await;
+        assert!(
+            !serving.is_finished() && !started.load(Ordering::SeqCst),
+            "a loss of the feed before the first listing starts nothing"
+        );
+        let _ = gate.follow(listing(1, Some("peppy-cli")));
+        tokio::task::yield_now().await;
+        assert!(
+            started.load(Ordering::SeqCst),
+            "a listing of a halted stack starts the servers too: they refuse the goals"
+        );
+        assert!(!serving.is_finished());
+        stop.send(()).expect("the serving waits on its stop");
+        tokio::task::yield_now().await;
+        assert!(serving.is_finished(), "the stop ends the serving");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_stops_before_its_first_listing_starts_no_server() {
+        let started = Arc::new(AtomicBool::new(false));
+        let serving = tokio::spawn({
+            let start = marking(&started);
+            async move {
+                serve_once_listed(std::future::ready(()), &HaltGate::default(), start).await;
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(serving.is_finished() && !started.load(Ordering::SeqCst));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1156,13 +1345,14 @@ mod tests {
         ]);
         let gate = HaltGate::default();
         let edges = Arc::new(Mutex::new(Vec::new()));
-        let following = tokio::spawn(follow_changes(changes.clone(), gate.clone(), {
+        let follow = follow_changes(changes.clone(), gate.clone(), {
             let edges = Arc::clone(&edges);
             move |edge| {
                 lock_ignoring_poison(&edges).push(edge);
                 std::future::ready(())
             }
-        }));
+        });
+        let following = tokio::spawn(follow.expect("a new gate takes its follow"));
         tokio::time::sleep(FOLLOW_RETRY * 6).await;
         let started_at = lock_ignoring_poison(&changes.started_at).clone();
         let waits: Vec<Duration> = started_at
@@ -1377,6 +1567,6 @@ mod tests {
         let any_listing = writes
             .iter()
             .any(|write| matches!(write, Write::Feed(FeedEvent::Listing(_))));
-        assert_eq!(gate.0.borrow().listed, any_listing);
+        assert_eq!(gate.feed.borrow().listed, any_listing);
     }
 }
