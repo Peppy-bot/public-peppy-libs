@@ -1,4 +1,5 @@
-"""The GraspGenX client against a fake REP server, and the tcp conversion."""
+"""The GraspGenX client against a fake REP server, the tcp conversion, and
+the grasp service the environment names."""
 
 import math
 import threading
@@ -13,14 +14,17 @@ from control_core_py.geometry import rotate
 from brain_core.manipulators.graspgenx.client import (
     GraspGenXError,
     GraspGenXNoReply,
+    GraspService,
     address_from,
     infer_grasps,
     parse_address,
     parse_points,
     parse_reply,
+    service_from,
 )
 from brain_core.manipulators.graspgenx.frames import T_FIX, best_candidates, pose_of, tcp_poses
 
+TEST_KEY = "test-key-not-real"
 POINTS = np.array([[0.30, 0.10, 0.45], [0.31, 0.11, 0.46], [0.29, 0.09, 0.44]], dtype=np.float32)
 
 
@@ -219,3 +223,59 @@ def test_the_kept_grasps_are_the_best_at_or_above_the_score_best_first():
     assert best_candidates(grasps, scores, min_score=0.96) == best_candidates(grasps, scores)[:1]
     assert best_candidates(grasps, np.full(7, 0.1)) == []
 
+
+# The service the environment names.
+
+
+def test_no_base_gives_localhost_8600_and_no_key():
+    assert service_from({}) == GraspService("http://localhost:8600", None)
+
+
+def test_a_base_and_a_key_are_read_without_the_spaces_around_them():
+    named = service_from({"GRASP_SERVICE_API_BASE": "  http://10.0.0.2:8600/grasp \n", "GRASP_SERVICE_API_KEY": f" {TEST_KEY}\t"})
+    assert named == GraspService("http://10.0.0.2:8600/grasp", TEST_KEY)
+    assert named.url("/health") == "http://10.0.0.2:8600/grasp/health"
+
+
+def test_a_value_of_spaces_counts_as_not_set():
+    assert service_from({"GRASP_SERVICE_API_BASE": "   ", "GRASP_SERVICE_API_KEY": " "}) == GraspService("http://localhost:8600", None)
+    assert service_from({"GRASP_SERVICE_API_BASE": "https://grasp.example", "GRASP_SERVICE_API_KEY": " "}).key is None
+
+
+def test_a_key_with_no_base_is_refused():
+    with pytest.raises(ValueError, match="^GRASP_SERVICE_API_KEY is set and GRASP_SERVICE_API_BASE is not") as raised:
+        service_from({"GRASP_SERVICE_API_KEY": TEST_KEY})
+    assert TEST_KEY not in str(raised.value)
+
+
+@pytest.mark.parametrize("base", [
+    "localhost:8600", "tcp://localhost:8600", "ftp://localhost", "http://", "http://:8600", "http://localhost:99999",
+    "http://localhost:port", "http://localhost:0", "http://[::1", "http://local host:8600", "http://localhost:8600/a\tb", "http://lócalhost",
+])
+def test_a_base_that_is_not_an_http_address_with_a_host_is_refused_and_names_the_variable(base):
+    with pytest.raises(ValueError, match="^GRASP_SERVICE_API_BASE must be an http:// or https:// address with a host, such as http://localhost:8600$"):
+        service_from({"GRASP_SERVICE_API_BASE": base})
+
+
+@pytest.mark.parametrize("base, words", [
+    ("http://grasp-user:grasp-secret@10.0.0.2:8600", "holds a user or a password"),
+    ("http://grasp-user@10.0.0.2:8600", "holds a user or a password"),
+    ("http://:grasp-secret@10.0.0.2:8600", "holds a user or a password"),
+    ("http://10.0.0.2:8600/?token=grasp-secret", "holds a query or a fragment"),
+    ("http://10.0.0.2:8600/#grasp-secret", "holds a query or a fragment"),
+])
+def test_a_base_with_a_user_or_a_password_is_refused_and_not_shown(base, words):
+    with pytest.raises(ValueError, match=f"^GRASP_SERVICE_API_BASE {words}") as raised:
+        service_from({"GRASP_SERVICE_API_BASE": base})
+    assert "grasp-secret" not in str(raised.value) and "grasp-user" not in str(raised.value) and "10.0.0.2" not in str(raised.value)
+
+
+@pytest.mark.parametrize("key", ["two words", "line\nbreak", "clé"])
+def test_a_key_that_holds_a_character_that_is_not_visible_ascii_is_refused_and_not_shown(key):
+    with pytest.raises(ValueError, match="^GRASP_SERVICE_API_KEY holds a character that is not visible ASCII$"):
+        service_from({"GRASP_SERVICE_API_BASE": "http://10.0.0.2:8600", "GRASP_SERVICE_API_KEY": key})
+
+
+def test_the_repr_of_the_service_holds_neither_value():
+    text = repr(GraspService("http://10.0.0.2:8600/grasp", TEST_KEY))
+    assert "10.0.0.2" not in text and TEST_KEY not in text

@@ -11,13 +11,24 @@ the pose of the GraspGenX gripper frame: the origin of the gripper base,
 Each call opens its own socket and closes it, so a reply that does not come
 in time leaves no REQ socket in a bad state for the next call. The call
 blocks: a caller in the event loop runs it in a thread of its own.
+
+The grasp service (`service_from`) comes from the node's environment:
+GRASP_SERVICE_API_BASE, the base address of the HTTP grasp service of
+GraspGenX, and GRASP_SERVICE_API_KEY, the token it checks. No base gives
+`DEFAULT_BASE`; no key gives none. A key with no base, or a base that is
+not an http:// or https:// address with a host, is a ValueError. A value
+of spaces counts as not set, and each value is read without the spaces
+around it. A base keeps its path. Neither value is in a message or in the
+repr of the service.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
-from urllib.parse import urlsplit
+import re
+from dataclasses import dataclass, field
+from typing import Mapping, Optional
+from urllib.parse import SplitResult, urlsplit
 
 import msgpack
 import msgpack_numpy
@@ -35,6 +46,14 @@ TIMEOUT_MS = 30_000
 WARM_TIMEOUT_MS = 5_000
 # The server refuses a cloud of fewer points.
 MIN_POINTS = 100
+BASE_VARIABLE = "GRASP_SERVICE_API_BASE"
+KEY_VARIABLE = "GRASP_SERVICE_API_KEY"
+# The service on the VLA box, beside the brain.
+DEFAULT_BASE = "http://localhost:8600"
+BASE_SCHEMES = ("http", "https")
+# A token the service takes: visible ASCII alone.
+_VISIBLE_ASCII = re.compile(r"[\x21-\x7e]+")
+_SPACE_OR_CONTROL = re.compile(r"[\x00-\x20\x7f]")
 
 
 class GraspGenXError(Exception):
@@ -47,6 +66,18 @@ class GraspGenXNoReply(GraspGenXError):
 
 
 @dataclass(frozen=True)
+class GraspService:
+    """The grasp service a call goes to: its base address and its key, none
+    for no Authorization header. Neither value is in the repr."""
+
+    base: str = field(repr=False)
+    key: Optional[str] = field(repr=False)
+
+    def url(self, path: str) -> str:
+        return self.base.rstrip("/") + path
+
+
+@dataclass(frozen=True)
 class GraspReply:
     """The grasps of one reply in the frame of the points sent, (K, 4, 4)
     float32, their confidences, (K,) float32, and the server's time for the
@@ -55,6 +86,53 @@ class GraspReply:
     grasps: np.ndarray
     confidences: np.ndarray
     infer_ms: float
+
+
+def service_from(environ: Mapping[str, str] = os.environ) -> GraspService:
+    """The grasp service `environ` names. A ValueError names the variable
+    that is wrong and never holds its value: a key with no base, a base
+    that is not an http:// or https:// address with a host, a base that
+    holds a user, a password, a query or a fragment, or a key that holds a
+    character that is not visible ASCII."""
+    base = environ.get(BASE_VARIABLE, "").strip()
+    key = environ.get(KEY_VARIABLE, "").strip()
+    if key and not _VISIBLE_ASCII.fullmatch(key):
+        raise ValueError(f"{KEY_VARIABLE} holds a character that is not visible ASCII")
+    if not base:
+        if key:
+            raise ValueError(f"{KEY_VARIABLE} is set and {BASE_VARIABLE} is not: set {BASE_VARIABLE} to the address of the grasp service")
+        return GraspService(DEFAULT_BASE, None)
+    _check_base(base)
+    return GraspService(base, key or None)
+
+
+def _check_base(base: str) -> None:
+    parts = _http_address(base)
+    if parts is None:
+        raise ValueError(f"{BASE_VARIABLE} must be an http:// or https:// address with a host, such as {DEFAULT_BASE}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"{BASE_VARIABLE} holds a user or a password: give the token in {KEY_VARIABLE}")
+    if parts.query or parts.fragment:
+        raise ValueError(f"{BASE_VARIABLE} holds a query or a fragment: give the address of the service alone")
+
+
+def _http_address(base: str) -> Optional[SplitResult]:
+    """The parts of `base` when it is an http:// or https:// address with a
+    host and a valid port or none, else none. http.client refuses a space,
+    a control character or a character that is not ASCII in an address,
+    with words that hold the address, so such a base is none here."""
+    if not base.isascii() or _SPACE_OR_CONTROL.search(base):
+        return None
+    try:
+        parts = urlsplit(base)
+        port = parts.port
+    except ValueError:
+        # A port that is not a number from 0 to 65535, or a malformed
+        # address, such as an IPv6 host with no closing bracket.
+        return None
+    if parts.scheme not in BASE_SCHEMES or not parts.hostname or port == 0:
+        return None
+    return parts
 
 
 def address_from(environ=os.environ) -> str:
