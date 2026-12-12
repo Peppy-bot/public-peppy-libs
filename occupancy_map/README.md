@@ -19,7 +19,12 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
 - `MeshFilter` is MoveIt's mesh filter: it draws the robot's meshes and the collision
   objects' (`collision_geometry::filter_mesh`) into a depth frame's image, each vertex
   moved out by a padding, and labels each point of the frame against the depth drawn at
-  its pixel (`MeshFilterSettings`, `DrawnMesh`).
+  its pixel (`MeshFilterSettings`, `DrawnMesh`). `MeshFilterSettings::new` takes the
+  near and the far clipping plane, as MoveIt's depth image updater does;
+  `MeshFilterSettings::for_depth_range` takes them from the least and the most depth a
+  depth stream reports: the far plane at the most, and the near plane the padding's
+  offset short of the least, so the robot padded where the camera first reads it is drawn
+  whole, 1 cm from the lens at the nearest (`DepthRangeError`).
 - `depth_points` reads a z16 depth frame as the points of its valid samples, through
   the rays of its stream's pixels (`camera_core::pinhole::PixelRays`), which the caller
   makes one time from the stream's pinhole model and keeps.

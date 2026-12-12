@@ -59,4 +59,6 @@ pub use map::{
     Bounds, Columns, InsertError, KnownColumn, MapError, PointLabel, Reading, Scan, ScanFilter,
     TOUCH_M, Voxel, VoxelBox, VoxelMap,
 };
-pub use mesh_filter::{ClippingPlanesError, DrawnMesh, MeshFilter, MeshFilterSettings};
+pub use mesh_filter::{
+    ClippingPlanesError, DepthRangeError, DrawnMesh, MeshFilter, MeshFilterSettings,
+};

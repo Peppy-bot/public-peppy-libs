@@ -247,11 +247,12 @@ impl Planner {
         }
     }
 
-    /// The mesh filter's settings for `camera`: its clipping planes at the nearest and the
+    /// The mesh filter's settings for `camera`: its clipping planes from the nearest and the
     /// farthest depth its depth stream reports, as the planner takes them from the camera's
-    /// get_depth_intrinsics, with the planner's shadow threshold and padding.
+    /// get_depth_intrinsics ([`MeshFilterSettings::for_depth_range`]), with the planner's
+    /// shadow threshold and padding.
     fn mesh_filter(&self, camera: &EpisodeCamera) -> MeshFilterSettings {
-        MeshFilterSettings::new(
+        MeshFilterSettings::for_depth_range(
             camera.min_depth,
             camera.max_depth,
             self.shadow_threshold,
@@ -411,8 +412,8 @@ struct Episode {
 
 /// The depth camera of an episode: its colour optical frame in the robot frame, its depth
 /// optical frame in the colour one, its depth stream's lens and the rays of its pixels, its
-/// depth model, its meters per depth count, and the nearest and the farthest depth its
-/// depth stream reports.
+/// depth model, its meters per depth count, and the nearest depth its depth stream reports,
+/// 0 or more, and the farthest, above 0, as camera_geometry:v1 allows them.
 struct EpisodeCamera {
     color_in_robot: Transform,
     depth_in_color: Transform,
@@ -420,7 +421,7 @@ struct EpisodeCamera {
     rays: PixelRays,
     depth_model: DepthModel,
     depth_unit: f32,
-    min_depth: PositiveFinite,
+    min_depth: NonNegativeFinite,
     max_depth: PositiveFinite,
 }
 
@@ -475,13 +476,8 @@ impl Episode {
             Transform::new(p.position, orientation)
                 .unwrap_or_else(|e| panic!("{what}: {name}: {e}"))
         };
-        let depth_range = |name: &str, value: f64| {
-            PositiveFinite::parse(value).unwrap_or_else(|_| {
-                panic!(
-                    "{what}: the depth intrinsics' {name} is {value}; it is a finite number above 0"
-                )
-            })
-        };
+        let min_depth = camera.intrinsics.min_depth_m;
+        let max_depth = camera.intrinsics.max_depth_m;
         let depth = EpisodeCamera {
             color_in_robot: pose(&camera.color_in_robot, "color_in_robot"),
             depth_in_color: pose(&camera.depth_in_color, "depth_in_color"),
@@ -489,8 +485,18 @@ impl Episode {
             lens,
             depth_model,
             depth_unit: camera.depth_unit,
-            min_depth: depth_range("min_depth_m", camera.intrinsics.min_depth_m),
-            max_depth: depth_range("max_depth_m", camera.intrinsics.max_depth_m),
+            min_depth: NonNegativeFinite::parse(min_depth).unwrap_or_else(|_| {
+                panic!(
+                    "{what}: the depth intrinsics' min_depth_m is {min_depth}; it is a finite \
+                     number of 0 or more"
+                )
+            }),
+            max_depth: PositiveFinite::parse(max_depth).unwrap_or_else(|_| {
+                panic!(
+                    "{what}: the depth intrinsics' max_depth_m is {max_depth}; it is a finite \
+                     number above 0"
+                )
+            }),
         };
         let mut measured: Vec<(SystemTime, [f64; VALUES])> = file
             .limb_states

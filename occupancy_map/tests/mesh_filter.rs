@@ -7,7 +7,9 @@
 //! vertex's depth; a pixel is drawn where its center, half a pixel past its index, is
 //! covered; a box the near plane cuts shows nothing of the part nearer than it, and a face
 //! the plane cuts is drawn over all of the part past it; a box that holds the camera shows
-//! it no face; the settings refuse a near plane at or past the far one; and the map
+//! it no face; the settings refuse a near plane at or past the far one; the settings of a
+//! depth stream's range draw from the padding's offset short of its least depth, 1 cm from
+//! the lens at the nearest, and refuse a least depth at or past the most; and the map
 //! inserts the labels.
 
 use camera_core::pinhole::{Intrinsics, Pinhole};
@@ -20,8 +22,8 @@ use hegel::generators as gs;
 use nalgebra::Isometry3;
 use nalgebra::{Translation3, UnitQuaternion, Vector3};
 use occupancy_map::{
-    Bounds, ClippingPlanesError, DrawnMesh, MeshFilter, MeshFilterSettings, PointLabel, Scan,
-    ScanFilter, VoxelMap,
+    Bounds, ClippingPlanesError, DepthRangeError, DrawnMesh, MeshFilter, MeshFilterSettings,
+    PointLabel, Scan, ScanFilter, VoxelMap,
 };
 
 /// The image's pixels across and down, and its focal length in pixels: the optical axis
@@ -410,6 +412,110 @@ fn the_settings_refuse_a_near_plane_at_or_past_the_far_one() {
         "the near clipping plane, 6 m, lies at or past the far one, 5 m: give a near plane \
          nearer than the far one"
     );
+}
+
+/// The nearest depth (m) the near plane of a depth stream's range lies at.
+const NEAREST_NEAR_PLANE_M: f64 = 0.01;
+
+/// The settings of a depth stream that reports the depths from `least` to `most`, with
+/// MoveIt's shadow threshold, the padding's offset `padding_offset` and no scale.
+fn settings_for_range(
+    least: f64,
+    most: f64,
+    padding_offset: f64,
+) -> Result<MeshFilterSettings, DepthRangeError> {
+    MeshFilterSettings::for_depth_range(
+        NonNegativeFinite::parse(least).expect("0 or more"),
+        PositiveFinite::parse(most).expect("positive"),
+        NonNegativeFinite::parse(SHADOW_M).expect("0 or more"),
+        NonNegativeFinite::parse(padding_offset).expect("0 or more"),
+        NonNegativeFinite::parse(0.0).expect("0 or more"),
+    )
+}
+
+// A ZED's depth stream reports depths from 0.199 m: at OpenArm v2's padding offset, 6 cm,
+// its near plane lies at 0.139 m, and its far plane at the most depth.
+#[test]
+fn the_near_plane_of_a_depth_range_lies_the_padding_short_of_its_least_depth() {
+    let (least, most, offset) = (0.199, 5.0, 0.06);
+    assert_eq!(
+        settings_for_range(least, most, offset),
+        Ok(settings_of([least - offset, most], SHADOW_M, offset, 0.0))
+    );
+}
+
+// A RealSense's depth stream reports depths from one depth step, 1 mm: within the padding
+// of its lens, its near plane lies at 1 cm, as does that of a stream that reports depths
+// from 0, or from just short of the padding offset plus 1 cm.
+#[test]
+fn a_least_depth_within_the_padding_of_the_lens_draws_from_1_cm() {
+    let (most, offset) = (5.0, 0.06);
+    for least in [0.001, 0.0, 0.069] {
+        assert_eq!(
+            settings_for_range(least, most, offset),
+            Ok(settings_of(
+                [NEAREST_NEAR_PLANE_M, most],
+                SHADOW_M,
+                offset,
+                0.0
+            )),
+            "a least depth of {least} m"
+        );
+    }
+}
+
+// For any least depth below a most depth past 1 cm and any padding offset, the near plane
+// lies the offset short of the least depth, 1 cm from the lens at the nearest, and at or
+// short of the least depth wherever that lies 1 cm out or more.
+#[hegel::test]
+fn the_near_plane_of_any_depth_range_lies_the_padding_short_of_its_least_depth(tc: TestCase) {
+    let least: f64 = tc.draw(gs::floats().min_value(0.0).max_value(3.0));
+    let most: f64 = tc.draw(
+        gs::floats()
+            .min_value(least.max(NEAREST_NEAR_PLANE_M) + 1e-6)
+            .max_value(8.0),
+    );
+    let offset: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.1));
+    let near = (least - offset).max(NEAREST_NEAR_PLANE_M);
+    if least >= NEAREST_NEAR_PLANE_M {
+        assert!(
+            near <= least,
+            "the near plane {near} m past the least depth {least} m"
+        );
+    }
+    assert_eq!(
+        settings_for_range(least, most, offset),
+        Ok(settings_of([near, most], SHADOW_M, offset, 0.0))
+    );
+}
+
+// A least depth at or past the most is refused, naming both; a range whose most depth lies
+// at or short of 1 cm draws a near plane at or past its far one, and is refused, naming
+// both planes.
+#[test]
+fn the_settings_of_a_depth_range_refuse_an_empty_range_and_one_within_1_cm() {
+    for (least, most) in [(5.0, 5.0), (6.0, 5.0)] {
+        assert_eq!(
+            settings_for_range(least, most, OFFSET_M),
+            Err(DepthRangeError::Empty { least, most })
+        );
+    }
+    assert_eq!(
+        settings_for_range(6.0, 5.0, OFFSET_M)
+            .unwrap_err()
+            .to_string(),
+        "the least depth, 6 m, lies at or past the most, 5 m: give a least depth below the \
+         most"
+    );
+    for (least, most) in [(0.0, NEAREST_NEAR_PLANE_M), (0.001, 0.005)] {
+        assert_eq!(
+            settings_for_range(least, most, OFFSET_M),
+            Err(DepthRangeError::Planes(ClippingPlanesError {
+                near: NEAREST_NEAR_PLANE_M,
+                far: most
+            }))
+        );
+    }
 }
 
 // The map inserts the filter's labels: a hit marks its voxel, a point cut out takes the
