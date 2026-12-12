@@ -403,11 +403,11 @@ def _move_planned(arm: str, point: Sequence[float], orientation: Sequence[float]
                         if _fatal(lift_error):
                             raise
             touched = [object_id for object_id in (held.obstacles if held is not None else []) if object_id in error.message]
-            if touched:
+            if touched and _shrink_obstacles(held, touched):
                 # Shrink only the boxes the start touches (removed when
                 # shrunk before); the others still keep the carried object
-                # 4 cm clear.
-                _shrink_obstacles(held, touched)
+                # 4 cm clear. A refused batch changes nothing: fall through
+                # instead of planning from the same start again.
                 notes.append(f"the start stayed within the clearance of {len(touched)} other object box(es) ({error.message[:120]}); shrank them to a 1 cm clearance and planned again")
                 continue
             if attempt > 0:

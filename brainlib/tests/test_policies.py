@@ -165,3 +165,29 @@ def test_a_separate_instance_on_the_target_is_success_as_before(run_policy) -> N
     result = run(before_scene(), after)
     assert result.outcome == "success"
     assert result.evidence.startswith("capture 101: instance 1 stands at (0.320, -0.025), within the target's footprint")
+
+
+def test_skills_pick_place_places_with_the_arm_that_picked_and_skips_a_busy_arm(monkeypatch) -> None:
+    # The left gripper still holds an object from an earlier pick and the
+    # target is on the left: the pick is left to `skills.pick` (which takes
+    # the free right arm), and the place names the arm the pick used.
+    calls: list[tuple] = []
+    monkeypatch.setattr(skills, "holding", lambda: {"left_gripper": {"arm": "left_arm"}})
+    monkeypatch.setattr(api.robot, "plan_arm_move", lambda *args, **kwargs: {"reachable": True})
+
+    def pick(item, *, arm=None):
+        calls.append(("pick", arm))
+        return {"arm": "right_arm", "gripper": "right_gripper"}
+
+    def place_on(target, *, arm=None):
+        calls.append(("place_on", arm))
+        return {"arm": arm}
+
+    monkeypatch.setattr(skills, "pick", pick)
+    monkeypatch.setattr(skills, "place_on", place_on)
+    monkeypatch.setattr(skills, "observe", lambda **kwargs: observation(101, instance(1, 0.30, 0.10, 0.05), instance(5, 0.30, 0.10, 0.03, 0.085)))
+    item = instance(1, 0.35, -0.10, 0.05)
+    target = instance(2, 0.30, 0.10, 0.03, 0.085)
+    result = policies.skills_pick_place(item, target)
+    assert calls == [("pick", None), ("place_on", "right_arm")]
+    assert result.details["arm"] is None

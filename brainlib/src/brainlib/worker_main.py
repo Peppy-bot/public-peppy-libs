@@ -171,7 +171,8 @@ def main() -> int:
     except OSError:
         pass
 
-    api.set_transport(api.PipeTransport(pipe_in, pipe_out))
+    transport = api.PipeTransport(pipe_in, pipe_out)
+    api.set_transport(transport)
     import_errors: dict[str, str] = {}
     namespace = api.cell_namespace(import_errors)
     for name, text in import_errors.items():
@@ -195,7 +196,14 @@ def main() -> int:
         if message is None:
             return 0
         if message["type"] == protocol.CELL:
-            protocol.write_message(pipe_out, run_cell(namespace, message["id"], message["code"]))
+            transport.set_cell_runs(True)
+            try:
+                result = run_cell(namespace, message["id"], message["code"])
+            finally:
+                # Waits for a call in flight from a thread of the cell, so
+                # its reply is read before the next host message is.
+                transport.set_cell_runs(False)
+            protocol.write_message(pipe_out, result)
         else:
             print(
                 f"brainlib.worker_main: ignored a {message['type']} message (id {message.get('id')}) between cells",

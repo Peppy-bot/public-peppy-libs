@@ -179,7 +179,7 @@ def loads(line: bytes) -> dict:
         raise MessageTooLarge(f"a line of {len(line)} bytes exceeds the bound of {MAX_MESSAGE_BYTES} bytes")
     try:
         raw = json.loads(line)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except ValueError as error:  # JSONDecodeError, UnicodeDecodeError, an integer over the digit limit
         raise ProtocolError(f"a line that is not JSON: {error}") from error
     except RecursionError as error:
         raise ProtocolError("a line nested too deeply") from error
@@ -304,7 +304,7 @@ def validate(message: Any) -> None:
     if not isinstance(message, dict):
         raise ProtocolError("a message must be a dict")
     kind = message.get("type")
-    fields = _REQUIRED.get(kind)  # type: ignore[arg-type]
+    fields = _REQUIRED.get(kind) if isinstance(kind, str) else None
     if fields is None:
         raise ProtocolError(f"unknown message type {kind!r}")
     for name, types in fields.items():
@@ -330,5 +330,9 @@ def validate(message: Any) -> None:
             isinstance(error, dict) and all(isinstance(error.get(key), str) for key in ("type", "message", "traceback"))
         ):
             raise ProtocolError("a cell_result error needs the strings type, message, traceback")
-        if not math.isfinite(float(message["duration_s"])):
+        try:
+            finite = math.isfinite(float(message["duration_s"]))
+        except OverflowError:  # an int too large for a float
+            finite = False
+        if not finite:
             raise ProtocolError("a cell_result duration_s must be finite")

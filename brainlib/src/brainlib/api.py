@@ -33,7 +33,7 @@ from typing import Any, Iterable, Protocol, Sequence
 import numpy as np
 
 from brainlib import protocol
-from brainlib.errors import FAILED, RobotError
+from brainlib.errors import BLOCKED, FAILED, RobotError
 from brainlib.frame import Frame, Intrinsics
 
 __all__ = [
@@ -70,7 +70,9 @@ class PipeTransport:
     for the reply with the same id on `in_stream`.
 
     Calls from several threads of a cell are serialized: one request is in
-    flight at a time.
+    flight at a time. Calls are refused while no cell runs: between cells
+    the worker reads the pipe itself, so a thread that outlives its cell
+    would lose its reply or take the next cell message.
     """
 
     def __init__(self, in_stream, out_stream):
@@ -78,9 +80,19 @@ class PipeTransport:
         self._out = out_stream
         self._lock = threading.Lock()
         self._next_id = 1
+        self._cell_runs = False
+
+    def set_cell_runs(self, runs: bool) -> None:
+        """Record that a cell starts (True) or ended (False). Taken under the
+        call lock, so a call in flight gets its reply before the cell's end
+        is recorded."""
+        with self._lock:
+            self._cell_runs = runs
 
     def call(self, op: str, args: dict) -> Any:
         with self._lock:
+            if not self._cell_runs:
+                raise RobotError(op, BLOCKED, "not_allowed", f"no cell runs: a thread of an earlier cell called {op} after its cell ended")
             request_id = self._next_id
             self._next_id += 1
             protocol.write_message(self._out, protocol.request(request_id, op, args))
