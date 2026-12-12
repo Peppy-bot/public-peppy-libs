@@ -62,6 +62,13 @@ DEFAULT_MAX_WALL_S = 900.0
 OUTER_GRACE_S = 120.0
 # The first event of a task (task_starts) comes as soon as its run started.
 START_WAIT_S = 60.0
+# Whether the last task of the director on each robot ended stopped (an
+# abort, a call the evaluator closed, the director's watchdog), in this
+# process. The director remembers a stopped task: the next task's first
+# observation keeps the arms still and checks the hands, so an episode that
+# starts after one is recorded as such (`after_stopped_task`; None for the
+# first task of a process on a robot, whose earlier task is unknown).
+_STOPPED_BEFORE: dict[str, bool] = {}
 STOP_WAIT_S = 90.0
 SETTLE_AFTER_END_S = 2.0
 STABILITY_WINDOW_S = 1.0
@@ -464,6 +471,7 @@ async def run_episode(sim: Sim, robot: McpClient, brain: TaskClient | None, fami
         "status": "running",
         "infrastructure_failure": None,
         "timings": {},
+        "after_stopped_task": _STOPPED_BEFORE.get(config.robot) if config.system == "brain" else None,
     }
     started = time.monotonic()
     stage = "prepare"
@@ -599,6 +607,7 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
     stop_watch.set()
     task_ends = follow.pop("task_ends")
     record["brain"] = {**follow, "events_file": str(events_path), "failure": answer.failure if answer is not None else None}
+    _STOPPED_BEFORE[config.robot] = task_was_stopped(record["brain"])
     record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
     record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
     if disruption_task is not None:
@@ -626,6 +635,14 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
         record["status"] = "infrastructure_failure"
         record["infrastructure_failure"] = {"stage": NOT_STARTED_STAGE[failure["failure_kind"]], "message": str(failure.get("message"))[:400]}
     return record["brain"]["status"] != "finished"
+
+
+def task_was_stopped(brain: dict) -> bool:
+    """Whether a director task ended stopped, which the director remembers
+    for the next task on the robot: the evaluator aborted it or closed its
+    call, or it failed with `task_stopped`."""
+    failure = brain.get("failure") or {}
+    return bool(brain.get("stopped_by_evaluator")) or failure.get("failure_kind") == "task_stopped" or "the evaluator closed the call" in str(brain.get("stream_error") or "")
 
 
 async def run_suite(

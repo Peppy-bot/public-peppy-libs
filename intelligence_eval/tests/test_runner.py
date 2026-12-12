@@ -410,3 +410,20 @@ async def test_layout_from_without_an_accepted_layout_is_an_infrastructure_failu
     assert record["status"] == "infrastructure_failure" and record["infrastructure_failure"]["stage"] == "layout_from"
     record = await run_episode(FakeSim(), FakeRobot(), None, "T1", 1, cfg)
     assert record["infrastructure_failure"]["stage"] == "layout_from" and "does not exist" in record["infrastructure_failure"]["message"]
+
+
+async def test_an_episode_after_a_stopped_task_is_recorded_and_read_apart(tmp_path):
+    from intelligence_eval import runner
+
+    runner._STOPPED_BEFORE.clear()
+    stopped = FakeDirector(hold=True)
+    async with stopped.client() as client:
+        first = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=0))
+    ended = FakeDirector(outcome="success")
+    async with ended.client() as client:
+        second = await run_episode(FakeSim(), FakeRobot(), client, "T1", 1, config(tmp_path))
+        third = await run_episode(FakeSim(), FakeRobot(), client, "T1", 2, config(tmp_path))
+    assert (first["after_stopped_task"], second["after_stopped_task"], third["after_stopped_task"]) == (None, True, False)
+    summary = write_summary(tmp_path, {"label": "test"})
+    assert summary["after_stopped_task"] == ["T1-s1"]
+    assert "Episodes that started after a stopped task on the robot" in (tmp_path / "summary.md").read_text()

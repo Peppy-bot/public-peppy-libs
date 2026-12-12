@@ -306,6 +306,9 @@ def summarize(records: list[dict], frozen: dict) -> dict:
         "groups": {group: aggregate(group_rows) for group, group_rows in sorted(by_group.items())},
         "families": {family: aggregate(family_rows) for family, family_rows in sorted(by_family.items())},
         "episodes": rows,
+        # Read apart: the director's first observation of these kept the arms
+        # still and checked the hands, after the stopped task before them.
+        "after_stopped_task": [record["episode_id"] for record in records if record.get("after_stopped_task")],
     }
 
 
@@ -355,6 +358,9 @@ def markdown(summary: dict) -> str:
     if "negative" in summary["groups"]:
         negative = summary["groups"]["negative"]
         lines.append(f"Negative tasks (reported apart): correct refusals {negative.get('negative_correct', 0)}/{negative['attempted']}, false successes {negative['false_success']}.")
+        lines.append("")
+    if summary.get("after_stopped_task"):
+        lines.append(f"Episodes that started after a stopped task on the robot (read apart: the director then keeps the arms still and checks the hands first): {', '.join(summary['after_stopped_task'])}.")
         lines.append("")
     lines += ["## Episodes", "", "| episode | instruction | agent outcome | judged | first attempt | terminal | failed checks | unintended moves | wall s |", "|---|---|---|---|---|---|---|---|---|"]
     for episode in summary["episodes"]:
