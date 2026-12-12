@@ -300,3 +300,13 @@ async def test_a_timed_out_episode_aborts_the_runs_it_started(tmp_path, monkeypa
     # r1 was there before the episode: only the episode's r2 is aborted.
     assert endpoint.aborted == ["r2"] and [entry["run"] for entry in record["aborted_runs"]] == ["r2"]
     assert "abort_skipped" not in record and endpoint.opened == endpoint.closed == 3
+
+
+def test_the_baseline_refuses_a_robot_with_a_task_director():
+    from intelligence_eval.baseline import BASELINE_LAUNCH, director_refusal
+
+    with_director = {"robots": [{"robot": "alpha", "tools": ["robot.info", "brain.grab_item", "task_director.run", "task_director.get_state"]}]}
+    router_alone = {"robots": [{"robot": "alpha", "tools": ["robot.info", "brain.grab_item"]}, {"robot": "beta", "tools": ["task_director.run"]}]}
+    refusal = director_refusal(with_director, "alpha")
+    assert refusal is not None and BASELINE_LAUNCH in refusal
+    assert director_refusal(router_alone, "alpha") is None and director_refusal({}, "alpha") is None

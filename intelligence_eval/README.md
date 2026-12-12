@@ -21,7 +21,7 @@ The evaluator is an MCP client (`mcp.py`) of these endpoints, each on the loopba
 - When the evaluator's time limit passes (the task's `max_wall_s`, else 900 s, plus a grace of 120 s), the evaluator aborts the task with `task_director.abort` and waits for the call to end. When the call breaks before `task_ends`, it reads `task_director.get_state` until the robot no longer runs the task, aborting it at the time limit; the world is then judged, and the missing result makes the episode an infrastructure failure.
 - A task that gives no event, a request the endpoint refuses as `rejected`, and a task that ends `task_refused` (a task runs already, or the director has no model or cannot run code in isolation) are infrastructure failures: the director never moved the robot.
 
-The Studio Chat workflow baseline (`baseline.py`) runs the same episodes through the platform's eval program instead. The robots' endpoint also serves the robot's task director, so a session whose workflow calls `task_director` is an infrastructure failure, not a baseline result.
+The Studio Chat workflow baseline (`baseline.py`) runs the same episodes through the platform's eval program instead. It is the platform's path of item steps, so it runs on a launch of its own where robot alpha has the router brain alone, `peppy stack launch simulation_mcp --join openarm_sim:alpha --with alpha.vlm_router_brain`: a robot session gives each item stage of a robot with a task director to the director, and the baseline refuses such a robot before its first episode (`full` then records it as not run; `run --system studio_workflow` on that launch and `compare` give it). A session whose workflow still calls `task_director` is an infrastructure failure, not a baseline result.
 
 ## Commands
 

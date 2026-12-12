@@ -20,12 +20,17 @@ go to the task as its options (for example `mode=direct_tools` for the
 direct-tools ablation, `max_wall_s=600`); the director refuses an unknown option
 or a value of the wrong kind. `run --system studio_workflow` runs
 each episode through the Studio Chat workflow baseline (`baseline`) with the
-same world, instruction and `max_wall_s` budget, and never calls the director.
+same world, instruction and `max_wall_s` budget, and never calls the director:
+it runs on a launch of its own where robot alpha has no task director, and
+refuses a robot that has one (`baseline.BASELINE_LAUNCH`).
 
 `full` runs, on the episodes of one suite (`all` by default: the held-out
 T1-T6 with T6's disruptions, the negatives and the unseen compositions): the
 task director, the Studio Chat workflow baseline, and the direct-tools ablation
-(`mode=direct_tools`) on the T1-T6 episodes; then it writes one summary.json
+(`mode=direct_tools`) on the T1-T6 episodes, the baseline only where alpha has
+no task director (else `full` records it as not run, and `run --system
+studio_workflow` on the baseline's own launch and `compare` give it); then it
+writes one summary.json
 and summary.md under `<eval root>/<label>/`, each run in its own directory.
 
 `numbers`, `matched-scenes` and `rejudge` analyse the records of runs
@@ -48,7 +53,7 @@ from pathlib import Path
 import hashlib
 from contextlib import AsyncExitStack
 
-from .baseline import StudioConfig
+from .baseline import StudioConfig, director_refusal
 from .camera import ROBOT_ENDPOINT
 from .lock import lock_path
 from .matched_scenes import comparison_lines, pairs
@@ -228,6 +233,15 @@ async def run_system(
         (out / "frozen_config.json").write_text(json.dumps(frozen, indent=1, default=str))
         sim, robot = open_clients(sim_endpoint, robot_endpoint)
         try:
+            if studio is not None:
+                try:
+                    refusal = director_refusal(await robot.run_tool("robot.list", {}, deadline_s=30.0), ROBOT)
+                except Exception as error:  # the stack does not answer: the episodes say so
+                    refusal = None
+                    print(f"the robots could not be listed before the baseline: {type(error).__name__}: {str(error)[:200]}", file=sys.stderr)
+                if refusal is not None:
+                    print(f"the studio baseline does not run: {refusal}", file=sys.stderr)
+                    return None
             # The robot brain backend's models (vlm_router_brain), which the
             # Studio Chat workflows and the director's backend option call.
             try:

@@ -47,6 +47,11 @@ from .reach import required_places
 from .tasks import Scenario
 
 WORKFLOW_ENDPOINT = "http://127.0.0.1:8904/workflow_controls/v1/mcp"
+# The baseline is Studio Chat's own path, workflows of item steps. A robot
+# session gives each item stage of a robot with a task director to the
+# director, so the baseline runs on a launch of its own, where the robot has
+# the router brain alone.
+BASELINE_LAUNCH = "peppy stack launch simulation_mcp --join openarm_sim:alpha --with alpha.vlm_router_brain"
 SECRETS_FILE = Path.home() / ".config" / "peppy" / "anthropic.env"
 # Text that marks a failure of the robot brain's model provider (its quota),
 # not of the baseline.
@@ -84,6 +89,18 @@ def setup_world(world_text: str) -> dict:
     document = json.loads(world_text)
     document.pop("catalogue", None)
     return document
+
+
+def director_refusal(listing: dict, robot: str) -> str | None:
+    """Why the baseline cannot run on `robot`, as `robot.list` (`listing`)
+    gives it: the robot has a task director; None when it has none."""
+    for entry in listing.get("robots") or []:
+        if entry.get("robot") == robot and any(str(tool).startswith("task_director.") for tool in entry.get("tools") or []):
+            return (
+                f"robot {robot} has a task director, to which a Studio Chat robot session gives each item stage: "
+                f"run the baseline on a launch of its own where {robot} has the router brain alone, `{BASELINE_LAUNCH}`"
+            )
+    return None
 
 
 def studio_scenario(scenario: Scenario, world_text: str, scenario_id: str, robot: str = "alpha") -> dict:
