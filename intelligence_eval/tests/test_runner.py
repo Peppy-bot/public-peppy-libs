@@ -419,11 +419,14 @@ async def test_an_episode_after_a_stopped_task_is_recorded_and_read_apart(tmp_pa
     stopped = FakeDirector(hold=True)
     async with stopped.client() as client:
         first = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=0))
+    failed = FakeDirector(outcome="failed")
+    async with failed.client() as client:
+        second = await run_episode(FakeSim(), FakeRobot(), client, "T1", 1, config(tmp_path))
     ended = FakeDirector(outcome="success")
     async with ended.client() as client:
-        second = await run_episode(FakeSim(), FakeRobot(), client, "T1", 1, config(tmp_path))
         third = await run_episode(FakeSim(), FakeRobot(), client, "T1", 2, config(tmp_path))
-    assert (first["after_stopped_task"], second["after_stopped_task"], third["after_stopped_task"]) == (None, True, False)
+        fourth = await run_episode(FakeSim(), FakeRobot(), client, "T1", 3, config(tmp_path))
+    assert [record["after_stopped_task"] for record in (first, second, third, fourth)] == [None, True, True, False]
     summary = write_summary(tmp_path, {"label": "test"})
-    assert summary["after_stopped_task"] == ["T1-s1"]
+    assert summary["after_stopped_task"] == ["T1-s1", "T1-s2"]
     assert "Episodes that started after a stopped task on the robot" in (tmp_path / "summary.md").read_text()

@@ -607,7 +607,9 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
     stop_watch.set()
     task_ends = follow.pop("task_ends")
     record["brain"] = {**follow, "events_file": str(events_path), "failure": answer.failure if answer is not None else None}
-    _STOPPED_BEFORE[config.robot] = task_was_stopped(record["brain"])
+    # As the director does: a stopped task warns the tasks after it, until one of them succeeds.
+    succeeded = "success" in ((task_ends or {}).get("outcome"), ((answer.result if answer else None) or {}).get("outcome"))
+    _STOPPED_BEFORE[config.robot] = task_was_stopped(record["brain"]) or (bool(_STOPPED_BEFORE.get(config.robot)) and not succeeded)
     record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
     record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
     if disruption_task is not None:
@@ -639,8 +641,8 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
 
 def task_was_stopped(brain: dict) -> bool:
     """Whether a director task ended stopped, which the director remembers
-    for the next task on the robot: the evaluator aborted it or closed its
-    call, or it failed with `task_stopped`."""
+    for the tasks after it on the robot until one succeeds: the evaluator
+    aborted it or closed its call, or it failed with `task_stopped`."""
     failure = brain.get("failure") or {}
     return bool(brain.get("stopped_by_evaluator")) or failure.get("failure_kind") == "task_stopped" or "the evaluator closed the call" in str(brain.get("stream_error") or "")
 
