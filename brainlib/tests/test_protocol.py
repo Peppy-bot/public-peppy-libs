@@ -207,3 +207,24 @@ def test_a_line_nested_too_deeply_is_a_protocol_error():
     line = b'{"type": "request", "id": 1, "op": "robot.state", "args": {"x": ' + b"[" * 100000 + b"]" * 100000 + b"}}\n"
     with pytest.raises(protocol.ProtocolError, match="nested too deeply"):
         protocol.loads(line)
+
+
+@pytest.mark.parametrize("kind", [[], {"a": 1}])
+def test_an_unhashable_type_is_a_protocol_error(kind):
+    with pytest.raises(protocol.ProtocolError, match="unknown message type"):
+        protocol.validate({"type": kind})
+    with pytest.raises(protocol.ProtocolError, match="unknown message type"):
+        protocol.loads(json.dumps({"type": kind}).encode() + b"\n")
+
+
+def test_an_integer_over_the_digit_limit_is_a_protocol_error():
+    line = b'{"type": "request", "id": ' + b"1" * 5000 + b', "op": "robot.state", "args": {}}\n'
+    with pytest.raises(protocol.ProtocolError, match="not JSON"):
+        protocol.loads(line)
+
+
+def test_a_duration_too_large_for_a_float_is_a_protocol_error():
+    message = {"type": "cell_result", "id": 1, "ok": True, "stdout": "", "stderr": "", "value": None,
+               "duration_s": 10**400}
+    with pytest.raises(protocol.ProtocolError, match="must be finite"):
+        protocol.validate(message)
