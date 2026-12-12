@@ -178,9 +178,9 @@ filter; `src/filter_mesh.rs` cites the source line of each rule.
   `aiProcess_JoinIdenticalVertices` joins the corners of an STL, each vertex scaled by
   the element's `scale`. A scale that mirrors the mesh, the product of its components
   negative (OpenArm v2's left arm's `scale="1 -1 1"`), reverses the corners of each
-  triangle, so the mirrored mesh winds outward as its file does. This is the one rule
-  that departs from geometric_shapes: it keeps the file's order, and MoveIt's mesh
-  filter pads its mirrored mesh inward and draws its far faces.
+  triangle, so the mirrored mesh winds outward as its file does. This rule departs from
+  geometric_shapes: it keeps the file's order, and MoveIt's mesh filter pads its mirrored
+  mesh inward and draws its far faces.
 - A robot link's `<mesh>` then has its vertices merged within 0.1 mm, as the planning
   scene monitor merges them with `Mesh::mergeVertices(1e-4)`: each vertex in turn that
   no kept vertex has claimed is kept and claims every later vertex within 0.1 mm of it,
@@ -191,6 +191,12 @@ filter; `src/filter_mesh.rs` cites the source line of each rule.
   its diameter and a segment per centimeter of its equator, at least 6 of each; a
   `<cylinder>` has 100 sides per meter of radius, at least 6, in bands each at most a
   side's arc long.
+- A sphere's or a cylinder's mesh has at most 2^20 vertices, about 75 MB with their
+  normals and triangles. A sphere or a cylinder whose mesh has more is refused
+  (`TooManyVertices`), its message naming the sizes that fit: a sphere of a radius up to
+  2.88 m, and a cylinder of a radius from 1 cm to 1 m, up to 600 m long. This rule
+  departs from geometric_shapes, which meshes any size by the centimeter, a sphere of
+  radius 10 m into 12.6 million vertices.
 - A collision object's closed mesh is its vertices and triangles as the shape holds
   them.
 
@@ -200,9 +206,10 @@ weighted by the triangle's angle at the vertex, a unit vector or zero. A piece's
 does each of a carried part's (`CarriedPart::filter_meshes`), in the part's frame.
 `PlacedChain::filter_meshes` gives each piece's mesh with its link's pose in the frame
 of the URDF root, `BodyGeometry::filter_meshes` each mesh of the body with its link's
-frame in that frame, and `Shape::filter_mesh` a shape's mesh in its own frame. Each is
-built once, when its holder is, a piece's mesh file read once for its surface and its
-mesh.
+frame in that frame, and `Shape::filter_mesh` a shape's mesh in its own frame. A piece's,
+a part's and a body link's meshes are built once, when their holder is, a piece's mesh
+file read once for its surface and its mesh. A shape's mesh is built the first time
+`Shape::filter_mesh` asks for it, and the shape's clones share it.
 
 ## Building
 
@@ -305,9 +312,9 @@ sphere as its box does and holds the points its box holds, two box meshes measur
 other as their boxes do, and a shape's bounds hold it and reach it on each side; a box
 mesh inside another lies at a negative distance from either; an L-shaped mesh leaves its
 open corner free and holds what lies inside its bars; a mesh whose mirrored half meets
-the other with -0.0 is closed; and a shape refuses what it cannot be, an open mesh among
-them. `HEGEL_TEST_CASES` sets the cases each property
-runs, 100 by default.
+the other with -0.0 is closed; and a shape refuses what it cannot be, an open mesh and a
+sphere whose filter mesh has more than 2^20 vertices among them. `HEGEL_TEST_CASES` sets
+the cases each property runs, 100 by default.
 
 For the filter meshes: a box has geometric_shapes' 8 corners and 12 triangles, each
 vertex normal along the box's diagonal through it; a sphere and a cylinder have the
@@ -322,7 +329,13 @@ right one mirrored, bounds a positive volume equal to the right one's, most of t
 normals of each point away from its centroid, and each of the left one's triangles has
 its surface's corners reversed; each piece, carried part, body link and shape holds the
 mesh of its element, in its frame, the placed chain each piece's with its link's pose,
-and a shape's mesh keeps two vertices 0.05 mm apart; corners at one position join into
+and a shape's mesh keeps two vertices 0.05 mm apart; a shape builds no mesh until the
+filter first asks for it, a sphere of 2.5 m among them, then builds it once, a clone made
+before then holding the same mesh, and two shapes of one form are equal and read alike,
+one meshed and the other not; the divisions of a drawn sphere and cylinder count the
+vertices of their meshes; every sphere and cylinder within the sizes a refusal names
+fits the limit, and one past it is refused however far past, counts past `u32::MAX`
+among them; corners at one position join into
 the vertex of their first appearance, -0.0 joining 0.0; merged vertices keep MoveIt's
 counts on OpenArm v1, v2 and SO-101 meshes, and a vertex claimed twice names its last
 claimer; and a drawn mesh on a small grid, whose triangles often repeat a corner or lie

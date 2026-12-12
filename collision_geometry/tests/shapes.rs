@@ -6,6 +6,7 @@
 //! witnesses apart by their distance along the normal, and a shape refuses what it
 //! cannot be, an open mesh among them.
 
+use collision_geometry::filter_mesh::TooManyVertices;
 use collision_geometry::gjk::{self, EPA_TOL, Hull, Placed, Vertex};
 use collision_geometry::hull::{ConvexHull, exact_hull};
 use collision_geometry::nalgebra::{
@@ -436,9 +437,10 @@ fn rounded_bodies_put_their_witnesses_on_their_surfaces_along_the_normal(tc: Tes
     }
 }
 
-/// A shape refuses a dimension that is not a finite length more than 0, and a mesh with
-/// no triangle of area, a corner past its vertices, a vertex that is not finite, or an
-/// edge that does not border two triangles.
+/// A shape refuses a dimension that is not a finite length more than 0, a sphere or a
+/// cylinder whose filter mesh has more than 2^20 vertices, and a mesh with no triangle of
+/// area, a corner past its vertices, a vertex that is not finite, or an edge that does not
+/// border two triangles.
 #[test]
 fn a_shape_refuses_what_it_cannot_be() {
     assert_eq!(
@@ -457,6 +459,19 @@ fn a_shape_refuses_what_it_cannot_be() {
         Shape::cylinder(0.1, -1.0),
         Err(ShapeError::Dimension { .. })
     ));
+    assert_eq!(
+        Shape::sphere(200.0),
+        Err(ShapeError::TooManyVertices(TooManyVertices::Sphere {
+            radius: 200.0
+        }))
+    );
+    assert_eq!(
+        Shape::cylinder(1e-9, 1.0),
+        Err(ShapeError::TooManyVertices(TooManyVertices::Cylinder {
+            radius: 1e-9,
+            length: 1.0
+        }))
+    );
     assert_eq!(
         Shape::mesh(vec![Point3::origin()], Vec::new()),
         Err(ShapeError::EmptyMesh)

@@ -97,11 +97,11 @@
 //! - A sphere: rings of vertices about the z axis between its poles, and the two poles
 //!   (`mesh_operations.cpp:441-508`). Each ring has a segment per centimeter of the
 //!   equator, rounded, and the sphere a ring per centimeter of its diameter, rounded down,
-//!   each at least 6.
+//!   each at least 6 (`SphereDivisions`).
 //! - A cylinder: rims of vertices about the z axis from its top to its bottom, and the
 //!   center of each cap (`mesh_operations.cpp:510-579`). Each rim has 100 sides per meter
 //!   of radius, rounded up and at least 6, and the rims stand apart by at most the length
-//!   of a side's arc.
+//!   of a side's arc (`CylinderDivisions`).
 //! - A collision object's closed mesh: its vertices and its triangles as the shape holds
 //!   them (`createMeshFromVertices`, `mesh_operations.cpp:112-128`).
 //!
@@ -113,16 +113,19 @@
 //! Each rule takes a vector to a unit vector by dividing it by its norm when its squared
 //! norm is more than 0, as Eigen 3.4.0 does (`Dot.h:124-151`).
 //!
-//! One rule departs from geometric_shapes: a `<mesh>` element whose scale mirrors it, the
-//! product of the scale's components negative (OpenArm v2's left arm's `scale="1 -1 1"`),
-//! has the corners of each triangle reversed after the scale, so the mirrored mesh winds
-//! outward as its file does. geometric_shapes scales the vertices and copies each
-//! triangle's indices in the file's order (`mesh_operations.cpp:319-345`), so its mirrored
-//! mesh winds inward and its vertex normals point in. MoveIt's mesh filter moves each
-//! vertex along its normal by the padding (`stereo_camera_model.cpp:112-125`) and culls
-//! the triangles whose winding its flip of the image's y axis makes front facing, the
-//! triangles facing away from the camera (`mesh_filter_base.cpp:320-321`), so it pads such
-//! a mesh inward and draws its far faces.
+//! Two rules depart from geometric_shapes. The mesh of a sphere or a cylinder has at most
+//! 2^20 vertices, and a sphere or a cylinder whose mesh has more is refused
+//! ([`TooManyVertices`]); geometric_shapes meshes any size by the centimeter, a sphere of
+//! radius 10 m into 12.6 million vertices. And a `<mesh>` element whose scale mirrors it,
+//! the product of the scale's components negative (OpenArm v2's left arm's
+//! `scale="1 -1 1"`), has the corners of each triangle reversed after the scale, so the
+//! mirrored mesh winds outward as its file does. geometric_shapes scales the vertices and
+//! copies each triangle's indices in the file's order (`mesh_operations.cpp:319-345`), so
+//! its mirrored mesh winds inward and its vertex normals point in. MoveIt's mesh filter
+//! moves each vertex along its normal by the padding (`stereo_camera_model.cpp:112-125`)
+//! and culls the triangles whose winding its flip of the image's y axis makes front
+//! facing, the triangles facing away from the camera (`mesh_filter_base.cpp:320-321`), so
+//! it pads such a mesh inward and draws its far faces.
 //!
 //! A collision element's mesh stands in its link's frame, its vertices and its normals
 //! moved by the element's origin; a shape's mesh stands in the shape's own frame.
@@ -146,6 +149,27 @@ const MIN_DIVISIONS: u32 = 6;
 /// The sides of a cylinder per meter of its radius (`tot_for_unit_cylinder`,
 /// `mesh_operations.cpp:517`).
 const CYLINDER_SIDES_PER_M: f64 = 100.0;
+
+/// The most vertices of the mesh of a sphere or a cylinder, 2^20. With their normals and
+/// the triangles, about twice as many, they take about 75 MB. A sphere's mesh has a vertex
+/// per square centimeter of its surface, so every sphere of a radius up to
+/// `SPHERE_FITS_UP_TO_RADIUS_M`, 2.88 m, fits: wider than an object within a robot's
+/// reach. A cylinder's mesh has a vertex per side of each rim, the rims at most a side's
+/// arc apart, so every cylinder of a radius from 1 cm to 1 m and up to 600 m long fits
+/// (`CYLINDER_FITS_RADII_M`, `CYLINDER_FITS_UP_TO_LENGTH_M`). A box's mesh has 8 vertices
+/// at any size. Each vertex's index fits a `u32`.
+const MAX_PRIMITIVE_VERTICES: u32 = 1 << 20;
+
+/// The radius, in meters, up to which every sphere's mesh fits `MAX_PRIMITIVE_VERTICES`.
+const SPHERE_FITS_UP_TO_RADIUS_M: f64 = 2.88;
+
+/// The least and the greatest radius, in meters, of the cylinders up to
+/// `CYLINDER_FITS_UP_TO_LENGTH_M` long whose meshes all fit `MAX_PRIMITIVE_VERTICES`.
+const CYLINDER_FITS_RADII_M: [f64; 2] = [0.01, 1.0];
+
+/// The length, in meters, up to which every cylinder of a radius within
+/// `CYLINDER_FITS_RADII_M` has a mesh that fits `MAX_PRIMITIVE_VERTICES`.
+const CYLINDER_FITS_UP_TO_LENGTH_M: f64 = 600.0;
 
 /// The 12 triangles of a box, each three indices into its corners (`mesh_operations.cpp:433-434`).
 const BOX_TRIANGLES: [[u32; 3]; 12] = [
@@ -196,15 +220,23 @@ impl FilterMesh {
     }
 
     /// The mesh of a robot link's URDF `<collision>` element in its link's frame, its mesh
-    /// file read from `meshes_dir` as [`Collision::surface`] reads it.
+    /// file read from `meshes_dir` as [`Collision::surface`] reads it. Refused for a sphere
+    /// or a cylinder whose mesh has more than 2^20 vertices ([`TooManyVertices`]).
     pub fn of_collision(element: &Collision, meshes_dir: &str) -> Result<Self, String> {
         let local = match &element.geometry {
             CollisionGeometry::Mesh { basename, scale } => {
                 Self::of_mesh_file(&read_mesh(meshes_dir, basename)?, scale)
             }
             CollisionGeometry::Box { size } => Self::cuboid(*size),
-            CollisionGeometry::Cylinder { radius, length } => Self::cylinder(*radius, *length),
-            CollisionGeometry::Sphere { radius } => Self::sphere(*radius),
+            CollisionGeometry::Cylinder { radius, length } => {
+                let divisions =
+                    CylinderDivisions::of(*radius, *length).map_err(|e| e.to_string())?;
+                Self::cylinder(*radius, *length, divisions)
+            }
+            CollisionGeometry::Sphere { radius } => {
+                let divisions = SphereDivisions::of(*radius).map_err(|e| e.to_string())?;
+                Self::sphere(*radius, divisions)
+            }
         };
         Ok(local.placed(&element.origin))
     }
@@ -244,10 +276,10 @@ impl FilterMesh {
         Self::mesh(corners.map(Point3::from).to_vec(), BOX_TRIANGLES.to_vec())
     }
 
-    /// The mesh of a sphere of a positive `radius` about the origin.
-    pub(crate) fn sphere(radius: f64) -> Self {
-        let segments = ((0.5 + 2.0 * PI * radius / SPHERE_STEP_M) as u32).max(MIN_DIVISIONS);
-        let rings = ((2.0 * radius / SPHERE_STEP_M) as u32).max(MIN_DIVISIONS);
+    /// The mesh of a sphere of a positive `radius` about the origin, divided by `divisions`,
+    /// a sphere's of that radius.
+    pub(crate) fn sphere(radius: f64, divisions: SphereDivisions) -> Self {
+        let SphereDivisions { segments, rings } = divisions;
         let segment_angle = PI * 2.0 / segments as f64;
         let ring_angle = PI / (rings + 1) as f64;
         let on_rings = (0..rings).flat_map(|ring| {
@@ -294,12 +326,11 @@ impl FilterMesh {
     }
 
     /// The mesh of a cylinder of a positive `radius` and `length` about the z axis,
-    /// centered on the origin.
-    pub(crate) fn cylinder(radius: f64, length: f64) -> Self {
-        let sides = ((CYLINDER_SIDES_PER_M * radius).ceil() as u32).max(MIN_DIVISIONS);
+    /// centered on the origin, divided by `divisions`, a cylinder's of that radius and
+    /// length.
+    pub(crate) fn cylinder(radius: f64, length: f64, divisions: CylinderDivisions) -> Self {
+        let CylinderDivisions { sides, bands } = divisions;
         let side_angle = PI * 2.0 / sides as f64;
-        let side_arc = side_angle * radius;
-        let bands = (length.abs() / side_arc).ceil() as u32;
         let band_length = length / bands as f64;
         let rim = move |z: f64| {
             (0..sides).map(move |side| {
@@ -429,6 +460,111 @@ impl FilterMesh {
             triangles: self.triangles,
         }
     }
+}
+
+/// A sphere or a cylinder whose mesh has more than `MAX_PRIMITIVE_VERTICES` vertices, 2^20.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum TooManyVertices {
+    #[error(
+        "a sphere of radius {radius} meshes into more than {max} vertices for the mesh \
+         filter, the most a shape meshes into; a sphere of a radius up to {fits} fits",
+        max = MAX_PRIMITIVE_VERTICES,
+        fits = SPHERE_FITS_UP_TO_RADIUS_M
+    )]
+    Sphere { radius: f64 },
+    #[error(
+        "a cylinder of radius {radius}, {length} long, meshes into more than {max} vertices \
+         for the mesh filter, the most a shape meshes into; a cylinder of a radius from \
+         {least} to {most}, up to {longest} long, fits",
+        max = MAX_PRIMITIVE_VERTICES,
+        least = CYLINDER_FITS_RADII_M[0],
+        most = CYLINDER_FITS_RADII_M[1],
+        longest = CYLINDER_FITS_UP_TO_LENGTH_M
+    )]
+    Cylinder { radius: f64, length: f64 },
+}
+
+/// How geometric_shapes divides a sphere, its mesh within `MAX_PRIMITIVE_VERTICES`:
+/// `segments` vertices about the z axis on each of its `rings`, a segment per centimeter of
+/// its equator, rounded, and a ring per centimeter of its diameter, rounded down, each at
+/// least 6 (`mesh_operations.cpp:449-452`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SphereDivisions {
+    segments: u32,
+    rings: u32,
+}
+
+impl SphereDivisions {
+    /// The divisions of a sphere of a positive `radius`; refused when its mesh has more
+    /// than `MAX_PRIMITIVE_VERTICES` vertices.
+    pub(crate) fn of(radius: f64) -> Result<Self, TooManyVertices> {
+        let refused = TooManyVertices::Sphere { radius };
+        let segments = whole(0.5 + 2.0 * PI * radius / SPHERE_STEP_M).ok_or(refused)?;
+        let rings = whole(2.0 * radius / SPHERE_STEP_M).ok_or(refused)?;
+        let divisions = Self {
+            segments: segments.max(MIN_DIVISIONS),
+            rings: rings.max(MIN_DIVISIONS),
+        };
+        within_limit(divisions.vertices())
+            .then_some(divisions)
+            .ok_or(refused)
+    }
+
+    /// The vertices of the sphere's mesh, each ring's and the two poles; `None` past
+    /// `u32::MAX`.
+    fn vertices(&self) -> Option<u32> {
+        self.rings.checked_mul(self.segments)?.checked_add(2)
+    }
+}
+
+/// How geometric_shapes divides a cylinder, its mesh within `MAX_PRIMITIVE_VERTICES`:
+/// `sides` vertices about the z axis on each rim, 100 per meter of radius, rounded up and at
+/// least 6, and `bands` between its rims, each at most a side's arc long, at least one
+/// (`mesh_operations.cpp:517-526`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CylinderDivisions {
+    sides: u32,
+    bands: u32,
+}
+
+impl CylinderDivisions {
+    /// The divisions of a cylinder of a positive `radius` and `length`; refused when its
+    /// mesh has more than `MAX_PRIMITIVE_VERTICES` vertices.
+    pub(crate) fn of(radius: f64, length: f64) -> Result<Self, TooManyVertices> {
+        let refused = TooManyVertices::Cylinder { radius, length };
+        let sides = whole((CYLINDER_SIDES_PER_M * radius).ceil())
+            .ok_or(refused)?
+            .max(MIN_DIVISIONS);
+        let side_arc = PI * 2.0 / sides as f64 * radius;
+        let bands = whole((length.abs() / side_arc).ceil())
+            .ok_or(refused)?
+            .max(1);
+        let divisions = Self { sides, bands };
+        within_limit(divisions.vertices())
+            .then_some(divisions)
+            .ok_or(refused)
+    }
+
+    /// The vertices of the cylinder's mesh, a rim atop each band and below the last, and
+    /// the two cap centers; `None` past `u32::MAX`.
+    fn vertices(&self) -> Option<u32> {
+        self.bands
+            .checked_add(1)?
+            .checked_mul(self.sides)?
+            .checked_add(2)
+    }
+}
+
+/// A whole number of divisions as a `u32`, its fraction cut off; `None` past `u32::MAX`,
+/// and for NaN.
+fn whole(divisions: f64) -> Option<u32> {
+    (divisions <= f64::from(u32::MAX)).then_some(divisions as u32)
+}
+
+/// Whether a mesh of `vertices`, `None` past `u32::MAX`, has at most
+/// `MAX_PRIMITIVE_VERTICES`.
+fn within_limit(vertices: Option<u32>) -> bool {
+    vertices.is_some_and(|vertices| vertices <= MAX_PRIMITIVE_VERTICES)
 }
 
 /// The normal of each of `vertices`: the sum of the normals of `triangles` about it, each
@@ -621,6 +757,94 @@ mod tests {
         assert!(x.dot(&nearly_opposite.normalize()) < -1.0 + EIGEN_DUMMY_PRECISION);
         assert!((angle_between(x, nearly_opposite) - (PI - 1e-6)).abs() < 1e-9);
         assert_eq!(angle_between(Vector3::zeros(), x), 0.0);
+    }
+
+    /// The divisions of a drawn sphere and of a drawn cylinder count as many vertices as
+    /// their meshes have.
+    #[hegel::test]
+    fn the_divisions_count_the_vertices_of_their_mesh(tc: TestCase) {
+        let radius = tc.draw(gs::floats().min_value(0.001).max_value(0.3));
+        let length = tc.draw(gs::floats().min_value(0.001).max_value(1.0));
+        let sphere = SphereDivisions::of(radius).expect("a small sphere");
+        let cylinder = CylinderDivisions::of(radius, length).expect("a small cylinder");
+        let sphere_mesh = FilterMesh::sphere(radius, sphere);
+        let cylinder_mesh = FilterMesh::cylinder(radius, length, cylinder);
+        let count = |mesh: &FilterMesh| u32::try_from(mesh.vertices().len()).ok();
+        assert_eq!(sphere.vertices(), count(&sphere_mesh));
+        assert_eq!(cylinder.vertices(), count(&cylinder_mesh));
+    }
+
+    /// Every sphere up to the radius a sphere's refusal names, and every cylinder of the
+    /// radii and up to the length a cylinder's refusal names, meshes within the limit: a
+    /// drawn sphere and a drawn cylinder.
+    #[hegel::test]
+    fn the_sizes_a_refusal_names_mesh_within_the_limit(tc: TestCase) {
+        let [least, most] = CYLINDER_FITS_RADII_M;
+        let sphere = tc.draw(
+            gs::floats()
+                .min_value(1e-6)
+                .max_value(SPHERE_FITS_UP_TO_RADIUS_M),
+        );
+        let radius = tc.draw(gs::floats().min_value(least).max_value(most));
+        let length = tc.draw(
+            gs::floats()
+                .min_value(1e-6)
+                .max_value(CYLINDER_FITS_UP_TO_LENGTH_M),
+        );
+        assert!(SphereDivisions::of(sphere).is_ok(), "a sphere of {sphere}");
+        assert!(
+            CylinderDivisions::of(radius, length).is_ok(),
+            "a cylinder of {radius}, {length} long"
+        );
+    }
+
+    /// The corners of the sizes the refusals name mesh within the limit, the cylinder of
+    /// the most vertices among them, 1 m in radius and 600 m long. A sphere or a cylinder
+    /// whose mesh passes the limit is refused, however far past: a sphere a centimeter past
+    /// the radius its refusal names; one of 10 m, of 12.6 million vertices; one of
+    /// 261.452 m, whose count is 2^33 plus 5,160, within the limit modulo 2^32; and one of
+    /// 1e300 m, whose divisions pass `u32::MAX`. A cylinder of 1 m and 700 m long; one of
+    /// 10 m and 269,863 m long, whose count is 2^32 plus 37,706; one of 1e-300 m and 1 m
+    /// long, whose bands pass `u32::MAX`; and one of 1e300 m, whose sides do.
+    #[test]
+    fn a_mesh_past_the_limit_is_refused_however_far_past() {
+        let [least, most] = CYLINDER_FITS_RADII_M;
+        assert!(SphereDivisions::of(SPHERE_FITS_UP_TO_RADIUS_M).is_ok());
+        for radius in [least, most] {
+            assert!(CylinderDivisions::of(radius, CYLINDER_FITS_UP_TO_LENGTH_M).is_ok());
+        }
+        for radius in [2.89, 10.0, 261.452, 1e300] {
+            assert_eq!(
+                SphereDivisions::of(radius),
+                Err(TooManyVertices::Sphere { radius })
+            );
+        }
+        for (radius, length) in [(1.0, 700.0), (10.0, 269_863.0), (1e-300, 1.0), (1e300, 1.0)] {
+            assert_eq!(
+                CylinderDivisions::of(radius, length),
+                Err(TooManyVertices::Cylinder { radius, length })
+            );
+        }
+    }
+
+    /// A refusal names the shape, its size, the limit and the sizes that fit.
+    #[test]
+    fn a_refusal_names_the_shape_the_limit_and_what_fits() {
+        assert_eq!(
+            TooManyVertices::Sphere { radius: 200.0 }.to_string(),
+            "a sphere of radius 200 meshes into more than 1048576 vertices for the mesh \
+             filter, the most a shape meshes into; a sphere of a radius up to 2.88 fits"
+        );
+        assert_eq!(
+            TooManyVertices::Cylinder {
+                radius: 1e-9,
+                length: 1.0
+            }
+            .to_string(),
+            "a cylinder of radius 0.000000001, 1 long, meshes into more than 1048576 \
+             vertices for the mesh filter, the most a shape meshes into; a cylinder of a \
+             radius from 0.01 to 1, up to 600 long, fits"
+        );
     }
 
     /// The most vertices and triangles of a drawn mesh.
