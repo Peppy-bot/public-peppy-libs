@@ -47,6 +47,12 @@ const STEREO_PADDING_PER_M2: f64 = 0.125 / (525.0 * 0.075);
 /// (`gl_renderer.cpp:112-127`).
 const PIXEL_CENTER: f64 = 0.5;
 
+/// The nearest depth (m) that the near clipping plane of a depth stream's range lies at
+/// ([`MeshFilterSettings::for_depth_range`]): a stream that reports depths from within its
+/// padding offset plus 1 cm of its lens draws from 1 cm, and its points no deeper than
+/// that are ignored.
+const NEAREST_NEAR_PLANE_M: f64 = 0.01;
+
 /// The settings of the mesh filter, as `DepthImageOctomapUpdater` takes them: the near
 /// and the far clipping plane, the shadow threshold, and the padding's offset and scale,
 /// in meters, the scale in units of 0.125 / (525 * 0.075) per square meter of depth.
@@ -70,6 +76,20 @@ pub struct ClippingPlanesError {
     pub far: f64,
 }
 
+/// Why the mesh filter's settings for a depth stream's range are refused.
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum DepthRangeError {
+    /// The least depth lies at or past the most.
+    #[error(
+        "the least depth, {least} m, lies at or past the most, {most} m: give a least depth \
+         below the most"
+    )]
+    Empty { least: f64, most: f64 },
+    /// The near plane drawn from the least depth lies at or past the far one.
+    #[error(transparent)]
+    Planes(#[from] ClippingPlanesError),
+}
+
 impl MeshFilterSettings {
     /// The settings of a near plane `near` nearer than the far plane `far`.
     pub fn new(
@@ -90,6 +110,36 @@ impl MeshFilterSettings {
             padding_offset: padding_offset.get(),
             padding_scale: padding_scale.get(),
         })
+    }
+
+    /// The settings of a depth stream that reports the depths from `least_depth` to
+    /// `most_depth`, the minimum and the maximum distance before lack of visibility, as
+    /// MoveIt's perception tutorial defines the clipping planes. The far plane is
+    /// `most_depth`. The near plane lies `padding_offset` short of `least_depth`, so the
+    /// robot padded where the camera first reads it is drawn whole, as MoveIt's practice
+    /// sets the near clipping plane shorter than the camera's minimum range, and lies
+    /// 1 cm from the lens at the nearest. Refused for a `least_depth`
+    /// at or past `most_depth`, and for a near plane at or past the far one.
+    pub fn for_depth_range(
+        least_depth: NonNegativeFinite,
+        most_depth: PositiveFinite,
+        shadow_threshold: NonNegativeFinite,
+        padding_offset: NonNegativeFinite,
+        padding_scale: NonNegativeFinite,
+    ) -> Result<Self, DepthRangeError> {
+        let (least, most) = (least_depth.get(), most_depth.get());
+        if least >= most {
+            return Err(DepthRangeError::Empty { least, most });
+        }
+        let near = PositiveFinite::parse((least - padding_offset.get()).max(NEAREST_NEAR_PLANE_M))
+            .expect("a near plane at NEAREST_NEAR_PLANE_M or past it");
+        Ok(Self::new(
+            near,
+            most_depth,
+            shadow_threshold,
+            padding_offset,
+            padding_scale,
+        )?)
     }
 
     /// How far a vertex at `depth` along the camera's axis moves along its normal.
