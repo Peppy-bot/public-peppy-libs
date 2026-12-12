@@ -129,3 +129,33 @@ def test_reset_puts_the_full_size_boxes_back() -> None:
         api.set_transport(None)
         for key in [k for k, v in _obstacle_numbers.items() if v.get("label") == "can"]:
             _obstacle_numbers.pop(key, None)
+
+
+def test_a_shrink_that_changes_nothing_falls_through_to_the_bounded_path(monkeypatch) -> None:
+    # The planner refuses the shrink's batch: `_move_planned` must not plan
+    # from the same start again and again, but empty the map once and then
+    # give up.
+    import pytest
+
+    from brainlib.errors import FAILED, RobotError
+
+    plans: list[int] = []
+    refreshed: list[int] = []
+
+    def move_arm_planned(*args, **kwargs):
+        plans.append(1)
+        if len(plans) > 20:
+            raise AssertionError("planned from the same start without end")
+        raise RobotError("robot.move_arm_planned", FAILED, "start_in_collision", "the start touches box-a")
+
+    monkeypatch.setattr(skills.robot, "move_arm_planned", move_arm_planned)
+    monkeypatch.setattr(skills, "_shrink_obstacles", lambda held, touched: 0)
+    monkeypatch.setattr(skills, "_refresh_map", lambda: refreshed.append(1))
+    monkeypatch.setattr(skills, "_grasp_point", lambda state, arm: None)
+    monkeypatch.setattr(skills.robot, "state", lambda: {})
+    monkeypatch.setattr(skills.time, "sleep", lambda seconds: None)
+    held = _Held("right_arm", "right_gripper", [1.0, 0.0, 0.0, 0.0], 0.05, 0.08, 0.06, 0.3, object_id="held", map_exempt=True, obstacles=["box-a"], length_m=0.06)
+    with pytest.raises(RobotError) as caught:
+        skills._move_planned("right_arm", [0.3, 0.0, 0.5], [1.0, 0.0, 0.0, 0.0], free_axis="z", held=held)
+    assert caught.value.failure_kind == "start_in_collision"
+    assert len(plans) == 2 and len(refreshed) == 1
