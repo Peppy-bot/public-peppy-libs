@@ -1,8 +1,9 @@
 //! What tests share: for the tests of a node's crate (feature
 //! `test_support`), the log of the node the test binary runs in process
-//! ([`keep_the_log`], [`logged_with`]); for this crate's unit tests, the
-//! helpers of `unit`.
+//! ([`keep_the_log`], [`logged_with`]) and the fleet its harness tests
+//! script ([`fleet`]); for this crate's unit tests, the helpers of `unit`.
 
+pub mod fleet;
 #[cfg(test)]
 pub(crate) mod unit;
 

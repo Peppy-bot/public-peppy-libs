@@ -8,10 +8,13 @@ import logging
 import math
 import threading
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from conftest import (
     CAMERA_16X12,
@@ -119,6 +122,43 @@ def test_an_identity_camera_deprojects_along_plus_z_with_x_right_and_y_down():
 # A D455-like colour lens, the magnitudes a real unit reports.
 LENS = (-0.055, 0.066, -0.0007, 0.0005, -0.021)
 
+# The lenses camera_core's suite draws from at full strength: LENS, and the
+# two Brown-Conrady lenses its rays are timed with.
+LENSES = (LENS, (0.1, -0.25, 0.001, -0.0005, 0.1), (-0.28, 0.07, 0.0002, 0.00002, 0.0))
+
+# A lens whose image reaches past where it folds: k1 = -0.2, which turns
+# back at a radius of 1 / sqrt(0.6).
+FOLDING_LENS = (-0.2, 0.0, 0.0, 0.0, 0.0)
+FOLD_RADIUS = 1.0 / math.sqrt(0.6)
+
+# The 640 by 360 depth stream of camera_core's suite: its focal length and
+# principal point, in pixels.
+STREAM_SIZE = (640, 360)
+STREAM_FOCAL = 369.0547
+STREAM_CENTRE = (319.5, 179.5)
+
+# How far a point the lens undistorts may distort back from where it
+# started, at unit depth: camera_core's tolerance, a pixel's 1e-12 of the
+# focal length.
+ROUND_TRIP = 1e-12
+
+# Points plumb_bob lenses undistort, as camera_core's solver gives them and
+# its suite reads them: k1, k2, p1, p2, k3, a distorted point and the
+# undistorted one on each line, tab-separated.
+UNDISTORTIONS = Path(__file__).resolve().parents[2] / "camera_core" / "tests" / "fixtures" / "plumb_bob_undistortions.tsv"
+
+
+def distort(lens, x, y):
+    """The point the Brown-Conrady polynomial `lens`, k1, k2, p1, p2, k3,
+    takes the undistorted point (x, y) to, as OpenCV writes it."""
+    k1, k2, p1, p2, k3 = lens
+    r2 = x * x + y * y
+    radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+    return (
+        x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
+        y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y,
+    )
+
 
 def test_a_pixel_becomes_a_ray_through_the_intrinsics_with_no_lens():
     # Under "none" the ray is the pixel through fx, fy, cx, cy and nothing
@@ -131,39 +171,24 @@ def test_a_pixel_becomes_a_ray_through_the_intrinsics_with_no_lens():
 
 
 def test_plumb_bob_round_trips_through_distort_and_undistort():
-    # The lens distorts an ideal point by the forward polynomial, written
-    # out here; undistorting by iteration brings it back, out to the image
-    # corners.
-    k1, k2, p1, p2, k3 = LENS
+    # The lens distorts an ideal point by the forward polynomial;
+    # undistorting brings it back, out to the image corners.
     for x, y in [(0.0, 0.0), (0.3, -0.2), (-0.6, 0.35), (0.8, 0.45)]:
-        r2 = x * x + y * y
-        radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
-        distorted = (
-            x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
-            y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y,
-        )
+        distorted = distort(LENS, x, y)
         assert not close(distorted, (x, y), 1e-4) or (x, y) == (0.0, 0.0)
         assert close(undistort(PLUMB_BOB, LENS, *distorted), (x, y), 1e-9)
 
 
 def test_the_inverse_model_applies_the_polynomial_once_from_the_distorted_point():
     # inverse_plumb_bob is one application of the polynomial to the
-    # distorted point, nothing iterated: the result is the closed form.
-    xd, yd = 0.3, -0.2
-    k1, k2, p1, p2, k3 = LENS
-    r2 = xd * xd + yd * yd
-    radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
-    expected = (
-        xd * radial + 2.0 * p1 * xd * yd + p2 * (r2 + 2.0 * xd * xd),
-        yd * radial + p1 * (r2 + 2.0 * yd * yd) + 2.0 * p2 * xd * yd,
-    )
-    assert close(undistort(INVERSE_PLUMB_BOB, LENS, xd, yd), expected, 1e-12)
+    # distorted point, nothing solved: the result is the closed form.
+    assert close(undistort(INVERSE_PLUMB_BOB, LENS, 0.3, -0.2), distort(LENS, 0.3, -0.2), 1e-12)
 
 
 def test_inverse_and_forward_models_agree_for_small_coefficients():
     # To first order the inverse of the polynomial with coefficients c is
     # the polynomial with -c, so for a small lens the direct inverse model
-    # with -c and the iterated forward model with c undistort a pixel to
+    # with -c and the solved forward model with c undistort a pixel to
     # the same ray, within the second-order term.
     for scale in (0.01, 0.003):
         small = tuple(c * scale for c in (-0.5, 0.6, -0.07, 0.05, -0.2))
@@ -183,6 +208,93 @@ def test_inverse_and_forward_models_agree_for_small_coefficients():
         direct = undistort(INVERSE_PLUMB_BOB, negated, 0.8, 0.45)
         gaps.append(math.hypot(forward[0] - direct[0], forward[1] - direct[1]))
     assert gaps[0] / gaps[1] > 50.0
+
+
+@pytest.mark.parametrize(
+    "lens, ideal",
+    [
+        # camera_core's shrunk counterexamples: a pixel 1.5 focal lengths
+        # off the axis, and a lens that folds at a radius of 1.264, just
+        # past the point.
+        ((0.1, -0.25, 0.001, -0.0005, 0.1), (1.4511775527505713, 0.0)),
+        ((0.1875, 0.0, 0.0, 0.00048828125, -0.06640625), (1.25, 0.0)),
+    ],
+)
+def test_plumb_bob_undistorts_a_wide_pixel_to_the_point_it_shows(lens, ideal):
+    undistorted = undistort(PLUMB_BOB, lens, *distort(lens, *ideal))
+    assert close(undistorted, ideal, ROUND_TRIP), undistorted
+
+
+def test_plumb_bob_undistorts_every_pixel_of_the_stream_to_a_point_that_distorts_back_to_it():
+    columns, rows = np.meshgrid(np.linspace(-0.5, STREAM_SIZE[0] - 0.5, 33), np.linspace(-0.5, STREAM_SIZE[1] - 0.5, 19))
+    xd, yd = (columns.ravel() - STREAM_CENTRE[0]) / STREAM_FOCAL, (rows.ravel() - STREAM_CENTRE[1]) / STREAM_FOCAL
+    for lens in LENSES:
+        for strength in (0.5, 1.0):
+            scaled = tuple(c * strength for c in lens)
+            back_x, back_y = distort(scaled, *undistort(PLUMB_BOB, scaled, xd, yd))
+            assert np.max(np.hypot(back_x - xd, back_y - yd)) <= ROUND_TRIP, (scaled, strength)
+
+
+@pytest.mark.parametrize(
+    "lens, fold",
+    [
+        # Slopes of 1 - 0.6 t, 1 - 0.5 t^2 and 1 - 0.07 t^3.
+        ((-0.2, 0.0, 0.0, 0.0, 0.0), 1.0 / math.sqrt(0.6)),
+        ((0.0, -0.1, 0.0, 0.0, 0.0), 2.0**0.25),
+        ((0.0, 0.0, 0.0, 0.0, -0.01), (1.0 / 0.07) ** (1.0 / 6.0)),
+        # The slope 1 - 3 t + 2 t^2 = (1 - t)(1 - 2 t) first reaches 0 at
+        # t = 1/2, and a k3 far below the other coefficients leaves it there:
+        # the small turn of the slope at t = 3/4 keeps its digits.
+        ((-1.0, 0.4, 0.0, 0.0, 0.0), math.sqrt(0.5)),
+        ((-1.0, 0.4, 0.0, 0.0, 1e-20), math.sqrt(0.5)),
+        ((-1.0, 0.4, 0.0, 0.0, 1e-17), math.sqrt(0.5)),
+        # The slope 1 - 1.25 t^2 reaches 0 at t = sqrt(0.8), and a k3 of a
+        # subnormal size turns the slope back near the largest float, where
+        # t times 7 overflows before k3 scales it down.
+        ((0.0, -0.25, 0.0, 0.0, 1.50361483566768e-309), 0.8**0.25),
+    ],
+)
+def test_a_pixel_past_the_reach_of_a_radial_lens_undistorts_to_where_it_first_folds(lens, fold):
+    reach, _ = distort(lens, fold, 0.0)
+    x, y = undistort(PLUMB_BOB, lens, 1.5 * reach, 0.0)
+    assert (math.hypot(x, y), y) == (pytest.approx(fold, rel=1e-15), 0.0)
+
+
+def test_a_lens_of_no_coefficients_undistorts_every_point_to_itself():
+    for xd, yd in [(0.5, 0.25), (-40.0, 25.0), (1e150, -1e150)]:
+        assert undistort(PLUMB_BOB, (0.0,) * 5, xd, yd) == (xd, yd)
+
+
+def test_a_pixel_past_where_the_lens_folds_undistorts_to_the_fold_in_its_direction():
+    for xd, yd in [(1.5, 0.5), (0.0, -3.0), (-40.0, 25.0), (1e300, -1e300)]:
+        x, y = undistort(PLUMB_BOB, FOLDING_LENS, xd, yd)
+        assert math.isfinite(x) and math.isfinite(y), (xd, yd, x, y)
+        assert math.hypot(x, y) == pytest.approx(FOLD_RADIUS, rel=1e-9), (xd, yd, x, y)
+        assert math.atan2(y, x) == pytest.approx(math.atan2(yd, xd), abs=1e-9), (xd, yd, x, y)
+
+
+numbers = st.floats(allow_nan=False, allow_infinity=False)
+
+
+@given(st.tuples(numbers, numbers, numbers, numbers, numbers), numbers, numbers)
+# camera_core's shrunk case: k2 and k3 past a fifth of the largest float, whose
+# terms of the slope overflow against each other.
+@example(
+    lens=(0.0, 3.595386269724632e307, 0.0, 0.0, -3.5953862697246325e307),
+    xd=(140.0 - STREAM_CENTRE[0]) / STREAM_FOCAL,
+    yd=(137.0 - STREAM_CENTRE[1]) / STREAM_FOCAL,
+)
+def test_every_point_of_a_plumb_bob_lens_of_any_coefficients_has_a_ray_of_numbers(lens, xd, yd):
+    x, y = undistort(PLUMB_BOB, lens, xd, yd)
+    assert math.isfinite(x) and math.isfinite(y), (x, y)
+
+
+def test_plumb_bob_undistorts_the_points_of_camera_cores_table_as_its_solver_does():
+    lines = [line for line in UNDISTORTIONS.read_text().splitlines() if not line.startswith("#")]
+    assert lines
+    for line in lines:
+        k1, k2, p1, p2, k3, xd, yd, x, y = (float(field) for field in line.split("\t"))
+        assert close(undistort(PLUMB_BOB, (k1, k2, p1, p2, k3), xd, yd), (x, y), ROUND_TRIP), line
 
 
 def test_any_other_distortion_model_is_refused_by_name():

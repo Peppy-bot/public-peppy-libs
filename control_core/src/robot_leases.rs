@@ -1,5 +1,6 @@
-//! robot_leases' terms that its lease holders share: the events of the
-//! `lease` goal's feedback, and the failure kinds of a `check_move` refusal.
+//! robot_leases' terms that its clients share: the events of the `lease`
+//! goal's feedback, the changes of the `changes` goal's feedback, and the
+//! failure kinds of a `check_move` refusal.
 
 use thiserror::Error;
 
@@ -44,6 +45,95 @@ impl LeaseEventKind {
             .into_iter()
             .find(|event| event.as_str() == value)
             .ok_or_else(|| UnknownLeaseEventKind(value.to_string()))
+    }
+}
+
+/// The change of a `changes` goal's feedback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// The listing that starts the goal's feedback.
+    Listing,
+    /// A robot joins the stack.
+    Join,
+    /// A robot leaves the stack.
+    Removal,
+    /// The software of a robot stops.
+    SoftwareStop,
+    /// The software of a robot starts.
+    SoftwareStart,
+    /// A client takes the lease of a robot.
+    LeaseStart,
+    /// The lease of a robot ends.
+    LeaseEnd,
+    /// The holder of a lease opens it.
+    LeaseOpen,
+    /// The holder of a lease closes it.
+    LeaseClose,
+    /// The holder of a lease offers it to another client.
+    OfferStart,
+    /// An offer of a lease ends.
+    OfferEnd,
+    /// A lease changes holder.
+    HolderChange,
+    /// A client halts the stack.
+    HaltStart,
+    /// The halt of the stack ends.
+    HaltEnd,
+}
+
+/// A change that names none of the `changes` goal's changes.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error(
+    "fleet change '{0}' is none of robot_leases': {values}",
+    values = ChangeKind::ALL.map(ChangeKind::as_str).join(", ")
+)]
+pub struct UnknownChangeKind(pub String);
+
+impl ChangeKind {
+    /// Every change, in robot_leases' order.
+    const ALL: [Self; 14] = [
+        Self::Listing,
+        Self::Join,
+        Self::Removal,
+        Self::SoftwareStop,
+        Self::SoftwareStart,
+        Self::LeaseStart,
+        Self::LeaseEnd,
+        Self::LeaseOpen,
+        Self::LeaseClose,
+        Self::OfferStart,
+        Self::OfferEnd,
+        Self::HolderChange,
+        Self::HaltStart,
+        Self::HaltEnd,
+    ];
+
+    /// The value robot_leases names it by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Listing => "listing",
+            Self::Join => "join",
+            Self::Removal => "removal",
+            Self::SoftwareStop => "software_stop",
+            Self::SoftwareStart => "software_start",
+            Self::LeaseStart => "lease_start",
+            Self::LeaseEnd => "lease_end",
+            Self::LeaseOpen => "lease_open",
+            Self::LeaseClose => "lease_close",
+            Self::OfferStart => "offer_start",
+            Self::OfferEnd => "offer_end",
+            Self::HolderChange => "holder_change",
+            Self::HaltStart => "halt_start",
+            Self::HaltEnd => "halt_end",
+        }
+    }
+
+    /// The change a feedback message names `value`.
+    pub fn parse(value: &str) -> Result<Self, UnknownChangeKind> {
+        Self::ALL
+            .into_iter()
+            .find(|change| change.as_str() == value)
+            .ok_or_else(|| UnknownChangeKind(value.to_string()))
     }
 }
 
@@ -111,6 +201,42 @@ mod tests {
                 .to_string(),
             "lease event 'lease_start' is none of robot_leases': offer, offer_end, \
              lease_end, lease_back"
+        );
+    }
+
+    #[test]
+    fn the_changes_are_robot_leases_in_its_order() {
+        assert_eq!(
+            ChangeKind::ALL.map(ChangeKind::as_str),
+            [
+                "listing",
+                "join",
+                "removal",
+                "software_stop",
+                "software_start",
+                "lease_start",
+                "lease_end",
+                "lease_open",
+                "lease_close",
+                "offer_start",
+                "offer_end",
+                "holder_change",
+                "halt_start",
+                "halt_end",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_change_of_robot_leases_parses_and_no_other() {
+        for change in ChangeKind::ALL {
+            assert_eq!(ChangeKind::parse(change.as_str()), Ok(change));
+        }
+        assert_eq!(
+            ChangeKind::parse("halt").unwrap_err().to_string(),
+            "fleet change 'halt' is none of robot_leases': listing, join, removal, \
+             software_stop, software_start, lease_start, lease_end, lease_open, lease_close, \
+             offer_start, offer_end, holder_change, halt_start, halt_end"
         );
     }
 

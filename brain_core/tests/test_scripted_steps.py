@@ -17,6 +17,7 @@ from test_scripted import (
     PRE,
     SHORT,
     arrived,
+    check_halted,
     cup,
     grip_failed,
     gripped,
@@ -259,6 +260,46 @@ async def test_a_grab_that_no_orientation_reaches_records_no_reach():
     assert [(record.step, record.failure) for record in outcome.steps] == [("carry", StepFailure.NO_REACH)]
 
 
+async def grab_a_cup(manipulator) -> Outcome:
+    return await manipulator.grab(cup(), LEFT, 0.0, CancelToken(), QUIET_GRAB)
+
+
+async def drop_above_a_bowl(manipulator) -> Outcome:
+    return await manipulator.drop(LEFT, CancelToken(), QUIET_CARRY, above=BOWL)
+
+
+# A grab opens the jaws for the item before its first check, and a stop puts
+# nothing back.
+@pytest.mark.parametrize("sequence, calls", [
+    (grab_a_cup, ["grip", "check"]),
+    (place, ["check"]),
+    (drop_above_a_bowl, ["check"]),
+])
+async def test_a_reach_check_a_halt_refused_ends_the_carry_as_a_stop_at_that_check(sequence, calls):
+    """While the stack is halted the backbone refuses each check with
+    `halted`: the sequence checks no other orientation or height and moves
+    nothing."""
+    manipulator, robot, _ = await started()
+    robot.checks.append(check_halted())
+    outcome = await sequence(manipulator)
+    halted = check_halted().reason
+    assert outcome == Outcome(False, halted)
+    assert [(record.step, record.failure, record.message) for record in outcome.steps] == [("carry", StepFailure.STOPPED, halted)]
+    assert robot.kinds() == calls
+
+
+@pytest.mark.parametrize("kind", ["resource_unavailable", "leader_streaming"])
+async def test_a_reach_check_refused_with_another_kind_is_a_point_with_no_plan_and_the_next_orientation_is_tried(kind):
+    manipulator, robot, store = await started()
+    holding(robot, store)
+    robot.checks.append(MoveCheck(False, f"check_arm_move failed with {kind}: the backbone refused", failure_kind=kind))
+    carry = record_of(await grab_a_cup(manipulator), "carry")
+    assert (carry.failure, carry.result.orientation) == (None, DOWN[1])
+    # The refused pre-grasp point of the first orientation, then the three
+    # points of the second.
+    assert carry.measured == carry_measured(4, 0.075)
+
+
 async def test_a_planned_carry_counts_its_plans_and_reach_tests():
     manipulator, robot, _ = await started_with_planner()
     carry = record_of(await place(manipulator), "carry")
@@ -294,6 +335,16 @@ async def test_a_cancel_during_a_planned_grabs_transit_run_removes_the_object_an
 
 # The align step: the aligner's correction above the point of a grab or a
 # place, between the carry and the descent.
+
+
+class CheckingAligner(FakeAligner):
+    """Asks for the backbone's words for its pre point, as a model's move
+    does, then ends the way the test says."""
+
+    async def align(self, request, moves, cancel, reports):
+        self.requests.append(request)
+        await moves.refusal_for(request.gripper.arm, (request.pre,), request.orientation, cancel)
+        return self.ending
 
 
 async def aligned_started(ending=None, **kwargs):
@@ -342,6 +393,20 @@ async def test_an_alignment_that_does_not_end_ready_ends_the_grab_with_its_faile
     assert outcome == Outcome(False, message)
     assert names(outcome) == ["carry", "align"]
     assert outcome.steps[-1] == StepRecord("align", {"request": aligner.requests[0]}, failure=failure, message=message, measured=measured)
+
+
+async def test_a_check_of_the_alignment_a_halt_refused_ends_the_grab_with_a_stopped_align_record():
+    aligner = CheckingAligner(Aligned(ALIGNED_PRE, ALIGNED_POINT, ALIGNED_LIFT, TURNED, steps=1))
+    manipulator, robot, _, _ = await started_with_aligner(aligner)
+    # The carry's three checks plan; the alignment's is refused.
+    robot.checks.extend([MoveCheck(True, "", 1.0)] * 3 + [check_halted()])
+    outcome = await manipulator.grab(cup(), LEFT, 0.0, CancelToken(), QUIET_GRAB)
+    halted = check_halted().reason
+    assert outcome == Outcome(False, halted)
+    assert names(outcome) == ["carry", "align"]
+    assert outcome.steps[-1] == StepRecord("align", {"request": aligner.requests[0]}, failure=StepFailure.STOPPED, message=halted)
+    # The arm stays at the pre-grasp point and the jaws stay as they stand.
+    assert robot.calls[-2:] == [("move", PRE, DOWN[0]), ("check", PRE, DOWN[0])]
 
 
 async def test_an_alignment_that_cannot_observe_ends_the_place_with_a_failed_align_and_nothing_measured():

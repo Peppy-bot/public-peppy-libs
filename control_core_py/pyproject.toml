@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "control_core_py"
 version = "0.1.0"
-description = "Shared primitives for Python peppy control nodes: asyncio stream plumbing (paced ticks, gated wire-input consumption, service serving, capture-time wire stamps), parameter validators, the hardware device-thread skeleton, the geometry types of the contracts with the rotation arithmetic under them, and the reason a robot stop gives each move it ends. Pure Python, no hardware or messaging deps; control_core's Python sibling."
+description = "Shared primitives for Python peppy control nodes: asyncio stream plumbing (paced ticks, gated wire-input consumption, service serving, capture-time wire stamps), parameter validators, the hardware device-thread skeleton, the geometry types of the contracts with the rotation arithmetic under them, the reason a robot stop gives each move it ends, robot_leases' lease events, fleet changes and move refusals, the gate that holds a robot while the stack is halted with the refusal each hold gives, the follow of the fleet's changes that feeds it, and why drive_link's fleet hold holds a base. Pure Python, no hardware or messaging deps; control_core's Python sibling."
 requires-python = ">=3.12,<3.14"
 dependencies = []
 
@@ -13,7 +13,7 @@ dependencies = []
 packages = ["src/control_core_py"]
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "hypothesis>=6.100"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
