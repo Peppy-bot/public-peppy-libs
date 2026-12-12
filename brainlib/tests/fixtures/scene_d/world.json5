@@ -1,0 +1,18 @@
+// Scene D: an apple and a plate that the existing Peppy brain backend can
+// serve with one arm. Its place_item aims at the centre of the target, and in
+// scene A no arm that can grab the apple reaches above the plate's centre
+// (the right arm reaches no plate centre at base y 0.106 or more). Here the
+// plate's centre is at base (0.315, 0.055), inside the right arm's reach, and
+// the apple stays where the right arm grabbed it in scene A.
+{
+  simulation_schema: "world/v1",
+  manifest: { name: "intelligence_fixture_d", revision: 1 },
+  catalogue: "CATALOGUE",
+  scene: { asset: "scene/default" },
+  robots: { alpha: { join: { option: "openarm_sim" }, stand: { object: "table", landmark: "top", side: "-x", raise_m: 0.47 } } },
+  objects: {
+    table: { asset: "object/polyhaven_wooden_table_02", pose: { position: [1.5, 0, 0], yaw: 0 }, physics: "static" },
+    apple: { asset: "object/polyhaven_food_apple_01", pose: { position: [1.12, -0.12, 0.80], yaw: 0 }, physics: "dynamic", mass: 0.2 },
+    plate: { asset: "object/ycb_plate", pose: { position: [1.22, 0.05, 0.80], yaw: 0 }, physics: "dynamic", mass: 0.3 },
+  },
+}

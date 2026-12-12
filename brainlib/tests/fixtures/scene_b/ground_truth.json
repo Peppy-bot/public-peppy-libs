@@ -1,0 +1,156 @@
+{
+ "objects": {
+  "frame": "world",
+  "timestamp": "1970-01-01T01:43:01.360000342Z",
+  "objects": [
+   {
+    "object_id": "obj_14e9132d4f44",
+    "name": "alpha_riser",
+    "asset_id": "",
+    "category": "fixtures",
+    "source": "riser",
+    "physics": "static",
+    "mass": 11.956079999999998,
+    "scale": 1.0,
+    "position": [
+     0.842749998925914,
+     2.5032267925162444e-11,
+     0.0
+    ],
+    "orientation": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   },
+   {
+    "object_id": "obj_4d5970231230",
+    "name": "beans",
+    "asset_id": "object/polyhaven_long_life_food_beans",
+    "category": "pantry",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.9,
+    "scale": 1.0,
+    "position": [
+     1.1000000687190197,
+     0.040000104583889855,
+     0.7994809938241995
+    ],
+    "orientation": [
+     -0.00025813653515807666,
+     0.00017350451085826335,
+     2.3466627807611218e-09,
+     0.9999999516308565
+    ]
+   },
+   {
+    "object_id": "obj_883cfa04f11b",
+    "name": "tuna",
+    "asset_id": "object/ycb_tuna_fish_can",
+    "category": "pantry",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.171,
+    "scale": 1.0,
+    "position": [
+     1.0599999011925125,
+     -0.1599999597435549,
+     0.7994900075991136
+    ],
+    "orientation": [
+     -9.511393893106145e-05,
+     -0.00022966341813545547,
+     8.612880408875867e-10,
+     0.9999999691040256
+    ]
+   },
+   {
+    "object_id": "obj_b2016650b4ee",
+    "name": "soup",
+    "asset_id": "object/ycb_tomato_soup_can",
+    "category": "pantry",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.349,
+    "scale": 1.0,
+    "position": [
+     1.2200002567526944,
+     -0.059999607435924134,
+     0.7993927740572261
+    ],
+    "orientation": [
+     -0.0008638877723855105,
+     0.0016232507284549248,
+     0.47942473080767906,
+     0.877581076735918
+    ]
+   },
+   {
+    "object_id": "obj_b8ca833a973d",
+    "name": "bowl",
+    "asset_id": "object/ycb_bowl",
+    "category": "kitchen",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.147,
+    "scale": 1.0,
+    "position": [
+     1.1999999958084324,
+     0.17000000206484167,
+     0.7995317017750909
+    ],
+    "orientation": [
+     -5.965338632280252e-06,
+     -6.822945815265324e-06,
+     -5.961136577414816e-09,
+     0.999999999958931
+    ]
+   },
+   {
+    "object_id": "obj_ff6764efbce7",
+    "name": "table",
+    "asset_id": "object/polyhaven_wooden_table_02",
+    "category": "tables and desks",
+    "source": "spawned",
+    "physics": "static",
+    "mass": 18.0,
+    "scale": 1.0,
+    "position": [
+     1.5,
+     0.0,
+     0.0
+    ],
+    "orientation": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   }
+  ]
+ },
+ "robots": {
+  "frame": "world",
+  "timestamp": "1970-01-01T01:43:01.370000342Z",
+  "robots": [
+   {
+    "robot": "alpha",
+    "model": "openarm_v2",
+    "position": [
+     0.8977499999999999,
+     0.0,
+     0.46999772268763385
+    ],
+    "orientation": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ],
+    "attached": true
+   }
+  ]
+ }
+}
