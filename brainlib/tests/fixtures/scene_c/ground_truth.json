@@ -1,0 +1,177 @@
+{
+ "objects": {
+  "frame": "world",
+  "timestamp": "1970-01-01T01:42:23.350000334Z",
+  "objects": [
+   {
+    "object_id": "obj_70cd3a3bf706",
+    "name": "ball",
+    "asset_id": "object/ball",
+    "category": "primitives",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.05,
+    "scale": 1.0,
+    "position": [
+     1.1599999600392117,
+     -1.2697573785276494e-07,
+     0.8293269847338751
+    ],
+    "orientation": [
+     -1.7362059377590002e-06,
+     5.464450028923632e-07,
+     2.6312525184915274e-17,
+     0.9999999999983442
+    ]
+   },
+   {
+    "object_id": "obj_7881a6c21a29",
+    "name": "mug",
+    "asset_id": "object/ycb_mug",
+    "category": "kitchen",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.118,
+    "scale": 1.0,
+    "position": [
+     1.059999998403468,
+     0.14999999165254319,
+     0.7995311604140513
+    ],
+    "orientation": [
+     1.572439051680116e-05,
+     -1.6099989469589918e-05,
+     0.5646424732554456,
+     0.8253356146983521
+    ]
+   },
+   {
+    "object_id": "obj_8246130dddfc",
+    "name": "lemon",
+    "asset_id": "object/ycb_lemon",
+    "category": "produce",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.029,
+    "scale": 1.0,
+    "position": [
+     1.0603273914700622,
+     -0.09966009262362871,
+     0.7954735683714673
+    ],
+    "orientation": [
+     0.021245741273448852,
+     -0.020978991959939047,
+     -6.128623341283834e-05,
+     0.9995541489174493
+    ]
+   },
+   {
+    "object_id": "obj_ce96a711a61a",
+    "name": "alpha_riser",
+    "asset_id": "",
+    "category": "fixtures",
+    "source": "riser",
+    "physics": "static",
+    "mass": 11.956079999999998,
+    "scale": 1.0,
+    "position": [
+     0.842749998925914,
+     2.5032267925162444e-11,
+     0.0
+    ],
+    "orientation": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   },
+   {
+    "object_id": "obj_cf5ac3719d28",
+    "name": "table",
+    "asset_id": "object/polyhaven_wooden_table_02",
+    "category": "tables and desks",
+    "source": "spawned",
+    "physics": "static",
+    "mass": 18.0,
+    "scale": 1.0,
+    "position": [
+     1.5,
+     0.0,
+     0.0
+    ],
+    "orientation": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   },
+   {
+    "object_id": "obj_dcab814fb3f5",
+    "name": "apple",
+    "asset_id": "object/ycb_apple",
+    "category": "produce",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.068,
+    "scale": 1.0,
+    "position": [
+     1.2393954133512732,
+     -0.1605562671670126,
+     0.7973984247486774
+    ],
+    "orientation": [
+     -0.08483629375632401,
+     0.08122348495046541,
+     -0.0020611288741701483,
+     0.9930766840994492
+    ]
+   },
+   {
+    "object_id": "obj_e5ce4d537c13",
+    "name": "box",
+    "asset_id": "object/simready_nvidia_box_cube_a01",
+    "category": "shipping boxes",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.103618786,
+    "scale": 1.0,
+    "position": [
+     1.250000222980871,
+     0.13000006120521054,
+     0.7993761911697863
+    ],
+    "orientation": [
+     0.00039480256425139526,
+     0.0010737554604268729,
+     0.14943728071401402,
+     0.9887705448247066
+    ]
+   }
+  ]
+ },
+ "robots": {
+  "frame": "world",
+  "timestamp": "1970-01-01T01:42:23.360000334Z",
+  "robots": [
+   {
+    "robot": "alpha",
+    "model": "openarm_v2",
+    "position": [
+     0.8977499999999999,
+     0.0,
+     0.4699977226876414
+    ],
+    "orientation": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ],
+    "attached": true
+   }
+  ]
+ }
+}

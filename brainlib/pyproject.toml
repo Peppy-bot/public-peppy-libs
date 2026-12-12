@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "brainlib"
+version = "0.1.0"
+description = "The library that the code a task director's model writes imports in its worker: the robot's operations over the worker pipe, geometry, table-top RGB-D perception, pick and place skills and policies, and the worker's entry."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    # Frames, geometry and perception in the worker.
+    "numpy>=2.0",
+    "scipy>=1.13",
+    "opencv-python-headless>=4.10",
+    "pillow>=10",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/brainlib"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,15 @@
+{
+  simulation_schema: "world/v1",
+  manifest: { name: "intelligence_fixture_c", revision: 1 },
+  catalogue: "CATALOGUE",
+  scene: { asset: "scene/default" },
+  robots: { alpha: { join: { option: "openarm_sim" }, stand: { object: "table", landmark: "top", side: "-x", raise_m: 0.47 } } },
+  objects: {
+    table: { asset: "object/polyhaven_wooden_table_02", pose: { position: [1.5, 0, 0], yaw: 0 }, physics: "static" },
+    lemon: { asset: "object/ycb_lemon", pose: { position: [1.06, -0.10, 0.80], yaw: 0 }, physics: "dynamic" },
+    ball: { asset: "object/ball", pose: { position: [1.16, 0.0, 0.80], yaw: 0 }, physics: "dynamic", mass: 0.05 },
+    apple: { asset: "object/ycb_apple", pose: { position: [1.24, -0.16, 0.80], yaw: 0 }, physics: "dynamic" },
+    mug: { asset: "object/ycb_mug", pose: { position: [1.06, 0.15, 0.80], yaw: 1.2 }, physics: "dynamic", mass: 0.118 },
+    box: { asset: "object/simready_nvidia_box_cube_a01", pose: { position: [1.25, 0.13, 0.80], yaw: 0.3 }, physics: "dynamic" },
+  },
+}

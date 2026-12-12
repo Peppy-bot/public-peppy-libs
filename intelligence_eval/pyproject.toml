@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "intelligence_eval"
+version = "0.1.0"
+description = "The trusted evaluator of the robot's task director on robot_control:v1: seeded tabletop scenarios in Waldo, episodes through task_director.run of the robot, independent ground-truth judges and reports."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    # The MCP client (Streamable HTTP) of the simulation, robot and task endpoints.
+    "httpx>=0.28",
+    # Geometry of the judges.
+    "numpy>=2.0",
+    # The chest picture of the record and the visibility check of T5.
+    "opencv-python-headless>=4.10",
+    # brainlib: its geometry and its RobotError convention.
+    "brainlib",
+]
+
+[project.scripts]
+intelligence-eval = "intelligence_eval.cli:main"
+
+[tool.uv.sources]
+brainlib = { path = "../brainlib", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/intelligence_eval"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.25", "aiohttp>=3.11"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
