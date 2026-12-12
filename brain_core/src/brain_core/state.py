@@ -65,6 +65,12 @@ Rules written down here because the code depends on them:
   has not shrunk. Any other new box, or a look with none, replaces it. A
   place_item clears it with the top: the item moved, and no look measured
   it where it stands.
+- Points. An item carries the depth points of the look that last saw it,
+  robot frame, for a grasp model (GraspGenX). They follow the shape's rule:
+  a look that leaves the known box leaves the known points, since the new
+  points can be those of an item in the container; any other new box
+  gives the new look's points, and a look with no points clears them. A
+  place_item clears them with the shape.
 - Grasp points. An item's position is a grasp point, where the gripper
   closes, when a grab_item goal addressed it by pose or a place_item put
   it down (`Item.position_is_grasp_point`); a look that sees it again
@@ -94,11 +100,14 @@ from __future__ import annotations
 
 import math
 import secrets
-from typing import Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 from .limbs import Limb
 from .ports import Coverage, Detection, FailureKind, Gripper, Item, ItemShape, Quat, Refusal, TargetItem, Vec3
 from .words import content_words, named_by
+
+if TYPE_CHECKING:
+    import numpy as np
 
 MATCH_RADIUS_M = 0.05
 # How far outside a footprint a point may lie and still count as inside it:
@@ -255,6 +264,7 @@ class State:
             item.position_is_grasp_point = True
             item.top_z = None
             item.shape = None
+            item.points = None
 
     def forget(self) -> list[str]:
         """Forgets every known item and every hold, and returns the ids of
@@ -345,6 +355,7 @@ class State:
                 item.width_m = detection.width_m
                 item.top_z = detection.top_z
                 item.shape = detection.shape
+                item.points = detection.points
             else:
                 _refresh(item, detection, now_ns, coverage)
             claimed.add(item.item_id)
@@ -428,18 +439,20 @@ def _refresh(item: Item, detection: Detection, now_ns: int, coverage: Coverage) 
     item.region = detection.region
     item.width_m = detection.width_m
     item.top_z = detection.top_z
-    item.shape = _kept_shape(item.shape, detection.shape)
+    item.shape, item.points = _kept_shape_and_points(item, detection)
     if coverage.covers(detection.label):
         item.label = detection.label
 
 
-def _kept_shape(known: Optional[ItemShape], seen: Optional[ItemShape]) -> Optional[ItemShape]:
-    """The shape a look leaves on a known item: the known box, its top
-    raised to the higher of the two tops, when the new box lies inside its
-    footprint; else the new box, or none when the look fitted none."""
+def _kept_shape_and_points(item: Item, detection: Detection) -> tuple[Optional[ItemShape], Optional[np.ndarray]]:
+    """The shape and the depth points a look leaves on a known item: the
+    known box, its top raised to the higher of the two tops, and the known
+    points, when the new box lies inside the known box's footprint; else
+    the new box and the new points, none of each when the look gave none."""
+    known, seen = item.shape, detection.shape
     if known is None or seen is None or not box_inside_footprint(seen, known):
-        return seen
-    return raised_to(known, top_of(seen))
+        return seen, detection.points
+    return raised_to(known, top_of(seen)), item.points
 
 
 def _named_alike(item_label: str, detection_label: str) -> bool:

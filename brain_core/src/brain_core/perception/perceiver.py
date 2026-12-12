@@ -267,6 +267,7 @@ class Perceiver:
                     width_m=width_m,
                     top_z=top_height(depth_m, box, width, height, camera),
                     shape=item_box(found) if found is not None else None,
+                    points=found.points.astype(np.float32) if found is not None else None,
                 )
             )
         return Look(
