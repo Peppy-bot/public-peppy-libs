@@ -1,9 +1,9 @@
 //! The updates that one scan gives the voxels of a map, gathered before the map takes
 //! any of them: a byte for each voxel of the grid, at the voxel's index, that holds the
 //! strongest update that the scan gives the voxel, and the list of the indices that hold
-//! one. A voxel takes one update for each scan, the strongest: a voxel that a cutout
-//! holds a point of takes the lowest log-odds, else a hit is a hit, else a crossed voxel
-//! is a miss.
+//! one. A voxel takes one update for each scan, the strongest: a voxel that holds a
+//! point cut out takes the lowest log-odds, else a hit is a hit, else a crossed voxel is
+//! a miss.
 //!
 //! An insert visits each voxel that its rays cross, often many times. The byte of a
 //! voxel is at the voxel's place in the grid, so one visit is one read of memory with no
@@ -20,9 +20,9 @@ use crate::sensor_model::SensorModel;
 pub(crate) enum ScanUpdate {
     /// A ray crosses the voxel, or the ray of a point beyond the range ends in it.
     Miss = 1,
-    /// A point of the scan lies in it, which no cutout holds.
+    /// A point of the scan labeled a hit lies in it.
     Hit = 2,
-    /// A point of the scan that a cutout holds lies in it.
+    /// A point of the scan labeled cut out lies in it.
     CutOut = 3,
 }
 

@@ -33,8 +33,9 @@
 //!   as is valid, and the [`CartesianPath`]'s fraction covered.
 //! - The map's intake of a depth frame: a [`DepthCamera`]'s points of the frame, the
 //!   robot's joint positions at the frame's stamp from a [`JointHistory`], and
-//!   [`insert_cut_out`], which inserts the points with the robot there, a [`RobotMask`]
-//!   of its [`PosedChain`]s, its body and the objects, cut out.
+//!   [`insert_cut_out`], which inserts the points with the robot there, the
+//!   [`RobotMeshes`] of its [`PosedChain`]s, its body and the objects, cut out by MoveIt's
+//!   mesh filter.
 #![forbid(unsafe_code)]
 
 mod arm;
@@ -61,7 +62,7 @@ pub use goal::{
     Axis, Frame, Goal, GoalError, GoalSampler, IkGoalSampler, JointTarget, OrientationTarget,
     PlacedGoal, PositionTarget, Reference,
 };
-pub use intake::{DepthCamera, JointHistory, PosedChain, RobotMask, insert_cut_out};
+pub use intake::{DepthCamera, JointHistory, PosedChain, RobotMeshes, insert_cut_out};
 pub use path_orientation::{Holder, PathOrientation};
 pub use plan::{
     ArmGoal, CheckFailure, CheckRequest, MAX_STEP_M, MIN_DEPARTURE_STEP_M, PathCheck, PathFault,

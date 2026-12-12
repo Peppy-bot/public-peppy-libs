@@ -8,8 +8,8 @@
 use std::sync::LazyLock;
 
 use chain_kinematics::{ChainSpec, JointSelection, Tree};
-use collision_geometry::chain::{BodyGeometry, ChainGeometry, Padding, Rider};
-use motion_planning_core::{PosedChain, RobotMask};
+use collision_geometry::chain::{BodyGeometry, ChainGeometry, Rider};
+use motion_planning_core::{PosedChain, RobotMeshes};
 use robot_description::{Arm, ArmId, Model, PerArm, RobotDescription};
 use self_collision_model::SelfCollisionModel;
 
@@ -113,13 +113,12 @@ impl Robot {
         })
     }
 
-    /// The robot with its arms at `arms`, carrying `fingers`, grown by `padding`.
-    pub fn mask<'a>(
+    /// The meshes of the robot with its arms at `arms`, carrying `fingers`.
+    pub fn meshes<'a>(
         &'a self,
         arms: &PerArm<[f64; JOINTS], ARMS>,
         fingers: &'a PerArm<Vec<Rider<'a>>, ARMS>,
-        padding: Padding,
-    ) -> RobotMask<'a, JOINTS> {
+    ) -> RobotMeshes<'a> {
         let chains: Vec<PosedChain<'a, JOINTS>> = PerArm::<(), ARMS>::ids()
             .map(|id| PosedChain {
                 geometry: &self.arms[id],
@@ -127,6 +126,6 @@ impl Robot {
                 riders: &fingers[id],
             })
             .collect();
-        RobotMask::new(&chains, &self.body, padding)
+        RobotMeshes::new(&chains, &self.body)
     }
 }

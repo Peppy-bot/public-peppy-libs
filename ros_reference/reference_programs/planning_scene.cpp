@@ -14,8 +14,6 @@
 #include <vector>
 
 #include <Eigen/Geometry>
-#include <geometric_shapes/bodies.h>
-#include <geometric_shapes/body_operations.h>
 #include <geometric_shapes/shapes.h>
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/pose.hpp>
@@ -538,52 +536,6 @@ bool one_inside_the_other(const Body& a, const Body& b) {
   return inside_body(b, point_of(a)) || inside_body(a, point_of(b));
 }
 
-// MoveIt's cut-out of the scene's objects and attached objects from a cloud, as the
-// octomap updater's shape mask holds them (the planning scene monitor excludes both): each
-// shape of each a body of geometric_shapes, a convex mesh for a mesh and the primitive
-// itself otherwise, at the scene's current state, scaled and padded by each padding of
-// `spec`; for each padding, whether each probe of `spec`, in the model frame, lies
-// inside one.
-nlohmann::json cut_out(const planning_scene::PlanningScene& scene, const nlohmann::json& spec) {
-  std::vector<std::pair<bodies::BodyPtr, Eigen::Isometry3d>> shaped;
-  for (const auto& id : scene.getWorld()->getObjectIds()) {
-    if (id == planning_scene::PlanningScene::OCTOMAP_NS) {
-      continue;
-    }
-    const auto object = scene.getWorld()->getObject(id);
-    for (std::size_t i = 0; i < object->shapes_.size(); ++i) {
-      shaped.emplace_back(bodies::createBodyFromShape(object->shapes_[i].get()),
-                          object->global_shape_poses_[i]);
-    }
-  }
-  std::vector<const moveit::core::AttachedBody*> attached;
-  scene.getCurrentState().getAttachedBodies(attached);
-  for (const auto* body : attached) {
-    const auto& poses = body->getGlobalCollisionBodyTransforms();
-    for (std::size_t i = 0; i < body->getShapes().size(); ++i) {
-      shaped.emplace_back(bodies::createBodyFromShape(body->getShapes()[i].get()), poses[i]);
-    }
-  }
-  auto inside = nlohmann::json::array();
-  for (const auto& padding : spec.at("paddings")) {
-    for (auto& [body, pose] : shaped) {
-      body->setScaleDirty(padding.at("scale").get<double>());
-      body->setPaddingDirty(padding.at("offset").get<double>());
-      body->setPose(pose);
-    }
-    auto row = nlohmann::json::array();
-    for (const auto& probe : spec.at("probes")) {
-      const auto p = probe.get<std::vector<double>>();
-      const Eigen::Vector3d point(p.at(0), p.at(1), p.at(2));
-      row.push_back(std::any_of(shaped.begin(), shaped.end(), [&](const auto& entry) {
-        return entry.first->containsPoint(point);
-      }));
-    }
-    inside.push_back(row);
-  }
-  return {{"inside", inside}};
-}
-
 // Whether `link` moves with one of `joints`: one of them lies on its way up to the root,
 // as the left hand's fingers hang below the left arm's joints.
 bool moves_with(const moveit::core::LinkModel* link, const std::set<std::string>& joints) {
@@ -731,8 +683,6 @@ nlohmann::json planning_scene(const nlohmann::json& scenario, Inputs& inputs) {
   for (const auto& call : scenario.at("operations")) {
     apply(scene, call, frame, tree);
   }
-  // The cut-out at the state the calls leave, before the configurations pose the arm.
-  const auto cut = cut_out(scene, scenario.at("cut_out"));
   std::vector<std::pair<std::string, std::string>> pairs;
   auto configurations = nlohmann::json::array();
   for (const auto& configuration : scenario.at("configurations")) {
@@ -769,7 +719,6 @@ nlohmann::json planning_scene(const nlohmann::json& scenario, Inputs& inputs) {
           {"pairs", names},
           {"configurations", configurations},
           {"paths", checked_paths(scene, scenario.at("paths"), scenario.at("path_padding"))},
-          {"cut_out", cut},
           {"one_link_pairs", one_link_pairs(scene)}};
 }
 

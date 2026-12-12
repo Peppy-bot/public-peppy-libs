@@ -7,7 +7,8 @@ voxels a collision object intersects cleared, and the distance from any point to
 nearest occupied voxel, with its gradient. No hardware or messaging dependencies.
 
 - `VoxelMap` holds the voxels in its frame, a `frame_tree::FrameName`, inserts a `Scan`
-  with the shapes it cuts out, answers each voxel's state, its box and the occupied
+  each point by the `PointLabel` a `ScanFilter` gives it, answers each voxel's state, its
+  box and the occupied
   voxels inside a box, `clear`s, clears the voxels a collision object's shape intersects
   or touches, gives its voxels seen from above as `Columns`, gives the columns that hold
   a known voxel (`known_columns`) and clears every voxel of a column (`clear_columns`),
@@ -15,9 +16,15 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
   what it held. `Scan::readings` gives each point of a scan in
   the map's frame as the map inserts it (`Reading`), and `insert_clearing` inserts the
   readings of a scan with more readings that clear and mark nothing.
-- `RobotCutout` is the robot's body to cut out: its chains placed and the body fixed
-  around them, grown by `collision_geometry`, where the robot's URDF root stands in the
-  map's frame; a `ShapeCutout` is a collision object's shape to cut out.
+- `MeshFilter` is MoveIt's mesh filter: it draws the robot's meshes and the collision
+  objects' (`collision_geometry::filter_mesh`) into a depth frame's image, each vertex
+  moved out by a padding, and labels each point of the frame against the depth drawn at
+  its pixel (`MeshFilterSettings`, `DrawnMesh`). `MeshFilterSettings::new` takes the
+  near and the far clipping plane, as MoveIt's depth image updater does;
+  `MeshFilterSettings::for_depth_range` takes them from the least and the most depth a
+  depth stream reports: the far plane at the most, and the near plane the padding's
+  offset short of the least, so the robot padded where the camera first reads it is drawn
+  whole, 1 cm from the lens at the nearest (`DepthRangeError`).
 - `depth_points` reads a z16 depth frame as the points of its valid samples, through
   the rays of its stream's pixels (`camera_core::pinhole::PixelRays`), which the caller
   makes one time from the stream's pinhole model and keeps.
@@ -29,10 +36,13 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
 
 ```rust
 use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
-use collision_geometry::chain::Padding;
+use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::{FrameName, Transform, UnitQuaternion};
-use occupancy_map::{Bounds, DistanceField, RobotCutout, Scan, VoxelMap, depth_points};
+use occupancy_map::{
+    Bounds, DistanceField, DrawnMesh, MeshFilter, MeshFilterSettings, Scan, VoxelMap,
+    depth_points,
+};
 
 let world = FrameName::parse("world")?;
 let mut map = VoxelMap::new(
@@ -66,19 +76,29 @@ let depth_to_color = Transform::new(
 )?;
 let sensor = color_in_world.compose(&depth_to_color);
 
-// Both arms at the frame's joint positions and the body fixed around them, each collision
-// element scaled by 1.1 about its center and grown by 3 cm, with the URDF root where it
-// stands in the map's frame.
-let padding = Padding::new(1.1, 0.03)?;
-let (left_grown, right_grown) = (left.mask(padding), right.mask(padding));
-let body_grown = body.mask(padding);
-let robot = RobotCutout::new(
-    &world,
-    root_in_world,
-    vec![left_grown.at(&left_q), right_grown.at(&right_q), body_grown.placed()],
-);
+// The meshes of both arms' links at the frame's joint positions and of the body fixed
+// around them, in the map's frame, drawn by MoveIt's mesh filter at the depth image
+// updater's defaults: near and far planes at 0.3 and 5 m, a shadow threshold of 4 cm, and
+// each vertex moved 2 cm along its normal.
+let arms = [left.place(&left_q), right.place(&right_q)];
+let links = arms
+    .iter()
+    .flat_map(|arm| arm.filter_meshes())
+    .map(|(mesh, pose)| DrawnMesh { mesh, pose: root_in_world * pose });
+let fixed = body
+    .filter_meshes()
+    .map(|(mesh, frame)| DrawnMesh { mesh, pose: root_in_world * frame });
+let meshes: Vec<DrawnMesh> = links.chain(fixed).collect();
+let settings = MeshFilterSettings::new(
+    PositiveFinite::parse(0.3)?,
+    PositiveFinite::parse(5.0)?,
+    NonNegativeFinite::parse(0.04)?,
+    NonNegativeFinite::parse(0.02)?,
+    NonNegativeFinite::parse(0.0)?,
+)?;
+let robot = MeshFilter::new(&world, &depth, &meshes, settings);
 let max_range_m = PositiveFinite::parse(3.0)?;
-map.insert(&Scan { frame: &world, sensor, points: &points, max_range_m }, &[&robot])?;
+map.insert(&Scan { frame: &world, sensor, points: &points, max_range_m }, Some(&robot))?;
 
 let field = DistanceField::of(&map);
 let clearance = field.distance([0.4, 0.1, 0.9])?;
@@ -88,8 +108,8 @@ let obstacles = map.occupied_in([0.2, -0.2, 0.6], [0.6, 0.2, 1.0]);
 ## Frames
 
 A map keeps its voxels in the frame it is made in. A scan's points are in its sensor's
-own frame, and its `sensor` pose places that frame in the scan's `frame`; a cutout names
-the frame it stands in. `insert` takes a scan whose frame and cutouts' frames are the
+own frame, and its `sensor` pose places that frame in the scan's `frame`; a filter names
+the frame it stands in. `insert` takes a scan whose frame and filter's frame are the
 map's, and refuses any other, naming the frame to give instead and changing nothing. A
 frame is a `frame_tree::FrameName`, the name the transform tree knows it by: not empty,
 and matched byte for byte.
@@ -107,15 +127,18 @@ with.
 ## A scan
 
 A scan is a sensor's points in its own frame, where the sensor stands, and how far it
-reads. It goes in by the rules of MoveIt's point cloud updater
-(`PointCloudOctomapUpdater::cloudMsgCallback`, moveit2 2.15.2):
+reads. A filter (`ScanFilter`) labels each of its points (`PointLabel`), as MoveIt's
+updaters label a point or a pixel, and it goes in by the rules of MoveIt's point cloud
+updater (`PointCloudOctomapUpdater::cloudMsgCallback`, moveit2 2.15.2):
 
 - A point with a coordinate that is not a finite number changes nothing.
+- A point labeled `Ignored` changes nothing.
 - A point beyond `max_range_m` is a miss along its ray up to `max_range_m`, and no hit.
-- A point inside a cut-out shape is cut out: its voxel takes the lowest log-odds, and
-  its ray still clears.
+- A point labeled `CutOut` is the robot or an object seeing itself: its voxel takes the
+  lowest log-odds, and its ray still clears.
 - Any other point is a hit, and each voxel its ray crosses up to the center of the hit
-  voxel is a miss, walked as OctoMap's `computeRayKeys` walks it.
+  voxel is a miss, walked as OctoMap's `computeRayKeys` walks it. With no filter, every
+  point is a hit.
 - In one scan each voxel takes one update: a cut-out voxel is free, else a hit voxel is
   a hit, else a crossed voxel is a miss.
 
@@ -138,7 +161,7 @@ first insert.
 `max_range_m` along the ray of a point beyond it. A navigator reads a frame's rays from
 it as the map does (`navigation_core`).
 
-`insert_clearing` inserts a scan with no shape cut out, from the readings of its points
+`insert_clearing` inserts a scan with no filter, from the readings of its points
 (`Scan::readings`) and the origin of its sensor in the map's frame, together with more
 readings of the same sensor that clear and mark nothing: each voxel the ray of such a
 return crosses up to the center of its voxel is a miss, as a hit's ray is, and its own
@@ -147,16 +170,42 @@ voxel still takes one update: a hit voxel is a hit, else a crossed voxel is a mi
 navigator reads the points of a frame one time, and inserts the returns of a robot's own
 body so (`navigation_core`).
 
-A cut-out shape is any `Cutout`. A `RobotCutout` is the robot's body: a `PlacedMask`
-from `collision_geometry` for each of its chains, the chain's links at the frame's joint
-positions, and for the body fixed around them (`BodyGeometry`), each grown by a padding,
-every point within the offset of each collision element scaled about its center
-(collision_geometry's README, The robot filter), in the frame of the URDF root, and the
-root's pose in the map's frame.
+## The mesh filter
 
-A `ShapeCutout` is a collision object's shape (`collision_geometry::shapes`) placed in
-the map's frame and grown by a padding by the same rule: a point inside it is the sensor
-seeing the object.
+`MeshFilter` cuts the robot and the collision objects out of a depth frame as MoveIt's
+mesh filter does, which `DepthImageOctomapUpdater` runs (moveit2 2.15.2,
+`moveit_ros/perception/`). It takes meshes placed in its frame (`DrawnMesh`), as
+geometric_shapes builds them (`collision_geometry::filter_mesh`), and the depth stream's
+lens, and for each scan:
+
+| MoveIt | `MeshFilter` |
+|---|---|
+| Each vertex moves along its normal by `padding_offset` plus `padding_scale` times the disparity resolution over the focal length times the baseline of its registered camera model (0.125 / (525 * 0.075)) times the vertex's depth squared (`mesh_filter/src/stereo_camera_model.cpp:51`, `:111`, `:122-124`; `mesh_filter_base.cpp:326-328`) | The same |
+| The triangles that face the camera are drawn with a depth test, nearest kept, between the near and the far clipping plane, the projection from fx, fy, cx, cy, a pixel sampled at its center (`mesh_filter_base.cpp:314-337`, `gl_renderer.cpp:112-127`) | The same on the CPU: each triangle clipped by the planes, and each pixel whose center, half a pixel past its index, it covers drawn at the depth of its plane on the center's ray |
+| A pixel whose center lies on an edge two triangles share is drawn by exactly one of them (OpenGL 2.1 specification, 3.5.1, p. 109) | The same: the image's edge functions are reckoned from each edge's endpoints in one order, so two triangles read opposite values on their shared edge, and one of them owns the centers on it; a clipping plane cuts a shared edge at the same point in both |
+| Each pixel of the depth image is labeled where it stands (`depth_image_octomap_updater.cpp:546-569`) | Each point at the pixel its lens takes it to, rounded, which is the pixel it was read from |
+| Each pixel is labeled by the sensor's depth, clamped at the far plane by the depth texture (`mesh_filter_base.cpp:362-380`), against the drawn depth, a pixel with no mesh at the far plane: no deeper than near, near clip; in front of the drawn depth and before far, background; more than `shadow_threshold` behind it, shadow; at far, far clip; else, on a mesh, the mesh's label (`stereo_camera_model.cpp:144-182`) | Each point: near clip and shadow `Ignored`, background `Hit`, far clip and a mesh `CutOut` |
+| Background pixels are occupied cells; far-clip and model pixels model cells, set to the lowest log-odds with their rays clearing; the rest are dropped (`depth_image_octomap_updater.cpp:551-569`, `:613-615`; `lazy_free_space_updater.cpp:186-188`) | The map's insert of the labels (A scan) |
+
+A convex mesh that holds the camera shows it no face, each facing away, so it is not
+drawn. `MeshFilter` departs from MoveIt in three rules:
+
+- A mirrored mesh, one whose URDF scale has a negative determinant, is drawn wound
+  outward (`collision_geometry::filter_mesh`). geometric_shapes keeps the file's
+  triangle order, so MoveIt draws such a mesh inside out, padded inward.
+- A vertex whose normal is zero, where the faces around it have no area, is drawn where
+  it stands. MoveIt's shader normalizes that zero normal, which GLSL leaves undefined.
+- `MeshFilterSettings` takes a padding offset and scale of 0 or more, and refuses a near
+  plane at or past the far one. MoveIt takes any number for each.
+
+`tests/mesh_filter.rs` checks each rule on a box, whose geometric_shapes mesh moves each
+corner along its diagonal, so each face moves out by the padding over the square root of
+3, and on a slab seen at a slant, for any box on the camera's axis and any slant.
+
+The map inserts the labels by the point cloud updater's rules (A scan), where MoveIt's
+depth image updater skips a border of the image, counts the misses of a free cell over
+the rays that cross it, keeps no range, and reads each pixel's point through the lens's
+focal lengths and center alone (`depth_image_octomap_updater.cpp:447-450`).
 
 ## Columns
 
@@ -231,25 +280,22 @@ ours in 6 of 7187 voxels (0.08%).
 The scenario cuts out a sphere and no chain, and the test cuts it out as a ball of its
 own (`tests/common/ball.rs`): a point nearer its center than its radius lies inside, the
 strict test MoveIt's robot filter makes of a body's bounding sphere, which for a sphere
-is the sphere. So the test runs neither `RobotCutout` nor collision_geometry's robot
-filter. Every point of a scenario lies more than 1 µm from the sphere's surface, which
-the test checks, so the rounding of the frame a point is judged in, the sensor's for
-MoveIt and the map's for the map, decides no point. A `RobotCutout` grows each collision
-element by collision_geometry's robot filter, and MoveIt's robot filter grows a box, a
-cylinder and a mesh by sharp planes, so the two disagree on some points near such a
-body: that crate's parity test counts them.
+is the sphere: the ball labels those points `CutOut`. So the test runs no mesh filter.
+Every point of a scenario lies more than 1 µm from the sphere's surface, which the test
+checks, so the rounding of the frame a point is judged in, the sensor's for MoveIt and
+the map's for the map, decides no point.
 
-A scan with no shape cut out still clears its far points to `max_range_m`: MoveIt's
-updater marks them beyond range only while its shape mask holds a body.
+A scan with no filter still clears its far points to `max_range_m`: MoveIt's updater
+marks them beyond range only while its shape mask holds a body.
 
 ## Timing
 
 `cargo test --release --test insert_time -- --ignored --nocapture` prints, on the
 machine that runs it, the time one 640x360 depth frame of a table scene in front of
-OpenArm v2 takes to deproject, and to insert at 2 cm voxels with both arms cut out and
-with nothing cut out, and the time the map's distance field takes after it. The chest
-camera sees both forearms, and the test prints how many of the frame's points the arms'
-mask holds.
+OpenArm v2 takes to deproject, and to insert at 2 cm voxels with both arms cut out by
+the mesh filter and with nothing cut out, and the time the map's distance field takes
+after it. The chest camera sees both forearms, and the test prints how many of the
+frame's points the filter cuts out or ignores.
 
 `cargo test --release --test depth_points_time -- --ignored --nocapture` prints the time
 `depth_points` takes for one frame of 640x360 and of 1280x720, for each lens model and

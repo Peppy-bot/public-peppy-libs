@@ -1,21 +1,20 @@
 //! A depth frame's intake into the voxel map: its samples deprojected into points in the
-//! robot frame, the robot and the objects of the planning scene cut out, the robot and
-//! the objects its links carry where a history of its joint positions puts them at the
-//! frame's stamp, and the points inserted. A point on the robot or inside an object marks
-//! nothing, and its ray clears the space before it.
+//! robot frame, the robot and the objects of the planning scene cut out by MoveIt's mesh
+//! filter, which draws their meshes into the frame's image, the robot and the objects its
+//! links carry where a history of its joint positions puts them at the frame's stamp, and
+//! the points inserted by the labels the filter gives them (`occupancy_map::MeshFilter`).
 
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
-use camera_core::pinhole::{DepthModel, PixelRays};
-use collision_geometry::chain::{
-    BodyGeometry, BodyMask, ChainGeometry, Mask, Padding, PlacedMask, Rider, RiderBody,
-};
+use camera_core::pinhole::{DepthModel, Pinhole, PixelRays};
+use collision_geometry::chain::{BodyGeometry, ChainGeometry, Rider, RiderBody};
+use collision_geometry::filter_mesh::FilterMesh;
 use collision_geometry::shapes::PlacedShape;
 use frame_tree::Transform;
-use nalgebra::Isometry3;
 use occupancy_map::{
-    Cutout, DepthError, InsertError, RobotCutout, Scan, ShapeCutout, VoxelMap, depth_points,
+    DepthError, DrawnMesh, InsertError, MeshFilter, MeshFilterSettings, Scan, VoxelMap,
+    depth_points,
 };
 
 use crate::arm::rider_pose;
@@ -36,7 +35,7 @@ pub struct DepthCamera<'a> {
 impl<'a> DepthCamera<'a> {
     /// The camera whose color optical frame stands at `color_in_robot` in the robot
     /// frame, with its depth optical frame at `depth_in_color` in the color one, and
-    /// whose depth pixels have `rays`.
+    /// whose depth stream's pixels have `rays`.
     pub fn new(
         color_in_robot: &Transform,
         depth_in_color: &Transform,
@@ -131,96 +130,73 @@ pub struct PosedChain<'a, const N: usize> {
     pub riders: &'a [Rider<'a>],
 }
 
-/// The robot grown by a padding at one instant, with the objects of the planning scene,
-/// the shapes a depth frame cuts out: each chain's links at its joint positions, the
-/// bodies they carry, the body fixed around the chains, and the objects no link carries
-/// where they stand. Each piece grows as [`Padding`] says: scaled about its center, a
-/// mesh's or a region's piece about the mean of its vertices, and taking in every point
-/// within the offset of the scaled piece; and each shape of an object by the same rule
-/// (`PlacedShape::contains`).
-pub struct RobotMask<'a, const N: usize> {
-    chains: Vec<(Mask<'a, N>, [f64; N])>,
-    carried: BodyMask<'a>,
-    body: BodyMask<'a>,
-    /// The shapes of the objects, placed in the frame of the URDF root: those the chains
-    /// carry, and those no link carries.
-    objects: Vec<PlacedShape<'a>>,
-    padding: Padding,
+/// The robot at one instant, with the objects of the planning scene, as MoveIt's mesh
+/// filter draws them into a depth frame's image: the meshes of each chain's links at its
+/// joint positions, of the bodies they carry, of the body fixed around the chains, and of
+/// the objects no link carries where they stand, each placed in the frame of the URDF
+/// root.
+pub struct RobotMeshes<'a> {
+    meshes: Vec<DrawnMesh<'a>>,
 }
 
-impl<'a, const N: usize> RobotMask<'a, N> {
-    /// The robot of `chains` and `body`, each piece and each shape its links carry grown
-    /// by `padding`.
-    pub fn new(chains: &[PosedChain<'a, N>], body: &'a BodyGeometry, padding: Padding) -> Self {
-        let riders: Vec<(&Rider<'a>, Isometry3<f64>)> = chains
-            .iter()
-            .flat_map(|chain| {
-                let posed = chain.geometry.chain().at(&chain.joints);
-                chain
-                    .riders
-                    .iter()
-                    .map(move |rider| (rider, rider_pose(&posed, rider)))
-            })
-            .collect();
-        let parts = riders.iter().filter_map(|(rider, pose)| match rider.body {
-            RiderBody::Part(part) => Some((rider.name, part.pieces(), *pose)),
-            RiderBody::Shape(_) => None,
-        });
-        let objects = riders.iter().filter_map(|(rider, pose)| match rider.body {
-            RiderBody::Part(_) => None,
-            RiderBody::Shape(shape) => Some(PlacedShape::new(shape, *pose)),
-        });
+impl<'a> RobotMeshes<'a> {
+    /// The meshes of the robot of `chains` and `body`, with the parts and the shapes its
+    /// links carry.
+    pub fn new<const N: usize>(chains: &[PosedChain<'a, N>], body: &'a BodyGeometry) -> Self {
+        let fixed = body
+            .filter_meshes()
+            .map(|(mesh, pose)| DrawnMesh { mesh, pose });
         Self {
-            chains: chains
-                .iter()
-                .map(|chain| (chain.geometry.mask(padding), chain.joints))
-                .collect(),
-            carried: BodyMask::of(parts, padding),
-            body: body.mask(padding),
-            objects: objects.collect(),
-            padding,
+            meshes: chains.iter().flat_map(chain_meshes).chain(fixed).collect(),
         }
     }
 
-    /// The mask with `standing`, the shapes of the objects no link carries placed in the
-    /// frame of the URDF root, cut out too, each grown by the robot's padding.
+    /// The meshes with `standing`, the shapes of the objects no link carries placed in the
+    /// frame of the URDF root, drawn too.
     pub fn with_objects(mut self, standing: impl IntoIterator<Item = PlacedShape<'a>>) -> Self {
-        self.objects.extend(standing);
+        self.meshes
+            .extend(standing.into_iter().map(|shape| DrawnMesh {
+                mesh: shape.shape().filter_mesh(),
+                pose: *shape.pose(),
+            }));
         self
-    }
-
-    /// Each grown part where it stands, in the frame of the URDF root.
-    pub fn placed(&self) -> Vec<PlacedMask<'_>> {
-        self.chains
-            .iter()
-            .map(|(mask, joints)| mask.at(joints))
-            .chain([self.carried.placed(), self.body.placed()])
-            .collect()
     }
 }
 
-/// Inserts `scan` into `map` with `robot` and its objects cut out, the robot's URDF root
-/// at the origin of the scan's frame. A scan in another frame than the map's is refused.
-pub fn insert_cut_out<const N: usize>(
+/// The meshes of the links of `chain` and of the bodies they carry, the chain posed one
+/// time at its joint positions.
+fn chain_meshes<'a, const N: usize>(chain: &PosedChain<'a, N>) -> Vec<DrawnMesh<'a>> {
+    let posed = chain.geometry.chain().at(&chain.joints);
+    let links: Vec<DrawnMesh<'a>> = chain
+        .geometry
+        .place_at(&posed)
+        .filter_meshes()
+        .map(|(mesh, pose)| DrawnMesh { mesh, pose })
+        .collect();
+    let riders = chain.riders.iter().flat_map(|rider| {
+        let pose = rider_pose(&posed, rider);
+        let meshes: &'a [FilterMesh] = match rider.body {
+            RiderBody::Part(part) => part.filter_meshes(),
+            RiderBody::Shape(shape) => std::slice::from_ref(shape.filter_mesh()),
+        };
+        meshes.iter().map(move |mesh| DrawnMesh { mesh, pose })
+    });
+    links.into_iter().chain(riders).collect()
+}
+
+/// Inserts `scan`, the points of a depth frame in the camera's optical frame, into `map`
+/// with `robot` cut out by MoveIt's mesh filter at `settings`, drawn into the image of the
+/// depth stream of lens `lens`, the robot's URDF root at the origin of the scan's frame. A
+/// scan in another frame than the map's is refused.
+pub fn insert_cut_out(
     map: &mut VoxelMap,
     scan: &Scan,
-    robot: &RobotMask<N>,
+    lens: &Pinhole,
+    robot: &RobotMeshes,
+    settings: MeshFilterSettings,
 ) -> Result<(), InsertError> {
-    let root = Transform::IDENTITY;
-    let body = RobotCutout::new(scan.frame, root, robot.placed());
-    let objects: Vec<ShapeCutout> = robot
-        .objects
-        .iter()
-        .map(|shape| ShapeCutout {
-            frame: scan.frame,
-            shape: *shape,
-            padding: robot.padding,
-        })
-        .collect();
-    let cutouts: Vec<&dyn Cutout> = std::iter::once(&body as &dyn Cutout)
-        .chain(objects.iter().map(|object| object as &dyn Cutout))
-        .collect();
-    map.insert(scan, &cutouts)
+    let filter = MeshFilter::new(scan.frame, lens, &robot.meshes, settings);
+    map.insert(scan, Some(&filter))
 }
 
 #[cfg(test)]

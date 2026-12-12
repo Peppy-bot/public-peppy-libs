@@ -1,27 +1,8 @@
 {
   "arms": [
     {
-      "bodies": [
-        {"center":[0.021400685856166904,0.06738219952623815,-0.01697770287452466],"link":"link_1"},
-        {"center":[0.023478764239045796,0.03314529584495836,0.01847793282596255],"link":"link_2"},
-        {"center":[0.07407273458849938,0.060899982182207504,0.0775824617175437],"link":"link_2"},
-        {"center":[0.010911724412289436,0.07674801931028645,-0.03485874489257393],"link":"link_3"},
-        {"center":[0.03745978191852316,-0.017913294935180346,0.030985334501421255],"link":"link_3"},
-        {"center":[-0.04710682778170341,-0.05203553198405803,-0.057666078736701876],"link":"link_4"},
-        {"center":[0.00769407421130422,0.017177234095493186,-0.006763420056418925],"link":"link_4"},
-        {"center":[0.00016122631563719736,-0.052972922972299996,-0.0553725745017818],"link":"link_5"},
-        {"center":[-0.02955799053346471,-0.018383301852448887,0.07275103467128911],"link":"link_6"},
-        {"center":[-0.019717711551312182,-0.045408916761817346,-0.05157005403329819],"link":"link_7"},
-        {"center":[0.07172418055753797,-0.07744103362635958,-0.060247098758080535],"link":"tool"},
-        {"center":[-0.018876768547497542,-0.05701096538697405,-0.00183847423279683],"link":"tool"}
-      ],
       "configurations": [
         {
-          "inside": [
-            [false,false,false,false,true,true,true,false,false,false,false,false,true,false,false,false,false,false,false,false,false,true,true,false,true,false,false,false,false,false,false,true,true,false,true,false,true,true,true,false,true,false,true,false,true,false,true,true,true,false,true,false,true,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,false,false,false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false],
-            [true,true,true,false,true,true,true,false,false,false,false,false,true,false,true,false,false,false,false,false,false,true,true,false,true,false,true,false,true,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,true,true,true,false,true,false,true,false,true,false,true,false,true,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true],
-            [true,true,true,false,true,true,true,false,false,false,false,false,true,false,false,false,false,false,false,false,false,true,true,false,true,false,false,false,true,false,false,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,false,true,false,true,false,true,true,true,true,true,false,true,false,true,false,true,false,true,false,true,false]
-          ],
           "links": [
             {"link":"link_1","rotation":[0.20658037747523905,-0.9531017185451801,0.2211824173581896,0.7174135048051927,0.3012654058317089,0.6281377383760554,-0.6653137686575545,0.028918322138055064,0.7460035655942951],"translation":[-0.07247333054879365,0.07088700271883037,0.13970541034633155]},
             {"link":"link_2","rotation":[-0.43541553864574223,0.7680268102441603,0.46962551831434707,0.30289774828505217,0.6162454219372153,-0.7269762953668222,-0.8477418609398051,-0.17428826319521473,-0.5009564237762723],"translation":[-0.07636773088398904,0.27253279959202686,0.30121840757986995]},
@@ -34,11 +15,6 @@
           ]
         },
         {
-          "inside": [
-            [true,false,false,false,false,true,false,false,false,false,true,false,false,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,false,true],
-            [true,false,true,true,false,true,true,false,true,false,true,false,false,true,true,false,true,false,false,false,false,true,false,true,false,true,true,false,false,true,false,true],
-            [true,false,false,false,false,true,true,false,true,false,true,false,false,true,true,false,false,false,false,false,false,true,false,true,false,false,true,false,false,true,false,true]
-          ],
           "links": [
             {"link":"link_1","rotation":[0.7783130922506248,-0.37430724158616674,-0.5041059604164841,0.4985055648218677,0.8565159189812822,0.13368875185774112,0.38173411201109786,-0.35535133238501465,0.8532317963480345],"translation":[-0.07247333054879365,0.07088700271883037,0.13970541034633155]},
             {"link":"link_2","rotation":[0.5910868611631441,-0.8057617186699297,-0.036937451000085386,0.39523030504860746,0.24940365429690795,0.8840762541741147,-0.7031424667387743,-0.5371646581351286,0.4658806730473831],"translation":[-0.19417334174345097,0.18117184707687597,0.3391772188960615]},
@@ -51,11 +27,6 @@
           ]
         },
         {
-          "inside": [
-            [false,true,false,false,false,false,false,false,false,true,false,false,false,false,false,false,false,false,false,false,false,true,false,false,false,false,false,false,false,false,false,false],
-            [true,true,true,false,false,false,false,false,false,true,false,true,false,false,false,false,false,false,false,false,false,true,true,false,false,false,true,true,true,false,false,false],
-            [false,true,true,false,false,false,false,false,false,true,false,true,false,false,false,false,false,false,false,false,false,true,false,false,false,false,false,false,false,false,false,false]
-          ],
           "links": [
             {"link":"link_1","rotation":[-0.8100410589129641,-0.5754670830291775,0.1125660660459182,0.06102595776839509,0.10819165115748686,0.9922552086526264,-0.5831889190936453,0.81063691192155,-0.052521249763112954],"translation":[-0.07247333054879365,0.07088700271883037,0.13970541034633155]},
             {"link":"link_2","rotation":[-0.6205486746997825,0.5720392309106506,-0.5363678407841916,-0.7824268142990425,-0.4972313020832245,0.37492574264042466,-0.052226646400057836,0.6523282536635779,0.756135058622486],"translation":[-0.11401952298055291,0.32496968478231236,0.16158111823908244]},
@@ -68,11 +39,6 @@
           ]
         },
         {
-          "inside": [
-            [false,false,false,false,false,true,false,true,false,false,false,false,false,true,false,false,false,false,false,true,false,false,false,false,false,false,false,false,true,false,false,false],
-            [false,false,false,true,true,true,false,true,false,true,false,false,false,true,false,false,true,false,false,true,false,true,false,true,false,false,false,false,true,false,false,false],
-            [false,false,false,true,false,true,false,true,false,false,false,false,false,true,false,false,true,false,false,true,false,false,false,true,false,false,false,false,true,false,false,false]
-          ],
           "links": [
             {"link":"link_1","rotation":[-0.583466418964493,-0.7729069351101524,0.24936280315913562,0.29150968982732245,0.08726996802911333,0.9525786337184853,-0.7580165160981187,0.6284893176012052,0.17439076519025415],"translation":[-0.07247333054879365,0.07088700271883037,0.13970541034633155]},
             {"link":"link_2","rotation":[-0.9284265646697601,-0.13880669817742758,0.34461110625832814,-0.3003825038315242,0.8263015071752176,-0.47644115127880055,-0.21861945340571287,-0.5458557682951103,-0.8088553732352544],"translation":[-0.0857294519135601,0.32214151702648025,0.1985109059428124]},

@@ -1,9 +1,9 @@
 //! The voxel map: a bounded grid of OctoMap log-odds, a voxel no ray has
-//! reached unknown, a scan inserted by the rules of MoveIt's point cloud
-//! updater (moveit2 2.15.2 `PointCloudOctomapUpdater::cloudMsgCallback`),
-//! and the voxels a collision object intersects cleared.
+//! reached unknown, a scan inserted point by point by the label a filter
+//! gives each, by the rules of MoveIt's point cloud updater (moveit2 2.15.2
+//! `PointCloudOctomapUpdater::cloudMsgCallback`), and the voxels a collision
+//! object intersects cleared.
 
-use collision_geometry::chain::{Padding, PlacedMask};
 use collision_geometry::gjk::Support;
 use collision_geometry::shapes::{PlacedMesh, PlacedShape};
 use control_core::positive_finite::PositiveFinite;
@@ -78,74 +78,37 @@ pub enum InsertError {
     )]
     ScanFrame { scan: FrameName, map: FrameName },
     #[error(
-        "a cutout stands in frame \"{cutout}\" and the map is in \"{map}\": place the \
-         cutout in \"{map}\""
+        "a scan's filter stands in frame \"{filter}\" and the map is in \"{map}\": place \
+         the filter in \"{map}\""
     )]
-    CutoutFrame { cutout: FrameName, map: FrameName },
+    FilterFrame { filter: FrameName, map: FrameName },
 }
 
-/// A shape a scan cuts out of the map: a point inside it is the robot seeing
-/// itself.
-pub trait Cutout {
-    /// The frame the shape stands in.
+/// What a filter makes of a point of a scan, as MoveIt's updaters label each point or
+/// pixel (moveit2 2.15.2, `mesh_filter_base.hpp` 72-79, and the labels of
+/// `point_containment_filter::ShapeMask`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointLabel {
+    /// What the sensor sees, MoveIt's background: the point marks its voxel, and its ray
+    /// clears.
+    Hit,
+    /// The robot, or an object the scan cuts out, seeing itself, MoveIt's model and
+    /// far-clip labels: the point's voxel takes the lowest log-odds, and its ray clears.
+    CutOut,
+    /// A point the filter leaves out, MoveIt's shadow and near-clip labels: it marks and
+    /// clears nothing.
+    Ignored,
+}
+
+/// A filter of a scan's points that labels each: what the scan's sensor reads of the
+/// robot's own body, and of the objects the scan cuts out.
+pub trait ScanFilter {
+    /// The frame the filter stands in.
     fn frame(&self) -> &FrameName;
 
-    /// Whether `point`, in the shape's frame, lies inside the shape.
-    fn contains(&self, point: [f64; 3]) -> bool;
-}
-
-/// The robot's body as a cutout: its parts grown by a padding by
-/// `collision_geometry` where they stood when the frame was taken, in the
-/// frame of the URDF root, its chains at the frame's joint positions and the
-/// body fixed around them, and where that root stands in the cutout's frame.
-pub struct RobotCutout<'a> {
-    frame: &'a FrameName,
-    /// The cutout's frame placed in the URDF root's: the root's pose,
-    /// inverted.
-    to_root: Transform,
-    parts: Vec<PlacedMask<'a>>,
-}
-
-impl<'a> RobotCutout<'a> {
-    /// The robot of grown parts `parts`, whose URDF root stands at `root` in
-    /// `frame`.
-    pub fn new(frame: &'a FrameName, root: Transform, parts: Vec<PlacedMask<'a>>) -> Self {
-        Self {
-            frame,
-            to_root: root.inverse(),
-            parts,
-        }
-    }
-}
-
-impl Cutout for RobotCutout<'_> {
-    fn frame(&self) -> &FrameName {
-        self.frame
-    }
-
-    fn contains(&self, point: [f64; 3]) -> bool {
-        let in_root = Point3::from(self.to_root.apply(point));
-        self.parts.iter().any(|part| part.contains(&in_root))
-    }
-}
-
-/// A collision object's shape grown by `padding`, by the rule a link grows by: a point
-/// inside it is the sensor seeing the object.
-pub struct ShapeCutout<'a> {
-    /// The frame the shape stands in.
-    pub frame: &'a FrameName,
-    pub shape: PlacedShape<'a>,
-    pub padding: Padding,
-}
-
-impl Cutout for ShapeCutout<'_> {
-    fn frame(&self) -> &FrameName {
-        self.frame
-    }
-
-    fn contains(&self, point: [f64; 3]) -> bool {
-        self.shape.contains(&Point3::from(point), self.padding)
-    }
+    /// The label of each of `points`, in their order: the points of a scan in its
+    /// sensor's frame, whose sensor stands at `sensor` in the filter's frame.
+    fn labels(&self, sensor: &Transform, points: &[[f32; 3]]) -> Vec<PointLabel>;
 }
 
 /// The box of one voxel, as GJK measures it.
@@ -274,6 +237,17 @@ impl Scan<'_> {
             }
             Reading::Return(self.sensor.apply(local))
         })
+    }
+}
+
+impl Reading {
+    /// Where the reading's ray ends and the update its voxel takes: a reading with no
+    /// return clears to the range, a miss at its point, and a return takes `on_return`.
+    fn update(self, on_return: Option<ScanUpdate>) -> ([f64; 3], Option<ScanUpdate>) {
+        match self {
+            Reading::NoReturn(at_range) => (at_range, Some(ScanUpdate::Miss)),
+            Reading::Return(in_map) => (in_map, on_return),
+        }
     }
 }
 
@@ -632,39 +606,67 @@ impl VoxelMap {
         self.log_odds[index] = self.model.updated(current, update);
     }
 
-    /// Insert one scan, each point by the rules of MoveIt's point cloud
-    /// updater:
+    /// Insert one scan, each point by the label that `filter` gives it, as MoveIt's
+    /// updaters insert the points and the pixels that their filters label:
     /// - a point with a coordinate that is not a finite number changes
     ///   nothing: it has no voxel;
-    /// - a point farther from the sensor than its range clears the voxels its
-    ///   ray crosses up to the range, the voxel at the range included, and
-    ///   marks nothing;
-    /// - a point inside one of `cutouts` is the robot seeing itself: its
-    ///   voxel takes the lowest log-odds, and its ray clears;
+    /// - a point labeled [`PointLabel::Ignored`] changes nothing;
+    /// - any other point farther from the sensor than its range clears the
+    ///   voxels its ray crosses up to the range, the voxel at the range
+    ///   included, and marks nothing;
+    /// - a point labeled [`PointLabel::CutOut`] is the robot seeing itself:
+    ///   its voxel takes the lowest log-odds, and its ray clears;
     /// - any other point is a hit, and the voxels its ray crosses up to the
-    ///   center of its voxel are misses.
+    ///   center of its voxel are misses. With no filter, each point is a hit.
     ///
     /// Each voxel takes one update per scan: a voxel the robot cuts out is
     /// set to the lowest log-odds, else a hit is a hit, else a crossed voxel
     /// is a miss. Rays run from the sensor's origin in single precision and
-    /// end at voxel centers, as OctoMap walks them. The scan's sensor and
-    /// every cutout stand in the map's frame, or the scan changes nothing and
-    /// the frame that differs is refused.
+    /// end at voxel centers, as OctoMap walks them. The scan's sensor and the
+    /// filter stand in the map's frame, or the scan changes nothing and the
+    /// frame that differs is refused.
     ///
-    /// A scan with no shape cut out still clears its far points to the range:
-    /// MoveIt's updater marks them beyond range only while its shape mask
-    /// holds a body.
-    pub fn insert(&mut self, scan: &Scan, cutouts: &[&dyn Cutout]) -> Result<(), InsertError> {
-        self.insert_readings(
-            scan.frame,
-            scan.sensor.position(),
-            scan.readings(),
-            cutouts,
-            std::iter::empty(),
-        )
+    /// A scan with nothing cut out still clears its far points to the range:
+    /// MoveIt's point cloud updater marks them beyond range only while its
+    /// shape mask holds a body.
+    pub fn insert(
+        &mut self,
+        scan: &Scan,
+        filter: Option<&dyn ScanFilter>,
+    ) -> Result<(), InsertError> {
+        self.check_frame(scan.frame)?;
+        if let Some(filter) = filter.filter(|filter| *filter.frame() != self.frame) {
+            return Err(InsertError::FilterFrame {
+                filter: filter.frame().clone(),
+                map: self.frame.clone(),
+            });
+        }
+        let labels = filter.map(|filter| filter.labels(&scan.sensor, scan.points));
+        if let Some(labels) = &labels {
+            assert_eq!(
+                labels.len(),
+                scan.points.len(),
+                "a filter labels each point of a scan"
+            );
+        }
+        let label = |index: usize| {
+            labels
+                .as_ref()
+                .map_or(PointLabel::Hit, |labels| labels[index])
+        };
+        let updates =
+            scan.readings()
+                .enumerate()
+                .filter_map(|(index, reading)| match label(index) {
+                    PointLabel::Ignored => None,
+                    PointLabel::CutOut => Some(reading.update(Some(ScanUpdate::CutOut))),
+                    PointLabel::Hit => Some(reading.update(Some(ScanUpdate::Hit))),
+                });
+        self.insert_updates(scan.sensor.position(), updates);
+        Ok(())
     }
 
-    /// Insert one scan as [`VoxelMap::insert`] inserts it with no cutout,
+    /// Insert one scan as [`VoxelMap::insert`] inserts it with no filter,
     /// from the readings of its points, as [`Scan::readings`] gives them, of
     /// a sensor whose origin stands at `origin` in `frame`, together with
     /// `clearing`, more readings of the same sensor, that clear and mark
@@ -682,43 +684,37 @@ impl VoxelMap {
         readings: &[Reading],
         clearing: &[Reading],
     ) -> Result<(), InsertError> {
-        self.insert_readings(
-            frame,
-            origin,
-            readings.iter().copied(),
-            &[],
-            clearing.iter().copied(),
-        )
+        self.check_frame(frame)?;
+        let marking = readings
+            .iter()
+            .map(|reading| reading.update(Some(ScanUpdate::Hit)));
+        let clearing = clearing.iter().map(|reading| reading.update(None));
+        self.insert_updates(origin, marking.chain(clearing));
+        Ok(())
     }
 
-    /// The insert of `readings` of a sensor whose origin stands at `origin`
-    /// in `frame`, with `cutouts` and with the readings `clearing` that clear
-    /// and mark nothing, as [`VoxelMap::insert`] and
-    /// [`VoxelMap::insert_clearing`] give it. It walks each ray voxel by
-    /// voxel, gathers the strongest update of each voxel at the voxel's index
-    /// (`ScanUpdates`), and then gives each voxel that holds an update that one
-    /// update: its work follows the voxels that its rays cross, not the voxels
-    /// of the map.
-    fn insert_readings(
-        &mut self,
-        frame: &FrameName,
-        origin: [f64; 3],
-        readings: impl Iterator<Item = Reading>,
-        cutouts: &[&dyn Cutout],
-        clearing: impl Iterator<Item = Reading>,
-    ) -> Result<(), InsertError> {
+    /// Refuses a scan whose sensor stands in `frame`, another frame than the map's.
+    fn check_frame(&self, frame: &FrameName) -> Result<(), InsertError> {
         if *frame != self.frame {
             return Err(InsertError::ScanFrame {
                 scan: frame.clone(),
                 map: self.frame.clone(),
             });
         }
-        if let Some(cutout) = cutouts.iter().find(|cutout| *cutout.frame() != self.frame) {
-            return Err(InsertError::CutoutFrame {
-                cutout: cutout.frame().clone(),
-                map: self.frame.clone(),
-            });
-        }
+        Ok(())
+    }
+
+    /// The insert of `rays`, each the point that a ray of a sensor whose origin stands at
+    /// `origin` ends at and the update that its voxel takes, as [`VoxelMap::insert`] and
+    /// [`VoxelMap::insert_clearing`] give them. It walks each ray voxel by voxel, gathers
+    /// the strongest update of each voxel at the voxel's index (`ScanUpdates`), and then
+    /// gives each voxel that holds an update that one update: its work follows the voxels
+    /// that its rays cross, not the voxels of the map.
+    fn insert_updates(
+        &mut self,
+        origin: [f64; 3],
+        rays: impl Iterator<Item = ([f64; 3], Option<ScanUpdate>)>,
+    ) {
         let grid = self.grid;
         let size = grid.size;
         let origin = origin.map(|c| c as f32);
@@ -731,17 +727,6 @@ impl VoxelMap {
                 updates.give(index, update);
             }
         };
-        let marking = readings.map(|reading| match reading {
-            Reading::NoReturn(at_range) => (at_range, Some(ScanUpdate::Miss)),
-            Reading::Return(in_map) if cutouts.iter().any(|cutout| cutout.contains(in_map)) => {
-                (in_map, Some(ScanUpdate::CutOut))
-            }
-            Reading::Return(in_map) => (in_map, Some(ScanUpdate::Hit)),
-        });
-        let clearing = clearing.map(|reading| match reading {
-            Reading::NoReturn(at_range) => (at_range, Some(ScanUpdate::Miss)),
-            Reading::Return(in_map) => (in_map, None),
-        });
         // The voxel of each reading, one time: the ray of each reading of a
         // voxel ends at the voxel's center, so the rays of the readings of one
         // voxel cross the same voxels, and the insert walks one ray for each
@@ -752,7 +737,7 @@ impl VoxelMap {
         // neighbor voxels, not keys selected to collide.
         let mut ends = FxHashSet::default();
         let mut last = None;
-        for (at, update) in marking.chain(clearing) {
+        for (at, update) in rays {
             let Some(key) = size.key(at) else {
                 continue;
             };
@@ -777,7 +762,6 @@ impl VoxelMap {
         let model = self.model;
         updates.drain(|index, update| self.update(index, update.log_odds(&model)));
         self.updates = updates;
-        Ok(())
     }
 }
 
@@ -840,35 +824,50 @@ mod tests {
         );
     }
 
-    /// The points at or past `x` on the x axis of the map's frame `frame`: a cutout that
-    /// holds some points of a voxel and not the others where its plane cuts the voxel.
+    /// A filter of planes square to the x axis of the map's frame `frame`: a point at or
+    /// past `ignored` is ignored, a point at or past `cut` is cut out, and any other is a
+    /// hit, so a plane cuts the points of a voxel apart.
     struct PastX<'a> {
         frame: &'a FrameName,
-        x: f64,
+        cut: f64,
+        ignored: f64,
     }
 
-    impl Cutout for PastX<'_> {
+    impl PastX<'_> {
+        fn label(&self, sensor: &Transform, point: &[f32; 3]) -> PointLabel {
+            match sensor.apply(point.map(f64::from))[0] {
+                x if x >= self.ignored => PointLabel::Ignored,
+                x if x >= self.cut => PointLabel::CutOut,
+                _ => PointLabel::Hit,
+            }
+        }
+    }
+
+    impl ScanFilter for PastX<'_> {
         fn frame(&self) -> &FrameName {
             self.frame
         }
 
-        fn contains(&self, point: [f64; 3]) -> bool {
-            point[0] >= self.x
+        fn labels(&self, sensor: &Transform, points: &[[f32; 3]]) -> Vec<PointLabel> {
+            points
+                .iter()
+                .map(|point| self.label(sensor, point))
+                .collect()
         }
     }
 
-    /// Inserts `readings` of a sensor whose origin stands at `origin`, with `cutouts` and
-    /// with the readings `clearing`, by four ordered sets of voxels, as MoveIt's point
-    /// cloud updater keeps its key sets: the voxels of the hits, of the returns that a
-    /// cutout holds, of the readings beyond the range and of the returns of `clearing`. A
-    /// ray is walked to the center of each voxel of each set, each voxel that it crosses a
-    /// miss; each voxel beyond the range is a miss, each hit a hit and each voxel cut out
-    /// cut out; and each voxel takes the strongest of the updates that it is given.
+    /// Inserts `readings` of a sensor whose origin stands at `origin`, each with its label,
+    /// and the readings `clearing`, by four ordered sets of voxels, as MoveIt's point
+    /// cloud updater keeps its key sets: the voxels of the hits, of the returns cut out,
+    /// of the readings beyond the range and of the returns of `clearing`; a reading
+    /// ignored joins none. A ray is walked to the center of each voxel of each set, each
+    /// voxel that it crosses a miss; each voxel beyond the range is a miss, each hit a hit
+    /// and each voxel cut out cut out; and each voxel takes the strongest of the updates
+    /// that it is given.
     fn insert_by_key_sets(
         map: &mut VoxelMap,
         origin: [f64; 3],
-        readings: &[Reading],
-        cutouts: &[&dyn Cutout],
+        readings: &[(Reading, PointLabel)],
         clearing: &[Reading],
     ) {
         let size = map.grid.size;
@@ -878,13 +877,12 @@ mod tests {
             BTreeSet::new(),
             BTreeSet::new(),
         );
-        for &reading in readings {
-            match reading {
-                Reading::NoReturn(at_range) => beyond_range.extend(size.key(at_range)),
-                Reading::Return(in_map) if cutouts.iter().any(|cutout| cutout.contains(in_map)) => {
-                    cut_out.extend(size.key(in_map));
-                }
-                Reading::Return(in_map) => hits.extend(size.key(in_map)),
+        for &(reading, label) in readings {
+            match (reading, label) {
+                (_, PointLabel::Ignored) => {}
+                (Reading::NoReturn(at_range), _) => beyond_range.extend(size.key(at_range)),
+                (Reading::Return(in_map), PointLabel::CutOut) => cut_out.extend(size.key(in_map)),
+                (Reading::Return(in_map), PointLabel::Hit) => hits.extend(size.key(in_map)),
             }
         }
         for &reading in clearing {
@@ -959,11 +957,11 @@ mod tests {
         points
     }
 
-    // Drawn frames of a sensor in the map, each inserted with a cutout or with readings
+    // Drawn frames of a sensor in the map, each inserted with a filter or with readings
     // that clear: their points lie within the range and beyond it, inside the map and
-    // outside it, or are not numbers, and come in runs in one voxel, of which the cutout's
-    // plane can hold some and not the others. After each frame, each voxel of the map holds
-    // the log-odds that the four key sets give it, bit for bit.
+    // outside it, or are not numbers, and come in runs in one voxel, which the filter's
+    // planes can label apart. After each frame, each voxel of the map holds the log-odds
+    // that the four key sets give it, bit for bit.
     #[hegel::test]
     fn a_scan_gives_each_voxel_the_log_odds_of_the_key_sets(tc: TestCase) {
         let frame = FrameName::parse("world").expect("a frame");
@@ -992,14 +990,26 @@ mod tests {
             };
             let readings: Vec<Reading> = scan.readings().collect();
             if tc.draw(gs::booleans()) {
-                // The plane through a drawn point, so it can cut a run of points.
-                let through = tc.draw(gs::integers::<usize>().max_value(points.len()));
-                let x = points
-                    .get(through)
-                    .map_or(0.0, |point| origin[0] + f64::from(point[0]));
-                let past_x = PastX { frame: &frame, x };
-                map.insert(&scan, &[&past_x]).expect("the map's frame");
-                insert_by_key_sets(&mut by_key_sets, origin, &readings, &[&past_x], &[]);
+                // The planes through drawn points, so each can cut a run of points.
+                let through = || {
+                    let point = tc.draw(gs::integers::<usize>().max_value(points.len()));
+                    points
+                        .get(point)
+                        .map_or(0.0, |point| origin[0] + f64::from(point[0]))
+                };
+                let (one, other) = (through(), through());
+                let past_x = PastX {
+                    frame: &frame,
+                    cut: one.min(other),
+                    ignored: one.max(other),
+                };
+                map.insert(&scan, Some(&past_x)).expect("the map's frame");
+                let labeled: Vec<(Reading, PointLabel)> = readings
+                    .iter()
+                    .zip(&points)
+                    .map(|(&reading, point)| (reading, past_x.label(&sensor, point)))
+                    .collect();
+                insert_by_key_sets(&mut by_key_sets, origin, &labeled, &[]);
             } else {
                 let clearing_points = drawn_points(&tc);
                 let clearing: Vec<Reading> = Scan {
@@ -1012,7 +1022,11 @@ mod tests {
                 .collect();
                 map.insert_clearing(&frame, origin, &readings, &clearing)
                     .expect("the map's frame");
-                insert_by_key_sets(&mut by_key_sets, origin, &readings, &[], &clearing);
+                let hits: Vec<(Reading, PointLabel)> = readings
+                    .iter()
+                    .map(|&reading| (reading, PointLabel::Hit))
+                    .collect();
+                insert_by_key_sets(&mut by_key_sets, origin, &hits, &clearing);
             }
             assert_eq!(differing(&map, &by_key_sets), []);
         }
@@ -1032,14 +1046,16 @@ mod tests {
         };
         let mut original = map();
         original
-            .insert(&scan(&[[0.3, 0.1, 0.5], [0.0, -0.2, 0.9]]), &[])
+            .insert(&scan(&[[0.3, 0.1, 0.5], [0.0, -0.2, 0.9]]), None)
             .expect("the map's frame");
         assert_ne!(original.updates, ScanUpdates::default());
         let mut clone = original.clone();
         assert_eq!(clone.updates, ScanUpdates::default());
         let next = [[0.4, 0.0, 0.4], [-0.1, -0.2, 0.9], [0.3, 0.1, 0.5]];
-        original.insert(&scan(&next), &[]).expect("the map's frame");
-        clone.insert(&scan(&next), &[]).expect("the map's frame");
+        original
+            .insert(&scan(&next), None)
+            .expect("the map's frame");
+        clone.insert(&scan(&next), None).expect("the map's frame");
         let voxels = |map: &VoxelMap| -> Vec<(Key, Voxel)> {
             map.known().map(|key| (key, map.voxel(key))).collect()
         };

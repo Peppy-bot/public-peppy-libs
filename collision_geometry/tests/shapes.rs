@@ -1,14 +1,12 @@
 //! The shapes of collision objects: a box mesh measures a body as the box does outside
 //! it and holds the inside a box holds, two box meshes measure each other as their boxes
 //! do, an L-shaped mesh leaves its open corner free and holds what lies inside its
-//! walls, a shape grown by a padding holds the points that far from it and no farther
-//! and a scaled shape the points its scale reaches, a point that is not finite lies in
-//! no shape, a shape's bounds hold it, a mesh whose mirrored half meets the other at
-//! -0.0 is closed, two rounded convex bodies put each witness on its rounded surface and
-//! the witnesses apart by their distance along the normal, and a shape refuses what it
+//! walls, a shape's bounds hold it, a mesh whose mirrored half meets the other at -0.0
+//! is closed, two rounded convex bodies put each witness on its rounded surface and the
+//! witnesses apart by their distance along the normal, and a shape refuses what it
 //! cannot be, an open mesh among them.
 
-use collision_geometry::chain::Padding;
+use collision_geometry::filter_mesh::TooManyVertices;
 use collision_geometry::gjk::{self, EPA_TOL, Hull, Placed, Vertex};
 use collision_geometry::hull::{ConvexHull, exact_hull};
 use collision_geometry::nalgebra::{
@@ -19,9 +17,9 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use kinematics_properties::{TOLERANCE, points, poses, rotations, unit_vectors};
 
-/// The padding that grows nothing.
-fn none() -> Padding {
-    Padding::new(1.0, 0.0).expect("the padding that grows nothing")
+/// Whether `placed` holds `point`: the point lies at no positive distance from the shape.
+fn holds(placed: &PlacedShape, point: &Point3<f64>) -> bool {
+    placed.distance_to(&Vertex(*point), (*point, 0.0)) <= 0.0
 }
 
 /// The box every test here measures: 0.4 by 0.2 by 0.1 m.
@@ -222,16 +220,13 @@ fn a_box_mesh_holds_the_inside_of_the_box(tc: TestCase) {
     // Points within the tolerance of a face are left to the surface's rounding.
     tc.assume((0..3).all(|i| (local[i].abs() - h[i]).abs() > TOLERANCE));
     let point = pose * local;
-    assert_eq!(
-        mesh_.contains(&point, none()),
-        box_.contains(&point, none()),
-        "at {local}"
-    );
+    assert_eq!(holds(&mesh_, &point), holds(&box_, &point), "at {local}");
 }
 
 /// A sphere in the open corner of the L clears both of its bars, though it lies inside
 /// their convex hull; a sphere across a bar's face overlaps it, and one wholly inside a
-/// bar lies at a negative distance.
+/// bar lies at a negative distance. The L holds a point inside a bar and none in its open
+/// corner.
 #[test]
 fn an_l_shaped_mesh_leaves_its_open_corner_free() {
     let l = l_mesh();
@@ -251,100 +246,8 @@ fn an_l_shaped_mesh_leaves_its_open_corner_free() {
         (depth + 0.05).abs() < TOLERANCE,
         "a ball wholly inside a bar lies at {depth}"
     );
-    assert!(placed.contains(&Point3::new(0.1, 0.6, 0.5), none()));
-    assert!(!placed.contains(&Point3::new(0.5, 0.5, 0.5), none()));
-    assert!(placed.contains(&Point3::new(0.5, 0.21, 0.5), offset(0.02)));
-}
-
-/// The padding of `offset` meters and no scale.
-fn offset(offset: f64) -> Padding {
-    Padding::new(1.0, offset).expect("a finite offset of 0 or more")
-}
-
-/// A point at a distance from a primitive lies inside it grown by a padding of that
-/// distance, and outside it grown by a smaller one: a padding grows a box and a cylinder
-/// by rounding their edges, as a link's mask grows them.
-#[hegel::test]
-fn a_padding_holds_every_point_that_far_from_a_primitive(tc: TestCase) {
-    let shapes = [
-        Shape::cuboid(SIZE).expect("a box"),
-        Shape::sphere(0.1).expect("a sphere"),
-        Shape::cylinder(0.05, 0.3).expect("a cylinder"),
-    ];
-    let index = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
-    let placed = PlacedShape::new(&shapes[index], tc.draw(poses()));
-    let center = placed.pose() * Point3::origin();
-    let point =
-        center + tc.draw(unit_vectors()) * tc.draw(gs::floats().min_value(0.0).max_value(0.5));
-    let distance = placed.distance_to(&Vertex(point), (point, 0.0));
-    assert!(
-        placed.contains(&point, offset(distance.max(0.0) + TOLERANCE)),
-        "a point {distance} from the shape lies outside a padding of that"
-    );
-    if distance > TOLERANCE {
-        assert!(
-            !placed.contains(&point, offset(distance - TOLERANCE)),
-            "a point {distance} from the shape lies inside a smaller padding"
-        );
-    }
-}
-
-/// A point with a coordinate that is not a finite number lies inside no shape, however
-/// far a padding grows it.
-#[test]
-fn a_point_not_finite_lies_inside_no_shape() {
-    let shapes = [
-        Shape::cuboid(SIZE).expect("a box"),
-        Shape::sphere(0.1).expect("a sphere"),
-        Shape::cylinder(0.05, 0.3).expect("a cylinder"),
-        box_mesh(SIZE),
-    ];
-    for shape in &shapes {
-        let placed = PlacedShape::new(shape, Isometry3::identity());
-        for coordinate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let point = Point3::new(0.0, coordinate, 0.0);
-            assert!(
-                !placed.contains(&point, offset(1e6)),
-                "{:?} holds {point}",
-                shape.kind()
-            );
-        }
-    }
-}
-
-/// A shape scaled about its center holds a point along each of its axes up to the scale
-/// times its own reach and no farther: a box mesh's reach is its box's.
-#[hegel::test]
-fn a_scale_grows_a_shape_about_its_center(tc: TestCase) {
-    let shapes = [
-        Shape::cuboid(SIZE).expect("a box"),
-        Shape::sphere(0.1).expect("a sphere"),
-        Shape::cylinder(0.05, 0.3).expect("a cylinder"),
-        box_mesh(SIZE),
-    ];
-    let index = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
-    let scale = tc.draw(gs::floats().min_value(0.5).max_value(3.0));
-    let padding = Padding::new(scale, 0.0).expect("a positive scale");
-    let pose = tc.draw(poses());
-    let placed = PlacedShape::new(&shapes[index], pose);
-    let half = Vector3::from(SIZE) / 2.0;
-    // The shape's reach along each axis of its own frame.
-    let reach = match shapes[index].kind() {
-        ShapeKind::Box { .. } | ShapeKind::Mesh { .. } => half,
-        ShapeKind::Sphere { radius } => Vector3::repeat(radius),
-        ShapeKind::Cylinder { radius, height } => Vector3::new(radius, radius, height / 2.0),
-    };
-    for (axis, extent) in reach.iter().enumerate() {
-        let along = |share: f64| pose * Point3::from(Vector3::ith(axis, share * scale * extent));
-        assert!(
-            placed.contains(&along(0.99), padding),
-            "axis {axis} at 0.99 of the scale"
-        );
-        assert!(
-            !placed.contains(&along(1.01), padding),
-            "axis {axis} at 1.01 of the scale"
-        );
-    }
+    assert!(holds(&placed, &Point3::new(0.1, 0.6, 0.5)));
+    assert!(!holds(&placed, &Point3::new(0.5, 0.5, 0.5)));
 }
 
 /// A shape's bounds hold every point it holds, and touch it on each side: a box's and a
@@ -364,7 +267,7 @@ fn a_shapes_bounds_hold_it(tc: TestCase) {
     let (center, radius) = placed.bounding_sphere();
     let point =
         center + tc.draw(unit_vectors()) * tc.draw(gs::floats().min_value(0.0).max_value(radius));
-    if placed.contains(&point, none()) {
+    if holds(&placed, &point) {
         assert!(
             (0..3).all(|i| min[i] - TOLERANCE <= point[i] && point[i] <= max[i] + TOLERANCE),
             "{point} lies inside the shape and outside its bounds {min} to {max}"
@@ -534,9 +437,10 @@ fn rounded_bodies_put_their_witnesses_on_their_surfaces_along_the_normal(tc: Tes
     }
 }
 
-/// A shape refuses a dimension that is not a finite length more than 0, and a mesh with
-/// no triangle of area, a corner past its vertices, a vertex that is not finite, or an
-/// edge that does not border two triangles.
+/// A shape refuses a dimension that is not a finite length more than 0, a sphere or a
+/// cylinder whose filter mesh has more than 2^20 vertices, and a mesh with no triangle of
+/// area, a corner past its vertices, a vertex that is not finite, or an edge that does not
+/// border two triangles.
 #[test]
 fn a_shape_refuses_what_it_cannot_be() {
     assert_eq!(
@@ -555,6 +459,19 @@ fn a_shape_refuses_what_it_cannot_be() {
         Shape::cylinder(0.1, -1.0),
         Err(ShapeError::Dimension { .. })
     ));
+    assert_eq!(
+        Shape::sphere(200.0),
+        Err(ShapeError::TooManyVertices(TooManyVertices::Sphere {
+            radius: 200.0
+        }))
+    );
+    assert_eq!(
+        Shape::cylinder(1e-9, 1.0),
+        Err(ShapeError::TooManyVertices(TooManyVertices::Cylinder {
+            radius: 1e-9,
+            length: 1.0
+        }))
+    );
     assert_eq!(
         Shape::mesh(vec![Point3::origin()], Vec::new()),
         Err(ShapeError::EmptyMesh)
@@ -638,7 +555,8 @@ fn a_mirrored_closed_mesh_is_closed() {
         .map(|t| [3 * t, 3 * t + 1, 3 * t + 2])
         .collect();
     let octahedron = Shape::mesh(corners, triangles).expect("a closed mesh");
-    assert!(
-        PlacedShape::new(&octahedron, Isometry3::identity()).contains(&Point3::origin(), none())
-    );
+    assert!(holds(
+        &PlacedShape::new(&octahedron, Isometry3::identity()),
+        &Point3::origin()
+    ));
 }

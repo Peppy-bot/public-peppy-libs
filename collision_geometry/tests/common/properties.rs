@@ -1,12 +1,10 @@
 //! The Hegel generators this crate's property tests draw beyond
 //! `kinematics_properties`: drawn robots dressed in collision elements, mounted on a
-//! continuous joint the chain does not drive, with links the chain's joints do not move,
-//! and paddings.
+//! continuous joint the chain does not drive, with links the chain's joints do not move.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use collision_geometry::chain::Padding;
 use hegel::TestCase;
 use hegel::generators as gs;
 use kinematics_properties::{link_name, placements, unit_vectors};
@@ -15,7 +13,7 @@ use urdf_rs::{
 };
 
 /// A mesh a drawn mesh collision scales: a cube of unit side about its origin.
-pub const CUBE: &str = "cube.stl";
+const CUBE: &str = "cube.stl";
 
 /// A mesh a drawn mesh collision scales: a wedge from a square of side 0.1 at x = 0 to a
 /// point at x = 1, whose vertices' mean lies off the center of its box.
@@ -247,15 +245,4 @@ pub fn dressed(tc: &TestCase, robot: Robot, joints: usize) -> Robot {
         joints,
         ..robot
     }
-}
-
-/// A padding that grows each piece: a scale from 1 to 2 and an offset up to 0.2 m, the
-/// size of a drawn collision element.
-#[hegel::composite]
-pub fn paddings(tc: &TestCase) -> Padding {
-    Padding::new(
-        tc.draw(gs::floats().min_value(1.0).max_value(2.0)),
-        tc.draw(gs::floats().min_value(0.0).max_value(0.2)),
-    )
-    .expect("a drawn padding is valid")
 }

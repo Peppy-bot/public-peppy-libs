@@ -1,20 +1,18 @@
 //! Properties of the voxel map on drawn scenes: what one point does to the voxels of its
 //! ray, what an empty depth sample and a point that is not a number do, what repeated
-//! scans of a still scene make of a surface, the robot cut out where it stands, its
-//! chains and the body fixed around them, the frames a map refuses, the distance field
-//! against a brute-force distance inside the map and outside it, a rendered depth frame
-//! of a box, and a collision object clearing the voxels it intersects or touches, those
-//! it covers in part among them, and no voxel its faces stop short of, a mesh clearing
-//! the voxels each one measured on its own finds, and cutting what the sensor sees of it,
-//! grown by a padding, out of a scan; points that clear their rays and mark nothing; one
-//! update for each voxel of a scan whose rays share voxels, the strongest; and the map's
-//! columns, each voxel's center inside its column, the columns that hold a known voxel,
-//! and the clear of a column.
+//! scans of a still scene make of a surface, a point its filter labels cut out, the
+//! frames a map refuses, the distance field against a brute-force distance inside the
+//! map and outside it, a rendered depth frame of a box, and a collision object clearing
+//! the voxels it intersects or touches, those it covers in part among them, and no voxel
+//! its faces stop short of, a mesh clearing the voxels each one measured on its own
+//! finds; points that clear their rays and mark nothing; one update for each voxel of a
+//! scan whose rays share voxels, the strongest; and the map's columns, each voxel's
+//! center inside its column, the columns that hold a known voxel, and the clear of a
+//! column.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
-use collision_geometry::chain::{BodyGeometry, Padding};
 use collision_geometry::gjk::Vertex;
 use collision_geometry::shapes::{PlacedShape, Shape};
 use control_core::positive_finite::PositiveFinite;
@@ -24,19 +22,16 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
 use occupancy_map::{
-    Bounds, Columns, Cutout, DistanceField, InsertError, Key, KnownColumn, NotANumber, Reading,
-    RobotCutout, Scan, ShapeCutout, TOUCH_M, Voxel, VoxelMap, depth_points,
+    Bounds, Columns, DistanceField, InsertError, Key, KnownColumn, NotANumber, PointLabel, Reading,
+    Scan, ScanFilter, TOUCH_M, Voxel, VoxelMap, depth_points,
 };
 
-#[path = "common/arms.rs"]
-mod arms;
 #[path = "common/ball.rs"]
 mod ball;
 #[path = "common/meshes.rs"]
 mod meshes;
 #[path = "common/slab.rs"]
 mod slab;
-use arms::{LEFT, OPENARM_V2_ARMS, RIGHT};
 use ball::Ball;
 use slab::box_entry;
 
@@ -135,8 +130,13 @@ fn log_odds(map: &VoxelMap, key: Key) -> Option<f32> {
     }
 }
 
-/// Inserts the points a sensor at `sensor` reads, cutting out `cutouts`.
-fn insert(map: &mut VoxelMap, sensor: Transform, points: &[[f32; 3]], cutouts: &[&dyn Cutout]) {
+/// Inserts the points a sensor at `sensor` reads, each labeled by `filter`.
+fn insert(
+    map: &mut VoxelMap,
+    sensor: Transform,
+    points: &[[f32; 3]],
+    filter: Option<&dyn ScanFilter>,
+) {
     let frame = frame();
     map.insert(
         &Scan {
@@ -145,7 +145,7 @@ fn insert(map: &mut VoxelMap, sensor: Transform, points: &[[f32; 3]], cutouts: &
             points,
             max_range_m: range(RANGE_M),
         },
-        cutouts,
+        filter,
     )
     .expect("a scan in the map's frame");
 }
@@ -175,7 +175,7 @@ fn a_ray_clears_what_it_crosses_and_marks_its_hit(tc: TestCase) {
     let sensor = sensor(&tc);
     let p = point(&tc, 0.3, 1.2);
     let mut map = map();
-    insert(&mut map, sensor, &[p], &[]);
+    insert(&mut map, sensor, &[p], None);
     let hit = key_of(&map, &sensor, p);
     let after_one = log_odds(&map, hit).expect("the hit is known");
     assert!(after_one > 0.0, "the hit reads {after_one}");
@@ -190,7 +190,7 @@ fn a_ray_clears_what_it_crosses_and_marks_its_hit(tc: TestCase) {
         .iter()
         .map(|k| log_odds(&map, *k).expect("known"))
         .collect();
-    insert(&mut map, sensor, &[p], &[]);
+    insert(&mut map, sensor, &[p], None);
     assert!(
         log_odds(&map, hit).expect("known") > after_one,
         "the hit did not gain"
@@ -220,8 +220,8 @@ fn a_point_that_is_not_a_finite_number_changes_nothing() {
         center: [0.0; 3],
         radius: f64::MAX,
     };
-    insert(&mut map, sensor, &points, &[]);
-    insert(&mut map, sensor, &points, &[&everywhere]);
+    insert(&mut map, sensor, &points, None);
+    insert(&mut map, sensor, &points, Some(&everywhere));
     assert_eq!(map.known().count(), 0);
 }
 
@@ -279,11 +279,11 @@ fn an_empty_sample_makes_no_point_and_changes_nothing(tc: TestCase) {
     let drawn: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().min_value(1).max_value(8)))
         .map(|_| point(&tc, 0.2, 1.4))
         .collect();
-    insert(&mut map, sensor, &drawn, &[]);
+    insert(&mut map, sensor, &drawn, None);
     let before = voxels(&map);
     let nothing = read(&vec![0; pixels]);
     assert!(nothing.is_empty());
-    insert(&mut map, sensor, &nothing, &[]);
+    insert(&mut map, sensor, &nothing, None);
     assert_eq!(voxels(&map), before);
 }
 
@@ -304,7 +304,7 @@ fn a_point_beyond_the_range_clears_to_the_range_and_marks_nothing(tc: TestCase) 
             points: &[p],
             max_range_m: range(max_range),
         },
-        &[],
+        None,
     )
     .expect("a scan in the map's frame");
     assert_eq!(
@@ -443,11 +443,11 @@ fn points_that_clear_free_their_rays_and_mark_nothing(tc: TestCase) {
     let frame = frame();
     let mut alone = map();
     alone
-        .insert(&scan_of(&frame, sensor, &points, max_range), &[])
+        .insert(&scan_of(&frame, sensor, &points, max_range), None)
         .expect("a scan in the map's frame");
     let mut cleared_alone = map();
     cleared_alone
-        .insert(&scan_of(&frame, sensor, &clearing, max_range), &[])
+        .insert(&scan_of(&frame, sensor, &clearing, max_range), None)
         .expect("a scan in the map's frame");
     let mut with_clearing = map();
     insert_clearing(
@@ -535,7 +535,7 @@ const AXES: [[i32; 3]; 6] = [
 enum Role {
     /// A point that the scan sees.
     Seen,
-    /// A point that the scan sees and a cutout holds.
+    /// A point that the scan sees and its filter labels cut out.
     CutOut,
     /// A point that clears its ray and marks nothing.
     Clearing,
@@ -549,19 +549,29 @@ enum Update {
     CutOut,
 }
 
-/// A cutout that holds the points it lists, in the map's frame, and no other.
+/// A filter that labels the points it lists, in the map's frame, cut out, and every
+/// other a hit.
 struct Listed {
     frame: FrameName,
     points: Vec<[f64; 3]>,
 }
 
-impl Cutout for Listed {
+impl ScanFilter for Listed {
     fn frame(&self) -> &FrameName {
         &self.frame
     }
 
-    fn contains(&self, point: [f64; 3]) -> bool {
-        self.points.contains(&point)
+    fn labels(&self, sensor: &Transform, points: &[[f32; 3]]) -> Vec<PointLabel> {
+        points
+            .iter()
+            .map(|point| {
+                if self.points.contains(&sensor.apply(point.map(f64::from))) {
+                    PointLabel::CutOut
+                } else {
+                    PointLabel::Hit
+                }
+            })
+            .collect()
     }
 }
 
@@ -662,7 +672,7 @@ fn each_voxel_takes_the_strongest_update_of_a_scan_once(tc: TestCase) {
     if clears {
         insert_clearing(&mut map, &scan, &clearing)
     } else {
-        map.insert(&scan, &[&cut])
+        map.insert(&scan, Some(&cut))
     }
     .expect("a scan in the map's frame");
 
@@ -715,10 +725,10 @@ fn each_voxel_takes_the_strongest_update_of_a_scan_once(tc: TestCase) {
     assert_eq!(known, expected);
 }
 
-// A point inside a cut-out shape marks nothing: its voxel takes the lowest
+// A point its filter labels cut out marks nothing: its voxel takes the lowest
 // log-odds, and its ray still clears.
 #[hegel::test]
-fn a_point_inside_a_cutout_marks_nothing(tc: TestCase) {
+fn a_point_cut_out_marks_nothing_and_its_ray_clears(tc: TestCase) {
     let sensor = sensor(&tc);
     let p = point(&tc, 0.3, 1.0);
     let robot = Ball {
@@ -727,152 +737,17 @@ fn a_point_inside_a_cutout_marks_nothing(tc: TestCase) {
         radius: 0.1,
     };
     let mut map = map();
-    insert(&mut map, sensor, &[p], &[&robot]);
+    insert(&mut map, sensor, &[p], Some(&robot));
     assert_eq!(map.occupied().count(), 0);
     let cut = log_odds(&map, key_of(&map, &sensor, p)).expect("the cut-out voxel is known");
     assert_eq!(cut, lowest(), "the cut-out voxel reads {cut}");
     assert!(free_keys(&map).len() > 1, "the ray did not clear");
 }
 
-// A point inside OpenArm's arm grown by a nonzero padding, and just outside
-// the bare arm, is cut out where the robot stands, its root away from the
-// map's origin and turned: it marks nothing, its voxel takes the lowest
-// log-odds, and its ray clears. The bare arm leaves the same point a hit.
-#[hegel::test]
-fn the_padded_robot_is_cut_out_where_it_stands(tc: TestCase) {
-    let side = if tc.draw(gs::booleans()) { LEFT } else { RIGHT };
-    let arm = &OPENARM_V2_ARMS[side];
-    let q = arm
-        .chain()
-        .limits()
-        .map(|limit| tc.draw(gs::floats().min_value(limit.lo).max_value(limit.hi)));
-    let padding = Padding::new(
-        tc.draw(gs::floats().min_value(1.0).max_value(1.2)),
-        tc.draw(gs::floats().min_value(0.02).max_value(0.05)),
-    )
-    .expect("a valid padding");
-    // A tenth of a millimeter past a drawn vertex of a drawn piece, straight
-    // out from the piece's center: outside the bare piece.
-    let placed = arm.place(&q);
-    let pieces: Vec<Vec<Point3<f64>>> = placed
-        .pieces()
-        .map(|(_, piece)| piece.vertices().collect())
-        .collect();
-    let piece = &pieces[tc.draw(gs::integers::<usize>().max_value(pieces.len() - 1))];
-    let vertex = piece[tc.draw(gs::integers::<usize>().max_value(piece.len() - 1))];
-    let center = Point3::from(
-        piece.iter().fold(Vector3::zeros(), |sum, v| sum + v.coords) / piece.len() as f64,
-    );
-    let in_root = vertex + (vertex - center).normalize() * 1e-4;
-    let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
-    let (padded, bare) = (arm.mask(padding), arm.mask(none));
-    let (padded, bare) = (padded.at(&q), bare.at(&q));
-    tc.assume(padded.contains(&in_root) && !bare.contains(&in_root));
-
-    let root = Isometry3::from_parts(
-        Translation3::new(0.4, -0.3, -0.6),
-        UnitQuaternion::from_axis_angle(
-            &Vector3::z_axis(),
-            tc.draw(gs::floats().min_value(-3.0).max_value(3.0)),
-        ),
-    );
-    let in_map = root * in_root;
-    // A sensor half a meter from the point, toward the map's middle.
-    let sensor = Isometry3::from_parts(
-        Translation3::from(in_map.coords - in_map.coords.normalize() * 0.5),
-        UnitQuaternion::from_axis_angle(&Vector3::x_axis(), 0.4),
-    );
-    let reading: [f32; 3] = (sensor.inverse() * in_map).coords.map(|c| c as f32).into();
-    let (frame, sensor, root) = (
-        frame(),
-        Transform::try_from(&sensor).expect("a finite pose"),
-        Transform::try_from(&root).expect("a finite pose"),
-    );
-    let key = map().key(in_map.coords.into()).expect("in the map");
-
-    let mut cut = map();
-    insert(
-        &mut cut,
-        sensor,
-        &[reading],
-        &[&RobotCutout::new(&frame, root, vec![padded])],
-    );
-    assert_eq!(cut.occupied().count(), 0, "the robot marked a voxel");
-    assert_eq!(log_odds(&cut, key), Some(lowest()));
-    assert!(!free_keys(&cut).is_empty(), "the ray did not clear");
-
-    let mut bare_arm = map();
-    insert(
-        &mut bare_arm,
-        sensor,
-        &[reading],
-        &[&RobotCutout::new(&frame, root, vec![bare])],
-    );
-    assert!(bare_arm.is_occupied(key), "the bare arm cut out the point");
-}
-
-/// A robot whose body is a box 20 cm on a side about its root.
-const BOX_BODY: &str = r#"<robot name="box_body">
-    <link name="base">
-      <collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision>
-    </link>
-  </robot>"#;
-
-/// A robot whose body is a box 20 cm on a side 1 m along x from its root.
-const FAR_BOX_BODY: &str = r#"<robot name="far_box_body">
-    <link name="base">
-      <collision><origin xyz="1 0 0"/><geometry><box size="0.2 0.2 0.2"/></geometry></collision>
-    </link>
-  </robot>"#;
-
-// A point inside the body fixed around the robot's chains, the root away from
-// the map's origin, is cut out of a scan by the robot's parts, the first of
-// which, a box 1 m away, does not hold it: it marks nothing and its voxel
-// takes the lowest log-odds. The same scan with nothing cut out marks it.
-#[test]
-fn a_point_inside_the_robots_body_is_cut_out() {
-    let body = BodyGeometry::from_urdf(BOX_BODY, "").expect("a box body");
-    let far = BodyGeometry::from_urdf(FAR_BOX_BODY, "").expect("a box body");
-    let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
-    let (grown, far) = (body.mask(none), far.mask(none));
-    let root = Isometry3::translation(0.4, -0.3, -0.6);
-    let in_map = root * Point3::new(0.05, -0.02, 0.03);
-    // A sensor half a meter from the point, along the map's x axis.
-    let sensor = Isometry3::translation(in_map.x - 0.5, in_map.y, in_map.z);
-    let reading: [f32; 3] = (sensor.inverse() * in_map).coords.map(|c| c as f32).into();
-    let (frame, sensor, root) = (
-        frame(),
-        Transform::try_from(&sensor).expect("a finite pose"),
-        Transform::try_from(&root).expect("a finite pose"),
-    );
-    let key = map().key(in_map.coords.into()).expect("in the map");
-
-    let mut cut = map();
-    insert(
-        &mut cut,
-        sensor,
-        &[reading],
-        &[&RobotCutout::new(
-            &frame,
-            root,
-            vec![far.placed(), grown.placed()],
-        )],
-    );
-    assert_eq!(cut.occupied().count(), 0, "the body marked a voxel");
-    assert_eq!(log_odds(&cut, key), Some(lowest()));
-
-    let mut marked = map();
-    insert(&mut marked, sensor, &[reading], &[]);
-    assert!(
-        marked.is_occupied(key),
-        "a scan with nothing cut out cut the point"
-    );
-}
-
-// A map takes a scan whose sensor stands in its own frame and cutouts in its
+// A map takes a scan whose sensor stands in its own frame and a filter in its
 // own frame, and refuses any other, changing nothing.
 #[test]
-fn a_map_refuses_a_scan_or_a_cutout_in_another_frame() {
+fn a_map_refuses_a_scan_or_a_filter_in_another_frame() {
     let mut map = map();
     let (ours, other) = (frame(), FrameName::parse("camera").expect("a frame name"));
     let points = [[0.0_f32, 0.0, 1.0]];
@@ -882,7 +757,7 @@ fn a_map_refuses_a_scan_or_a_cutout_in_another_frame() {
         points: &points,
         max_range_m: range(RANGE_M),
     };
-    let refused = map.insert(&scan(&other), &[]).unwrap_err();
+    let refused = map.insert(&scan(&other), None).unwrap_err();
     assert_eq!(
         refused,
         InsertError::ScanFrame {
@@ -900,15 +775,21 @@ fn a_map_refuses_a_scan_or_a_cutout_in_another_frame() {
         center: [0.0; 3],
         radius: 0.1,
     };
+    let refused = map.insert(&scan(&ours), Some(&ball)).unwrap_err();
     assert_eq!(
-        map.insert(&scan(&ours), &[&ball]),
-        Err(InsertError::CutoutFrame {
-            cutout: other.clone(),
+        refused,
+        InsertError::FilterFrame {
+            filter: other.clone(),
             map: ours.clone()
-        })
+        }
+    );
+    assert_eq!(
+        refused.to_string(),
+        "a scan's filter stands in frame \"camera\" and the map is in \"map\": place the \
+         filter in \"map\""
     );
     assert_eq!(map.known().count(), 0);
-    map.insert(&scan(&ours), &[]).expect("the map's frame");
+    map.insert(&scan(&ours), None).expect("the map's frame");
     assert!(map.known().count() > 0);
 }
 
@@ -956,7 +837,7 @@ fn a_still_scene_settles_and_a_stray_reading_does_not_undo_it() {
     let sensor = Transform::new(origin, frame_tree::UnitQuaternion::IDENTITY).expect("a pose");
     let points = wall(1.0, 0.3, 0.02);
     for _ in 0..10 {
-        insert(&mut map, sensor, &points, &[]);
+        insert(&mut map, sensor, &points, None);
     }
     let surface: BTreeSet<Key> = points.iter().map(|p| key_of(&map, &sensor, *p)).collect();
     for key in &surface {
@@ -983,7 +864,7 @@ fn a_still_scene_settles_and_a_stray_reading_does_not_undo_it() {
             map.voxel(*key)
         );
     }
-    insert(&mut map, sensor, &[[0.0, 0.0, 1.5]], &[]);
+    insert(&mut map, sensor, &[[0.0, 0.0, 1.5]], None);
     let through = key_of(&map, &sensor, [0.0, 0.0, 1.0]);
     assert!(map.is_occupied(through), "one stray reading undid the wall");
 }
@@ -1002,7 +883,7 @@ fn drawn_map(tc: &TestCase) -> VoxelMap {
         .map(|_| point(tc, 0.3, 1.5))
         .collect();
     let mut map = map();
-    insert(&mut map, Transform::IDENTITY, &points, &[]);
+    insert(&mut map, Transform::IDENTITY, &points, None);
     map
 }
 
@@ -1087,7 +968,7 @@ fn straight_out_from_the_face_the_bound_is_the_distance(tc: TestCase) {
     let hits: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().min_value(1).max_value(6)))
         .map(|_| map.center(on_face(&tc)).map(|c| c as f32))
         .collect();
-    insert(&mut map, Transform::IDENTITY, &hits, &[]);
+    insert(&mut map, Transform::IDENTITY, &hits, None);
     let centers = occupied_centers(&map);
     assert!(!centers.is_empty());
     assert!(
@@ -1199,7 +1080,7 @@ fn a_cap_flattens_the_gradient_where_a_neighbor_reaches_it() {
     let mut map = map();
     let hit = map.key([1.0, 0.0, 0.0]).expect("in the map");
     let point = map.center(hit).map(|c| c as f32);
-    insert(&mut map, Transform::IDENTITY, &[point], &[]);
+    insert(&mut map, Transform::IDENTITY, &[point], None);
     assert_eq!(map.occupied().collect::<Vec<_>>(), vec![hit]);
     let field = DistanceField::of(&map);
     let q = map.center(stepped(hit, 0, 3));
@@ -1344,7 +1225,7 @@ fn a_rendered_box_marks_the_faces_the_camera_sees() {
         .compose(&Transform::try_from(&depth_in_color).expect("a finite pose"));
     let mut map = map();
     for _ in 0..5 {
-        insert(&mut map, sensor, &points, &[]);
+        insert(&mut map, sensor, &points, None);
     }
     let seen: BTreeSet<Key> = hits
         .iter()
@@ -1381,7 +1262,7 @@ fn the_occupied_voxels_in_a_box_are_those_whose_centers_it_holds(tc: TestCase) {
     let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(30));
     let points: Vec<[f32; 3]> = (0..count).map(|_| point(&tc, 0.2, 1.4)).collect();
     let mut map = map();
-    insert(&mut map, sensor, &points, &[]);
+    insert(&mut map, sensor, &points, None);
     let corner = |tc: &TestCase| -> [f64; 3] {
         tc.draw(gs::arrays(gs::floats().min_value(-3.0).max_value(3.0)))
     };
@@ -1408,13 +1289,13 @@ fn the_occupied_voxels_in_a_box_are_those_whose_centers_it_holds(tc: TestCase) {
 fn a_cleared_map_is_an_empty_one() {
     let points = wall(1.0, 0.5, 0.02);
     let mut cleared = map();
-    insert(&mut cleared, Transform::IDENTITY, &points, &[]);
-    insert(&mut cleared, Transform::IDENTITY, &points, &[]);
+    insert(&mut cleared, Transform::IDENTITY, &points, None);
+    insert(&mut cleared, Transform::IDENTITY, &points, None);
     cleared.clear();
     assert_eq!(cleared.known().count(), 0);
-    insert(&mut cleared, Transform::IDENTITY, &points, &[]);
+    insert(&mut cleared, Transform::IDENTITY, &points, None);
     let mut empty = map();
-    insert(&mut empty, Transform::IDENTITY, &points, &[]);
+    insert(&mut empty, Transform::IDENTITY, &points, None);
     assert!(!voxels(&empty).is_empty());
     assert_eq!(voxels(&cleared), voxels(&empty));
 }
@@ -1476,7 +1357,7 @@ fn an_object_clears_the_voxels_it_intersects(tc: TestCase) {
     let sensor = sensor(&tc);
     let points: Vec<[f32; 3]> = (0..60).map(|_| point(&tc, 0.2, 1.5)).collect();
     let mut map = map();
-    insert(&mut map, sensor, &points, &[]);
+    insert(&mut map, sensor, &points, None);
     let occupied: Vec<Key> = map.occupied().collect();
     tc.assume(!occupied.is_empty());
     let at = map.center(
@@ -1531,7 +1412,7 @@ fn an_object_occupies_the_voxels_it_clears(tc: TestCase) {
     let sensor = sensor(&tc);
     let points: Vec<[f32; 3]> = (0..60).map(|_| point(&tc, 0.2, 1.5)).collect();
     let mut scanned = map();
-    insert(&mut scanned, sensor, &points, &[]);
+    insert(&mut scanned, sensor, &points, None);
     let at: [f64; 3] = tc.draw(gs::arrays(gs::floats().min_value(-1.0).max_value(1.0)));
     let shape = object_shape(&tc);
     let placed = PlacedShape::new(
@@ -1558,37 +1439,6 @@ fn an_object_occupies_the_voxels_it_clears(tc: TestCase) {
         assert_eq!(log_odds(&occupied, key), want, "{key:?}");
     }
     assert_eq!(DistanceField::of(&occupied).distance(at), Ok(0.0));
-}
-
-// A point inside a collision object grown by its padding marks nothing, and a point
-// beyond the padding is a hit: the band a ball's padding cuts reaches its radius times
-// the scale less 1, and the offset farther.
-#[hegel::test]
-fn a_point_inside_an_object_marks_nothing(tc: TestCase) {
-    let sensor = sensor(&tc);
-    let p = point(&tc, 0.3, 1.0);
-    let at = Vector3::from(sensor.apply(p.map(f64::from)));
-    let radius: f64 = tc.draw(gs::floats().min_value(VOXEL_M).max_value(0.2));
-    let scale: f64 = tc.draw(gs::floats().min_value(1.0).max_value(1.5));
-    let offset: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.05));
-    let band = radius * (scale - 1.0) + offset;
-    let gap: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.2));
-    tc.assume((gap - band).abs() > 1e-6);
-    let ball = Shape::sphere(radius).expect("a sphere");
-    let center = at + direction(&tc) * (radius + gap);
-    let frame = frame();
-    let object = ShapeCutout {
-        frame: &frame,
-        shape: PlacedShape::new(&ball, Isometry3::translation(center.x, center.y, center.z)),
-        padding: Padding::new(scale, offset).expect("a scale above 0 and an offset of 0 or more"),
-    };
-    let mut map = map();
-    insert(&mut map, sensor, &[p], &[&object]);
-    assert_eq!(
-        map.occupied().count() == 0,
-        gap < band,
-        "a point {gap} m from the object, whose padding cuts a band of {band} m"
-    );
 }
 
 /// The voxels `map` knows.
@@ -1742,7 +1592,7 @@ fn clearing_columns_frees_their_voxels_and_no_other(tc: TestCase) {
     let points: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().min_value(1).max_value(40)))
         .map(|_| point(&tc, 0.2, 1.4))
         .collect();
-    insert(&mut map, sensor, &points, &[]);
+    insert(&mut map, sensor, &points, None);
     assert_eq!(map.frame(), &frame());
     let columns = map.columns();
     let [lowest_key, highest_key] = [[-EDGE_M; 3], [EDGE_M; 3]].map(|corner| {
@@ -1798,7 +1648,7 @@ fn a_cleared_voxel_is_marked_again_by_one_hit() {
     let mut map = map();
     let point = [0.52_f32, 0.21, 0.33];
     for _ in 0..10 {
-        insert(&mut map, Transform::IDENTITY, &[point], &[]);
+        insert(&mut map, Transform::IDENTITY, &[point], None);
     }
     let key = map
         .key(point.map(f64::from))
@@ -1807,7 +1657,7 @@ fn a_cleared_voxel_is_marked_again_by_one_hit() {
     let column = column_of(&map, map.columns(), key);
     map.clear_columns([column]);
     assert_eq!(map.voxel(key), Voxel::Free(one_miss()));
-    insert(&mut map, Transform::IDENTITY, &[point], &[]);
+    insert(&mut map, Transform::IDENTITY, &[point], None);
     assert!(map.is_occupied(key), "{:?}", map.voxel(key));
 }
 
@@ -1831,7 +1681,7 @@ fn the_known_columns_are_the_columns_of_the_known_voxels(tc: TestCase) {
     let points: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().max_value(40)))
         .map(|_| point(&tc, 0.2, 1.4))
         .collect();
-    insert(&mut map, sensor, &points, &[]);
+    insert(&mut map, sensor, &points, None);
     let columns = map.columns();
     let cleared: Vec<[u32; 2]> = (0..tc.draw(gs::integers::<usize>().max_value(5)))
         .map(|_| {
@@ -1866,7 +1716,7 @@ fn a_recentered_map_keeps_the_voxels_its_new_bounds_hold(tc: TestCase) {
     let points: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().min_value(1).max_value(40)))
         .map(|_| point(&tc, 0.2, 1.4))
         .collect();
-    insert(&mut map, sensor, &points, &[]);
+    insert(&mut map, sensor, &points, None);
     let offset: [f64; 3] = tc.draw(gs::arrays(gs::floats().min_value(-1.5).max_value(1.5)));
     let moved = map
         .recentered(Bounds {
