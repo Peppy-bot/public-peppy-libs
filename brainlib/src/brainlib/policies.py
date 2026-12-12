@@ -194,8 +194,11 @@ def _stack_check(before: Any, item: Any, target: Any, after: Any, stacked: Any) 
 def _arm_for_both(item: Any, target: Any) -> str | None:
     """The arm on the target's side when a dry-run plan reaches above both
     the item and the target with it (so that it does not carry the item to
-    a target only the other arm reaches); None lets `skills.pick` choose."""
+    a target only the other arm reaches); None lets `skills.pick` choose,
+    also when that arm's gripper already holds an object."""
     arm = "left_arm" if float(target.center[1]) >= 0 else "right_arm"
+    if any(held["arm"] == arm for held in skills.holding().values()):
+        return None
     down = list(geometry.gripper_down_quaternion(0.0))
     for instance, above in ((item, 0.10), (target, 0.15)):
         point = [float(instance.center[0]), float(instance.center[1]), float(instance.top_z) + above]
@@ -217,7 +220,7 @@ def skills_pick_place(item: Any, target: Any) -> PolicyResult:
     details: dict = {"arm": _arm_for_both(item, target)}
     try:
         details["pick"] = skills.pick(item, arm=details["arm"])
-        details["place"] = skills.place_on(target)
+        details["place"] = skills.place_on(target, arm=details["pick"]["arm"])
     except RobotError as error:
         details["error"] = error.to_wire()
         return PolicyResult(name, "failed", f"{error.operation} failed: {error.message}", details)
