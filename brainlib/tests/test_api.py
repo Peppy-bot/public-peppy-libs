@@ -2,6 +2,8 @@
 worker's cell semantics, with a recording transport instead of a container."""
 
 import io
+import os
+import threading
 
 import numpy as np
 import pytest
@@ -276,6 +278,7 @@ def test_pipe_transport_matches_replies_and_raises_robot_errors():
     replies.seek(0)
     requests = io.BytesIO()
     transport = api.PipeTransport(replies, requests)
+    transport.set_cell_runs(True)
     value = transport.call("robot.capture", {"camera": "chest"})
     assert value["rgb"].shape == (2, 2, 3)
     with pytest.raises(RobotError) as caught:
@@ -287,6 +290,62 @@ def test_pipe_transport_matches_replies_and_raises_robot_errors():
     requests.seek(0)
     sent = [protocol.read_message(requests) for _ in range(3)]
     assert [(m["id"], m["op"]) for m in sent] == [(1, "robot.capture"), (2, "robot.move_gripper"), (3, "robot.state")]
+
+
+def test_a_call_after_its_cell_ended_is_refused_and_the_next_cell_gets_its_replies():
+    # A thread a cell started calls after the cell ended: between cells the
+    # worker reads the pipe itself, so the call is refused at once without a
+    # write, and the next cell's call still gets its reply.
+    replies = io.BytesIO()
+    protocol.write_message(replies, protocol.reply_result(1, "the next cell's state"))
+    replies.seek(0)
+    requests = io.BytesIO()
+    transport = api.PipeTransport(replies, requests)
+    late = threading.Event()
+    outcome: dict = {}
+
+    def poll():
+        late.wait()
+        try:
+            outcome["value"] = transport.call("robot.state", {})
+        except RobotError as error:
+            outcome["error"] = error
+
+    transport.set_cell_runs(True)
+    thread = threading.Thread(target=poll)
+    thread.start()
+    transport.set_cell_runs(False)
+    late.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    error = outcome["error"]
+    assert (error.outcome, error.failure_kind) == ("blocked", "not_allowed") and "no cell runs" in error.message
+    assert requests.getvalue() == b""
+    transport.set_cell_runs(True)
+    assert transport.call("robot.state", {}) == "the next cell's state"
+    requests.seek(0)
+    assert protocol.read_message(requests)["id"] == 1
+
+
+def test_a_cell_ends_only_after_a_call_in_flight_has_its_reply():
+    host_read, worker_write = os.pipe()
+    worker_read, host_write = os.pipe()
+    with os.fdopen(worker_read, "rb") as from_host, os.fdopen(worker_write, "wb") as to_host, \
+            os.fdopen(host_read, "rb") as requests, os.fdopen(host_write, "wb") as replies:
+        transport = api.PipeTransport(from_host, to_host)
+        transport.set_cell_runs(True)
+        outcome: dict = {}
+        caller = threading.Thread(target=lambda: outcome.update(value=transport.call("robot.state", {})))
+        caller.start()
+        request = protocol.read_message(requests)
+        ended = threading.Event()
+        ender = threading.Thread(target=lambda: (transport.set_cell_runs(False), ended.set()))
+        ender.start()
+        assert not ended.wait(0.2), "the cell's end was recorded while a call waited for its reply"
+        protocol.write_message(replies, protocol.reply_result(request["id"], "state"))
+        caller.join(timeout=5)
+        ender.join(timeout=5)
+        assert ended.is_set() and outcome["value"] == "state"
 
 
 # The worker's cell semantics, in-process
