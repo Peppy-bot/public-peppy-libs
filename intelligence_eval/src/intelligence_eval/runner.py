@@ -62,13 +62,6 @@ DEFAULT_MAX_WALL_S = 900.0
 OUTER_GRACE_S = 120.0
 # The first event of a task (task_starts) comes as soon as its run started.
 START_WAIT_S = 60.0
-# Whether the last task of the director on each robot ended stopped (an
-# abort, a call the evaluator closed, the director's watchdog), in this
-# process. The director remembers a stopped task: the next task's first
-# observation keeps the arms still and checks the hands, so an episode that
-# starts after one is recorded as such (`after_stopped_task`; None for the
-# first task of a process on a robot, whose earlier task is unknown).
-_STOPPED_BEFORE: dict[str, bool] = {}
 STOP_WAIT_S = 90.0
 SETTLE_AFTER_END_S = 2.0
 STABILITY_WINDOW_S = 1.0
@@ -471,7 +464,10 @@ async def run_episode(sim: Sim, robot: McpClient, brain: TaskClient | None, fami
         "status": "running",
         "infrastructure_failure": None,
         "timings": {},
-        "after_stopped_task": _STOPPED_BEFORE.get(config.robot) if config.system == "brain" else None,
+        # Whether the director's first look of the task kept the arms still and
+        # checked the hands (its after-stop warning), from the task's record;
+        # None without a record.
+        "after_stop": None,
     }
     started = time.monotonic()
     stage = "prepare"
@@ -607,7 +603,6 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
     stop_watch.set()
     task_ends = follow.pop("task_ends")
     record["brain"] = {**follow, "events_file": str(events_path), "failure": answer.failure if answer is not None else None}
-    succeeded = "success" in ((task_ends or {}).get("outcome"), ((answer.result if answer else None) or {}).get("outcome"))
     record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
     record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
     if disruption_task is not None:
@@ -615,12 +610,12 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
     if answer is None and follow["task_id"] is None:
         record["status"] = "infrastructure_failure"
         record["infrastructure_failure"] = {"stage": "brain_start", "message": follow["stream_error"]}
-        remember_stop(config.robot, record["brain"], succeeded)
         return None
     # Only a success answers the result record; every goal gives it in its
     # last event, a failed one (a verdict other than success) there alone.
     result = (answer.result if answer is not None else None) or task_ends
     record["brain"]["result"] = result
+    record["after_stop"] = (result or {}).get("after_stop")
     if result is not None or (answer is not None and answer.task_over):
         record["brain"]["status"] = "finished"
     else:
@@ -630,36 +625,12 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
         record["brain"]["status"] = "ended" if over else "running"
         why = follow["stream_error"] or ((answer.failure or {}).get("message") if answer is not None else None)
         record["brain"]["result_missing"] = f"the call ended before task_ends ({why}): the task's result is missing, and the task " + ("ended" if over else "still runs after its abort")
-    remember_stop(config.robot, record["brain"], succeeded)
     failure = record["brain"]["failure"] or {}
     if failure.get("failure_kind") in NOT_STARTED_KINDS:
         # The director never moved the robot: an infrastructure failure, not the director's.
         record["status"] = "infrastructure_failure"
         record["infrastructure_failure"] = {"stage": NOT_STARTED_STAGE[failure["failure_kind"]], "message": str(failure.get("message"))[:400]}
     return record["brain"]["status"] != "finished"
-
-
-def remember_stop(robot: str, brain: dict, succeeded: bool) -> None:
-    """As the director does: a stopped task warns the tasks after it on the
-    robot, until one of them succeeds; the first task of this process may
-    have been warned too (the director warns its first task)."""
-    _STOPPED_BEFORE[robot] = task_was_stopped(brain) or (_STOPPED_BEFORE.get(robot) is not False and not succeeded)
-
-
-def task_was_stopped(brain: dict) -> bool:
-    """Whether a director task ended stopped, or may have: the evaluator
-    aborted it or closed its call, it failed with `task_stopped` or
-    `task_error` (an internal error stops the robot as a stop does), or its
-    call broke before its end (a closed call cancels the task). A goal that
-    the endpoint refused before it ran started no task."""
-    failure = brain.get("failure") or {}
-    refused_before_start = brain.get("task_id") is None and failure.get("outcome") == "refused"
-    return (
-        bool(brain.get("stopped_by_evaluator"))
-        or failure.get("failure_kind") in ("task_stopped", "task_error")
-        or "the evaluator closed the call" in str(brain.get("stream_error") or "")
-        or (bool(brain.get("result_missing")) and not refused_before_start)
-    )
 
 
 async def run_suite(

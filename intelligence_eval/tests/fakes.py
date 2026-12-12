@@ -126,8 +126,9 @@ class FakeDirector:
 
     TASK = "t-1"
 
-    def __init__(self, outcome: str = "success", events: list[dict] | None = None, on_start=None, hold: bool = False, failure: str | None = None):
+    def __init__(self, outcome: str = "success", events: list[dict] | None = None, on_start=None, hold: bool = False, failure: str | None = None, after_stop: bool | None = None):
         self.outcome = outcome
+        self.after_stop = after_stop
         self.events = events or []
         self.on_start = on_start
         self.failure = failure
@@ -152,6 +153,7 @@ class FakeDirector:
             "time_to_first_motion_s": 3.0,
             "model": {"calls": 2, "director_model": "fake-model", "director_usage": {"input_tokens": 10}, "vlm_usage": {}, "cost_usd": 0.01},
             "gateway": {"robot_actions": 3, "failures": {}},
+            **({} if self.after_stop is None else {"after_stop": self.after_stop}),
         }
 
     def answer(self) -> dict:

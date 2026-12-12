@@ -412,67 +412,15 @@ async def test_layout_from_without_an_accepted_layout_is_an_infrastructure_failu
     assert record["infrastructure_failure"]["stage"] == "layout_from" and "does not exist" in record["infrastructure_failure"]["message"]
 
 
-async def test_an_episode_after_an_internal_error_or_a_broken_call_counts_as_warned(tmp_path, monkeypatch):
-    from intelligence_eval import runner
-
-    monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
-    errored = FakeDirector(failure="task_error")
-    broken = FakeDirector()
-    break_after(broken, 1)
-    for ending in (errored, broken):
-        runner._STOPPED_BEFORE.clear()
-        async with FakeDirector(outcome="success").client() as client:
-            await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
-        async with ending.client() as client:
-            ended = await run_episode(FakeSim(), FakeRobot(), client, "T1", 1, config(tmp_path, max_wall_s=600))
-        async with FakeDirector(outcome="success").client() as client:
-            after = await run_episode(FakeSim(), FakeRobot(), client, "T1", 2, config(tmp_path))
-        assert (ended["after_stopped_task"], after["after_stopped_task"]) == (False, True)
-
-
-async def test_a_run_the_endpoint_refused_before_a_task_is_no_stop(tmp_path, monkeypatch):
-    from intelligence_eval import runner
-
-    monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
-    refused = FakeDirector()
-
-    async def leased(request_id, token):
-        failure = {"outcome": "refused", "failure_kind": "leased", "message": "leased by s9"}
-        answer = {"resultType": "complete", "content": [{"type": "text", "text": failure["message"]}], "structuredContent": failure, "isError": True}
-        yield ("event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": request_id, "result": answer}) + "\n\n").encode()
-
-    refused._run = leased
-    runner._STOPPED_BEFORE.clear()
-    async with FakeDirector(outcome="success").client() as client:
-        await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
-    async with refused.client() as client:
-        await run_episode(FakeSim(), FakeRobot(), client, "T1", 1, config(tmp_path, max_wall_s=600))
-    async with FakeDirector(outcome="success").client() as client:
-        after = await run_episode(FakeSim(), FakeRobot(), client, "T1", 2, config(tmp_path))
-    assert after["after_stopped_task"] is False
-
-
-async def test_an_episode_after_a_stopped_task_is_recorded_and_read_apart(tmp_path):
-    from intelligence_eval import runner
-
-    runner._STOPPED_BEFORE.clear()
-    stopped = FakeDirector(hold=True)
-    async with stopped.client() as client:
-        first = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path, max_wall_s=0))
-    failed = FakeDirector(outcome="failed")
-    async with failed.client() as client:
+async def test_the_record_copies_the_directors_after_stop_and_report_reads_it_apart(tmp_path):
+    warned, plain = FakeDirector(after_stop=True), FakeDirector(after_stop=False)
+    async with warned.client() as client:
+        first = await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
+    async with plain.client() as client:
         second = await run_episode(FakeSim(), FakeRobot(), client, "T1", 1, config(tmp_path))
-    ended = FakeDirector(outcome="success")
-    async with ended.client() as client:
-        third = await run_episode(FakeSim(), FakeRobot(), client, "T1", 2, config(tmp_path))
-        fourth = await run_episode(FakeSim(), FakeRobot(), client, "T1", 3, config(tmp_path))
-    assert [record["after_stopped_task"] for record in (first, second, third, fourth)] == [None, True, True, False]
+    async with FakeDirector().client() as client:
+        older = await run_episode(FakeSim(), FakeRobot(), client, "T1", 2, config(tmp_path))
+    assert [record["after_stop"] for record in (first, second, older)] == [True, False, None]
     summary = write_summary(tmp_path, {"label": "test"})
-    assert summary["after_stopped_task"] == ["T1-s1", "T1-s2"]
-    runner._STOPPED_BEFORE.clear()
-    async with failed.client() as client:
-        unknown = await run_episode(FakeSim(), FakeRobot(), client, "T1", 4, config(tmp_path))
-        warned = await run_episode(FakeSim(), FakeRobot(), client, "T1", 5, config(tmp_path))
-    assert (unknown["after_stopped_task"], warned["after_stopped_task"]) == (None, True)
-
-    assert "Episodes that started after a stopped task on the robot" in (tmp_path / "summary.md").read_text()
+    assert summary["after_stop"] == ["T1-s0"]
+    assert "Episodes with the director's after-stop warning" in (tmp_path / "summary.md").read_text()
