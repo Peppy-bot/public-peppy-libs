@@ -607,10 +607,7 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
     stop_watch.set()
     task_ends = follow.pop("task_ends")
     record["brain"] = {**follow, "events_file": str(events_path), "failure": answer.failure if answer is not None else None}
-    # As the director does: a stopped task warns the tasks after it, until one of them succeeds; the
-    # first task of this process may have been warned too (the director warns its first task).
     succeeded = "success" in ((task_ends or {}).get("outcome"), ((answer.result if answer else None) or {}).get("outcome"))
-    _STOPPED_BEFORE[config.robot] = task_was_stopped(record["brain"]) or (_STOPPED_BEFORE.get(config.robot) is not False and not succeeded)
     record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
     record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
     if disruption_task is not None:
@@ -618,6 +615,7 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
     if answer is None and follow["task_id"] is None:
         record["status"] = "infrastructure_failure"
         record["infrastructure_failure"] = {"stage": "brain_start", "message": follow["stream_error"]}
+        remember_stop(config.robot, record["brain"], succeeded)
         return None
     # Only a success answers the result record; every goal gives it in its
     # last event, a failed one (a verdict other than success) there alone.
@@ -632,6 +630,7 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
         record["brain"]["status"] = "ended" if over else "running"
         why = follow["stream_error"] or ((answer.failure or {}).get("message") if answer is not None else None)
         record["brain"]["result_missing"] = f"the call ended before task_ends ({why}): the task's result is missing, and the task " + ("ended" if over else "still runs after its abort")
+    remember_stop(config.robot, record["brain"], succeeded)
     failure = record["brain"]["failure"] or {}
     if failure.get("failure_kind") in NOT_STARTED_KINDS:
         # The director never moved the robot: an infrastructure failure, not the director's.
@@ -640,12 +639,25 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
     return record["brain"]["status"] != "finished"
 
 
+def remember_stop(robot: str, brain: dict, succeeded: bool) -> None:
+    """As the director does: a stopped task warns the tasks after it on the
+    robot, until one of them succeeds; the first task of this process may
+    have been warned too (the director warns its first task)."""
+    _STOPPED_BEFORE[robot] = task_was_stopped(brain) or (_STOPPED_BEFORE.get(robot) is not False and not succeeded)
+
+
 def task_was_stopped(brain: dict) -> bool:
-    """Whether a director task ended stopped, which the director remembers
-    for the tasks after it on the robot until one succeeds: the evaluator
-    aborted it or closed its call, or it failed with `task_stopped`."""
+    """Whether a director task ended stopped, or may have: the evaluator
+    aborted it or closed its call, it failed with `task_stopped` or
+    `task_error` (an internal error stops the robot as a stop does), or its
+    call broke before its end (a closed call cancels the task)."""
     failure = brain.get("failure") or {}
-    return bool(brain.get("stopped_by_evaluator")) or failure.get("failure_kind") == "task_stopped" or "the evaluator closed the call" in str(brain.get("stream_error") or "")
+    return (
+        bool(brain.get("stopped_by_evaluator"))
+        or failure.get("failure_kind") in ("task_stopped", "task_error")
+        or "the evaluator closed the call" in str(brain.get("stream_error") or "")
+        or bool(brain.get("result_missing"))
+    )
 
 
 async def run_suite(

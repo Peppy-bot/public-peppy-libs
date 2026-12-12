@@ -412,6 +412,24 @@ async def test_layout_from_without_an_accepted_layout_is_an_infrastructure_failu
     assert record["infrastructure_failure"]["stage"] == "layout_from" and "does not exist" in record["infrastructure_failure"]["message"]
 
 
+async def test_an_episode_after_an_internal_error_or_a_broken_call_counts_as_warned(tmp_path, monkeypatch):
+    from intelligence_eval import runner
+
+    monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
+    errored = FakeDirector(failure="task_error")
+    broken = FakeDirector()
+    break_after(broken, 1)
+    for ending in (errored, broken):
+        runner._STOPPED_BEFORE.clear()
+        async with FakeDirector(outcome="success").client() as client:
+            await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
+        async with ending.client() as client:
+            ended = await run_episode(FakeSim(), FakeRobot(), client, "T1", 1, config(tmp_path, max_wall_s=600))
+        async with FakeDirector(outcome="success").client() as client:
+            after = await run_episode(FakeSim(), FakeRobot(), client, "T1", 2, config(tmp_path))
+        assert (ended["after_stopped_task"], after["after_stopped_task"]) == (False, True)
+
+
 async def test_an_episode_after_a_stopped_task_is_recorded_and_read_apart(tmp_path):
     from intelligence_eval import runner
 
@@ -434,4 +452,5 @@ async def test_an_episode_after_a_stopped_task_is_recorded_and_read_apart(tmp_pa
         unknown = await run_episode(FakeSim(), FakeRobot(), client, "T1", 4, config(tmp_path))
         warned = await run_episode(FakeSim(), FakeRobot(), client, "T1", 5, config(tmp_path))
     assert (unknown["after_stopped_task"], warned["after_stopped_task"]) == (None, True)
+
     assert "Episodes that started after a stopped task on the robot" in (tmp_path / "summary.md").read_text()
