@@ -650,13 +650,15 @@ def task_was_stopped(brain: dict) -> bool:
     """Whether a director task ended stopped, or may have: the evaluator
     aborted it or closed its call, it failed with `task_stopped` or
     `task_error` (an internal error stops the robot as a stop does), or its
-    call broke before its end (a closed call cancels the task)."""
+    call broke before its end (a closed call cancels the task). A goal that
+    the endpoint refused before it ran started no task."""
     failure = brain.get("failure") or {}
+    refused_before_start = brain.get("task_id") is None and failure.get("outcome") == "refused"
     return (
         bool(brain.get("stopped_by_evaluator"))
         or failure.get("failure_kind") in ("task_stopped", "task_error")
         or "the evaluator closed the call" in str(brain.get("stream_error") or "")
-        or bool(brain.get("result_missing"))
+        or (bool(brain.get("result_missing")) and not refused_before_start)
     )
 
 

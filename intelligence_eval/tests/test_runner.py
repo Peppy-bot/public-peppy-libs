@@ -430,6 +430,28 @@ async def test_an_episode_after_an_internal_error_or_a_broken_call_counts_as_war
         assert (ended["after_stopped_task"], after["after_stopped_task"]) == (False, True)
 
 
+async def test_a_run_the_endpoint_refused_before_a_task_is_no_stop(tmp_path, monkeypatch):
+    from intelligence_eval import runner
+
+    monkeypatch.setattr(runner, "RESULT_POLL_S", 0.0)
+    refused = FakeDirector()
+
+    async def leased(request_id, token):
+        failure = {"outcome": "refused", "failure_kind": "leased", "message": "leased by s9"}
+        answer = {"resultType": "complete", "content": [{"type": "text", "text": failure["message"]}], "structuredContent": failure, "isError": True}
+        yield ("event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": request_id, "result": answer}) + "\n\n").encode()
+
+    refused._run = leased
+    runner._STOPPED_BEFORE.clear()
+    async with FakeDirector(outcome="success").client() as client:
+        await run_episode(FakeSim(), FakeRobot(), client, "T1", 0, config(tmp_path))
+    async with refused.client() as client:
+        await run_episode(FakeSim(), FakeRobot(), client, "T1", 1, config(tmp_path, max_wall_s=600))
+    async with FakeDirector(outcome="success").client() as client:
+        after = await run_episode(FakeSim(), FakeRobot(), client, "T1", 2, config(tmp_path))
+    assert after["after_stopped_task"] is False
+
+
 async def test_an_episode_after_a_stopped_task_is_recorded_and_read_apart(tmp_path):
     from intelligence_eval import runner
 
