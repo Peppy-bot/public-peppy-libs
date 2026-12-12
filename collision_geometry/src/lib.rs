@@ -19,7 +19,8 @@
 //!   draws it into a depth image, meshed by geometric_shapes and, for a robot link's
 //!   mesh, its vertices merged within 0.1 mm, each vertex with its normal. Each piece of
 //!   a chain and of a part it carries holds the mesh of its element, each link of the
-//!   body the meshes of its elements, and each shape its own.
+//!   body the meshes of its elements, and each shape its own, built the first time it is
+//!   asked for.
 //! - [`urdf_collision`], [`stl`] and [`hull`] read the collision elements of a URDF
 //!   (meshes, boxes, cylinders and spheres) and build the exact convex hull of a point
 //!   cloud.

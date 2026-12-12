@@ -677,7 +677,8 @@ refusals (`SceneError`), each `rejected` but a link whose pose is not known yet
   places an object at a new pose; "remove" drops every pair that names the object.
   Refused: an empty id, an id that names a link or `"occupancy_map"`, an unknown id for
   "move" or "remove", an attached object, an add of no shape, and a shape that cannot be
-  built, an open mesh among them. A shape's pose is read by `control_core`'s one parse of
+  built, an open mesh and a sphere or a cylinder whose filter mesh has more than 2^20
+  vertices among them (`collision_geometry::filter_mesh::TooManyVertices`). A shape's pose is read by `control_core`'s one parse of
   the contracts' geometry (`pose_from_parts`): its position finite, and its orientation
   normalized where its squared norm lies within 0.01 of 1, the tolerance of tf2's buffer,
   and refused otherwise. MoveIt removes every object for a "remove" of an empty id; this
