@@ -8,7 +8,7 @@ import asyncio
 from collections import deque
 
 import pytest
-from conftest import QUIET_CARRY, QUIET_GRAB, records_of
+from conftest import HALT, QUIET_CARRY, QUIET_GRAB, records_of
 from fake_peppygen import limb_states_message
 from test_scripted import DOWN, GRASP, HELD, LIFT, PRE, FakeClock, FakeRobot, cup, gripped, holding, snapshot_after_the_lift
 
@@ -274,11 +274,17 @@ async def test_a_grab_that_fails_after_the_arm_moved_does_not_open_the_jaws_wide
     )
 
 
-async def test_a_run_a_stop_ended_retreats_from_nothing():
-    manipulator, robot, store = await started()
-    robot.runs.append(PathResult(MoveEnd.CANCELLED, "stopped: the operator asked"))
+@pytest.mark.parametrize("ran", [
+    PathResult(MoveEnd.CANCELLED, "stopped: the operator asked"),
+    PathResult(MoveEnd.REFUSED, HALT, "halted"),
+])
+async def test_a_run_a_stop_or_a_halt_ended_retreats_from_nothing(ran):
+    """The jaws stood closed before the grab: a run that failed would put
+    them back, and one that a stop or a halt ended puts nothing back."""
+    manipulator, robot, store = await started(jaws=0.0)
+    robot.runs.append(ran)
     outcome = await manipulator.grab(cup(), LEFT, 0.0, CancelToken(), QUIET_GRAB)
-    assert outcome == Outcome(False, "stopped: the operator asked")
+    assert outcome == Outcome(False, ran.message)
     assert robot.calls[-2:] == [THE_RUN, ("remove", "brain/cup_1-t0")]
 
 

@@ -4,15 +4,20 @@
 //! walls, a shape grown by a padding holds the points that far from it and no farther
 //! and a scaled shape the points its scale reaches, a point that is not finite lies in
 //! no shape, a shape's bounds hold it, a mesh whose mirrored half meets the other at
-//! -0.0 is closed, and a shape refuses what it cannot be, an open mesh among them.
+//! -0.0 is closed, two rounded convex bodies put each witness on its rounded surface and
+//! the witnesses apart by their distance along the normal, and a shape refuses what it
+//! cannot be, an open mesh among them.
 
 use collision_geometry::chain::Padding;
-use collision_geometry::gjk::Vertex;
-use collision_geometry::nalgebra::{Isometry3, Point3, Vector3};
+use collision_geometry::gjk::{self, EPA_TOL, Hull, Placed, Vertex};
+use collision_geometry::hull::{ConvexHull, exact_hull};
+use collision_geometry::nalgebra::{
+    Isometry3, Point3, Translation3, Unit, UnitQuaternion, Vector3,
+};
 use collision_geometry::shapes::{PlacedShape, Shape, ShapeError, ShapeKind};
 use hegel::TestCase;
 use hegel::generators as gs;
-use kinematics_properties::{TOLERANCE, poses, unit_vectors};
+use kinematics_properties::{TOLERANCE, points, poses, rotations, unit_vectors};
 
 /// The padding that grows nothing.
 fn none() -> Padding {
@@ -22,17 +27,21 @@ fn none() -> Padding {
 /// The box every test here measures: 0.4 by 0.2 by 0.1 m.
 const SIZE: [f64; 3] = [0.4, 0.2, 0.1];
 
+/// The corners of the box of half sides `half` about the origin.
+fn box_corners(half: Vector3<f64>) -> Vec<Point3<f64>> {
+    (0..8)
+        .map(|i| {
+            let side = |bit: usize, h: f64| if i & bit == 0 { -h } else { h };
+            Point3::new(side(1, half.x), side(2, half.y), side(4, half.z))
+        })
+        .collect()
+}
+
 /// The box of `size` as a mesh of twelve triangles, each corner repeated per triangle
 /// as an STL file holds it.
 fn box_mesh(size: [f64; 3]) -> Shape {
-    let h = Vector3::from(size) / 2.0;
-    let corner = |i: usize| {
-        Point3::new(
-            if i & 1 == 0 { -h.x } else { h.x },
-            if i & 2 == 0 { -h.y } else { h.y },
-            if i & 4 == 0 { -h.z } else { h.z },
-        )
-    };
+    let box_ = box_corners(Vector3::from(size) / 2.0);
+    let corner = |i: usize| box_[i];
     // Two triangles per face, wound outward.
     let faces: [[usize; 4]; 6] = [
         [0, 2, 3, 1],
@@ -415,6 +424,112 @@ fn a_shapes_bounds_hold_it(tc: TestCase) {
             "axis {i}: the shape spans {low} to {high}, its bounds {} to {}",
             min[i],
             max[i]
+        );
+    }
+}
+
+/// The smallest half side of a drawn box core.
+const MIN_HALF_SIDE: f64 = 0.01;
+/// The largest half side of a drawn box core.
+const MAX_HALF_SIDE: f64 = 0.3;
+/// The farthest a drawn point of a polytope core lies from its center on each axis.
+const CLOUD_REACH: f64 = 0.3;
+/// The points drawn for a polytope core beside its seed tetrahedron.
+const CLOUD_POINTS: usize = 6;
+/// The reach of the seed tetrahedron of a polytope core on each axis, which makes every
+/// drawn cloud a solid.
+const SEED_REACH: f64 = 0.02;
+/// The largest rounding radius of a drawn body: a few centimeters.
+const MAX_ROUNDING: f64 = 0.05;
+/// The deepest overlap of two drawn bodies' projections on the drawn direction.
+const MAX_DEPTH: f64 = 0.2;
+/// The widest gap between two drawn bodies' projections on the drawn direction.
+const MAX_CLEARANCE: f64 = 0.1;
+
+/// The core of a drawn rounded body about its origin: a box, a polytope through drawn
+/// points about a small tetrahedron, or a single point, which its rounding makes a
+/// sphere.
+#[hegel::composite]
+fn cores(tc: &TestCase) -> ConvexHull {
+    match tc.draw(gs::integers::<usize>().min_value(0).max_value(2)) {
+        0 => {
+            let half = tc.draw(gs::arrays(
+                gs::floats()
+                    .min_value(MIN_HALF_SIDE)
+                    .max_value(MAX_HALF_SIDE),
+            ));
+            exact_hull(&box_corners(Vector3::from(half))).expect("a box's hull")
+        }
+        1 => {
+            let seed = [
+                [1.0, 1.0, 1.0],
+                [1.0, -1.0, -1.0],
+                [-1.0, 1.0, -1.0],
+                [-1.0, -1.0, 1.0],
+            ]
+            .map(|corner| Point3::from(Vector3::from(corner) * SEED_REACH));
+            let cloud: Vec<Point3<f64>> = seed
+                .into_iter()
+                .chain((0..CLOUD_POINTS).map(|_| Point3::from(tc.draw(points()) * CLOUD_REACH)))
+                .collect();
+            exact_hull(&cloud).expect("a solid's hull")
+        }
+        _ => ConvexHull {
+            vertices: vec![Point3::origin()],
+            faces: Vec::new(),
+            planes: Vec::new(),
+        },
+    }
+}
+
+/// A rounding radius from 0 to `MAX_ROUNDING`.
+fn roundings() -> gs::FloatGenerator<f64> {
+    gs::floats().min_value(0.0).max_value(MAX_ROUNDING)
+}
+
+/// Two rounded convex bodies, placed so that their projections on a drawn direction lie
+/// a drawn gap apart, from deep overlap through shallow to clear, put each witness on its
+/// rounded surface, its rounding radius from its core, and the witnesses apart by their
+/// distance along the normal, whenever the query has a normal.
+#[hegel::test]
+fn rounded_bodies_put_their_witnesses_on_their_surfaces_along_the_normal(tc: TestCase) {
+    let (core_a, core_b) = (tc.draw(cores()), tc.draw(cores()));
+    let (radius_a, radius_b) = (tc.draw(roundings()), tc.draw(roundings()));
+    let body = |core: &ConvexHull, radius: f64| Hull::new(core, radius).expect("a rounded body");
+    let (a, b) = (body(&core_a, radius_a), body(&core_b, radius_b));
+    let pose_a = tc.draw(poses());
+    let toward_b = Unit::new_normalize(tc.draw(unit_vectors()));
+    let gap = tc.draw(gs::floats().min_value(-MAX_DEPTH).max_value(MAX_CLEARANCE));
+    // b turned and centered on a, then moved along `toward_b` until the projections lie
+    // `gap` apart.
+    let concentric = Isometry3::from_parts(
+        pose_a.translation,
+        UnitQuaternion::from_rotation_matrix(&tc.draw(rotations())),
+    );
+    let projections_apart = gjk::separation_along(
+        &Placed::new(&a, pose_a),
+        &Placed::new(&b, concentric),
+        &toward_b,
+    );
+    let pose_b = Translation3::from(toward_b.into_inner() * (gap - projections_apart)) * concentric;
+    let r = gjk::distance(&Placed::new(&a, pose_a), &Placed::new(&b, pose_b));
+    let Some(normal) = r.normal else {
+        return;
+    };
+    let miss = (r.on_a - r.on_b - normal.into_inner() * r.distance).norm();
+    assert!(
+        miss < EPA_TOL,
+        "the witnesses miss the distance along the normal by {miss}: {r:?}"
+    );
+    for (name, witness, core, pose, radius) in [
+        ("a", r.on_a, &core_a, pose_a, radius_a),
+        ("b", r.on_b, &core_b, pose_b, radius_b),
+    ] {
+        let bare = body(core, 0.0);
+        let from_core = gjk::distance(&Vertex(witness), &Placed::new(&bare, pose)).distance;
+        assert!(
+            (from_core - radius).abs() < EPA_TOL,
+            "the witness on {name} lies {from_core} from its core, rounded by {radius}: {r:?}"
         );
     }
 }

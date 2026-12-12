@@ -47,6 +47,9 @@ impl fmt::Display for ColorEncoding {
 /// The encoding of a depth frame: one little-endian u16 sample per pixel.
 pub const DEPTH_ENCODING: &str = "z16";
 
+/// The bytes of one z16 sample.
+const SAMPLE_BYTES: usize = 2;
+
 /// A depth frame whose length is its size's: one little-endian u16 sample per
 /// pixel, row by row from the top left.
 #[derive(Debug)]
@@ -62,7 +65,9 @@ pub struct DepthFrameSizeError {
     bytes: usize,
     width: u32,
     height: u32,
-    expected: usize,
+    /// The length of a frame of the size, in a type that holds the length of every
+    /// size a header carries.
+    expected: u128,
 }
 
 impl fmt::Display for DepthFrameSizeError {
@@ -85,8 +90,8 @@ impl std::error::Error for DepthFrameSizeError {}
 impl<'a> DepthFrame<'a> {
     /// `bytes` as a `width` by `height` frame.
     pub fn parse(bytes: &'a [u8], width: u32, height: u32) -> Result<Self, DepthFrameSizeError> {
-        let expected = width as usize * height as usize * 2;
-        if bytes.len() != expected {
+        let expected = u128::from(width) * u128::from(height) * SAMPLE_BYTES as u128;
+        if bytes.len() as u128 != expected {
             return Err(DepthFrameSizeError {
                 bytes: bytes.len(),
                 width,
@@ -106,14 +111,14 @@ impl<'a> DepthFrame<'a> {
         if u >= self.width || v >= self.height {
             return None;
         }
-        let at = (v as usize * self.width as usize + u as usize) * 2;
+        let at = (v as usize * self.width as usize + u as usize) * SAMPLE_BYTES;
         Some(u16::from_le_bytes([self.bytes[at], self.bytes[at + 1]]))
     }
 
     /// Each pixel's sample, row by row from the top left: the order of the
     /// rays of [`PixelRays::rays`](crate::pinhole::PixelRays::rays).
     pub fn samples(&self) -> impl Iterator<Item = u16> + '_ {
-        let (samples, _) = self.bytes.as_chunks::<2>();
+        let (samples, _) = self.bytes.as_chunks::<SAMPLE_BYTES>();
         samples.iter().map(|sample| u16::from_le_bytes(*sample))
     }
 }
