@@ -171,6 +171,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def no_model_refusal(state: dict, robot: str) -> str | None:
+    """Why a run cannot start on a director whose `get_state` names no model
+    provider: it refuses each task, so each episode would end an
+    infrastructure failure. None when it has one."""
+    if state.get("model_provider"):
+        return None
+    return (
+        f"the task director of robot {robot} has no model provider and refuses each task: launch the stack with "
+        "ANTHROPIC_API_KEY, or OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY"
+    )
+
+
 async def run_system(
     *,
     out: Path,
@@ -228,6 +240,10 @@ async def run_system(
                 state = await brain.get_state(ROBOT)
             except TaskError as error:
                 print(f"the task director of robot {ROBOT} does not answer: {error}", file=sys.stderr)
+                return None
+            refusal = no_model_refusal(state, ROBOT)
+            if refusal is not None:
+                print(refusal, file=sys.stderr)
                 return None
             frozen["brain_health"] = {"endpoint": brain_url, "robot": ROBOT, **state}
         (out / "frozen_config.json").write_text(json.dumps(frozen, indent=1, default=str))

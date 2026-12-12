@@ -310,3 +310,11 @@ def test_the_baseline_refuses_a_robot_with_a_task_director():
     refusal = director_refusal(with_director, "alpha")
     assert refusal is not None and BASELINE_LAUNCH in refusal
     assert director_refusal(router_alone, "alpha") is None and director_refusal({}, "alpha") is None
+
+
+def test_a_run_refuses_a_director_with_no_model():
+    from intelligence_eval.cli import no_model_refusal
+
+    refusal = no_model_refusal({"current_task": "", "model_provider": ""}, "alpha")
+    assert refusal is not None and "ANTHROPIC_API_KEY" in refusal
+    assert no_model_refusal({"current_task": "", "model_provider": "anthropic"}, "alpha") is None
