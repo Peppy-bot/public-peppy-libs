@@ -429,4 +429,9 @@ async def test_an_episode_after_a_stopped_task_is_recorded_and_read_apart(tmp_pa
     assert [record["after_stopped_task"] for record in (first, second, third, fourth)] == [None, True, True, False]
     summary = write_summary(tmp_path, {"label": "test"})
     assert summary["after_stopped_task"] == ["T1-s1", "T1-s2"]
+    runner._STOPPED_BEFORE.clear()
+    async with failed.client() as client:
+        unknown = await run_episode(FakeSim(), FakeRobot(), client, "T1", 4, config(tmp_path))
+        warned = await run_episode(FakeSim(), FakeRobot(), client, "T1", 5, config(tmp_path))
+    assert (unknown["after_stopped_task"], warned["after_stopped_task"]) == (None, True)
     assert "Episodes that started after a stopped task on the robot" in (tmp_path / "summary.md").read_text()

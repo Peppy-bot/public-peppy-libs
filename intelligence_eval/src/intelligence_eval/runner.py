@@ -607,9 +607,10 @@ async def run_brain_task(sim: Sim, brain: TaskClient, scenario: Scenario, episod
     stop_watch.set()
     task_ends = follow.pop("task_ends")
     record["brain"] = {**follow, "events_file": str(events_path), "failure": answer.failure if answer is not None else None}
-    # As the director does: a stopped task warns the tasks after it, until one of them succeeds.
+    # As the director does: a stopped task warns the tasks after it, until one of them succeeds; the
+    # first task of this process may have been warned too (the director warns its first task).
     succeeded = "success" in ((task_ends or {}).get("outcome"), ((answer.result if answer else None) or {}).get("outcome"))
-    _STOPPED_BEFORE[config.robot] = task_was_stopped(record["brain"]) or (bool(_STOPPED_BEFORE.get(config.robot)) and not succeeded)
+    _STOPPED_BEFORE[config.robot] = task_was_stopped(record["brain"]) or (_STOPPED_BEFORE.get(config.robot) is not False and not succeeded)
     record["timings"]["brain_s"] = round(time.monotonic() - brain_started, 2)
     record["timings"]["brain_sim_s"] = round(await sim.now() - sim_started, 2)
     if disruption_task is not None:
