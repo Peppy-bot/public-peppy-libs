@@ -94,7 +94,7 @@ def goal_and_near_miss(scenario: Scenario, initial: Snapshot) -> tuple[Configura
     if kind == "place":
         item, container = initial[check["item"]], initial[check["container"]]
         cx, cy = container.centre_xy
-        level = container.top_z + 0.004 if check["relation"] == "on" else container.top_z + 0.004
+        level = container.top_z + 0.004
         goal = [Move(item.name, cx, cy, level)]
         spot = free_near(initial, (cx, cy), radius_of(container) + radius_of(item) + 0.012, radius_of(item), {item.name, container.name})
         return goal, [Move(item.name, spot[0], spot[1], top + 0.002)], f"the {item.name} on the table beside the {container.name}"
