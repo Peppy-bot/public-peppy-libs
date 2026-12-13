@@ -17,7 +17,7 @@ pub const LEADER_STREAM: StreamWindow<i64> = StreamWindow::new(WINDOW_NS);
 /// Why follow_state fleet_hold holds the base, as each reader of drive_states
 /// says it.
 pub const FLEET_HOLD_CAUSES: &str =
-    "the stack is halted, or the base's node has no fleet listing: peppy fleet list tells which";
+    "the stack is halted, or the base's node has no fleet listing: peppy stack list tells which";
 
 /// drive_states' follow_state: the first hold of the base that holds, or
 /// `Following` when none does.
@@ -113,7 +113,7 @@ mod tests {
     fn the_fleet_hold_names_both_its_causes_and_how_to_tell_them_apart() {
         assert_eq!(
             FLEET_HOLD_CAUSES,
-            "the stack is halted, or the base's node has no fleet listing: peppy fleet list \
+            "the stack is halted, or the base's node has no fleet listing: peppy stack list \
              tells which"
         );
     }

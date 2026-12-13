@@ -54,7 +54,7 @@ NO_LISTING_REASON = (
     "the backbone has no fleet listing: it holds the robot until the daemon answers; after a"
     " restart of the coordinator's daemon, launch the robot on its machine again from the"
     " coordinator (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or `--join"
-    " OPTION:NAME@CORE_NODE` for a robot that joined); `peppy fleet list` tells whether the stack"
+    " OPTION:NAME@CORE_NODE` for a robot that joined); `peppy stack list` tells whether the stack"
     " is halted or the backbone has no fleet listing"
 )
 
@@ -69,11 +69,11 @@ FOLLOW_RETRY_S = 1.0
 
 def halt_reason(by: str) -> str:
     """How a halt of the stack by the client `by` is said:
-    `the stack is halted by <by> until peppy fleet clear-halt`, and
-    `the stack is halted until peppy fleet clear-halt` for an empty `by`."""
+    `the stack is halted by <by> until peppy stack clear-halt`, and
+    `the stack is halted until peppy stack clear-halt` for an empty `by`."""
     if not by:
-        return "the stack is halted until peppy fleet clear-halt"
-    return f"the stack is halted by {by} until peppy fleet clear-halt"
+        return "the stack is halted until peppy stack clear-halt"
+    return f"the stack is halted by {by} until peppy stack clear-halt"
 
 
 @dataclass(frozen=True)
