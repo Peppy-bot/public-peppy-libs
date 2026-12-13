@@ -11,7 +11,8 @@ Each scenario is a cost grid in the odometry frame and whether it tracks unknown
 footprint of a base, Nav2's regulated pure pursuit, simple goal checker, simple progress
 checker and feasible path handler parameters, a plan of poses every 5 cm, each x and y in
 meters and a heading in radians, and the steps the controller server runs, each at a time
-in nanoseconds with the base's pose and its speed.
+in nanoseconds with the base's pose and its speed, and the speed limits the controller
+takes, each before the step it names, an absolute limit in m/s or 0 for no limit.
 The base stands at a distance along the plan, beside it and turned off its heading by
 drawn amounts:
 
@@ -30,6 +31,10 @@ drawn amounts:
   distance to obstacles on a straight plan that leaves the grid; a block of inflated cost
   beside the plan, a base slowing to rest, its lookahead at its lower bound, a base off the
   grid, and a base whose nearest plan pose lies off the grid;
+- pure_pursuit_speed_limit: the out-and-back route's free floor, named by planned_by, and
+  a straight plan across it, a base along it at 0.4 m/s,
+  and speed limits as the speed filter sends them: 0.2 m/s before the second step, 0.8 m/s,
+  above the controller's top speed, before the fourth, and 0, no limit, before the sixth;
 - pure_pursuit_out_and_back: the out-and-back route's grid, costs and smoothed path, a free
   floor of 5 m a side centered on its start, named by planned_by
   (draw_path_through_poses.py), with these settings of the botshare navigator
@@ -254,7 +259,7 @@ class Grid:
 
 
 def scenario(name, grid_fields, plan, steps, track_unknown_space=True,
-             path_handler=PATH_HANDLER, **changes):
+             path_handler=PATH_HANDLER, speed_limits=(), **changes):
     write(name, {
         "kind": "pure_pursuit",
         **grid_fields,
@@ -266,6 +271,8 @@ def scenario(name, grid_fields, plan, steps, track_unknown_space=True,
         "progress_checker": PROGRESS_CHECKER,
         "path_handler": path_handler,
         "plan": plan,
+        "speed_limits": [{"before_step": step, "speed_limit": limit}
+                         for step, limit in speed_limits],
         "steps": steps.steps,
     })
 
@@ -328,6 +335,18 @@ def scaled_lookahead(drawn):
              use_velocity_scaled_lookahead_dist=True, min_distance_to_obstacle=0.4)
 
 
+def speed_limit(drawn):
+    name = "pure_pursuit_speed_limit"
+    route = Plan(-2.0, 0.5, 0.0).straight(4.0)
+    planned = {"grid": OUT_AND_BACK_PLANNED, "costs": OUT_AND_BACK_PLANNED}
+    steps = Steps(generator(name))
+    for distance in (0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3):
+        steps.beside(route, distance, speed=[0.4, 0.0, 0.0])
+    steps.along(route, (), 1.4, 2.6, drawn)
+    scenario(name, planned, route.ending(0.0), steps,
+             speed_limits=((1, 0.2), (3, 0.8), (5, 0.0)))
+
+
 def out_and_back():
     name = "pure_pursuit_out_and_back"
     half = ROUTE_CELLS * ROUTE_RESOLUTION / 2
@@ -345,6 +364,7 @@ def main():
     open_floor(drawn)
     cluttered(drawn)
     scaled_lookahead(drawn)
+    speed_limit(drawn)
     out_and_back()
 
 

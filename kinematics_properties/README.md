@@ -1,14 +1,15 @@
 # kinematics_properties
 
 The [Hegel](https://hegel.dev) generators that the property tests of
-[`chain_kinematics`](../chain_kinematics), [`srs_model`](../srs_model) and
-[`collision_geometry`](../collision_geometry) share, and the tolerance their
+[`chain_kinematics`](../chain_kinematics), [`srs_model`](../srs_model),
+[`collision_geometry`](../collision_geometry) and
+[`self_collision_model`](../self_collision_model) share, and the tolerance their
 properties compare at. A crate takes it as a
 dev-dependency, beside `hegeltest` for the `#[hegel::test]` attribute:
 
 ```toml
 [dev-dependencies]
-hegeltest = { version = "0.50", features = ["static-engine"] }
+hegeltest = { version = "0.51", features = ["static-engine"] }
 kinematics_properties = { path = "../kinematics_properties" }
 ```
 

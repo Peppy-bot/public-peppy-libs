@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use camera_core::encoding::DEPTH_ENCODING;
-use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
+use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
 use collision_geometry::chain::Padding;
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::FrameName;
@@ -375,11 +375,35 @@ struct Episode {
     arm: ArmId,
     start: [f64; JOINTS],
     goal: Goal,
-    camera: DepthCamera,
+    camera: EpisodeCamera,
     /// The measurements in the order of their stamps.
     measured: Vec<(SystemTime, [f64; VALUES])>,
     /// The frames' stamps and the paths of their samples, in the order of their stamps.
     frames: Vec<(SystemTime, PathBuf)>,
+}
+
+/// The depth camera of an episode: its colour optical frame in the robot frame, its depth
+/// optical frame in the colour one, the rays of its depth pixels, its depth model and its
+/// meters per depth count.
+struct EpisodeCamera {
+    color_in_robot: Transform,
+    depth_in_color: Transform,
+    rays: PixelRays,
+    depth_model: DepthModel,
+    depth_unit: f32,
+}
+
+impl EpisodeCamera {
+    /// The camera as the planner reads its frames.
+    fn depth(&self) -> DepthCamera<'_> {
+        DepthCamera::new(
+            &self.color_in_robot,
+            &self.depth_in_color,
+            &self.rays,
+            self.depth_model,
+            self.depth_unit,
+        )
+    }
 }
 
 impl Episode {
@@ -420,13 +444,13 @@ impl Episode {
             Transform::new(p.position, orientation)
                 .unwrap_or_else(|e| panic!("{what}: {name}: {e}"))
         };
-        let depth = DepthCamera::new(
-            &pose(&camera.color_in_robot, "color_in_robot"),
-            &pose(&camera.depth_in_color, "depth_in_color"),
-            lens,
+        let depth = EpisodeCamera {
+            color_in_robot: pose(&camera.color_in_robot, "color_in_robot"),
+            depth_in_color: pose(&camera.depth_in_color, "depth_in_color"),
+            rays: PixelRays::of(&lens),
             depth_model,
-            camera.depth_unit,
-        );
+            depth_unit: camera.depth_unit,
+        };
         let mut measured: Vec<(SystemTime, [f64; VALUES])> = file
             .limb_states
             .iter()
@@ -544,6 +568,7 @@ fn map_of_episode(planner: &Planner, robot: &Robot, episode: &Episode) -> (Voxel
     for (at, values) in &episode.measured {
         history.push(*at, *values);
     }
+    let camera = episode.camera.depth();
     let mut model = robot.self_model.clone();
     let mut last_taken: Option<SystemTime> = None;
     let mut taken = 0;
@@ -563,15 +588,14 @@ fn map_of_episode(planner: &Planner, robot: &Robot, episode: &Episode) -> (Voxel
         let fingers = robot.fingers(&model);
         let bytes = std::fs::read(samples)
             .unwrap_or_else(|e| panic!("the samples {}: {e}", samples.display()));
-        let points = episode
-            .camera
+        let points = camera
             .points(&bytes)
             .unwrap_or_else(|e| panic!("the samples {}: {e}", samples.display()));
         insert_cut_out(
             &mut map,
             &Scan {
                 frame: &root,
-                sensor: episode.camera.sensor,
+                sensor: camera.sensor,
                 points: &points,
                 max_range_m: planner.max_range_m,
             },

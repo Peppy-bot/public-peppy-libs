@@ -12,6 +12,7 @@ collision_geometry = { path = "../collision_geometry" }
 control_core = { path = "../control_core" }
 frame_tree = { path = "../frame_tree" }
 nalgebra = "0.35"
+rustc-hash = "2.1"
 thiserror = "2"
 
 [dev-dependencies]

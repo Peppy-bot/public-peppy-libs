@@ -10,9 +10,7 @@
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::planar_pose::PlanarPose;
 
-use crate::path_geometry::{
-    calculate_path_length, distance_to_path_segment, first_after_integrated_distance,
-};
+use crate::path_geometry::{calculate_path_length, closest_segment};
 
 /// What the feedback keeps of the path its search started over on
 /// (`previous_path_`): its count of poses and its last pose's position.
@@ -95,36 +93,4 @@ impl PathProgress {
     pub fn start_index(&self) -> usize {
         self.start_index
     }
-}
-
-/// `distance_from_path`'s closest segment (path_utils.cpp:27-77) for
-/// `point` on `path`, searched from `start_index`: of the segments that start
-/// at the poses before the first past `search_window_m` along the path from
-/// `start_index` ([`first_after_integrated_distance`]), the segments whose
-/// distance along the path before them is at most the window (:56-59,
-/// :71-73), the one nearest the point ([`distance_to_path_segment`]), the
-/// first of equally near ones (:66-69), or `start_index` where none lies
-/// nearer than the largest double (:34-35). A path of one pose has no
-/// segment, and its search starts at 0, the index :41-46 give it.
-fn closest_segment(
-    path: &[PlanarPose],
-    point: [f64; 2],
-    start_index: usize,
-    search_window_m: f64,
-) -> usize {
-    let window_end =
-        start_index + first_after_integrated_distance(&path[start_index..], search_window_m);
-    let searched = &path[start_index..(window_end + 1).min(path.len())];
-    let (closest, _) = searched.windows(2).zip(start_index..).fold(
-        (start_index, f64::MAX),
-        |(closest, lowest), (segment, index)| {
-            let distance = distance_to_path_segment(point, segment[0], segment[1]);
-            if distance < lowest {
-                (index, distance)
-            } else {
-                (closest, lowest)
-            }
-        },
-    );
-    closest
 }

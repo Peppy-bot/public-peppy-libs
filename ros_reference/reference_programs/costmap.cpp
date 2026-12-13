@@ -1,5 +1,6 @@
 #include "costmap.hpp"
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -48,6 +49,35 @@ std::unique_ptr<nav2_costmap_2d::Costmap2D> costmap_of(const nlohmann::json& gri
   return costmap;
 }
 
+nav_msgs::msg::OccupancyGrid::ConstSharedPtr occupancy_grid_of(const nlohmann::json& mask,
+                                                               const std::string& frame) {
+  const auto& grid = mask.at("grid");
+  const auto origin = grid.at("origin").get<std::vector<double>>();
+  if (origin.size() != 2) {
+    throw std::runtime_error("a mask's origin is not x and y");
+  }
+  auto map = std::make_shared<nav_msgs::msg::OccupancyGrid>();
+  map->header.frame_id = frame;
+  map->info.width = grid.at("size_x").get<std::uint32_t>();
+  map->info.height = grid.at("size_y").get<std::uint32_t>();
+  map->info.resolution = grid.at("resolution").get<float>();
+  map->info.origin.position.x = origin[0];
+  map->info.origin.position.y = origin[1];
+  map->info.origin.orientation.w = 1.0;
+  const auto& rows = mask.at("values");
+  if (rows.size() != map->info.height) {
+    throw std::runtime_error("a mask holds a row of values a row of cells");
+  }
+  for (const auto& row : rows) {
+    const auto values = row.get<std::vector<std::int8_t>>();
+    if (values.size() != map->info.width) {
+      throw std::runtime_error("a mask's row holds a value a cell");
+    }
+    map->data.insert(map->data.end(), values.begin(), values.end());
+  }
+  return map;
+}
+
 std::vector<geometry_msgs::msg::Point> footprint_of(const nlohmann::json& points) {
   std::vector<geometry_msgs::msg::Point> footprint;
   for (const auto& point : points) {
@@ -70,12 +100,17 @@ std::vector<geometry_msgs::msg::Point> padded_footprint_of(const nlohmann::json&
   return footprint;
 }
 
-geometry_msgs::msg::PoseStamped pose_stamped_of(const nlohmann::json& pose,
-                                                const std::string& frame) {
+std::array<double, 3> pose_of(const nlohmann::json& pose) {
   const auto p = pose.get<std::vector<double>>();
   if (p.size() != 3) {
     throw std::runtime_error("a pose is not x, y and yaw");
   }
+  return {p[0], p[1], p[2]};
+}
+
+geometry_msgs::msg::PoseStamped pose_stamped_of(const nlohmann::json& pose,
+                                                const std::string& frame) {
+  const auto p = pose_of(pose);
   geometry_msgs::msg::PoseStamped stamped;
   stamped.header.frame_id = frame;
   stamped.pose.position.x = p[0];

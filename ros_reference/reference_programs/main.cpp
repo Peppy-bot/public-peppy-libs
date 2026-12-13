@@ -27,6 +27,7 @@
 #include "global_costmap.hpp"
 #include "goal_nearby.hpp"
 #include "inflation.hpp"
+#include "keepout_filter.hpp"
 #include "laser_projection.hpp"
 #include "map_export.hpp"
 #include "obstacle_projection.hpp"
@@ -43,7 +44,9 @@
 #include "scenario.hpp"
 #include "self_distance.hpp"
 #include "smac_2d.hpp"
+#include "speed_filter.hpp"
 #include "transform_lookup.hpp"
+#include "vector_object_mask.hpp"
 #include "velocity_smoother.hpp"
 
 namespace {
@@ -63,6 +66,7 @@ const std::map<std::string, Reference> references = {
     {"global_costmap", ros_reference::global_costmap},
     {"goal_nearby", ros_reference::goal_nearby},
     {"inflation", ros_reference::inflation},
+    {"keepout_filter", ros_reference::keepout_filter},
     {"laser_projection", ros_reference::laser_projection},
     {"map_export", ros_reference::map_export},
     {"obstacle_projection", ros_reference::obstacle_projection},
@@ -78,7 +82,9 @@ const std::map<std::string, Reference> references = {
     {"room_dataset", ros_reference::room_dataset},
     {"self_distance", ros_reference::self_distance},
     {"smac_2d", ros_reference::smac_2d},
+    {"speed_filter", ros_reference::speed_filter},
     {"transform_lookup", ros_reference::transform_lookup},
+    {"vector_object_mask", ros_reference::vector_object_mask},
     {"velocity_smoother", ros_reference::velocity_smoother},
 };
 

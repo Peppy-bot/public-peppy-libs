@@ -1,0 +1,18 @@
+{
+  "circumscribed_radius": 0.25,
+  "inscribed_radius": 0.15,
+  "kind": "pure_pursuit",
+  "steps": [
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[2,31],"twist":[0.5,0,-0.12221468922917507]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[5,31],"twist":[0.2,0,-0.028680625784107478]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[10,31],"twist":[0.2,0,-0.19277431581148802]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[13,31],"twist":[0.8,0,-0.3269273373297544]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[18,30],"twist":[0.8,0,-0.586883609575744]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[22,31],"twist":[0.5,0,-0.11176711633709026]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[26,30],"twist":[0.5,0,0.1369640712096014]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[28,30],"twist":[0.5,0,0.11409414541821572]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[35,31],"twist":[0.5,0,0.4367575613480423]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[39,31],"twist":[0.5,0,0.3066787145090735]},
+    {"goal_reached":false,"outcome":"command","progress":true,"pruned":[39,31],"twist":[0.4966338581737731,0,0.5555555555555555]}
+  ]
+}

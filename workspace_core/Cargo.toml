@@ -21,4 +21,5 @@ self_collision_model = { path = "../self_collision_model", optional = true }
 thiserror = "2"
 
 [dev-dependencies]
+hegeltest = { version = "0.51", features = ["static-engine"] }
 robot_description = { path = "../robot_description", features = ["meshes"] }

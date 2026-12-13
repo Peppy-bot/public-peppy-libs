@@ -13,7 +13,7 @@ use collision_geometry::gjk;
 use robot_description::{
     Arm, DescriptionError, OnShape, RobotDescription, on_shape, states, urdf_rs,
 };
-use self_collision_model::{Joints, SelfCollisionModel};
+use self_collision_model::{Joints, Placed, SelfCollisionModel};
 
 /// The description of the model `id`.
 pub fn description(id: &str) -> RobotDescription {
@@ -187,17 +187,26 @@ pub fn distance_between<const N: usize, const K: usize>(
     b: &str,
 ) -> f64 {
     let bodies = model.pieces_in_root(q).expect("a finite configuration");
-    let pieces = |name: &str| {
-        &bodies
-            .iter()
-            .find(|(body, _)| *body == name)
-            .unwrap_or_else(|| panic!("the model holds {name}"))
-            .1
-    };
-    pieces(a)
+    placed_distance_between(&bodies, a, b)
+}
+
+/// The pieces of the body `name` among `bodies`, placed as
+/// [`SelfCollisionModel::pieces_in_root`] places them.
+pub fn pieces_of<'b, 'h>(bodies: &'b [(&str, Vec<Placed<'h>>)], name: &str) -> &'b [Placed<'h>] {
+    &bodies
+        .iter()
+        .find(|(body, _)| *body == name)
+        .unwrap_or_else(|| panic!("the model holds {name}"))
+        .1
+}
+
+/// The distance between the pieces of the bodies `a` and `b` among `bodies`, placed as
+/// [`SelfCollisionModel::pieces_in_root`] places them.
+pub fn placed_distance_between(bodies: &[(&str, Vec<Placed<'_>>)], a: &str, b: &str) -> f64 {
+    pieces_of(bodies, a)
         .iter()
         .flat_map(|on_a| {
-            pieces(b)
+            pieces_of(bodies, b)
                 .iter()
                 .map(move |on_b| gjk::distance(on_a, on_b).distance)
         })

@@ -29,13 +29,33 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
 - `inflation` inflates a grid around its lethal cells, as Nav2's inflation layer does.
 - `costmap` composes an obstacle layer, over a saved grid when one is loaded, and inflates
   them, as Nav2's layered cost map composes its layers.
+- `zones` holds a map's zones (`Zone`): a name, keepout or speed with its `max_speed_m_s`,
+  and a polygon (`ZonePolygon`) of three finite points or more in the map's frame, which
+  `refuse_outside` refuses when a point of it lies outside a map's extent. A zone
+  serializes to the record a map's zones file holds, and deserializes only from a record
+  whose polygon and speed parse.
+- `mask` holds a value a cell over a `GridGeometry` (`Mask`) and draws a polygon on it as
+  Nav2's vector object server draws a shape (`Mask::put_fill`, `Shape::putFill`): the cells
+  whose centers lie inside the polygon, each taking the polygon's value as the server's
+  default overlay puts it, and nothing for a polygon that reaches off the cells.
+  `keepout_mask` draws a map's keepout zones, occupied in a zone and unknown elsewhere, and
+  `speed_mask` its speed zones, the zone's speed in a zone and no limit elsewhere, each zone
+  over the ones before it.
+- `filters` holds Nav2's keepout filter (`filters::keepout::KeepoutFilter`), which raises
+  each cell of a cost grid to its mask cell's cost, the mask in the grid's frame or
+  placed in another, and gives raised cells `lethal_override_cost` while
+  `override_lethal_cost` holds and the base stands on a lethal mask cell; and its speed
+  filter (`filters::speed::SpeedFilter`), which gives the speed limit of the mask cell
+  under the base, or the least one along the path ahead within the base's stopping
+  distance, keeping its limit on an unknown cell or off the mask.
 - `goals` holds the poses a plan passes through, in their order, and drops the ones a base
   has passed as Nav2's RemovePassedGoals drops them.
 - `path_geometry` measures a path as nav2_util measures it: `min_by`, the index of the
   least value, the last of equally low ones; `first_after_integrated_distance`, the end of
   the stretch of a path within a distance along it; `calculate_path_length`, a path's
-  length from one of its poses; and `distance_to_path_segment`, a point's distance to a
-  segment.
+  length from one of its poses; `distance_to_path_segment`, a point's distance to a
+  segment; and `closest_segment`, `distance_from_path`'s segment nearest a point, searched
+  forward from a segment within a distance along the path.
 - `kept_path` decides whether a navigation keeps its path, as the branch of Nav2's default
   trees decides it. `GoalNearby` is IsGoalNearby on one plan: each tick finds the plan's
   pose nearest the base among those within `max_robot_pose_search_dist_m` along the plan
@@ -75,7 +95,9 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
 - `progress_checker` judges whether the base makes progress, as Nav2's simple progress
   checker judges it.
 - `controller` is Nav2's regulated pure pursuit (`PurePursuit::compute`): the forward
-  speed and turn rate that follow the pruned plan.
+  speed and turn rate that follow the pruned plan. `PurePursuit::set_speed_limit` is its
+  `setSpeedLimit` with an absolute limit, which replaces `max_linear_vel_m_s` until none
+  restores it; `Follow::set_speed_limit` hands a follow's controller the limit.
 - `controller_server` runs a follow of a plan cycle by cycle (`Follow::step`), as Nav2's
   controller server runs one over the four above: the plan pruned, the goal judged, which
   ends the cycle when it is reached, the progress judged, and the command computed. With a
@@ -431,8 +453,9 @@ amd64 build, so it runs with no ROS on the machine.
 - `tests/ros_reference_pure_pursuit.rs`: for the same plan, pose, speed and cost grid,
   the plan in the cost grid's own frame and pruned by the controller server's path
   handler from the pose it found (`GlobalPlan::closest_index`), the command equals
-  Nav2's regulated pure pursuit's within 1e-9, and the goal and progress checkers decide
-  as Nav2's.
+  Nav2's regulated pure pursuit's within 1e-9, under each speed limit `set_speed_limit`
+  takes before a step as RPP's `setSpeedLimit` does, and the goal and progress checkers
+  decide as Nav2's.
 - `tests/ros_reference_controller_server.rs`: for the same plan, poses, speeds, times, cost
   grid and failure tolerance, each cycle of `Follow::step` gives the command of Nav2's
   controller server within 1e-9, no command where the server sends zero velocity within
@@ -440,6 +463,17 @@ amd64 build, so it runs with no ROS on the machine.
   (`Follow::closest_index`), and at the step where the server ends the follow, the same
   ending: the goal reached, no progress, no valid command, or patience exceeded. On route
   (a), out 1.5 m and back, both take the way back 0.3 m out.
+- `tests/ros_reference_vector_object_mask.rs`: for the same polygons, values and default
+  value on the map Nav2's vector object server grows to them, `Mask::put_fill`
+  draws the server's map, cell for cell, on coordinates that are whole numbers of 2^-6 m,
+  where the server's single precision arithmetic is exact. It runs on amd64.
+- `tests/ros_reference_keepout_filter.rs`: for the same costs, mask, placement of the
+  grid's frame in the mask's, base and parameters, `KeepoutFilter` finds the base
+  on a lethal mask cell where Nav2's keepout filter does and filters the grid to Nav2's
+  costs, cell for cell. It runs on amd64.
+- `tests/ros_reference_speed_filter.rs`: for the same mask, absolute limit, parameters,
+  paths, base poses and measured speeds, `SpeedFilter` gives after each update the limit
+  of Nav2's speed filter, bit for bit. It runs on amd64.
 - `tests/ros_reference_collision_monitor.rs`: for the same points, read as a source's
   newest points on a free grid that holds every pose of the projection, padded footprint,
   velocity and clock, the source's readings stamped at their arrival, the stop slows and
@@ -454,4 +488,5 @@ amd64 build, so it runs with no ROS on the machine.
 drawn grids, maps, scenes and plans (`tests/planner.rs`, `tests/goals.rs`,
 `tests/inflation.rs`, `tests/obstacles.rs`, `tests/controller.rs`, `tests/controller_server.rs`,
 `tests/goal_checker.rs`, `tests/progress_checker.rs`, `tests/stop.rs`, `tests/behaviors.rs`,
-`tests/path_geometry.rs`, `tests/kept_path.rs`, `tests/path_progress.rs`).
+`tests/path_geometry.rs`, `tests/kept_path.rs`, `tests/path_progress.rs`, `tests/mask.rs`,
+`tests/keepout_filter.rs`, `tests/speed_filter.rs`).

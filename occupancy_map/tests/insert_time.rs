@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
+use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
 use chain_kinematics::Tree;
 use collision_geometry::chain::Padding;
 use collision_geometry::gjk::Placed;
@@ -186,6 +186,7 @@ fn time_one_640x360_frame() {
     };
     let camera = Pinhole::parse(&CAMERA).expect("a valid model");
     let frame = render(&camera, &camera_in_root, &scene);
+    let rays = PixelRays::of(&camera);
     let padding = Padding::new(1.0, 0.03).expect("a valid padding");
     let masks: Vec<_> = arms.iter().map(|arm| arm.mask(padding)).collect();
     let empty_map = || {
@@ -207,7 +208,7 @@ fn time_one_640x360_frame() {
     let (mut points, mut masked) = (Vec::new(), 0);
     for _ in 0..RUNS {
         let started = Instant::now();
-        points = depth_points(&frame, &camera, DEPTH_UNIT, DepthModel::Z).expect("a frame");
+        points = depth_points(&frame, &rays, DEPTH_UNIT, DepthModel::Z).expect("a frame");
         deprojected.push(started.elapsed());
         let scan = Scan {
             frame: &root,

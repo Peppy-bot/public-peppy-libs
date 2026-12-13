@@ -1,8 +1,10 @@
-// What the Nav2 references share: a scenario's grid as Nav2's Costmap2D, a scenario's
-// footprint as Nav2's polygon, a scenario's pose as Nav2's stamped pose, a base's pose as
-// tf holds it, and each of the first three as a reference output holds it.
+// What the Nav2 references share: a scenario's grid as Nav2's Costmap2D, a scenario's mask
+// as an occupancy grid, a scenario's footprint as Nav2's polygon, a scenario's pose as its
+// x, y and yaw and as Nav2's stamped pose, a base's pose as tf holds it, and the grid, the
+// footprint and the pose as a reference output holds them.
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -12,6 +14,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav2_costmap_2d/costmap_2d.hpp>
+#include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nlohmann/json.hpp>
 
 namespace ros_reference {
@@ -24,6 +27,12 @@ std::unique_ptr<nav2_costmap_2d::Costmap2D> free_costmap_of(const nlohmann::json
 std::unique_ptr<nav2_costmap_2d::Costmap2D> costmap_of(const nlohmann::json& grid,
                                                       const nlohmann::json& costs);
 
+// The occupancy grid of `mask` in `frame`: its grid's size, resolution, which the map holds
+// in single precision, and origin, and its values, one row of cells a member from the first
+// row, -1 for unknown and 0 to 100 for the rest.
+nav_msgs::msg::OccupancyGrid::ConstSharedPtr occupancy_grid_of(const nlohmann::json& mask,
+                                                               const std::string& frame);
+
 // The footprint of `points`, each x and y in meters.
 std::vector<geometry_msgs::msg::Point> footprint_of(const nlohmann::json& points);
 
@@ -32,6 +41,9 @@ std::vector<geometry_msgs::msg::Point> footprint_of(const nlohmann::json& points
 // away from the axes.
 std::vector<geometry_msgs::msg::Point> padded_footprint_of(const nlohmann::json& points,
                                                            double padding);
+
+// The x, y and yaw of `pose`, x and y in meters and a yaw in radians.
+std::array<double, 3> pose_of(const nlohmann::json& pose);
 
 // The pose of `pose`, x and y in meters and a heading in radians, in `frame`, its
 // quaternion made from the heading as nav2_util's orientationAroundZAxis makes it.

@@ -827,6 +827,7 @@ dependencies = [
  "control_core",
  "frame_tree",
  "nalgebra",
+ "rustc-hash",
  "thiserror 2.0.21",
 ]
 

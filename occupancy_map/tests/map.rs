@@ -8,11 +8,12 @@
 //! the voxels each one measured on its own finds, and cutting what the sensor sees of it,
 //! grown by a padding, out of a scan; points that clear their rays and mark nothing; one
 //! update for each voxel of a scan whose rays share voxels, the strongest; and the map's
-//! columns, each voxel's center inside its column, and the clear of a column.
+//! columns, each voxel's center inside its column, the columns that hold a known voxel,
+//! and the clear of a column.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
+use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
 use collision_geometry::chain::{BodyGeometry, Padding};
 use collision_geometry::gjk::Vertex;
 use collision_geometry::shapes::{PlacedShape, Shape};
@@ -23,8 +24,8 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
 use occupancy_map::{
-    Bounds, Columns, Cutout, DistanceField, InsertError, Key, NotANumber, Reading, RobotCutout,
-    Scan, ShapeCutout, TOUCH_M, Voxel, VoxelMap, depth_points,
+    Bounds, Columns, Cutout, DistanceField, InsertError, Key, KnownColumn, NotANumber, Reading,
+    RobotCutout, Scan, ShapeCutout, TOUCH_M, Voxel, VoxelMap, depth_points,
 };
 
 #[path = "common/arms.rs"]
@@ -237,17 +238,19 @@ fn z16(samples: &[u16]) -> Vec<u8> {
 fn an_empty_sample_makes_no_point_and_changes_nothing(tc: TestCase) {
     let width: u32 = tc.draw(gs::integers().min_value(1).max_value(12));
     let height: u32 = tc.draw(gs::integers().min_value(1).max_value(8));
-    let camera = Pinhole::parse(&Intrinsics {
-        width,
-        height,
-        fx: 6.0,
-        fy: 6.0,
-        cx: f64::from(width - 1) / 2.0,
-        cy: f64::from(height - 1) / 2.0,
-        distortion_model: "none",
-        distortion: &[],
-    })
-    .expect("a valid model");
+    let camera = PixelRays::of(
+        &Pinhole::parse(&Intrinsics {
+            width,
+            height,
+            fx: 6.0,
+            fy: 6.0,
+            cx: f64::from(width - 1) / 2.0,
+            cy: f64::from(height - 1) / 2.0,
+            distortion_model: "none",
+            distortion: &[],
+        })
+        .expect("a valid model"),
+    );
     let pixels = (width * height) as usize;
     let read = |samples: &[u16]| {
         depth_points(&z16(samples), &camera, 0.001, DepthModel::Z).expect("a valid frame")
@@ -385,6 +388,23 @@ fn a_scan_reads_each_point_as_a_return_or_no_return_at_the_range(tc: TestCase) {
 }
 
 /// The scan of `points` a sensor at `sensor` reads out to `max_range_m`.
+/// Inserts `scan` into `map` together with `clearing`, more points in the scan's sensor
+/// frame that clear and mark nothing, from the readings of both.
+fn insert_clearing(
+    map: &mut VoxelMap,
+    scan: &Scan,
+    clearing: &[[f32; 3]],
+) -> Result<(), InsertError> {
+    let readings: Vec<Reading> = scan.readings().collect();
+    let clearing: Vec<Reading> = Scan {
+        points: clearing,
+        ..*scan
+    }
+    .readings()
+    .collect();
+    map.insert_clearing(scan.frame, scan.sensor.position(), &readings, &clearing)
+}
+
 fn scan_of<'a>(
     frame: &'a FrameName,
     sensor: Transform,
@@ -430,9 +450,12 @@ fn points_that_clear_free_their_rays_and_mark_nothing(tc: TestCase) {
         .insert(&scan_of(&frame, sensor, &clearing, max_range), &[])
         .expect("a scan in the map's frame");
     let mut with_clearing = map();
-    with_clearing
-        .insert_clearing(&scan_of(&frame, sensor, &points, max_range), &clearing)
-        .expect("a scan in the map's frame");
+    insert_clearing(
+        &mut with_clearing,
+        &scan_of(&frame, sensor, &points, max_range),
+        &clearing,
+    )
+    .expect("a scan in the map's frame");
 
     for key in alone.known() {
         assert_eq!(with_clearing.voxel(key), alone.voxel(key), "{key:?}");
@@ -464,8 +487,12 @@ fn a_point_that_clears_frees_its_ray_up_to_its_voxel_and_marks_nothing() {
     let (hit, clearing) = ([0.5_f32, 0.0, 0.0], [1.0_f32, 0.0, 0.0]);
     let frame = frame();
     let mut map = map();
-    map.insert_clearing(&scan_of(&frame, sensor, &[hit], RANGE_M), &[clearing])
-        .expect("a scan in the map's frame");
+    insert_clearing(
+        &mut map,
+        &scan_of(&frame, sensor, &[hit], RANGE_M),
+        &[clearing],
+    )
+    .expect("a scan in the map's frame");
     let along_the_ray: BTreeSet<Key> = (0..20)
         .map(|i| {
             map.key([0.025 + VOXEL_M * f64::from(i), 0.012, 0.012])
@@ -483,7 +510,11 @@ fn a_point_that_clears_frees_its_ray_up_to_its_voxel_and_marks_nothing() {
     let before = voxels(&map);
     let elsewhere = FrameName::parse("elsewhere").expect("a frame name");
     assert!(matches!(
-        map.insert_clearing(&scan_of(&elsewhere, sensor, &[hit], RANGE_M), &[clearing]),
+        insert_clearing(
+            &mut map,
+            &scan_of(&elsewhere, sensor, &[hit], RANGE_M),
+            &[clearing]
+        ),
         Err(InsertError::ScanFrame { .. })
     ));
     assert_eq!(voxels(&map), before);
@@ -629,7 +660,7 @@ fn each_voxel_takes_the_strongest_update_of_a_scan_once(tc: TestCase) {
     };
     let scan = scan_of(&frame, sensor, &seen, max_range_m);
     if clears {
-        map.insert_clearing(&scan, &clearing)
+        insert_clearing(&mut map, &scan, &clearing)
     } else {
         map.insert(&scan, &[&cut])
     }
@@ -1306,7 +1337,7 @@ fn a_rendered_box_marks_the_faces_the_camera_sees() {
         })
         .collect();
 
-    let camera = Pinhole::parse(&BOX_CAMERA).expect("a valid model");
+    let camera = PixelRays::of(&Pinhole::parse(&BOX_CAMERA).expect("a valid model"));
     let points = depth_points(&frame, &camera, BOX_UNIT, DepthModel::Z).expect("a valid frame");
     let sensor = Transform::try_from(&color_in_map)
         .expect("a finite pose")
@@ -1787,6 +1818,43 @@ fn a_column_outside_the_map_is_refused() {
     let mut map = map();
     let columns = map.columns();
     map.clear_columns([[columns.size_x, 0]]);
+}
+
+// The known columns of a drawn scene, with drawn columns cleared, are the columns of the
+// voxels the map knows, each one time, x slowest and y fastest; and a column holds an
+// occupied voxel whose center's z the test counts exactly when one of its voxels is
+// occupied and its center's z lies in a drawn band.
+#[hegel::test(test_cases = 50)]
+fn the_known_columns_are_the_columns_of_the_known_voxels(tc: TestCase) {
+    let mut map = map();
+    let sensor = sensor(&tc);
+    let points: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().max_value(40)))
+        .map(|_| point(&tc, 0.2, 1.4))
+        .collect();
+    insert(&mut map, sensor, &points, &[]);
+    let columns = map.columns();
+    let cleared: Vec<[u32; 2]> = (0..tc.draw(gs::integers::<usize>().max_value(5)))
+        .map(|_| {
+            [
+                tc.draw(gs::integers::<u32>().max_value(columns.size_x - 1)),
+                tc.draw(gs::integers::<u32>().max_value(columns.size_y - 1)),
+            ]
+        })
+        .collect();
+    map.clear_columns(cleared);
+    let low: f64 = tc.draw(gs::floats().min_value(-EDGE_M).max_value(EDGE_M));
+    let band = low..=low + tc.draw(gs::floats().min_value(0.0).max_value(EDGE_M));
+    let counts = |z: f64| band.contains(&z);
+    let mut expected: BTreeMap<[u32; 2], bool> = BTreeMap::new();
+    for key in map.known() {
+        let occupied = map.is_occupied(key) && counts(map.center(key)[2]);
+        *expected.entry(column_of(&map, columns, key)).or_default() |= occupied;
+    }
+    let expected: Vec<KnownColumn> = expected
+        .into_iter()
+        .map(|(column, occupied)| KnownColumn { column, occupied })
+        .collect();
+    assert_eq!(map.known_columns(counts).collect::<Vec<_>>(), expected);
 }
 
 // A map recentered over bounds moved by a drawn offset keeps what it held of each voxel the

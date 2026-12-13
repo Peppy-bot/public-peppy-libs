@@ -35,22 +35,28 @@ pub fn costs(tc: &TestCase) -> u8 {
     }
 }
 
-/// A grid of 1 to `max_side` cells on each axis, of a resolution of [`RESOLUTIONS`] and an
-/// origin a whole number of cells from 0, each cell's cost drawn by [`costs`].
+/// A grid's geometry of 1 to `max_side` cells on each axis, of a resolution of
+/// [`RESOLUTIONS`] and an origin a whole number of cells from 0.
 #[hegel::composite]
-pub fn grids(tc: &TestCase, max_side: u32) -> CostGrid {
+pub fn geometries(tc: &TestCase, max_side: u32) -> GridGeometry {
     let size_x = tc.draw(gs::integers::<u32>().min_value(1).max_value(max_side));
     let size_y = tc.draw(gs::integers::<u32>().min_value(1).max_value(max_side));
     let resolution = tc.draw(gs::sampled_from(&RESOLUTIONS));
     let origin: [i32; 2] = tc.draw(gs::arrays(gs::integers::<i32>().min_value(-8).max_value(8)));
-    let geometry = GridGeometry::new(
+    GridGeometry::new(
         size_x,
         size_y,
         PositiveFinite::parse(resolution).expect("a positive resolution"),
         origin.map(|cells| f64::from(cells) * resolution),
     )
-    .expect("a grid of 1 to 8 cells a side");
-    let cells = (size_x * size_y) as usize;
+    .expect("a grid of 1 to max_side cells a side")
+}
+
+/// A grid of [`geometries`], each cell's cost drawn by [`costs`].
+#[hegel::composite]
+pub fn grids(tc: &TestCase, max_side: u32) -> CostGrid {
+    let geometry = tc.draw(geometries(max_side));
+    let cells = geometry.cell_count();
     let costs: Vec<u8> = tc.draw(gs::vecs(costs()).min_size(cells).max_size(cells));
     CostGrid::from_costs(geometry, costs).expect("a cost a cell")
 }

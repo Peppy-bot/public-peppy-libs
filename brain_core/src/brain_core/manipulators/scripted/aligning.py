@@ -128,7 +128,9 @@ class ArmMoves(Protocol):
 
     async def refusal_for(self, arm: str, points: tuple[Vec3, ...], orientation: Quat, cancel: CancelToken) -> str:
         """The backbone's words for the first of `points` it has no plan
-        for, or "" when it has a plan for each."""
+        for, or "" when it has a plan for each. A check that a halt of the
+        stack refused raises, and the manipulator ends the alignment as a
+        stop."""
         ...
 
     async def move_to(self, arm: str, point: Vec3, orientation: Quat) -> MoveResult: ...

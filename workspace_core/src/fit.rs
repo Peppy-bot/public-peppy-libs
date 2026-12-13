@@ -6,6 +6,12 @@ use std::cmp::Ordering;
 use crate::grid::{Grid, Limits};
 use crate::verdict::GridPoint;
 
+/// How close two values that rank a choice may stand and still tie: two
+/// distances to a target, in metres, in [`nearest_workable`], and two
+/// distances of a rectangle's centre from the robot's midline, in half lanes,
+/// in [`largest_workable_rectangle`].
+pub const TIE_TOLERANCE: f64 = 1e-6;
+
 /// An axis-aligned rectangle in the robot frame, `x` ahead of the robot and
 /// `y` to its left, each from its least to its greatest value, in metres.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,14 +109,28 @@ pub fn fit(points: &[GridPoint], limits: &Limits) -> Fit {
     Fit::Workable { area, rectangle }
 }
 
-/// The area the workable points of `points` on `grid` stand for, in square
-/// metres.
+/// The area the workable grid points of `points` on `grid` stand for, in
+/// square metres: each grid point counts once, however many workable points
+/// of `points` stand on it.
 pub fn workable_area(points: &[GridPoint], grid: &Grid) -> f64 {
-    let workable = points
-        .iter()
-        .filter(|point| point.workable() && grid.index_of(point.x, point.y).is_some())
+    let workable = workable_mask(points, grid)
+        .into_iter()
+        .filter(|&workable| workable)
         .count();
     workable as f64 * grid.cell_area()
+}
+
+/// Whether a workable point of `points` stands on each grid point, row by row
+/// as [`Grid::points`] lists them.
+fn workable_mask(points: &[GridPoint], grid: &Grid) -> Vec<bool> {
+    let lanes = grid.lanes();
+    let mut workable = vec![false; grid.rows() * lanes];
+    for point in points.iter().filter(|point| point.workable()) {
+        if let Some((row, lane)) = grid.index_of(point.x, point.y) {
+            workable[row * lanes + lane] = true;
+        }
+    }
+    workable
 }
 
 /// The rectangle bounding the points of `points` an arm reaches, if any.
@@ -148,12 +168,7 @@ fn bounds<'a>(points: impl IntoIterator<Item = &'a GridPoint>) -> Option<Rectang
 /// nearest the robot and furthest to its right.
 pub fn largest_workable_rectangle(points: &[GridPoint], grid: &Grid) -> Option<Rectangle> {
     let (rows, lanes) = (grid.rows(), grid.lanes());
-    let mut workable = vec![false; rows * lanes];
-    for point in points.iter().filter(|point| point.workable()) {
-        if let Some((row, lane)) = grid.index_of(point.x, point.y) {
-            workable[row * lanes + lane] = true;
-        }
-    }
+    let workable = workable_mask(points, grid);
     // counts[(r + 1) * (lanes + 1) + (l + 1)]: workable points in rows 0..=r
     // and lanes 0..=l.
     let width = lanes + 1;
@@ -237,9 +252,9 @@ impl Candidate {
     }
 }
 
-/// `a` against `b`, equal within a millionth.
+/// `a` against `b`, equal within [`TIE_TOLERANCE`].
 fn compare_with_tolerance(a: f64, b: f64) -> Ordering {
-    if (a - b).abs() <= 1e-6 {
+    if (a - b).abs() <= TIE_TOLERANCE {
         Ordering::Equal
     } else {
         a.total_cmp(&b)
@@ -247,22 +262,17 @@ fn compare_with_tolerance(a: f64, b: f64) -> Ordering {
 }
 
 /// The workable point of `points` nearest `target`, `(x, y)` in the robot
-/// frame; none when no point is workable. Of points as near, it takes the
-/// one nearest the robot, then the one furthest to its right.
+/// frame; none when no point is workable or `target` is not finite. Of the
+/// points within [`TIE_TOLERANCE`] of the nearest distance, it takes the one
+/// nearest the robot, then the one furthest to its right.
 pub fn nearest_workable(points: &[GridPoint], target: [f64; 2]) -> Option<[f64; 2]> {
-    points
-        .iter()
-        .filter(|point| point.workable())
-        .map(|point| {
-            let distance = (point.x - target[0]).hypot(point.y - target[1]);
-            (distance, point.x, point.y)
-        })
-        .min_by(|a, b| {
-            compare_with_tolerance(a.0, b.0)
-                .then_with(|| a.1.total_cmp(&b.1))
-                .then_with(|| a.2.total_cmp(&b.2))
-        })
-        .map(|(_, x, y)| [x, y])
+    let distance = |point: &GridPoint| (point.x - target[0]).hypot(point.y - target[1]);
+    let workable = || points.iter().filter(|point| point.workable());
+    let least = workable().map(distance).min_by(f64::total_cmp)?;
+    workable()
+        .filter(|point| distance(point) - least <= TIE_TOLERANCE)
+        .min_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)))
+        .map(|point| [point.x, point.y])
 }
 
 #[cfg(test)]
@@ -499,6 +509,50 @@ mod tests {
             nearest_workable(&either_side, [0.3, 0.0]),
             Some([0.3, -0.1])
         );
+    }
+
+    #[test]
+    fn a_target_that_is_not_finite_has_no_nearest_workable_point() {
+        let points = surface([".....", ".....", ".....", ".....", "....."]);
+        for target in [
+            [f64::NAN, 0.0],
+            [0.3, f64::NAN],
+            [f64::INFINITY, 0.0],
+            [0.3, f64::NEG_INFINITY],
+        ] {
+            assert_eq!(nearest_workable(&points, target), None, "{target:?}");
+        }
+    }
+
+    /// Three points each 0.6 of the tie tolerance further from the target than
+    /// the last: the second ties with the nearest, the third with the second
+    /// alone.
+    #[test]
+    fn a_point_tied_only_with_a_tied_point_is_not_the_nearest() {
+        let step = 0.6 * TIE_TOLERANCE;
+        let points: Vec<GridPoint> = (0..3)
+            .map(|index| GridPoint {
+                x: 0.0,
+                y: 1.0 - index as f64 * step,
+                reach: reached(),
+                view: View::Seen,
+            })
+            .collect();
+        assert_eq!(
+            nearest_workable(&points, [0.0, 2.0]),
+            Some([0.0, 1.0 - step])
+        );
+    }
+
+    #[test]
+    fn two_workable_points_on_one_grid_point_count_one_cell() {
+        let once = surface([".----", "-----", "-----", "-----", "-----"]);
+        let twice: Vec<GridPoint> = once
+            .iter()
+            .chain(once.iter().filter(|point| point.workable()))
+            .cloned()
+            .collect();
+        assert_eq!(workable_area(&twice, &GRID), GRID.cell_area());
     }
 
     #[test]

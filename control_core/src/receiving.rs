@@ -94,7 +94,7 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use crate::test_support::{Listened, Logged, cancel, cancellation};
+    use crate::test_support::unit::{Listened, Logged, cancel, cancellation};
 
     /// A subscription's receives, played in order. A receive past the end of
     /// the script fails the test.

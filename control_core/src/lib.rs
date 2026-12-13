@@ -7,8 +7,10 @@
 //! configured for, latched failure logging, a node's wall or simulation clock,
 //! a robot's tree of frames with the lookups that wait on that clock, waiting
 //! and locking from synchronous code, the reason a robot stop gives each move
-//! it ends, drive_link's window and follow_state, and the arms a request
-//! names, for robot nodes and the kinematics crates that plan their moves.
+//! it ends, drive_link's window and follow_state, robot_leases' lease events,
+//! fleet changes and move refusals, the gate that holds a robot while the
+//! stack is halted, and the arms a request names, for robot nodes and the
+//! kinematics crates that plan their moves.
 //!
 //! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
@@ -29,8 +31,8 @@
 //!   of it.
 //! - [`node_clock`]: the clock a node reads, the wall clock or a simulation
 //!   clock fed the ticks the node receives, the time now, a wait until a
-//!   deadline on it, whether it went back between two looks, and a time of it
-//!   on the wire.
+//!   deadline on it, whether it went back between two looks, the time it
+//!   passed that never goes back, and a time of it on the wire.
 //! - [`robot_tree`]: a robot's tree of frames as a node holds it, its followers
 //!   that fill it from the messages of transforms, the lookups in it that wait
 //!   on the node's clock until the tree answers them
@@ -49,8 +51,11 @@
 //!   releases on its end, which a stop marks for a goal its loop has not taken.
 //! - [`planar_pose`]: where one frame sits in another on the floor plane, composed with another
 //!   as tf2 composes two transforms, and seen from another with its heading read as Nav2's
-//!   controller reads it, each in frame_tree's arithmetic.
+//!   controller reads it, each in frame_tree's arithmetic, and read one time to place many
+//!   points.
 //! - [`twist`]: a body velocity on the floor plane in the robot frame, finite by construction.
+//! - [`deflection`]: how far an operator's drive controls are pushed, each axis a fraction
+//!   of full deflection from -1 to 1.
 //! - [`geometry`]: the geometry types of the contracts, each parsed from a generated record's
 //!   fields, their planar forms, and behind the `nalgebra` feature their nalgebra forms.
 //! - [`limiter`]: the limiter of a base's body velocity, as Nav2 1.5.2's
@@ -100,8 +105,30 @@
 //!   stop and the reason of the stop request.
 //! - [`stream_window`]: whether a leader's stream of commands is live, its
 //!   newest command within the window its link's contract states.
-//! - [`drive_link`]: drive_link's window of the leader's stream and the
-//!   follow_state of each drive_states, shared by its leaders and its follower.
+//! - [`release_burst`]: the release burst that ends a leader's stream toward a
+//!   robot, its release setpoint sent for a quarter second and at least three times.
+//! - [`drive_link`]: drive_link's window of the leader's stream, the
+//!   follow_state of each drive_states and the causes of its fleet_hold,
+//!   shared by its leaders and its follower.
+//! - `test_support` (feature `test_support`): the log of a node a test binary
+//!   runs in process, kept for its tests to read, and the fleet that a node's
+//!   harness tests script by the daemon's rules, its stack, robots, leases
+//!   and halt and the node under test as the stack's client, which a
+//!   `serve_fleet_<member>!` macro per member of robot_leases.v1 serves on
+//!   the node's fleet mock.
+//! - [`robot_leases`]: the events of a `lease` goal's feedback, the changes
+//!   of a `changes` goal's feedback and the failure kinds of a `check_move`
+//!   refusal, shared by robot_leases' clients.
+//! - [`halt`]: the gate that holds a robot while the stack is halted and
+//!   while its backbone has no fleet listing, fed by the follow of
+//!   robot_leases' `changes` and by `check_move` answers asked under the
+//!   follow they count in while it reads the stack halted, the edges of its
+//!   hold, the start of a node's servers at its first listing
+//!   ([`serve_once_listed`](halt::serve_once_listed)), the reason and the
+//!   refusal each hold gives ([`halt_reason`](halt::halt_reason)), and the
+//!   one follow of `changes` that feeds it
+//!   ([`follow_changes`](halt::follow_changes), run on a node's generated
+//!   types by `follow_fleet_changes!`).
 //! - [`requested_arms`]: the arms a request names, their places among the robot's arms in
 //!   the request's order, the place of an arm or a gripper it names by name, the limb a
 //!   node's parameter names by its place, and the waypoints every arm of a joint path
@@ -113,11 +140,13 @@
 pub mod asking;
 pub mod chase;
 pub mod component_model;
+pub mod deflection;
 pub mod drive_link;
 pub mod fault;
 pub mod filters;
 pub mod footprint;
 pub mod geometry;
+pub mod halt;
 pub mod latched_log;
 pub mod limiter;
 pub mod minimum_jerk;
@@ -132,16 +161,18 @@ pub mod path_timing;
 pub mod planar_pose;
 pub mod positive_finite;
 pub mod receiving;
+pub mod release_burst;
 pub mod report_once;
 pub mod requested_arms;
+pub mod robot_leases;
 pub mod robot_tree;
 pub mod serving;
 pub mod setpoint_stream;
 pub mod stop_reason;
 pub mod stream_window;
 pub mod sync;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test_support"))]
+pub mod test_support;
 pub mod throttle;
 pub mod time;
 pub mod timing;

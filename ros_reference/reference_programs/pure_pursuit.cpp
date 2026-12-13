@@ -180,6 +180,10 @@ nlohmann::json ControllerPlugins::cycle(const nlohmann::json& step) {
   return record;
 }
 
+void ControllerPlugins::set_speed_limit(double speed_limit) {
+  controller_.setSpeedLimit(speed_limit, false);
+}
+
 double ControllerPlugins::inscribed_radius() const {
   return costmap_->getLayeredCostmap()->getInscribedRadius();
 }
@@ -199,8 +203,14 @@ nlohmann::json pure_pursuit(const nlohmann::json& scenario, Inputs& inputs) {
   const auto scene = scene_planned(scenario, inputs);
   ControllerPlugins plugins("pure_pursuit_reference", scene);
   plugins.set_plan(scene.at("plan"));
+  const auto& speed_limits = scenario.at("speed_limits");
   auto steps = nlohmann::json::array();
   for (const auto& step : scenario.at("steps")) {
+    for (const auto& limit : speed_limits) {
+      if (limit.at("before_step").get<std::size_t>() == steps.size()) {
+        plugins.set_speed_limit(limit.at("speed_limit").get<double>());
+      }
+    }
     steps.push_back(plugins.cycle(step));
   }
   return {

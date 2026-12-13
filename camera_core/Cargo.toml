@@ -12,4 +12,5 @@ frame_tree = { path = "../frame_tree" }
 libc = "0.2"
 
 [dev-dependencies]
+hegeltest = { version = "0.51", features = ["static-engine"] }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }

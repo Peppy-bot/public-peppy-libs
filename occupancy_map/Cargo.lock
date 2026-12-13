@@ -522,6 +522,7 @@ dependencies = [
  "nalgebra",
  "robot_description",
  "ros_reference",
+ "rustc-hash",
  "thiserror 2.0.21",
 ]
 

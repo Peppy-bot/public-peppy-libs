@@ -129,6 +129,63 @@ fn a_regulation_below_0_holds_the_speed_at_the_minimum() {
     assert_eq!(command.linear_x(), 0.05, "{command:?}");
 }
 
+// A speed limit drives the base as a controller whose full speed is the limit, slowed alike
+// by the arc's curvature, by the cost under the base and on the approach, a limit above the
+// full speed included; none restores the commands of the configured full speed.
+#[hegel::test(test_cases = 100)]
+fn a_speed_limit_drives_as_that_full_speed_and_none_restores_it(tc: TestCase) {
+    let limit = tc.draw(gs::floats().min_value(0.05).max_value(1.5));
+    let radius = tc.draw(gs::floats().min_value(0.3).max_value(5.0));
+    let length = tc.draw(gs::floats().min_value(0.2).max_value(2.5));
+    let cost = tc.draw(gs::integers::<u8>().min_value(0).max_value(252));
+    let grid = with_block(&free_grid(), [-0.1, -0.1], [0.1, 0.1], cost);
+    let poses: Vec<PlanarPose> = arc(radius)
+        .into_iter()
+        .take_while(|pose| pose.distance_to(origin()) <= length)
+        .collect();
+    let speed = moving(0.3, 0.0);
+    let mut controller = PurePursuit::new(params(), &inflation());
+    let compute = |controller: &PurePursuit| {
+        let (mut plan, ahead) = pruned(poses.clone(), origin(), &grid);
+        controller.compute(origin(), speed, plan.goal_checker(), &ahead, &grid)
+    };
+    controller.set_speed_limit(Some(positive(limit)));
+    let at_limit = PurePursuitParams {
+        max_linear_vel_m_s: positive(limit),
+        ..params()
+    };
+    assert_eq!(
+        compute(&controller),
+        command_of(at_limit, poses.clone(), origin(), speed, &grid)
+    );
+    controller.set_speed_limit(None);
+    assert_eq!(
+        compute(&controller),
+        command(poses.clone(), origin(), speed, &grid)
+    );
+}
+
+// On a straight free plan the base runs at the limit, below the full speed or above it.
+#[test]
+fn a_straight_free_plan_runs_at_the_speed_limit() {
+    let grid = free_grid();
+    for limit in [0.2, 0.8] {
+        let (mut plan, ahead) = pruned(straight(3.0), origin(), &grid);
+        let mut controller = PurePursuit::new(params(), &inflation());
+        controller.set_speed_limit(Some(positive(limit)));
+        let command = controller
+            .compute(
+                origin(),
+                moving(0.3, 0.0),
+                plan.goal_checker(),
+                &ahead,
+                &grid,
+            )
+            .unwrap();
+        assert_eq!(command.linear_x(), limit, "{command:?}");
+    }
+}
+
 // A straight plan on a free floor runs at the full speed, straight ahead.
 #[test]
 fn a_straight_free_plan_runs_at_full_speed() {

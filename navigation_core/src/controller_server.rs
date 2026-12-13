@@ -30,6 +30,7 @@
 
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::planar_pose::PlanarPose;
+use control_core::positive_finite::PositiveFinite;
 use control_core::time::{elapsed_ns, seconds};
 use control_core::twist::PlanarTwist;
 
@@ -141,6 +142,13 @@ impl Follow {
     pub fn take_plan(&mut self, plan: Vec<PlanarPose>) -> Result<(), EmptyPlan> {
         self.plan = GlobalPlan::new(plan, self.path_handler, self.goal_checker)?;
         Ok(())
+    }
+
+    /// The controller's speed limit from the next cycle on, none for no
+    /// limit ([`PurePursuit::set_speed_limit`]), as the server hands its
+    /// controller each limit it takes (controller_server.cpp:987-993).
+    pub fn set_speed_limit(&mut self, limit: Option<PositiveFinite>) {
+        self.controller.set_speed_limit(limit);
     }
 
     /// The index, among the poses of the plan the follow follows, of the pose

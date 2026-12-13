@@ -52,7 +52,7 @@
 //! points its node has placed in the robot frame, and sees a camera
 //! through `camera_core`'s pinhole model: it knows no math library, no robot
 //! description and no world, so a consumer on nalgebra and one on glam read it
-//! alike. Its `description` feature adds [`surface_block`]: the bodies
+//! alike. Its `description` feature adds `surface_block`: the bodies
 //! of a robot's arms, from its description, held clear of the surface that a
 //! robot's own answer is asked about.
 
@@ -71,8 +71,8 @@ mod verdict;
 
 pub use camera::{Camera, CameraFacts, Depth, PerceptionCameraError, perception_camera};
 pub use fit::{
-    Fit, Rectangle, fit, largest_workable_rectangle, nearest_workable, reach_bounds, view_bounds,
-    workable_area,
+    Fit, Rectangle, TIE_TOLERANCE, fit, largest_workable_rectangle, nearest_workable, reach_bounds,
+    view_bounds, workable_area,
 };
 pub use grasp::{GRASP_ROLLS, GraspDirection, GraspOrientation, angle_between};
 pub use grid::{

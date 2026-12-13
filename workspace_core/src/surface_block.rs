@@ -25,7 +25,7 @@ pub enum ArmBodiesError {
 const REACHING_OPENING: f64 = 1.0;
 
 /// The collision bodies of a robot's arms, from its description: each link of each arm's chain
-/// and what the link carries, its fingers included, each gripper at [`REACHING_OPENING`]. With
+/// and what the link carries, its fingers included, each gripper fully open, as it reaches. With
 /// them, the front of the robot's body: the farthest ahead any piece of the bodies no arm moves
 /// stands, a torso, a base or a mount.
 pub struct ArmBodies {

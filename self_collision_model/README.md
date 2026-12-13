@@ -284,6 +284,7 @@ tests/
   openarm.rs                      OpenArm's fingers, and v2's arms, distances and home
   so101.rs                        SO-101's folded and ready arm, and its jaw
   ros_reference_self_distance.rs  each checked distance against MoveIt's FCL
+  properties.rs                   Hegel properties of the queries on every bundled model with arms
   fixtures/
     models.rs                     each bundled model by its id, the check run on every model with arms, and OpenArm
 ```
@@ -305,8 +306,13 @@ integration scenarios (arms converging monotonically into collision, folding inw
 separating sweeps holding the floor, and non-finite rejection), the distance query
 against independent support-function bounds, the pairs each bundled model's SRDF
 disables as never touching over a grid of the joints between them, and each checked
-distance against MoveIt's FCL. `cargo test --release` additionally asserts the
-per-query time budget. The fit and the distance are tested in `collision_geometry`.
+distance against MoveIt's FCL. `tests/properties.rs` holds, at configurations and
+gripper openings drawn by [Hegel](https://hegel.dev) on every bundled model with arms,
+the check at a clearance to its exact distance, the distance of a chain between the
+robot's and the chain alone's, the distance gradient to the rate of the carried
+witnesses and no distance past them, and the step bound along its step.
+`cargo test --release` additionally asserts the per-query time budget. The fit
+and the distance are tested in `collision_geometry`.
 
 `tests/ros_reference_self_distance.rs` is the evidence that the pieces of each body
 hold its link's collision meshes: at every configuration of the self distance

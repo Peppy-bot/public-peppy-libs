@@ -27,11 +27,22 @@
 //! flush or delete after it is logged. A temporary directory's name starts with `.`, so it is
 //! no map's name, and no directory of the store has the name when a writer takes it, so a
 //! save or a removal never writes into a temporary directory that an earlier writer left.
+//!
+//! A map's zones are the file `zones.json` in the map's directory ([`crate::saved_zones`]),
+//! each zone of the caller's type, which parses it as the store reads it; a
+//! map with no zones has no such file. A replacement of the zones writes them into a
+//! temporary file of the map's directory, flushes it to the disk and renames it over the
+//! file, so a read gives the whole old zones or the whole new ones. The temporary file lies in
+//! the map's directory, and a listing reads only the store's directories, so no listing names
+//! it. The zones go with the map's directory when the map is removed.
 
 use crate::saved_map::{LoadError, MapSummary, RoomMap, SaveError};
+use crate::saved_zones::{ZONES_FILE, parse_zones, zones_text};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::fmt;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
@@ -135,6 +146,18 @@ pub enum StoreError {
     Exists { name: MapName },
     #[error("no map named {name} is saved: list the saved maps for their names")]
     NotFound { name: MapName },
+    #[error(
+        "the zones of the saved map {name} do not read from {}: {error}; remove that file, which \
+         clears the map's zones",
+        path.display()
+    )]
+    Zones {
+        name: MapName,
+        path: PathBuf,
+        error: String,
+    },
+    #[error("the zones of the saved map {name} do not serialize: {error}")]
+    ZonesText { name: MapName, error: String },
 }
 
 impl MapStore {
@@ -242,6 +265,60 @@ impl MapStore {
         Ok(())
     }
 
+    /// The zones of the saved map named `name`, in their order, each parsed as a `T`; none
+    /// when the map has no zones file.
+    pub fn zones<T: DeserializeOwned>(&self, name: &MapName) -> Result<Vec<T>, StoreError> {
+        self.found(name)?;
+        let path = self.path_of(name).join(ZONES_FILE);
+        let bytes = match fs::read(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(StoreError::Read { path, error }),
+            Ok(bytes) => bytes,
+        };
+        parse_zones(&bytes).map_err(|error| StoreError::Zones {
+            name: name.clone(),
+            path,
+            error: error.to_string(),
+        })
+    }
+
+    /// Replaces the zones of the saved map named `name`, whose description reads, with
+    /// `zones`, in their order; no zones removes the map's zones file. Once the file is
+    /// renamed into place, or removed, the zones are replaced: a failed flush of the map's
+    /// directory after it is logged.
+    pub fn replace_zones<T: Serialize>(
+        &self,
+        name: &MapName,
+        zones: &[T],
+    ) -> Result<(), StoreError> {
+        self.found(name)?;
+        let directory = self.path_of(name);
+        RoomMap::load_summary(&directory).map_err(|error| StoreError::Load {
+            name: name.clone(),
+            error,
+        })?;
+        let path = directory.join(ZONES_FILE);
+        if zones.is_empty() {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(StoreError::Write { path, error }),
+                Ok(()) => {}
+            }
+        } else {
+            let text = zones_text(zones).map_err(|error| StoreError::ZonesText {
+                name: name.clone(),
+                error: error.to_string(),
+            })?;
+            write_file_into_place(&path, text.as_bytes())?;
+        }
+        if let Err(error) = sync(&directory) {
+            warn!(
+                "the zones of the map {name} are replaced, and its directory is not flushed: {error}"
+            );
+        }
+        Ok(())
+    }
+
     /// Refuses `name` unless a map of that name is saved.
     fn found(&self, name: &MapName) -> Result<(), StoreError> {
         if self.contains(name)? {
@@ -277,21 +354,48 @@ impl MapStore {
         self.directory.join(name.as_str())
     }
 
-    /// A temporary directory that no other writer of the store writes and that does not
-    /// exist yet: its name starts with `.` and holds the process's id and a count of the
-    /// process's temporary directories, the next one whose path does not exist.
+    /// A temporary directory of the store's directory ([`temporary_path_in`]).
     fn temporary_path(&self) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let index = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = self
-                .directory
-                .join(format!(".{}-{index}.tmp", std::process::id()));
-            if !path.exists() {
-                return path;
-            }
+        temporary_path_in(&self.directory)
+    }
+}
+
+/// A temporary path in `directory` that no other writer of the store writes and that does
+/// not exist yet: its name starts with `.` and holds the process's id and a count of the
+/// process's temporary paths, the next one whose path does not exist.
+fn temporary_path_in(directory: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let index = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".{}-{index}.tmp", std::process::id()));
+        if !path.exists() {
+            return path;
         }
     }
+}
+
+/// Writes `bytes` into a temporary file beside `path`, flushes it, and renames it over
+/// `path`. A temporary file of a refused write is removed.
+fn write_file_into_place(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let directory = path.parent().expect("a file of a map's directory");
+    let temporary = temporary_path_in(directory);
+    let written = File::create_new(&temporary)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .map_err(|error| StoreError::Write {
+            path: temporary.clone(),
+            error,
+        })
+        .and_then(|()| rename(&temporary, path));
+    if written.is_err()
+        && let Err(left) = fs::remove_file(&temporary)
+        && left.kind() != io::ErrorKind::NotFound
+    {
+        warn!(
+            "the temporary file {} of a refused write stays: {left}",
+            temporary.display()
+        );
+    }
+    written
 }
 
 /// Logs a saved map whose store's directory `flushed` did not flush.

@@ -15,6 +15,25 @@ const PARAM_CAN_ID: u32 = 0x7FF;
 /// POS_FORCE commands go to the motor's send id plus this offset.
 pub(crate) const POS_FORCE_ID_OFFSET: u32 = 0x300;
 
+/// Widths of the quantized fields of MIT command and state frames.
+const POSITION_BITS: u32 = 16;
+const VELOCITY_BITS: u32 = 12;
+const GAIN_BITS: u32 = 12;
+const TORQUE_BITS: u32 = 12;
+
+/// Full scale of the MIT position gain: kp clamps to `0..=KP_MAX`.
+const KP_MAX: f64 = 500.0;
+/// Full scale of the MIT velocity gain: kd clamps to `0..=KD_MAX`.
+const KD_MAX: f64 = 5.0;
+
+/// Ceiling of the POS_FORCE speed limit, rad/s: the speed clamps to
+/// `0..=POS_FORCE_SPEED_MAX`.
+const POS_FORCE_SPEED_MAX: f64 = 100.0;
+/// POS_FORCE speed wire units per rad/s.
+const POS_FORCE_SPEED_SCALE: f64 = 100.0;
+/// POS_FORCE torque-current wire units per unit of [`TorquePu`].
+const POS_FORCE_TORQUE_SCALE: f64 = 10000.0;
+
 /// Register id of the control-mode parameter (Damiao `RID::CTRL_MODE`).
 const RID_CTRL_MODE: u8 = 0x0A;
 
@@ -57,6 +76,26 @@ pub(crate) struct Limits {
     pub p_max: f64,
     pub v_max: f64,
     pub t_max: f64,
+}
+
+#[cfg(test)]
+impl MotorType {
+    /// Every model, in declaration order.
+    const ALL: [Self; 13] = [
+        Self::DM3507,
+        Self::DM4310,
+        Self::DM4310_48V,
+        Self::DM4340,
+        Self::DM4340_48V,
+        Self::DM6006,
+        Self::DM8006,
+        Self::DM8009,
+        Self::DM10010L,
+        Self::DM10010,
+        Self::DMH3510,
+        Self::DMH6215,
+        Self::DMG6220,
+    ];
 }
 
 impl MotorType {
@@ -398,7 +437,7 @@ fn finite(value: f64) -> Result<f64> {
 
 /// MIT-mode command: PD to `q`/`dq` with gains `kp`/`kd` plus feedforward `tau`.
 /// Values must be finite and are clamped to the motor's full-scale ranges
-/// (kp `0..=500`, kd `0..=5`).
+/// (kp `0..=`[`KP_MAX`], kd `0..=`[`KD_MAX`]).
 pub(crate) fn mit_frame(
     motor_type: MotorType,
     send_id: u32,
@@ -409,11 +448,11 @@ pub(crate) fn mit_frame(
     tau: f64,
 ) -> Result<OutFrame> {
     let lim = motor_type.limits();
-    let kp_u = quantize(finite(kp)?, 0.0, 500.0, 12);
-    let kd_u = quantize(finite(kd)?, 0.0, 5.0, 12);
-    let q_u = quantize(finite(q)?, -lim.p_max, lim.p_max, 16);
-    let dq_u = quantize(finite(dq)?, -lim.v_max, lim.v_max, 12);
-    let tau_u = quantize(finite(tau)?, -lim.t_max, lim.t_max, 12);
+    let kp_u = quantize(finite(kp)?, 0.0, KP_MAX, GAIN_BITS);
+    let kd_u = quantize(finite(kd)?, 0.0, KD_MAX, GAIN_BITS);
+    let q_u = quantize(finite(q)?, -lim.p_max, lim.p_max, POSITION_BITS);
+    let dq_u = quantize(finite(dq)?, -lim.v_max, lim.v_max, VELOCITY_BITS);
+    let tau_u = quantize(finite(tau)?, -lim.t_max, lim.t_max, TORQUE_BITS);
     Ok(OutFrame {
         id: send_id,
         data: [
@@ -429,11 +468,11 @@ pub(crate) fn mit_frame(
     })
 }
 
-/// POS_FORCE command: drive to `q_rad` under a speed limit (`0..=100` rad/s,
-/// clamped) and the torque-current limit. Position and speed must be finite,
-/// including after the position's cast to `f32` (this field is the one that
-/// goes on the wire un-quantized, so an overflowing cast would encode
-/// infinity).
+/// POS_FORCE command: drive to `q_rad` under a speed limit
+/// (`0..=`[`POS_FORCE_SPEED_MAX`] rad/s, clamped) and the torque-current
+/// limit. Position and speed must be finite, including after the position's
+/// cast to `f32` (this field is the one that goes on the wire un-quantized,
+/// so an overflowing cast would encode infinity).
 pub(crate) fn pos_force_frame(
     send_id: u32,
     q_rad: f64,
@@ -445,8 +484,9 @@ pub(crate) fn pos_force_frame(
         return Err(CanError::NonFiniteCommand(q_rad));
     }
     let pos = pos_f32.to_le_bytes();
-    let speed_u = (finite(speed_rad_s)?.clamp(0.0, 100.0) * 100.0) as u16;
-    let torque_u = (torque.0 * 10000.0) as u16;
+    let speed_u =
+        (finite(speed_rad_s)?.clamp(0.0, POS_FORCE_SPEED_MAX) * POS_FORCE_SPEED_SCALE) as u16;
+    let torque_u = (torque.0 * POS_FORCE_TORQUE_SCALE) as u16;
     let [speed_lo, speed_hi] = speed_u.to_le_bytes();
     let [torque_lo, torque_hi] = torque_u.to_le_bytes();
     Ok(OutFrame {
@@ -513,6 +553,23 @@ impl MotorParam {
     pub(crate) fn rid(self) -> u8 {
         self as u8
     }
+}
+
+#[cfg(test)]
+impl MotorParam {
+    /// Every register, in declaration order.
+    const ALL: [Self; 10] = [
+        Self::OverTempLimit,
+        Self::OverCurrentLimit,
+        Self::MasterId,
+        Self::EscId,
+        Self::Timeout,
+        Self::ControlMode,
+        Self::GearRatio,
+        Self::PositionMax,
+        Self::VelocityMax,
+        Self::TorqueMax,
+    ];
 }
 
 /// Parameter query: asks one motor for one register. Read-only, so it is
@@ -600,9 +657,9 @@ pub(crate) fn parse_state(motor_type: MotorType, data: &[u8]) -> Option<MotorSta
     let dq_u = (u16::from(data[3]) << 4) | (u16::from(data[4]) >> 4);
     let tau_u = (u16::from(data[4] & 0xF) << 8) | u16::from(data[5]);
     Some(MotorState {
-        position: dequantize(q_u, -lim.p_max, lim.p_max, 16),
-        velocity: dequantize(dq_u, -lim.v_max, lim.v_max, 12),
-        torque: dequantize(tau_u, -lim.t_max, lim.t_max, 12),
+        position: dequantize(q_u, -lim.p_max, lim.p_max, POSITION_BITS),
+        velocity: dequantize(dq_u, -lim.v_max, lim.v_max, VELOCITY_BITS),
+        torque: dequantize(tau_u, -lim.t_max, lim.t_max, TORQUE_BITS),
         status: MotorStatus::from_nibble(data[0] >> 4),
         temp_mos_c: f64::from(data[6]),
         temp_rotor_c: f64::from(data[7]),
@@ -613,11 +670,16 @@ pub(crate) fn parse_state(motor_type: MotorType, data: &[u8]) -> Option<MotorSta
 /// truncating toward zero (firmware convention; not rounded).
 fn quantize(x: f64, min: f64, max: f64, bits: u32) -> u16 {
     let norm = (x.clamp(min, max) - min) / (max - min);
-    (norm * f64::from((1u32 << bits) - 1)) as u16
+    (norm * f64::from(top_code(bits))) as u16
 }
 
 fn dequantize(x: u16, min: f64, max: f64, bits: u32) -> f64 {
-    f64::from(x) / f64::from((1u32 << bits) - 1) * (max - min) + min
+    f64::from(x) / f64::from(top_code(bits)) * (max - min) + min
+}
+
+/// The code a `bits`-wide field carries at the top of its range.
+fn top_code(bits: u32) -> u32 {
+    (1 << bits) - 1
 }
 
 #[cfg(test)]
@@ -882,72 +944,71 @@ mod tests {
     }
 
     #[test]
-    fn command_state_round_trip_within_one_quantum() {
-        // Encode a command, feed the same quantized values back as a state
-        // frame, and require the decode to land within one quantization step.
-        let ty = MotorType::DM8009;
-        let lim = ty.limits();
-        let q_step = 2.0 * lim.p_max / 65535.0;
-        let dq_step = 2.0 * lim.v_max / 4095.0;
-        let tau_step = 2.0 * lim.t_max / 4095.0;
-        for q in [-12.5, -3.7, -0.001, 0.0, 0.42, 7.9, 12.5] {
-            for dq in [-45.0, -1.3, 0.0, 2.2, 45.0] {
-                for tau in [-54.0, -8.05, 0.0, 0.5, 54.0] {
-                    let f = mit_frame(ty, 0x01, 0.0, 0.0, q, dq, tau).unwrap();
-                    // Rebuild the state layout from the command layout.
-                    let q_u = (u16::from(f.data[0]) << 8) | u16::from(f.data[1]);
-                    let dq_u = (u16::from(f.data[2]) << 4) | (u16::from(f.data[3]) >> 4);
-                    let state = [
-                        0x00,
-                        (q_u >> 8) as u8,
-                        (q_u & 0xFF) as u8,
-                        (dq_u >> 4) as u8,
-                        (((dq_u & 0xF) << 4) as u8) | (f.data[6] & 0x0F),
-                        f.data[7],
-                        0x00,
-                        0x00,
-                    ];
-                    let s = parse_state(ty, &state).unwrap();
-                    assert!((s.position - q).abs() <= q_step, "q={q} got {}", s.position);
-                    assert!(
-                        (s.velocity - dq).abs() <= dq_step,
-                        "dq={dq} got {}",
-                        s.velocity
-                    );
-                    assert!(
-                        (s.torque - tau).abs() <= tau_step,
-                        "tau={tau} got {}",
-                        s.torque
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn limits_match_firmware_table() {
         // Transcribed from Damiao MOTOR_LIMIT_PARAMS (enactic 1.2.8).
-        let expect = [
-            (MotorType::DM3507, 50.0, 5.0),
-            (MotorType::DM4310, 30.0, 10.0),
-            (MotorType::DM4310_48V, 50.0, 10.0),
-            (MotorType::DM4340, 8.0, 28.0),
-            (MotorType::DM4340_48V, 10.0, 28.0),
-            (MotorType::DM6006, 45.0, 20.0),
-            (MotorType::DM8006, 45.0, 40.0),
-            (MotorType::DM8009, 45.0, 54.0),
-            (MotorType::DM10010L, 25.0, 200.0),
-            (MotorType::DM10010, 20.0, 200.0),
-            (MotorType::DMH3510, 280.0, 1.0),
-            (MotorType::DMH6215, 45.0, 10.0),
-            (MotorType::DMG6220, 45.0, 10.0),
-        ];
-        for (ty, v_max, t_max) in expect {
+        let expect = |ty: MotorType| match ty {
+            MotorType::DM3507 => (50.0, 5.0),
+            MotorType::DM4310 => (30.0, 10.0),
+            MotorType::DM4310_48V => (50.0, 10.0),
+            MotorType::DM4340 => (8.0, 28.0),
+            MotorType::DM4340_48V => (10.0, 28.0),
+            MotorType::DM6006 => (45.0, 20.0),
+            MotorType::DM8006 => (45.0, 40.0),
+            MotorType::DM8009 => (45.0, 54.0),
+            MotorType::DM10010L => (25.0, 200.0),
+            MotorType::DM10010 => (20.0, 200.0),
+            MotorType::DMH3510 => (280.0, 1.0),
+            MotorType::DMH6215 => (45.0, 10.0),
+            MotorType::DMG6220 => (45.0, 10.0),
+        };
+        for ty in MotorType::ALL {
+            let (v_max, t_max) = expect(ty);
             let lim = ty.limits();
             assert_eq!(lim.p_max, 12.5, "{ty:?}");
             assert_eq!(lim.v_max, v_max, "{ty:?}");
             assert_eq!(lim.t_max, t_max, "{ty:?}");
         }
+    }
+
+    #[test]
+    fn the_model_list_holds_every_model_once() {
+        // The match names every variant, so a new model fails to compile here
+        // until it has a place in the list.
+        let place = |ty: MotorType| match ty {
+            MotorType::DM3507 => 0,
+            MotorType::DM4310 => 1,
+            MotorType::DM4310_48V => 2,
+            MotorType::DM4340 => 3,
+            MotorType::DM4340_48V => 4,
+            MotorType::DM6006 => 5,
+            MotorType::DM8006 => 6,
+            MotorType::DM8009 => 7,
+            MotorType::DM10010L => 8,
+            MotorType::DM10010 => 9,
+            MotorType::DMH3510 => 10,
+            MotorType::DMH6215 => 11,
+            MotorType::DMG6220 => 12,
+        };
+        assert_eq!(MotorType::ALL.map(place), std::array::from_fn(|i| i));
+    }
+
+    #[test]
+    fn the_register_list_holds_every_register_once() {
+        // The match names every variant, so a new register fails to compile
+        // here until it has a place in the list.
+        let place = |param: MotorParam| match param {
+            MotorParam::OverTempLimit => 0,
+            MotorParam::OverCurrentLimit => 1,
+            MotorParam::MasterId => 2,
+            MotorParam::EscId => 3,
+            MotorParam::Timeout => 4,
+            MotorParam::ControlMode => 5,
+            MotorParam::GearRatio => 6,
+            MotorParam::PositionMax => 7,
+            MotorParam::VelocityMax => 8,
+            MotorParam::TorqueMax => 9,
+        };
+        assert_eq!(MotorParam::ALL.map(place), std::array::from_fn(|i| i));
     }
 }
 
@@ -1154,25 +1215,15 @@ mod param_tests {
         // The split is enactic 1.2.8 is_in_ranges: ids and modes are u32,
         // physical quantities are f32. A param moved across the split would
         // decode ids as denormals or torques as garbage integers.
-        let integer = [
-            MotorParam::MasterId,
-            MotorParam::EscId,
-            MotorParam::Timeout,
-            MotorParam::ControlMode,
-        ];
-        let float = [
-            MotorParam::OverTempLimit,
-            MotorParam::OverCurrentLimit,
-            MotorParam::GearRatio,
-            MotorParam::PositionMax,
-            MotorParam::VelocityMax,
-            MotorParam::TorqueMax,
-        ];
-        for p in integer {
-            assert!(rid_is_integer(p.rid()), "{p:?}");
-        }
-        for p in float {
-            assert!(!rid_is_integer(p.rid()), "{p:?}");
+        for p in MotorParam::ALL {
+            let integer = matches!(
+                p,
+                MotorParam::MasterId
+                    | MotorParam::EscId
+                    | MotorParam::Timeout
+                    | MotorParam::ControlMode
+            );
+            assert_eq!(rid_is_integer(p.rid()), integer, "{p:?}");
         }
     }
 }
@@ -1180,6 +1231,14 @@ mod param_tests {
 #[cfg(test)]
 mod scale_tests {
     use super::*;
+
+    /// Whether `param` is one of the three full-scale registers.
+    fn is_scale(param: MotorParam) -> bool {
+        matches!(
+            param,
+            MotorParam::PositionMax | MotorParam::VelocityMax | MotorParam::TorqueMax
+        )
+    }
 
     #[test]
     fn the_arm_lineup_reports_the_torque_scale_this_driver_decodes_with() {
@@ -1251,33 +1310,42 @@ mod scale_tests {
     }
 
     #[test]
-    fn a_non_scale_register_has_no_scale_to_match() {
-        assert_eq!(
-            MotorType::DM4310.decode_full_scale(MotorParam::GearRatio),
-            None
-        );
-        assert_eq!(
-            MotorType::DM4310.scale_matches(MotorParam::EscId, 8.0),
-            None
-        );
+    fn only_a_scale_register_has_a_scale_to_match() {
+        for ty in MotorType::ALL {
+            for param in MotorParam::ALL {
+                let scale = is_scale(param);
+                assert_eq!(
+                    ty.decode_full_scale(param).is_some(),
+                    scale,
+                    "{ty:?} {param:?}"
+                );
+                assert_eq!(
+                    ty.scale_matches(param, 8.0).is_some(),
+                    scale,
+                    "{ty:?} {param:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn another_models_scale_does_not_pass_as_this_ones() {
+    fn a_reported_scale_matches_exactly_the_models_that_decode_with_it() {
         // The failure this guards is a replacement motor of the wrong model
-        // answering on the right id, which decodes silently and wrongly.
-        assert_eq!(
-            MotorType::DM4310.scale_matches(MotorParam::TorqueMax, 28.0),
-            Some(false)
-        );
-        assert_eq!(
-            MotorType::DM4340.scale_matches(MotorParam::TorqueMax, 54.0),
-            Some(false)
-        );
-        assert_eq!(
-            MotorType::DM8009.scale_matches(MotorParam::TorqueMax, 10.0),
-            Some(false)
-        );
+        // answering on the right id, which decodes silently and wrongly. The
+        // register carries the scale as an f32.
+        for param in MotorParam::ALL.into_iter().filter(|&param| is_scale(param)) {
+            let scale = |ty: MotorType| ty.decode_full_scale(param).expect("a scale register");
+            for decoding in MotorType::ALL {
+                for reporting in MotorType::ALL {
+                    let reported = f64::from(scale(reporting) as f32);
+                    assert_eq!(
+                        decoding.scale_matches(param, reported),
+                        Some(scale(decoding) == scale(reporting)),
+                        "{reporting:?} reporting {param:?} {reported} to {decoding:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1402,3 +1470,6 @@ mod fixture_tests {
         assert_eq!(line(&at_ten), "FD:1 003 851E81319933380E");
     }
 }
+
+#[cfg(test)]
+mod properties;

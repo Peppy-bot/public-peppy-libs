@@ -83,7 +83,10 @@ the lines that path covers and moves by the lines of today either way.
 
 Each step that fails ends the grab with the backbone's own words. A grab
 or a place that no orientation plans names the last orientation it tried,
-the point of it that has no plan and the backbone's words for it. A step
+the point of it that has no plan and the backbone's words for it. A check
+that the backbone refuses with `halted` while the stack is halted ends the
+step as a stop at that check, with its words: a grab, a place or a drop
+tries no other orientation or height, and an alignment ends. A step
 that fails once the descent has begun (the descent itself, the close, the
 two hold judgements, the lift, the wait for a snapshot) first retreats:
 the gripper opens and the arm moves straight back up to the pre-grasp
@@ -280,8 +283,8 @@ NOT_STARTED = "the scripted manipulator has not been started"
 
 class _Failed(Exception):
     """A step of a sequence that did not go through: `message` ends the
-    sequence's outcome. `stopped` when the step's goal ended as cancelled,
-    by a stop, so nothing more moves."""
+    sequence's outcome. `stopped` when a stop or a halt of the stack ended
+    the step's goal (`Moved.stopped`), so nothing more moves."""
 
     def __init__(self, message: str, *, stopped: bool = False) -> None:
         super().__init__(message)
@@ -378,7 +381,7 @@ class StepFailure(StrEnum):
     MOVE = "move"
     # The aligner gave up, ran out of steps or could not observe.
     ALIGNMENT = "alignment"
-    # A stop ended the goal of the step.
+    # A stop or a halt of the stack ended the goal of the step.
     STOPPED = "stopped"
 
 
@@ -442,7 +445,8 @@ class Released:
 
 def _failed_step(step: str, inputs: Mapping[str, object], failure: _Failed, kind: StepFailure = StepFailure.MOVE) -> StepRecord:
     """The record of `step` that `failure` ended: `kind`, or `STOPPED` when
-    a stop ended its goal."""
+    a stop or a halt of the stack ended its goal or its check
+    (`_Failed.stopped`)."""
     return StepRecord(step, inputs, failure=StepFailure.STOPPED if failure.stopped else kind, message=failure.message)
 
 
@@ -797,13 +801,16 @@ class ScriptedManipulator:
         far the grasp point moved and along which line the jaws close. It
         goes through with the points and the orientation the sequence goes
         on with. A model that gives up, runs out of steps or cannot observe
-        fails it, and so does a stop that ended one of its moves: each ends
-        the sequence here, before the descent, so nothing retreats."""
+        fails it, and so does a stop that ended one of its moves or a halt
+        of the stack that refused one of its checks (`refusal_for`): each
+        ends the sequence here, before the descent, so nothing retreats."""
         inputs = {"request": request}
         try:
             alignment = await aligner.align(request, self, cancel, reports)
         except AlignmentFailed as failure:
             return StepRecord("align", inputs, failure=StepFailure.ALIGNMENT, message=f"the alignment failed: {failure.message}")
+        except _Failed as failure:
+            return _failed_step("align", inputs, failure, StepFailure.ALIGNMENT)
         if isinstance(alignment, GaveUp):
             message = f"the model gave up after {alignment.steps} step{'' if alignment.steps == 1 else 's'}"
             return StepRecord("align", inputs, failure=StepFailure.ALIGNMENT, message=message, measured={"steps": alignment.steps})
@@ -822,7 +829,9 @@ class ScriptedManipulator:
 
     async def refusal_for(self, arm: str, points: tuple[Vec3, ...], orientation: Quat, cancel: CancelToken) -> str:
         """For the aligner: the backbone's words for the first of `points`
-        it has no plan for in `orientation`, or "" when each has one."""
+        it has no plan for in `orientation`, or "" when each has one. A
+        check that a halt of the stack refused raises `_Failed`, stopped,
+        which ends the alignment and its step as a stop (`_align`)."""
         return await self._first_refusal(arm, tuple(points), orientation, cancel, _Checks())
 
     async def move_to(self, arm: str, point: Vec3, orientation: Quat) -> MoveResult:
@@ -1313,7 +1322,7 @@ class ScriptedManipulator:
         )
         cancel.check()
         if not ran.completed:
-            raise _Failed(ran.message or "execute_joint_path failed", stopped=ran.cancelled)
+            raise _Failed(ran.message or "execute_joint_path failed", stopped=ran.stopped)
         end = plan.waypoints[-1]
         logger.info(
             "planned transit of arm '%s' ran: %d waypoint%s to the grasp point %s", arm, len(plan.waypoints),
@@ -1356,7 +1365,8 @@ class ScriptedManipulator:
         self, arm: str, points: tuple[Vec3, ...], orientation: Quat, cancel: CancelToken, checks: _Checks
     ) -> str:
         """The backbone's words for the first of `points` it has no plan
-        for, or "" when it has a plan for each. Each check counts in
+        for, or "" when it has a plan for each. A check that a halt of the
+        stack refused raises `_Failed`, stopped. Each check counts in
         `checks`."""
         refused = await self._first_refused_point(arm, points, orientation, cancel, checks)
         return "" if refused is None else refused.words
@@ -1365,8 +1375,10 @@ class ScriptedManipulator:
         self, arm: str, points: tuple[Vec3, ...], orientation: Quat, cancel: CancelToken, checks: _Checks
     ) -> Optional[_Refused]:
         """The first of `points` the backbone has no plan for, with its
-        words, or None when it has a plan for each. Each check counts in
-        `checks`."""
+        words, or None when it has a plan for each. A check that a halt of
+        the stack refused (`MoveCheck.stopped`) raises `_Failed`, stopped,
+        with its words: no further point, orientation or height is
+        checked. Each check counts in `checks`."""
         for index, point in enumerate(points):
             started = self._clock()
             check = await until(
@@ -1378,6 +1390,8 @@ class ScriptedManipulator:
             checks.count += 1
             checks.seconds += self._clock() - started
             cancel.check()
+            if check.stopped:
+                raise _Failed(check.reason, stopped=True)
             if not check.reachable:
                 return _Refused(index, check.reason or "check_arm_move found no plan")
         return None
@@ -1392,7 +1406,7 @@ class ScriptedManipulator:
         moved = await self._move_arm(arm, point, orientation, duration_s=duration_s, contact_gap_m=contact_gap_m)
         cancel.check()
         if not moved.completed:
-            raise _Failed(moved.message or "move_arm failed", stopped=moved.cancelled)
+            raise _Failed(moved.message or "move_arm failed", stopped=moved.stopped)
         return moved
 
     async def _descend(self, arm: str, start: Vec3, end: Vec3, orientation: Quat, cancel: CancelToken) -> StepRecord[Landed]:
@@ -1432,7 +1446,7 @@ class ScriptedManipulator:
         gripped = await self._robot.set_gripper(gripper, opening, max_effort=max_effort, settle_timeout_s=self.grip_settle_timeout_s)
         cancel.check()
         if not gripped.completed:
-            raise _Failed(gripped.message or "move_gripper failed", stopped=gripped.cancelled)
+            raise _Failed(gripped.message or "move_gripper failed", stopped=gripped.stopped)
         if gripped.final_opening is None:
             raise _Failed(f"move_gripper gave no final opening for gripper '{gripper}'")
         return gripped.final_opening

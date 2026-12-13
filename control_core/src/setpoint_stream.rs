@@ -69,7 +69,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::test_support::Logged;
+    use crate::test_support::unit::Logged;
 
     const PERIOD: Duration = Duration::from_millis(5);
     /// Ticks to let run before judging what was published.

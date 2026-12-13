@@ -4,9 +4,11 @@
 //! `ProgressChecker` the simple goal and progress checkers, and `PurePursuit::compute`
 //! `computeVelocityCommands`, so for the same plan, poses, speeds and cost grid, each step
 //! prunes the plan to the same poses, the checkers give the same verdicts, and the forward
-//! speed and turn rate lie within 1e-9 of Nav2's, or the command fails as Nav2's does. The
-//! sides differ only in the rounding of the base-frame transforms and of their libm's
-//! sines and cosines. The evidence: every pure pursuit scenario of the ROS reference
+//! speed and turn rate lie within 1e-9 of Nav2's, or the command fails as Nav2's does, with
+//! each speed limit set before the step the scenario names, as `set_speed_limit` ports RPP's
+//! `setSpeedLimit` with an absolute limit, 0 for none. The sides differ only in the
+//! rounding of the base-frame transforms and of their libm's sines and cosines. The
+//! evidence: every pure pursuit scenario of the ROS reference
 //! harness, run step by step as the controller server runs it.
 
 mod common;
@@ -17,6 +19,7 @@ use common::scenes::{
     BOUND, controller_params, goal_checker, grid, inflation, path_handler, progress_checker,
 };
 use control_core::planar_pose::PlanarPose;
+use control_core::positive_finite::PositiveFinite;
 use control_core::twist::PlanarTwist;
 use navigation_core::controller::{ControlError, PurePursuit};
 use navigation_core::path_handler::{GlobalPlan, PruneError};
@@ -59,12 +62,15 @@ fn each_step_is_the_controller_servers() {
         let geometry = grid.geometry();
         let mut plan = global_plan(cases);
         let mut progress_checker = ProgressChecker::new(progress_checker(&cases.scene));
-        let controller = PurePursuit::new(
+        let mut controller = PurePursuit::new(
             controller_params(&cases.name, &cases.scene),
             &inflation(&cases.scene, &footprint),
         );
         for (index, step) in cases.steps.iter().enumerate() {
             let what = format!("{} step {index}", cases.name);
+            for limit in cases.speed_limits.iter().filter(|l| l.before_step == index) {
+                controller.set_speed_limit(PositiveFinite::parse(limit.speed_limit).ok());
+            }
             let base = pose_of(step.pose);
             let pruned = match plan.prune(base, PlanarPose::IDENTITY, &geometry) {
                 Ok(pruned) => pruned,

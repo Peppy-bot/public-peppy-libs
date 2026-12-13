@@ -136,10 +136,7 @@ nlohmann::json global_costmap(const nlohmann::json& scenario, Inputs&) {
   tf.setTransform(transform, "global_costmap_reference", true);
   const auto cloud = cloud_of(entry.at("points"), sensor_frame);
   obstacle_layer->take(cloud);
-  const auto base = scenario.at("base").get<std::vector<double>>();
-  if (base.size() != 3) {
-    throw std::runtime_error("a base's pose is not x, y and yaw");
-  }
+  const auto base = pose_of(scenario.at("base"));
   layered.updateMap(base[0], base[1], base[2]);
 
   const auto& master = *layered.getCostmap();
