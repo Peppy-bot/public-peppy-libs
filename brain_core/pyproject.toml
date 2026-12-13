@@ -15,6 +15,11 @@ dependencies = [
     # the mjpeg colour encoding the camera contracts allow.
     "numpy>=1.26",
     "pillow>=10",
+    # The GraspGenX client of the graspgenx manipulator: ZMQ REQ/REP,
+    # msgpack with numpy arrays.
+    "pyzmq>=26",
+    "msgpack>=1.0",
+    "msgpack-numpy>=0.4.8",
 ]
 
 [tool.hatch.build.targets.wheel]

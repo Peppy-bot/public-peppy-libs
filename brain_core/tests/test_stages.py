@@ -123,6 +123,17 @@ async def test_each_stage_of_a_grab_names_the_item_by_its_label():
     ]
 
 
+async def test_a_grab_along_the_approach_of_its_grasp_says_near_and_in_not_above_and_down():
+    reports = Reports()
+    grab = GrabReports(reports, "apple")
+    await grab.move_near()
+    await grab.grasp_along_approach()
+    assert reports.reports == [
+        Report(Stage.MOVE_ABOVE, "The robot moves its hand near the apple"),
+        Report(Stage.GRASP, "The robot moves its hand in, closes it on the apple and lifts it"),
+    ]
+
+
 async def test_each_stage_of_a_place_into_a_target_item_names_the_held_item_and_the_target():
     reports = Reports()
     place = CarryReports(reports, "apple", BOWL)

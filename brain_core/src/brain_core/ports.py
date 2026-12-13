@@ -16,7 +16,10 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Optional, Protocol, Sequence
+
+if TYPE_CHECKING:
+    import numpy as np
 
 Vec3 = tuple[float, float, float]
 Quat = tuple[float, float, float, float]
@@ -250,6 +253,10 @@ class Detection:
     width_m: Optional[float] = None
     top_z: Optional[float] = None
     shape: Optional[ItemShape] = None
+    # The item's depth points in the robot frame, (N, 3) float32, as
+    # `item_points` found them; none when the box gave no points above the
+    # surface.
+    points: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -299,6 +306,9 @@ class Item:
     width_m: Optional[float] = None
     top_z: Optional[float] = None
     shape: Optional[ItemShape] = None
+    # The depth points of the look that last saw the item, robot frame,
+    # (N, 3) float32; none like `shape`.
+    points: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

@@ -181,6 +181,11 @@ class GrabReports:
     async def move_above(self) -> None:
         await self.publish(Report(Stage.MOVE_ABOVE, f"The robot moves its hand above {self._item}"))
 
+    async def move_near(self) -> None:
+        """`move_above` for a grab that comes in along the approach of its
+        grasp, from above or from the side."""
+        await self.publish(Report(Stage.MOVE_ABOVE, f"The robot moves its hand near {self._item}"))
+
     async def align_look(self, number: int, maximum: int) -> None:
         sentence = f"The robot looks at {self._item} and decides how to correct its hand"
         await publish_repeat(self.publish, Stage.ALIGN_LOOK, sentence, number, maximum)
@@ -191,6 +196,10 @@ class GrabReports:
 
     async def grasp(self) -> None:
         await self.publish(Report(Stage.GRASP, f"The robot lowers its hand, closes it on {self._item} and lifts it"))
+
+    async def grasp_along_approach(self) -> None:
+        """`grasp` for a grab that comes in along the approach of its grasp."""
+        await self.publish(Report(Stage.GRASP, f"The robot moves its hand in, closes it on {self._item} and lifts it"))
 
 
 @dataclass(frozen=True)
