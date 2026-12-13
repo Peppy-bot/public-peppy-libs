@@ -74,8 +74,8 @@ async def has_first_listing(gate: HaltGate) -> bool:
 
 
 def test_the_halt_reason_names_the_client_and_the_clear():
-    assert halt_reason(BY) == "the stack is halted by mcp_inst until peppy fleet clear-halt"
-    assert halt_reason("") == "the stack is halted until peppy fleet clear-halt"
+    assert halt_reason(BY) == "the stack is halted by mcp_inst until peppy stack clear-halt"
+    assert halt_reason("") == "the stack is halted until peppy stack clear-halt"
 
 
 def test_each_holding_state_gives_the_refusal_the_contracts_state():
@@ -87,7 +87,7 @@ def test_each_holding_state_gives_the_refusal_the_contracts_state():
         "the backbone has no fleet listing: it holds the robot until the daemon answers; after a"
         " restart of the coordinator's daemon, launch the robot on its machine again from the"
         " coordinator (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or `--join"
-        " OPTION:NAME@CORE_NODE` for a robot that joined); `peppy fleet list` tells whether the"
+        " OPTION:NAME@CORE_NODE` for a robot that joined); `peppy stack list` tells whether the"
         " stack is halted or the backbone has no fleet listing"
     )
     assert refusal(NoListing()) == HoldRefusal(HoldRefusalKind.RESOURCE_UNAVAILABLE, no_listing)

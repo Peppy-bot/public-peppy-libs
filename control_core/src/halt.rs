@@ -60,7 +60,7 @@ use crate::robot_leases::{ChangeKind, MoveRefusalKind, UnknownChangeKind, Unknow
 pub const NO_LISTING_REASON: &str = "the backbone has no fleet listing: it holds the robot until \
      the daemon answers; after a restart of the coordinator's daemon, launch the robot on its \
      machine again from the coordinator (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or \
-     `--join OPTION:NAME@CORE_NODE` for a robot that joined); `peppy fleet list` tells whether the \
+     `--join OPTION:NAME@CORE_NODE` for a robot that joined); `peppy stack list` tells whether the \
      stack is halted or the backbone has no fleet listing";
 
 /// How long a follow of `changes` waits for the daemon to answer its start
@@ -73,13 +73,13 @@ pub const FOLLOW_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const FOLLOW_RETRY: Duration = Duration::from_secs(1);
 
 /// How a halt of the stack by the client `by` is said:
-/// `the stack is halted by <by> until peppy fleet clear-halt`, and
-/// `the stack is halted until peppy fleet clear-halt` for an empty `by`.
+/// `the stack is halted by <by> until peppy stack clear-halt`, and
+/// `the stack is halted until peppy stack clear-halt` for an empty `by`.
 pub fn halt_reason(by: &str) -> String {
     if by.is_empty() {
-        return "the stack is halted until peppy fleet clear-halt".to_string();
+        return "the stack is halted until peppy stack clear-halt".to_string();
     }
-    format!("the stack is halted by {by} until peppy fleet clear-halt")
+    format!("the stack is halted by {by} until peppy stack clear-halt")
 }
 
 /// What one answer of the daemon reads of the halt: the revision of the
@@ -786,11 +786,11 @@ mod tests {
     fn the_halt_reason_names_the_client_and_the_clear() {
         assert_eq!(
             halt_reason(BY),
-            "the stack is halted by mcp_inst until peppy fleet clear-halt"
+            "the stack is halted by mcp_inst until peppy stack clear-halt"
         );
         assert_eq!(
             halt_reason(""),
-            "the stack is halted until peppy fleet clear-halt"
+            "the stack is halted until peppy stack clear-halt"
         );
     }
 
@@ -810,7 +810,7 @@ mod tests {
                           answers; after a restart of the coordinator's daemon, launch the robot \
                           on its machine again from the coordinator (`peppy stack launch LAUNCHER \
                           --place NAME@CORE_NODE`, or `--join OPTION:NAME@CORE_NODE` for a robot \
-                          that joined); `peppy fleet list` tells whether the stack is halted or \
+                          that joined); `peppy stack list` tells whether the stack is halted or \
                           the backbone has no fleet listing";
         assert_eq!(
             HaltState::NoListing.refusal(),
