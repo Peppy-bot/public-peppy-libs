@@ -18,8 +18,9 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
   readings of a scan with more readings that clear and mark nothing.
 - `MeshFilter` is MoveIt's mesh filter: it draws the robot's meshes and the collision
   objects' (`collision_geometry::filter_mesh`) into a depth frame's image, each vertex
-  moved out by a padding, and labels each point of the frame against the depth drawn at
-  its pixel (`MeshFilterSettings`, `DrawnMesh`). `MeshFilterSettings::new` takes the
+  moved out by a padding, and each mesh as it stands, its part nearer than the near
+  plane on the plane, and labels each point of the frame against the depth drawn at its
+  pixel (`MeshFilterSettings`, `DrawnMesh`). `MeshFilterSettings::new` takes the
   near and the far clipping plane, as MoveIt's depth image updater does;
   `MeshFilterSettings::for_depth_range` takes them from the least and the most depth a
   depth stream reports: the far plane at the most, and the near plane the padding's
@@ -188,7 +189,7 @@ lens, and for each scan:
 | Background pixels are occupied cells; far-clip and model pixels model cells, set to the lowest log-odds with their rays clearing; the rest are dropped (`depth_image_octomap_updater.cpp:551-569`, `:613-615`; `lazy_free_space_updater.cpp:186-188`) | The map's insert of the labels (A scan) |
 
 A convex mesh that holds the camera shows it no face, each facing away, so it is not
-drawn. `MeshFilter` departs from MoveIt in three rules:
+drawn. `MeshFilter` departs from MoveIt in four rules:
 
 - A mirrored mesh, one whose URDF scale has a negative determinant, is drawn wound
   outward (`collision_geometry::filter_mesh`). geometric_shapes keeps the file's
@@ -197,6 +198,14 @@ drawn. `MeshFilter` departs from MoveIt in three rules:
   it stands. MoveIt's shader normalizes that zero normal, which GLSL leaves undefined.
 - `MeshFilterSettings` takes a padding offset and scale of 0 or more, and refuses a near
   plane at or past the far one. MoveIt takes any number for each.
+- Each mesh is also drawn as it stands, unpadded, its part nearer than the near plane on
+  the plane, and each pixel keeps the nearer depth of the two drawings: a reading behind
+  a part of the robot nearer than the plane is the robot, whatever depth the camera gives
+  it. OpenArm v2's ZED reads its forearm at 0.200 to 0.202 m where the forearm stands 13
+  to 19 cm from the lens. MoveIt clips each triangle at the near plane
+  (`gl_renderer.cpp:121`) and culls the faces that face away from the camera
+  (`mesh_filter_base.cpp:320-321`), so such a pixel holds no mesh and its reading is
+  background (`stereo_camera_model.cpp:168`), an occupied cell.
 
 `tests/mesh_filter.rs` checks each rule on a box, whose geometric_shapes mesh moves each
 corner along its diagonal, so each face moves out by the padding over the square root of

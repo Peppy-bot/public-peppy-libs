@@ -5,12 +5,12 @@
 //! deeper than the near plane is ignored; a pixel with no mesh stands at the far plane,
 //! and a point past it reads at it; the padding's scale grows with the square of a
 //! vertex's depth; a pixel is drawn where its center, half a pixel past its index, is
-//! covered; a box the near plane cuts shows nothing of the part nearer than it, and a face
-//! the plane cuts is drawn over all of the part past it; a box that holds the camera shows
-//! it no face; the settings refuse a near plane at or past the far one; the settings of a
-//! depth stream's range draw from the padding's offset short of its least depth, 1 cm from
-//! the lens at the nearest, and refuse a least depth at or past the most; and the map
-//! inserts the labels.
+//! covered; a box the near plane cuts stands on the plane where it is nearer than it, so a
+//! point inside it past the plane is never a hit, and a face the plane cuts is drawn over
+//! all of the part past it; a box that holds the camera shows it no face; the settings
+//! refuse a near plane at or past the far one; the settings of a depth stream's range draw
+//! from the padding's offset short of its least depth, 1 cm from the lens at the nearest,
+//! and refuse a least depth at or past the most; and the map inserts the labels.
 
 use camera_core::pinhole::{Intrinsics, Pinhole};
 use collision_geometry::shapes::Shape;
@@ -222,12 +222,71 @@ fn a_pixel_is_drawn_where_its_center_half_a_pixel_past_its_index_is_covered() {
     );
 }
 
-// A box from 0.2 to 0.5 m along the axis: the near plane, at 0.3 m, cuts its near face
-// away, and its far face faces away from the camera, so nothing of it is drawn at the
-// axis's pixel and a point inside it, 0.4 m out, is a hit.
+// A box from 0.2 to 0.5 m along the axis: its near face, nearer than the near plane at
+// 0.3 m, stands on the plane at the axis's pixel, so a point inside the box 1 cm past the
+// plane is cut out, and one 0.4 m out, deeper than the shadow threshold, is ignored.
 #[test]
-fn a_box_the_near_plane_cuts_shows_nothing_nearer_than_the_plane() {
-    assert_eq!(labels(0.3, 0.35, 0.0, &[on_axis(0.4)]), [PointLabel::Hit]);
+fn a_box_the_near_plane_cuts_stands_on_the_plane() {
+    assert_eq!(
+        labels(0.3, 0.35, 0.0, &[on_axis(NEAR_M + 0.01), on_axis(0.4)]),
+        [PointLabel::CutOut, PointLabel::Ignored]
+    );
+}
+
+// OpenArm v2's forearm 15.1 cm from its ZED, whose least depth is 0.199 m, at the
+// planner's padding offset, 6 cm, and shadow threshold, 0.1 m: the near plane, at
+// 0.139 m, cuts the forearm's padded face, drawn 0.035 m nearer than its own, and the
+// forearm's own face stands past the plane, so the camera's reading of the forearm at its
+// least depth, behind that face, is cut out.
+#[test]
+fn a_point_behind_a_face_whose_padding_the_near_plane_cuts_is_cut_out() {
+    let (least, offset, shadow) = (0.199, 0.06, 0.1);
+    let (face, side) = (0.151, 0.1);
+    assert!(
+        face - face_moved(offset) < least - offset,
+        "the near plane cuts the padded face"
+    );
+    let cube = Shape::cuboid([side; 3]).expect("a box");
+    let pose = Isometry3::translation(0.0, 0.0, face + side / 2.0);
+    let settings = settings_of([least - offset, FAR_M], shadow, offset, 0.0);
+    assert_eq!(
+        labels_of(&cube, pose, settings, &[on_axis(least + 0.001)]),
+        [PointLabel::CutOut]
+    );
+}
+
+// For any box on the axis 1 cm or more from the lens, any padding, shadow threshold and
+// clipping planes, a point on the axis inside the box, past the near plane and short of
+// the far one, is never a hit: the part of the box nearer than the near plane stands on
+// the plane, the rest at its own depth, and its padding draws it nearer still.
+#[hegel::test]
+fn a_point_inside_a_box_past_the_near_plane_is_never_a_hit(tc: TestCase) {
+    let near: f64 = tc.draw(gs::floats().min_value(0.1).max_value(0.5));
+    let far: f64 = tc.draw(gs::floats().min_value(near + 1.0).max_value(8.0));
+    let shadow: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.2));
+    let offset: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.1));
+    let scale: f64 = tc.draw(gs::floats().min_value(0.0).max_value(2.0));
+    let side: f64 = tc.draw(gs::floats().min_value(0.2).max_value(1.0));
+    // The box's far face lies 1 cm or more past the near plane.
+    let face: f64 = tc.draw(
+        gs::floats()
+            .min_value((near - side).max(0.0) + 0.01)
+            .max_value(far - side),
+    );
+    let depth: f64 = tc.draw(
+        gs::floats()
+            .min_value(face.max(near) + 1e-3)
+            .max_value(face + side - 1e-3),
+    );
+    let cube = Shape::cuboid([side; 3]).expect("a box");
+    let pose = Isometry3::translation(0.0, 0.0, face + side / 2.0);
+    let settings = settings_of([near, far], shadow, offset, scale);
+    assert_ne!(
+        labels_of(&cube, pose, settings, &[on_axis(depth)]),
+        [PointLabel::Hit],
+        "a point {depth} m out in a box from {face} m to {} m, the near plane at {near} m",
+        face + side
+    );
 }
 
 /// A slab 2 m square and 10 cm thick, its near face's plane through the point `depth`

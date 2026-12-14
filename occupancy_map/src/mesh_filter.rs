@@ -8,6 +8,10 @@
 //! - The triangles that face the camera are drawn at each pixel they cover, between the
 //!   near and the far clipping plane, the nearest kept (`mesh_filter_base.cpp:314-337`):
 //!   a convex mesh that holds the camera shows it no face.
+//! - Each mesh is also drawn as it stands, unpadded, its part nearer than the near plane
+//!   on the plane, and each pixel keeps the nearer depth of the two drawings: a reading
+//!   behind a part of the robot nearer than the plane is the robot, whatever depth the
+//!   camera gives it. MoveIt clips that part away (`gl_renderer.cpp:121`).
 //! - Each point is labeled by its depth along the camera's axis against the depth drawn
 //!   at its pixel, a pixel with no mesh standing at the far plane, as the filter shader
 //!   labels a pixel (`stereo_camera_model.cpp:144-182`), a depth past the far plane read
@@ -46,6 +50,12 @@ const STEREO_PADDING_PER_M2: f64 = 0.125 / (525.0 * 0.075);
 /// How far past its index along each axis the renderer samples a pixel, at its center
 /// (`gl_renderer.cpp:112-127`).
 const PIXEL_CENTER: f64 = 0.5;
+
+/// The depth, as a fraction of the near plane's, at which the drawing of a mesh as it
+/// stands clips it: the projection of a corner grows without bound as the corner nears the
+/// lens's plane. The part of the mesh from that depth to the near plane is drawn on the
+/// near plane.
+const STANDING_CLIP_OF_NEAR: f64 = 0.01;
 
 /// The nearest depth (m) that the near clipping plane of a depth stream's range lies at
 /// ([`MeshFilterSettings::for_depth_range`]): a stream that reports depths from within its
@@ -182,21 +192,26 @@ impl<'a> MeshFilter<'a> {
     }
 
     /// The depth along the camera's axis of the nearest mesh drawn at each pixel, row by
-    /// row from the top left, infinite where none is: the camera stands at `sensor`, its
-    /// optical frame in the filter's frame.
+    /// row from the top left, infinite where none is: each mesh padded, between the
+    /// clipping planes, and as it stands, its part nearer than the near plane on the plane.
+    /// The camera stands at `sensor`, its optical frame in the filter's frame.
     fn draw(&self, sensor: &Transform) -> Vec<f64> {
         let mut depths =
             vec![f64::INFINITY; self.lens.width() as usize * self.lens.height() as usize];
         let to_camera = Isometry3::from(sensor).inverse();
+        let standing_clip = self.settings.near * STANDING_CLIP_OF_NEAR;
         for drawn in self.meshes {
             let into_camera = to_camera * drawn.pose;
             let mesh = drawn.mesh;
-            let padded: Vec<Point3<f64>> = mesh
+            let standing: Vec<Point3<f64>> = mesh
                 .vertices()
                 .iter()
+                .map(|vertex| into_camera * vertex)
+                .collect();
+            let padded: Vec<Point3<f64>> = standing
+                .iter()
                 .zip(mesh.normals())
-                .map(|(vertex, normal)| {
-                    let at = into_camera * vertex;
+                .map(|(at, normal)| {
                     let out = (into_camera.rotation * normal)
                         .try_normalize(0.0)
                         .unwrap_or_else(Vector3::zeros);
@@ -204,26 +219,34 @@ impl<'a> MeshFilter<'a> {
                 })
                 .collect();
             for triangle in mesh.triangles() {
-                let corners = triangle.map(|vertex| padded[vertex as usize]);
-                let [a, b, c] = corners;
-                let normal = (b - a).cross(&(c - a));
-                if normal.dot(&a.coords) >= 0.0 {
-                    continue;
-                }
-                let clipped = clip(&corners, self.settings.near, self.settings.far);
-                let clipped = clipped.corners();
-                for k in 1..clipped.len().saturating_sub(1) {
-                    let fan = [clipped[0], clipped[k], clipped[k + 1]];
-                    self.fill(&fan, &normal, &mut depths);
-                }
+                let corners_of = |at: &[Point3<f64>]| triangle.map(|vertex| at[vertex as usize]);
+                self.draw_triangle(&corners_of(&padded), self.settings.near, &mut depths);
+                self.draw_triangle(&corners_of(&standing), standing_clip, &mut depths);
             }
         }
         depths
     }
 
+    /// Keeps at each pixel of `depths` that the triangle `corners` covers, where it faces
+    /// the camera, the nearer of its depth there and the one held: the triangle clipped at
+    /// depth `clip_at` and at the far plane, the part nearer than the near plane on it.
+    fn draw_triangle(&self, corners: &[Point3<f64>; 3], clip_at: f64, depths: &mut [f64]) {
+        let [a, b, c] = corners;
+        let normal = (b - a).cross(&(c - a));
+        if normal.dot(&a.coords) >= 0.0 {
+            return;
+        }
+        let clipped = clip(corners, clip_at, self.settings.far);
+        let clipped = clipped.corners();
+        for k in 1..clipped.len().saturating_sub(1) {
+            let fan = [clipped[0], clipped[k], clipped[k + 1]];
+            self.fill(&fan, &normal, depths);
+        }
+    }
+
     /// Keeps at each pixel of `depths` whose center the triangle `corners`, of plane
-    /// normal `normal` facing the camera, covers the nearer of its depth there and the
-    /// one held.
+    /// normal `normal` facing the camera, covers the nearer of its depth there, on the near
+    /// plane at the nearest, and the one held.
     fn fill(&self, corners: &[Point3<f64>; 3], normal: &Vector3<f64>, depths: &mut [f64]) {
         let lens = self.lens.intrinsics();
         let (width, height) = (i64::from(lens.width), i64::from(lens.height));
@@ -264,7 +287,7 @@ impl<'a> MeshFilter<'a> {
                 if along >= 0.0 {
                     continue;
                 }
-                let depth = toward / along;
+                let depth = (toward / along).max(self.settings.near);
                 let index = (v * width + u) as usize;
                 depths[index] = depths[index].min(depth);
             }
