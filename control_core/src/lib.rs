@@ -12,7 +12,8 @@
 //! stack is halted, and the arms a request names, for robot nodes and the
 //! kinematics crates that plan their moves.
 //!
-//! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
+//! - [`pacer`]: fixed-rate pacing for a control loop, and the tally of a paced
+//!   loop's late steps with its throttled report.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
 //!   ([`chase_step`](chase::chase_step)), and the chase along the line to a
 //!   target ([`chase_along`](chase::chase_along)).

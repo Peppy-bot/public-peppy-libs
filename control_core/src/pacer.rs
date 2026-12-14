@@ -1,4 +1,5 @@
-//! Fixed-rate pacing for the control loop, with overrun accounting.
+//! Fixed-rate pacing for the control loop ([`Pacer`]), and the tally of a paced loop's
+//! late steps with its throttled report ([`Overruns`]).
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use thiserror::Error;
 #[error("pacer period must be non-zero")]
 pub struct ZeroPacerPeriod;
 
-/// How often [`Pacer`] reports accumulated overruns, so a chronically overloaded
+/// How often [`Overruns`] reports accumulated overruns, so a chronically overloaded
 /// loop is loud in the log without flooding it at the control rate.
 const OVERRUN_REPORT_PERIOD: Duration = Duration::from_secs(1);
 
@@ -25,6 +26,79 @@ struct OverrunReport {
     worst: Duration,
 }
 
+/// The overruns of a loop that steps once per period: how many of its steps came
+/// past their deadline since the last report and the worst lateness among them,
+/// reported in one warning at most once per [`OVERRUN_REPORT_PERIOD`] of the
+/// machine's clock. [`Pacer`] keeps one; a loop paced on another clock's steps
+/// records the lateness of each of its steps.
+pub struct Overruns {
+    period: Duration,
+    count: u32,
+    worst_late: Duration,
+    /// Admits one report per [`OVERRUN_REPORT_PERIOD`], however often the loop
+    /// overruns.
+    report_gate: Throttle,
+}
+
+impl Overruns {
+    /// No overruns yet of a loop that steps every `period`, its first report due
+    /// one report period from now.
+    pub fn new(period: Duration) -> Self {
+        Self::reporting_from(period, Instant::now())
+    }
+
+    /// No overruns yet, the first report due one report period after `report_epoch`.
+    fn reporting_from(period: Duration, report_epoch: Instant) -> Self {
+        Self {
+            period,
+            count: 0,
+            worst_late: Duration::ZERO,
+            report_gate: Throttle::started_at(OVERRUN_REPORT_PERIOD, report_epoch),
+        }
+    }
+
+    /// Tally a step `late` past its deadline, nothing for a step on time (a `late` of
+    /// zero), then report the tally when a report is due.
+    pub fn record(&mut self, late: Duration) {
+        self.tally(late);
+        self.report_when_due();
+    }
+
+    /// Tally a step `late` past its deadline; a `late` of zero is a step on time.
+    fn tally(&mut self, late: Duration) {
+        if late.is_zero() {
+            return;
+        }
+        self.count += 1;
+        self.worst_late = self.worst_late.max(late);
+    }
+
+    /// Warn of the tally when a report is due.
+    fn report_when_due(&mut self) {
+        if let Some(OverrunReport { count, worst }) = self.due_report(Instant::now()) {
+            warn!(
+                "{count} control-loop overrun(s) since last report (period {:?}, worst {worst:?} late)",
+                self.period,
+            );
+        }
+    }
+
+    /// The overrun tally to report, if any overruns accumulated and the report
+    /// interval has elapsed; resets the tally. `None` otherwise.
+    fn due_report(&mut self, now: Instant) -> Option<OverrunReport> {
+        if self.count == 0 || !self.report_gate.admit_at(now) {
+            return None;
+        }
+        let report = OverrunReport {
+            count: self.count,
+            worst: self.worst_late,
+        };
+        self.count = 0;
+        self.worst_late = Duration::ZERO;
+        Some(report)
+    }
+}
+
 /// Paces the control loop against an absolute timeline and reports overruns. The
 /// deadline advances by exactly one period per tick, so the ~1 ms overshoot every
 /// `tokio::time::sleep` incurs is corrected on the next cycle instead of
@@ -34,11 +108,7 @@ struct OverrunReport {
 pub struct Pacer {
     next_tick: tokio::time::Instant,
     period: Duration,
-    overruns: u32,
-    worst_late: Duration,
-    /// Rate gate for the overrun report, so a loop overrunning every tick
-    /// reports periodically rather than at tick rate.
-    report_gate: Throttle,
+    overruns: Overruns,
 }
 
 impl Pacer {
@@ -52,9 +122,7 @@ impl Pacer {
         Ok(Self {
             next_tick: tokio::time::Instant::now(),
             period,
-            overruns: 0,
-            worst_late: Duration::ZERO,
-            report_gate: Throttle::started_at(OVERRUN_REPORT_PERIOD, Instant::now()),
+            overruns: Overruns::new(period),
         })
     }
 
@@ -64,12 +132,7 @@ impl Pacer {
         if let Some(deadline) = self.schedule(tokio::time::Instant::now()) {
             tokio::time::sleep_until(deadline).await;
         }
-        if let Some(OverrunReport { count, worst }) = self.due_report(Instant::now()) {
-            warn!(
-                "{count} control-loop overrun(s) since last report (period {:?}, worst {worst:?} late)",
-                self.period,
-            );
-        }
+        self.overruns.report_when_due();
     }
 
     /// Advance the deadline by one period: the deadline to sleep until (the tick is
@@ -81,25 +144,9 @@ impl Pacer {
         if self.next_tick >= now {
             return Some(self.next_tick);
         }
-        self.overruns += 1;
-        self.worst_late = self.worst_late.max(now - self.next_tick);
+        self.overruns.tally(now - self.next_tick);
         self.next_tick = now;
         None
-    }
-
-    /// The overrun tally to report, if any overruns accumulated and the report
-    /// interval has elapsed; resets the tally. `None` otherwise.
-    fn due_report(&mut self, now: Instant) -> Option<OverrunReport> {
-        if self.overruns == 0 || !self.report_gate.admit_at(now) {
-            return None;
-        }
-        let report = OverrunReport {
-            count: self.overruns,
-            worst: self.worst_late,
-        };
-        self.overruns = 0;
-        self.worst_late = Duration::ZERO;
-        Some(report)
     }
 }
 
@@ -113,9 +160,7 @@ mod tests {
         Pacer {
             next_tick: start,
             period: PERIOD,
-            overruns: 0,
-            worst_late: Duration::ZERO,
-            report_gate: Throttle::started_at(OVERRUN_REPORT_PERIOD, report_epoch),
+            overruns: Overruns::reporting_from(PERIOD, report_epoch),
         }
     }
 
@@ -132,7 +177,7 @@ mod tests {
         // where within the cycle the tick finishes (sleep overshoot corrects).
         assert_eq!(p.schedule(start), Some(start + PERIOD));
         assert_eq!(p.schedule(start + PERIOD / 2), Some(start + 2 * PERIOD));
-        assert_eq!(p.overruns, 0);
+        assert_eq!(p.overruns.count, 0);
     }
 
     #[test]
@@ -142,7 +187,7 @@ mod tests {
         // The tick finishes exactly on the deadline (now == next_tick after the
         // one-period advance): on time, not an overrun.
         assert_eq!(p.schedule(start + PERIOD), Some(start + PERIOD));
-        assert_eq!(p.overruns, 0);
+        assert_eq!(p.overruns.count, 0);
     }
 
     #[test]
@@ -153,8 +198,8 @@ mod tests {
         // and the timeline restarts from the late finish.
         let late_finish = start + PERIOD + PERIOD / 2;
         assert_eq!(p.schedule(late_finish), None);
-        assert_eq!(p.overruns, 1);
-        assert_eq!(p.worst_late, PERIOD / 2);
+        assert_eq!(p.overruns.count, 1);
+        assert_eq!(p.overruns.worst_late, PERIOD / 2);
         assert_eq!(p.schedule(late_finish), Some(late_finish + PERIOD));
     }
 
@@ -164,8 +209,8 @@ mod tests {
         let mut p = pacer_at(start, Instant::now());
         assert_eq!(p.schedule(start + PERIOD + PERIOD / 2), None);
         assert_eq!(p.schedule(p.next_tick + PERIOD + PERIOD / 4), None);
-        assert_eq!(p.overruns, 2);
-        assert_eq!(p.worst_late, PERIOD / 2);
+        assert_eq!(p.overruns.count, 2);
+        assert_eq!(p.overruns.worst_late, PERIOD / 2);
     }
 
     #[test]
@@ -175,20 +220,34 @@ mod tests {
         let mut p = pacer_at(start, t0);
 
         // No overruns: nothing to report even after the interval.
-        assert_eq!(p.due_report(t0 + OVERRUN_REPORT_PERIOD), None);
+        assert_eq!(p.overruns.due_report(t0 + OVERRUN_REPORT_PERIOD), None);
 
         p.schedule(start + 2 * PERIOD); // one overrun
         // Interval not yet elapsed: deferred.
-        assert_eq!(p.due_report(t0 + OVERRUN_REPORT_PERIOD / 2), None);
+        assert_eq!(p.overruns.due_report(t0 + OVERRUN_REPORT_PERIOD / 2), None);
         // Interval elapsed: tally returned and reset.
         assert_eq!(
-            p.due_report(t0 + OVERRUN_REPORT_PERIOD),
+            p.overruns.due_report(t0 + OVERRUN_REPORT_PERIOD),
             Some(OverrunReport {
                 count: 1,
                 worst: PERIOD
             })
         );
-        assert_eq!(p.overruns, 0);
-        assert_eq!(p.due_report(t0 + 2 * OVERRUN_REPORT_PERIOD), None);
+        assert_eq!(p.overruns.count, 0);
+        assert_eq!(p.overruns.due_report(t0 + 2 * OVERRUN_REPORT_PERIOD), None);
+    }
+
+    #[test]
+    fn a_step_on_time_tallies_no_overrun_and_a_late_step_its_lateness() {
+        // A report epoch an hour ahead holds every report past the end of the test.
+        let mut overruns =
+            Overruns::reporting_from(PERIOD, Instant::now() + Duration::from_secs(3600));
+        overruns.record(Duration::ZERO);
+        assert_eq!(overruns.count, 0);
+        overruns.record(PERIOD / 4);
+        overruns.record(Duration::ZERO);
+        overruns.record(PERIOD / 2);
+        assert_eq!(overruns.count, 2);
+        assert_eq!(overruns.worst_late, PERIOD / 2);
     }
 }
