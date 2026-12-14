@@ -28,9 +28,9 @@ struct OverrunReport {
 
 /// The overruns of a loop that steps once per period: how many of its steps came
 /// past their deadline since the last report and the worst lateness among them,
-/// reported in one warning at most once per [`OVERRUN_REPORT_PERIOD`] of the
-/// machine's clock. [`Pacer`] keeps one; a loop paced on another clock's steps
-/// records the lateness of each of its steps.
+/// reported in one warning at most once a second of the machine's clock. [`Pacer`]
+/// keeps one; a loop paced on another clock's steps records the lateness of each
+/// of its steps.
 pub struct Overruns {
     period: Duration,
     count: u32,
