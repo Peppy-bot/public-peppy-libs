@@ -2,22 +2,21 @@
 //! node is bound to. It gives the time now and a wait until a deadline on it, each in
 //! nanoseconds since the Unix epoch.
 //!
-//! A simulation clock reads the ticks of its domain, which the node receives and passes
-//! in: [`NodeClock::simulation`] gives the clock and the [`TickFeed`] that sets it, and
-//! [`follow_ticks`] feeds it each tick a node's receive gives. Before its first tick a
-//! simulation clock reads 0. [`BackSteps`] tells whether a clock went back between two
-//! looks, [`Timeline`] counts the time a clock passes and no time across a step back, and
-//! [`wire_from_ns`] gives a time of a clock, in the signed nanoseconds a node compares
-//! times in, as a time on the wire.
+//! A simulation clock reads the ticks of its domain, which the node's framework clock
+//! receives: [`NodeClock::simulation`] gives the clock and the [`TickFeed`] that sets it,
+//! [`follow_ticks`] feeds it each tick of the framework clock, and
+//! [`node_clock!`](crate::node_clock!) gives a node its clock, so fed in a simulation.
+//! Before its first tick a simulation clock reads 0. [`BackSteps`] tells whether a clock
+//! went back between two looks, [`Timeline`] counts the time a clock passes and no time
+//! across a step back, and [`wire_from_ns`] gives a time of a clock, in the signed
+//! nanoseconds a node compares times in, as a time on the wire.
 
-use std::fmt::Display;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use frame_tree::Stamp;
 use tokio::sync::watch;
-use tracing::warn;
 
 use crate::time::elapsed_ns;
 
@@ -217,24 +216,63 @@ pub fn wire_from_ns(time_ns: i64) -> SystemTime {
     Stamp::from_nanos(time_ns.max(0).unsigned_abs()).time()
 }
 
-/// Feeds `feed` the time of each tick `next_tick` receives, in nanoseconds since the
-/// Unix epoch, until it gives `Ok(None)`, the end of the clock's ticks, and then calls
-/// `closed`. A tick that does not decode is left out, with a warning, and the ticks after
-/// it go on.
-pub async fn follow_ticks<E: Display>(
-    mut next_tick: impl AsyncFnMut() -> Result<Option<u64>, E>,
+/// Feeds `feed` each tick of a node's framework clock that `next_tick` gives, its time in
+/// nanoseconds since the Unix epoch, until the follow is dropped. `steps_back` reads the
+/// framework clock's count of steps back; a change of it since the tick before, or since
+/// the follow began, is fed as a step back ahead of the tick, so a step back whose low
+/// tick a later tick replaced before `next_tick` gave it is seen too. A node runs it
+/// through [`node_clock!`](crate::node_clock!).
+pub async fn follow_ticks(
+    mut next_tick: impl AsyncFnMut() -> u64,
+    steps_back: impl Fn() -> u64,
     feed: TickFeed,
-    closed: impl FnOnce(),
 ) {
+    let mut seen = steps_back();
     loop {
-        match next_tick().await {
-            Ok(Some(time_ns)) => feed.tick(time_ns),
-            Ok(None) => break,
-            Err(error) => warn!("a tick of the simulation clock did not decode: {error}"),
+        let time_ns = next_tick().await;
+        let count = steps_back();
+        if count != seen {
+            feed.step_back();
+            seen = count;
         }
+        feed.tick(time_ns);
     }
-    drop(feed);
-    closed();
+}
+
+/// The [`NodeClock`] of the node that expands it, fed by `clock`, the node's framework
+/// clock (the handle `peppygen::clock::init` gives, or a reference to it): the wall clock
+/// for a node the launcher binds to wall time, else a simulation clock that a task of its
+/// own, on its own handle of `clock`, feeds each tick ([`follow_ticks`]) until the node's
+/// cancellation token stops it. `runner` is the node's `NodeRunner`, or an `Arc` of it.
+///
+/// ```ignore
+/// let clock = peppygen::clock::init(&runner).await?;
+/// let tree_clock = control_core::node_clock!(runner, clock);
+/// ```
+#[macro_export]
+macro_rules! node_clock {
+    ($runner:expr, $clock:expr $(,)?) => {{
+        let runner: &peppygen::NodeRunner = &$runner;
+        if runner.processor().clock().domain().is_none() {
+            $crate::node_clock::NodeClock::wall()
+        } else {
+            let mut ticks = ($clock).clone();
+            let counts = ::std::clone::Clone::clone(&ticks);
+            let stopping = ::std::clone::Clone::clone(runner.cancellation_token());
+            let (clock, feed) = $crate::node_clock::NodeClock::simulation();
+            ::tokio::spawn(async move {
+                ::tokio::select! {
+                    () = stopping.cancelled() => {}
+                    () = $crate::node_clock::follow_ticks(
+                        async move || ticks.next_tick().await,
+                        move || counts.steps_back(),
+                        feed,
+                    ) => {}
+                }
+            });
+            clock
+        }
+    }};
 }
 
 #[cfg(test)]
@@ -242,8 +280,6 @@ mod tests {
     use super::*;
 
     use std::cell::Cell;
-
-    use crate::test_support::unit::Logged;
 
     #[test]
     fn a_time_of_the_clock_goes_on_the_wire_as_its_nanoseconds() {
@@ -374,36 +410,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_ticks_followed_set_the_clock_a_tick_that_does_not_decode_is_left_out_and_the_end_closes_it()
-     {
-        let (logged, _guard) = Logged::capture();
+    async fn the_ticks_followed_set_the_clock_and_a_change_of_the_steps_back_is_a_step_back() {
         let (clock, feed) = NodeClock::simulation();
-        let mut received = vec![
-            Ok(Some(1)),
-            Err("a tick that does not decode"),
-            Ok(Some(2)),
-            Ok(None),
-            Ok(Some(3)),
-        ]
-        .into_iter();
-        let closes = Cell::new(0);
-        follow_ticks(
-            async || received.next().expect("a receive past the end"),
+        let mut back_steps = clock.back_steps();
+        // Each tick's time and the framework's count of steps back once it landed.
+        let mut ticks = [(100, 2), (200, 2), (300, 3), (400, 3)].into_iter();
+        let steps_back = Cell::new(2);
+        let mut looks = Vec::new();
+        let follow = follow_ticks(
+            async || {
+                looks.push((clock.now_ns(), back_steps.went_back()));
+                let Some((time_ns, count)) = ticks.next() else {
+                    return std::future::pending().await;
+                };
+                steps_back.set(count);
+                time_ns
+            },
+            || steps_back.get(),
             feed,
-            || closes.set(closes.get() + 1),
-        )
-        .await;
-        assert_eq!(
-            clock.now_ns(),
-            2,
-            "the tick after the bad one came, and none after the end"
         );
-        assert_eq!(closes.get(), 1);
-        assert_eq!(logged.lines_holding("did not decode"), 1);
-        let ticks = clock.ticks().expect("a simulation clock has ticks");
-        assert!(
-            ticks.has_changed().is_err(),
-            "the end of the ticks closes the clock"
+        tokio::select! {
+            biased;
+            () = follow => panic!("the follow ends only with its node"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            looks,
+            [
+                (0, false),
+                (100, false),
+                (200, false),
+                (300, true),
+                (400, false)
+            ],
+            "the steps back before the follow began are no step back, and 300 ns came after \
+             a step back the framework counted"
         );
     }
 }
