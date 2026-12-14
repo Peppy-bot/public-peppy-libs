@@ -9,8 +9,7 @@
 //! plumb_bob lens of any coefficients has a ray of numbers; a radial lens takes a pixel
 //! past its reach to its fold; a lens that grows at every radius undistorts a pixel any
 //! number of focal lengths off the axis to a point that distorts back to it; and a
-//! plumb_bob lens undistorts the points of the table brain_core's suite reads to the
-//! points it names.
+//! plumb_bob lens undistorts the points of its table to the points it names.
 
 use std::f64::consts::PI;
 
@@ -63,8 +62,8 @@ const MARCH_STEPS: usize = 1_000_000;
 /// distorted points: 1e150, below where the square of an undistorted radius overflows.
 const FARTHEST_DECADE: f64 = 150.0;
 
-/// Points plumb_bob lenses undistort, which brain_core's suite reads too: on each line
-/// k1, k2, p1, p2, k3, a distorted point and the undistorted one, tab-separated.
+/// Points plumb_bob lenses undistort: on each line k1, k2, p1, p2, k3, a distorted point
+/// and the undistorted one, tab-separated.
 const UNDISTORTIONS: &str = include_str!("fixtures/plumb_bob_undistortions.tsv");
 
 /// The distortion models camera_geometry:v1 names.
@@ -662,7 +661,7 @@ fn every_pixel_of_a_plumb_bob_lens_has_a_ray_of_numbers(tc: TestCase) {
 }
 
 #[test]
-fn a_plumb_bob_lens_undistorts_the_points_of_the_shared_table_to_the_points_it_names() {
+fn a_plumb_bob_lens_undistorts_the_points_of_the_table_to_the_points_it_names() {
     let lines: Vec<&str> = UNDISTORTIONS
         .lines()
         .filter(|line| !line.starts_with('#'))
