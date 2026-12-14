@@ -64,8 +64,7 @@ pub const NO_LISTING_REASON: &str = "the backbone has no fleet listing: it holds
      stack is halted or the backbone has no fleet listing";
 
 /// How long a follow of `changes` waits for the daemon to answer its start
-/// and its cancel: the 2 s of waldo_commander's and xr_commander's calls of
-/// the fleet.
+/// and its cancel: the 2 s of xr_commander's calls of the fleet.
 pub const FOLLOW_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a follow of `changes` waits after a start that failed, and after
