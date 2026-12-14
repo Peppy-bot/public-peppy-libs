@@ -29,7 +29,10 @@
 //! frustum's edges put it, and a center on an edge two triangles share drawn by exactly one
 //! of them, as GL rasterizes polygons (OpenGL 2.1 specification, 3.5.1). A point's pixel is
 //! the one the lens takes it to ([`Pinhole::project`]), the depth image's pixel that the
-//! point was read from.
+//! point was read from. A mesh whose bounding sphere, grown by the most padding a vertex
+//! in it takes, lies wholly nearer than the clips of both drawings, wholly past the far
+//! plane, or wholly beside the image changes no pixel, and is passed over before its
+//! vertices are placed.
 
 use camera_core::pinhole::Pinhole;
 use collision_geometry::filter_mesh::FilterMesh;
@@ -56,6 +59,13 @@ const PIXEL_CENTER: f64 = 0.5;
 /// lens's plane. The part of the mesh from that depth to the near plane is drawn on the
 /// near plane.
 const STANDING_CLIP_OF_NEAR: f64 = 0.01;
+
+/// The share of a mesh's extent, its bounding sphere's grown radius plus the distances of
+/// its center from the camera and from the origin of the mesh's own frame, by which
+/// [`MeshFilter::out_of_view`] grows the sphere more. Rounding moves a vertex placed in the
+/// camera's frame, padded and clipped, by some 1e-14 of that extent from where exact
+/// arithmetic puts it; the slack is 100,000 times that.
+const ROUNDING_SLACK: f64 = 1e-9;
 
 /// The nearest depth (m) that the near clipping plane of a depth stream's range lies at
 /// ([`MeshFilterSettings::for_depth_range`]): a stream that reports depths from within its
@@ -152,9 +162,15 @@ impl MeshFilterSettings {
         )?)
     }
 
-    /// How far a vertex at `depth` along the camera's axis moves along its normal.
+    /// How far a vertex at `depth` along the camera's axis moves along its normal: more
+    /// the farther the depth lies from 0 either way.
     fn padding(&self, depth: f64) -> f64 {
         self.padding_scale * STEREO_PADDING_PER_M2 * depth * depth + self.padding_offset
+    }
+
+    /// The depth at which the drawing of a mesh as it stands clips it.
+    fn standing_clip(&self) -> f64 {
+        self.near * STANDING_CLIP_OF_NEAR
     }
 }
 
@@ -194,15 +210,65 @@ impl<'a> MeshFilter<'a> {
     /// The depth along the camera's axis of the nearest mesh drawn at each pixel, row by
     /// row from the top left, infinite where none is: each mesh padded, between the
     /// clipping planes, and as it stands, its part nearer than the near plane on the plane.
-    /// The camera stands at `sensor`, its optical frame in the filter's frame.
+    /// The camera stands at `sensor`, its optical frame in the filter's frame. A mesh out of
+    /// view ([`Self::out_of_view`]) is passed over before its vertices are placed.
     fn draw(&self, sensor: &Transform) -> Vec<f64> {
+        let to_camera = Isometry3::from(sensor).inverse();
+        let in_view = self
+            .meshes
+            .iter()
+            .map(|drawn| (drawn.mesh, to_camera * drawn.pose))
+            .filter(|(mesh, into_camera)| !self.out_of_view(mesh, into_camera));
+        self.draw_meshes(in_view)
+    }
+
+    /// Whether the bounding sphere of `mesh`, placed in the camera's optical frame by
+    /// `into_camera`, keeps both drawings of the mesh off every pixel: the sphere, grown by
+    /// the most padding a vertex in it takes and by [`ROUNDING_SLACK`], lies wholly nearer
+    /// than the clip of the drawing as it stands, the nearer clip of the two, wholly past
+    /// the far plane, or wholly on the outer side of a plane through the lens and an edge of
+    /// the image.
+    ///
+    /// The bound: of a sphere of center `c` and radius `r`, a vertex lies within `r` of `c`,
+    /// at a depth within `|c.z| + r` of 0. It moves along a normal of length 1 or 0 by the
+    /// padding at its depth, which grows with the depth's distance from 0, so the padded
+    /// vertex lies within `r + padding(|c.z| + r)` of `c`. Each drawn part of a triangle,
+    /// clipped or whole, lies within the triangle of its corners, and so within that sphere.
+    fn out_of_view(&self, mesh: &FilterMesh, into_camera: &Isometry3<f64>) -> bool {
+        let (center, radius) = mesh.bounding_sphere();
+        let placed = into_camera * center;
+        let grown = radius + self.settings.padding(placed.z.abs() + radius);
+        let extent = grown + placed.coords.norm() + center.coords.norm();
+        let reach = grown + ROUNDING_SLACK * extent;
+        let lens = self.lens.intrinsics();
+        let (width, height) = (f64::from(lens.width), f64::from(lens.height));
+        // The normal of each plane through the lens and an edge of the image, toward the
+        // image: a point past depth 0 on the plane's other side projects past the edge.
+        let toward_the_image = [
+            Vector3::new(lens.fx, 0.0, lens.cx),
+            Vector3::new(-lens.fx, 0.0, width - lens.cx),
+            Vector3::new(0.0, lens.fy, lens.cy),
+            Vector3::new(0.0, -lens.fy, height - lens.cy),
+        ];
+        let beside_the_image = toward_the_image
+            .iter()
+            .any(|normal| normal.dot(&placed.coords) < -reach * normal.norm());
+        placed.z + reach < self.settings.standing_clip()
+            || placed.z - reach > self.settings.far
+            || beside_the_image
+    }
+
+    /// The depth along the camera's axis of the nearest of `meshes` drawn at each pixel, as
+    /// [`Self::draw`] draws it, each mesh placed in the camera's optical frame by its
+    /// isometry.
+    fn draw_meshes<'m>(
+        &self,
+        meshes: impl Iterator<Item = (&'m FilterMesh, Isometry3<f64>)>,
+    ) -> Vec<f64> {
         let mut depths =
             vec![f64::INFINITY; self.lens.width() as usize * self.lens.height() as usize];
-        let to_camera = Isometry3::from(sensor).inverse();
-        let standing_clip = self.settings.near * STANDING_CLIP_OF_NEAR;
-        for drawn in self.meshes {
-            let into_camera = to_camera * drawn.pose;
-            let mesh = drawn.mesh;
+        let standing_clip = self.settings.standing_clip();
+        for (mesh, into_camera) in meshes {
             let standing: Vec<Point3<f64>> = mesh
                 .vertices()
                 .iter()
@@ -487,8 +553,13 @@ fn clip_by(polygon: &[Point3<f64>], inside: impl Fn(&Point3<f64>) -> f64) -> Cli
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
+    use camera_core::pinhole::Intrinsics;
+    use collision_geometry::shapes::Shape;
     use hegel::TestCase;
     use hegel::generators as gs;
+    use nalgebra::{Translation3, UnitQuaternion};
 
     use super::*;
 
@@ -609,5 +680,227 @@ mod tests {
                 "{p} lies on an edge from the corner"
             );
         }
+    }
+
+    /// The image's pixels across and down, its focal length in pixels, and the image point
+    /// that the optical axis meets.
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 48;
+    const FOCAL_PX: f64 = 50.0;
+    const AXIS_PX: [f64; 2] = [32.0, 24.0];
+
+    /// The points each case of a drawn scene labels.
+    const LABELED_POINTS: usize = 16;
+
+    fn lens() -> Pinhole {
+        Pinhole::parse(&Intrinsics {
+            width: WIDTH,
+            height: HEIGHT,
+            fx: FOCAL_PX,
+            fy: FOCAL_PX,
+            cx: AXIS_PX[0],
+            cy: AXIS_PX[1],
+            distortion_model: "none",
+            distortion: &[],
+        })
+        .expect("a pinhole model")
+    }
+
+    /// The settings of the near and the far plane `planes`, the shadow threshold `shadow`,
+    /// and the padding's offset and scale `padding`.
+    fn settings_of(planes: [f64; 2], shadow: f64, padding: [f64; 2]) -> MeshFilterSettings {
+        let at_least_0 = |value: f64| NonNegativeFinite::parse(value).expect("0 or more");
+        MeshFilterSettings::new(
+            PositiveFinite::parse(planes[0]).expect("positive"),
+            PositiveFinite::parse(planes[1]).expect("positive"),
+            at_least_0(shadow),
+            at_least_0(padding[0]),
+            at_least_0(padding[1]),
+        )
+        .expect("the near plane nearer than the far one")
+    }
+
+    /// The point at `depth` along the camera's axis that the lens takes to image point
+    /// (`u`, `v`), mirrored through the lens at a depth below 0.
+    fn at_image_point(u: f64, v: f64, depth: f64) -> Point3<f64> {
+        Point3::new(
+            (u - AXIS_PX[0]) / FOCAL_PX * depth,
+            (v - AXIS_PX[1]) / FOCAL_PX * depth,
+            depth,
+        )
+    }
+
+    /// A turn about any axis, by up to a half turn.
+    fn drawn_turn(tc: &TestCase) -> UnitQuaternion<f64> {
+        let turn: [f64; 3] = tc.draw(gs::arrays(gs::floats().min_value(-PI).max_value(PI)));
+        UnitQuaternion::from_scaled_axis(Vector3::from(turn))
+    }
+
+    /// A box, a sphere or a cylinder, each of its sizes from 2 mm to 60 cm, placed in the
+    /// camera's optical frame where the lens takes its origin to an image point up to an
+    /// image's width or height beyond each edge, at a depth from 1 m behind the lens to 1 m
+    /// past `far`, turned any way.
+    fn drawn_shape(tc: &TestCase, far: f64) -> (Shape, Isometry3<f64>) {
+        let size = || tc.draw(gs::floats().min_value(0.002).max_value(0.6));
+        let shape = match tc.draw(gs::integers::<u8>().max_value(2)) {
+            0 => Shape::cuboid([size(), size(), size()]),
+            1 => Shape::sphere(size() / 2.0),
+            _ => Shape::cylinder(size() / 2.0, size()),
+        }
+        .expect("a shape of positive sizes");
+        let (width, height) = (f64::from(WIDTH), f64::from(HEIGHT));
+        let u = tc.draw(gs::floats().min_value(-width).max_value(2.0 * width));
+        let v = tc.draw(gs::floats().min_value(-height).max_value(2.0 * height));
+        let depth = tc.draw(gs::floats().min_value(-1.0).max_value(far + 1.0));
+        let at = at_image_point(u, v, depth);
+        let pose = Isometry3::from_parts(Translation3::from(at.coords), drawn_turn(tc));
+        (shape, pose)
+    }
+
+    // For any boxes, spheres and cylinders placed anywhere around the camera, in front of
+    // it, behind it, beside the image and across each plane, at any padding and clipping
+    // planes, the camera standing anywhere within 2 m of the filter's origin, the drawing
+    // that passes over the meshes out of view is the drawing of every mesh, pixel for pixel,
+    // and each point's label is the same against either.
+    #[hegel::test]
+    fn passing_over_the_meshes_out_of_view_changes_no_pixel(tc: TestCase) {
+        let near: f64 = tc.draw(gs::floats().min_value(0.02).max_value(0.5));
+        let far: f64 = tc.draw(gs::floats().min_value(near + 0.1).max_value(6.0));
+        let shadow: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.2));
+        let offset: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.1));
+        let scale: f64 = tc.draw(gs::floats().min_value(0.0).max_value(10.0));
+        let settings = settings_of([near, far], shadow, [offset, scale]);
+        // The camera stands within 2 m of the filter's origin on each axis.
+        let camera_at: [f64; 3] = tc.draw(gs::arrays(gs::floats().min_value(-2.0).max_value(2.0)));
+        let camera = Isometry3::from_parts(
+            Translation3::from(Vector3::from(camera_at)),
+            drawn_turn(&tc),
+        );
+        let sensor = Transform::try_from(&camera).expect("a finite pose");
+        let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+        let shapes: Vec<(Shape, Isometry3<f64>)> =
+            (0..count).map(|_| drawn_shape(&tc, far)).collect();
+        let meshes: Vec<DrawnMesh> = shapes
+            .iter()
+            .map(|(shape, pose)| DrawnMesh {
+                mesh: shape.filter_mesh(),
+                pose: camera * pose,
+            })
+            .collect();
+        let (lens, frame) = (lens(), FrameName::parse("filter").expect("a frame"));
+        let filter = MeshFilter::new(&frame, &lens, &meshes, settings);
+        let to_camera = Isometry3::from(&sensor).inverse();
+        let every = filter.draw_meshes(
+            meshes
+                .iter()
+                .map(|drawn| (drawn.mesh, to_camera * drawn.pose)),
+        );
+        let passed_over = filter.draw(&sensor);
+        let changed: Vec<usize> = (0..every.len())
+            .filter(|&pixel| every[pixel] != passed_over[pixel])
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "passing over the meshes out of view changes the pixels {changed:?}"
+        );
+        let points: Vec<[f32; 3]> = (0..LABELED_POINTS)
+            .map(|_| {
+                let u = tc.draw(gs::floats().min_value(0.0).max_value(f64::from(WIDTH)));
+                let v = tc.draw(gs::floats().min_value(0.0).max_value(f64::from(HEIGHT)));
+                let depth = tc.draw(gs::floats().min_value(0.0).max_value(far + 1.0));
+                let point = at_image_point(u, v, depth);
+                [point.x, point.y, point.z].map(|c| c as f32)
+            })
+            .collect();
+        let against_every: Vec<PointLabel> = points
+            .iter()
+            .map(|point| filter.label(&every, point.map(f64::from)))
+            .collect();
+        assert_eq!(filter.labels(&sensor, &points), against_every);
+    }
+
+    /// Whether the filter of `settings` takes `shape`, its origin at `at` in the camera's
+    /// optical frame, to be out of view.
+    fn is_out_of_view(shape: &Shape, at: Point3<f64>, settings: MeshFilterSettings) -> bool {
+        let (lens, frame) = (lens(), FrameName::parse("camera").expect("a frame"));
+        let filter = MeshFilter::new(&frame, &lens, &[], settings);
+        filter.out_of_view(
+            shape.filter_mesh(),
+            &Isometry3::translation(at.x, at.y, at.z),
+        )
+    }
+
+    /// The point at depth 1 m that the lens takes to image point `on_edge`, on an edge of the
+    /// image that runs along `along`, moved `by` meters straight out from the plane through
+    /// the lens and that edge, away from the image: away from the optical axis, which meets
+    /// the image.
+    fn beside(on_edge: [f64; 2], along: Vector3<f64>, by: f64) -> Point3<f64> {
+        let on_plane = at_image_point(on_edge[0], on_edge[1], 1.0);
+        let normal = on_plane.coords.cross(&along).normalize();
+        let away = if normal.dot(&Vector3::z()) < 0.0 {
+            normal
+        } else {
+            -normal
+        };
+        on_plane + away * by
+    }
+
+    // A box of 20 cm a meter behind the lens is out of view, and so is one beside the image
+    // or past the far plane by 1 cm more than its bounding sphere's radius grown by the
+    // padding at the sphere's farthest depth: the drawing passes it over before it places or
+    // pads a vertex of it. By 1 cm less, it is in view. Past the far plane, at a padding
+    // scale of 10, the padding at the sphere's center's depth falls 2.3 cm short of that
+    // bound. Unpadded, a box of 1 mm 1 mm from the lens, nearer than the clip of the drawing
+    // as it stands, is out of view, and one 10 cm out, which that drawing draws on the near
+    // plane, is in view.
+    #[test]
+    fn a_mesh_behind_the_lens_beside_the_image_or_past_the_far_plane_is_out_of_view() {
+        let (near, far, shadow, offset, scale) = (0.3, 5.0, 0.04, 0.02, 10.0);
+        let on_axis = |depth: f64| Point3::new(0.0, 0.0, depth);
+        let side = 0.2;
+        let cube = Shape::cuboid([side; 3]).expect("a box");
+        let radius = side / 2.0 * 3.0_f64.sqrt();
+        let padding_at = |depth: f64| offset + scale * STEREO_PADDING_PER_M2 * depth * depth;
+        let scaled = settings_of([near, far], shadow, [offset, scale]);
+        assert!(is_out_of_view(&cube, on_axis(-1.0), scaled));
+        let center_depth = 2.0;
+        let grown = radius + padding_at(center_depth + radius);
+        assert!(grown - (radius + padding_at(center_depth)) > 0.02);
+        for (by, out) in [(grown + 0.01, true), (grown - 0.01, false)] {
+            let far = center_depth - by;
+            let past_far = settings_of([near, far], shadow, [offset, scale]);
+            assert_eq!(
+                is_out_of_view(&cube, on_axis(center_depth), past_far),
+                out,
+                "past the far plane by {by} m"
+            );
+        }
+        let unscaled = settings_of([near, far], shadow, [offset, 0.0]);
+        let grown = radius + offset;
+        let (width, height) = (f64::from(WIDTH), f64::from(HEIGHT));
+        let edges = [
+            ([0.0, AXIS_PX[1]], Vector3::y()),
+            ([width, AXIS_PX[1]], Vector3::y()),
+            ([AXIS_PX[0], 0.0], Vector3::x()),
+            ([AXIS_PX[0], height], Vector3::x()),
+        ];
+        for (by, out) in [(grown + 0.01, true), (grown - 0.01, false)] {
+            for (on_edge, along) in edges {
+                assert_eq!(
+                    is_out_of_view(&cube, beside(on_edge, along, by), unscaled),
+                    out,
+                    "beside the edge through {on_edge:?} by {by} m"
+                );
+            }
+        }
+        let unpadded = settings_of([near, far], shadow, [0.0, 0.0]);
+        let (speck_side, speck_depth) = (0.001, 0.001);
+        let speck = Shape::cuboid([speck_side; 3]).expect("a box");
+        assert!(
+            speck_depth + speck_side / 2.0 * 3.0_f64.sqrt() < unpadded.standing_clip(),
+            "the speck lies nearer than the clip"
+        );
+        assert!(is_out_of_view(&speck, on_axis(speck_depth), unpadded));
+        assert!(!is_out_of_view(&speck, on_axis(0.1), unpadded));
     }
 }

@@ -20,7 +20,8 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
   objects' (`collision_geometry::filter_mesh`) into a depth frame's image, each vertex
   moved out by a padding, and each mesh as it stands, its part nearer than the near
   plane on the plane, and labels each point of the frame against the depth drawn at its
-  pixel (`MeshFilterSettings`, `DrawnMesh`). `MeshFilterSettings::new` takes the
+  pixel (`MeshFilterSettings`, `DrawnMesh`). It passes over a mesh whose bounding sphere
+  keeps it out of the image. `MeshFilterSettings::new` takes the
   near and the far clipping plane, as MoveIt's depth image updater does;
   `MeshFilterSettings::for_depth_range` takes them from the least and the most depth a
   depth stream reports: the far plane at the most, and the near plane the padding's
@@ -189,7 +190,13 @@ lens, and for each scan:
 | Background pixels are occupied cells; far-clip and model pixels model cells, set to the lowest log-odds with their rays clearing; the rest are dropped (`depth_image_octomap_updater.cpp:551-569`, `:613-615`; `lazy_free_space_updater.cpp:186-188`) | The map's insert of the labels (A scan) |
 
 A convex mesh that holds the camera shows it no face, each facing away, so it is not
-drawn. `MeshFilter` departs from MoveIt in four rules:
+drawn. A mesh whose bounding sphere (`FilterMesh::bounding_sphere`), grown by the padding
+at the sphere's farthest depth from the lens's plane, lies wholly nearer than the clip of
+the drawing as it stands, wholly past the far plane, or wholly past a plane through the lens
+and an edge of the image reaches no pixel, padded or as it stands: `MeshFilter` passes it
+over before it places or pads a vertex of it.
+
+`MeshFilter` departs from MoveIt in four rules:
 
 - A mirrored mesh, one whose URDF scale has a negative determinant, is drawn wound
   outward (`collision_geometry::filter_mesh`). geometric_shapes keeps the file's
@@ -199,10 +206,11 @@ drawn. `MeshFilter` departs from MoveIt in four rules:
 - `MeshFilterSettings` takes a padding offset and scale of 0 or more, and refuses a near
   plane at or past the far one. MoveIt takes any number for each.
 - Each mesh is also drawn as it stands, unpadded, its part nearer than the near plane on
-  the plane, and each pixel keeps the nearer depth of the two drawings: a reading behind
-  a part of the robot nearer than the plane is the robot, whatever depth the camera gives
-  it. OpenArm v2's ZED reads its forearm at 0.200 to 0.202 m where the forearm stands 13
-  to 19 cm from the lens. MoveIt clips each triangle at the near plane
+  the plane, and each pixel keeps the nearer depth of the two drawings: a camera can give
+  a depth behind a part of the robot nearer than the plane, and a reading behind that part
+  is the robot, whatever depth the camera gives it. The chest ZED of the physical OpenArm
+  v2 read its forearm, standing 13 to 19 cm from the lens, at 0.200 to 0.202 m, the floor
+  of its search. MoveIt clips each triangle at the near plane
   (`gl_renderer.cpp:121`) and culls the faces that face away from the camera
   (`mesh_filter_base.cpp:320-321`), so such a pixel holds no mesh and its reading is
   background (`stereo_camera_model.cpp:168`), an occupied cell.
@@ -210,6 +218,11 @@ drawn. `MeshFilter` departs from MoveIt in four rules:
 `tests/mesh_filter.rs` checks each rule on a box, whose geometric_shapes mesh moves each
 corner along its diagonal, so each face moves out by the padding over the square root of
 3, and on a slab seen at a slant, for any box on the camera's axis and any slant.
+`src/mesh_filter.rs` checks that a box behind the lens, or beside the image or past the
+far plane by 1 cm more than its grown bounding sphere, is passed over, and one by 1 cm less
+is not; and that passing over the meshes out of view changes no pixel and no label, for any
+boxes, spheres and cylinders placed anywhere around the camera, at any padding and
+clipping planes.
 
 The map inserts the labels by the point cloud updater's rules (A scan), where MoveIt's
 depth image updater skips a border of the image, counts the misses of a free cell over

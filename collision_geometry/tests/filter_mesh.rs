@@ -4,8 +4,9 @@
 //! wound and normal facing out; an STL element's vertices merge within 0.1 mm as MoveIt
 //! merges a link's, each triangle keeping its winding; a mesh element stands where its
 //! surface does, scaled and moved by its origin; a mirrored mesh element winds outward;
-//! and each piece of a chain and of a part it carries, each link of the body, and each
-//! shape, holds the mesh of its element, a shape's unmerged.
+//! each piece of a chain and of a part it carries, each link of the body, and each shape,
+//! holds the mesh of its element, a shape's unmerged; and each mesh's bounding sphere is
+//! about the mean of its vertices and reaches the farthest one.
 
 use chain_kinematics::{ChainSpec, JointSelection};
 use collision_geometry::chain::{BodyGeometry, ChainGeometry};
@@ -488,4 +489,72 @@ fn each_piece_part_body_link_and_shape_holds_the_mesh_of_its_element() {
     assert_eq!(tetrahedron.filter_mesh().vertices(), vertices);
     assert_eq!(tetrahedron.filter_mesh().triangles(), triangles);
     assert_unit_or_zero(tetrahedron.filter_mesh());
+}
+
+/// The bounding sphere of `mesh` is about the mean of its vertices, and its radius is the
+/// distance to the farthest one.
+fn assert_bounded(mesh: &FilterMesh, name: &str) {
+    let (center, radius) = mesh.bounding_sphere();
+    let mean = mesh
+        .vertices()
+        .iter()
+        .fold(Vector3::zeros(), |sum, v| sum + v.coords)
+        / mesh.vertices().len() as f64;
+    assert!(
+        (center.coords - mean).norm() < TOLERANCE,
+        "{name}: the center {center} off the mean {mean}"
+    );
+    let farthest = mesh
+        .vertices()
+        .iter()
+        .map(|v| (v - center).norm())
+        .fold(0.0, f64::max);
+    assert_eq!(farthest, radius, "{name}");
+}
+
+/// Each mesh's bounding sphere is about the mean of its vertices and reaches the farthest
+/// one: a box, a sphere, a cylinder and a closed mesh; OpenArm v1's `link6_symp.stl`
+/// scaled and moved by a turned origin; a box element moved by its origin; and each
+/// collision element of OpenArm v2.
+#[test]
+fn each_mesh_s_bounding_sphere_is_about_its_vertices_mean_and_reaches_the_farthest() {
+    let shapes = [
+        Shape::cuboid([0.1, 0.2, 0.3]),
+        Shape::sphere(0.07),
+        Shape::cylinder(0.05, 0.3),
+        Shape::mesh(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+            .map(Point3::from)
+            .to_vec(),
+            vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+        ),
+    ]
+    .map(|shape| shape.expect("a shape"));
+    for shape in &shapes {
+        assert_bounded(shape.filter_mesh(), &format!("{:?}", shape.kind()));
+    }
+    let moved = link6_element(
+        r#"xyz="0.1 -0.2 0.3" rpy="0.4 -0.5 0.6""#,
+        "0.001 -0.001 -0.002",
+    );
+    let moved = FilterMesh::of_collision(&moved, &openarm_v1_meshes()).expect("the mesh reads");
+    assert_bounded(&moved, "link6_symp.stl moved");
+    let filtered = UrdfCollisions::from_urdf(FILTERED_ROBOT).expect("parse");
+    assert_bounded(&mesh_of(&filtered, "link_2"), "link_2's box");
+    let model =
+        robot_description::model("openarm_v2").expect("robot_description bundles OpenArm v2");
+    let meshes = model.directory().join("meshes");
+    let meshes = meshes.to_str().expect("the model's directory is UTF-8");
+    let collisions = UrdfCollisions::from_urdf(model.description().urdf()).expect("parse");
+    for link in collisions.collision_link_names() {
+        for element in collisions.collisions_of(&link) {
+            let mesh = FilterMesh::of_collision(element, meshes).expect("the mesh reads");
+            assert_bounded(&mesh, &link);
+        }
+    }
 }

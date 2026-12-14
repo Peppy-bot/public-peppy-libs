@@ -236,8 +236,8 @@ fn a_box_the_near_plane_cuts_stands_on_the_plane() {
 // OpenArm v2's forearm 15.1 cm from its ZED, whose least depth is 0.199 m, at the
 // planner's padding offset, 6 cm, and shadow threshold, 0.1 m: the near plane, at
 // 0.139 m, cuts the forearm's padded face, drawn 0.035 m nearer than its own, and the
-// forearm's own face stands past the plane, so the camera's reading of the forearm at its
-// least depth, behind that face, is cut out.
+// forearm's own face stands past the plane, so a reading 1 mm past the camera's least
+// depth, behind that face, is cut out.
 #[test]
 fn a_point_behind_a_face_whose_padding_the_near_plane_cuts_is_cut_out() {
     let (least, offset, shadow) = (0.199, 0.06, 0.1);

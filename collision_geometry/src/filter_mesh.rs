@@ -128,13 +128,16 @@
 //! it pads such a mesh inward and draws its far faces.
 //!
 //! A collision element's mesh stands in its link's frame, its vertices and its normals
-//! moved by the element's origin; a shape's mesh stands in the shape's own frame.
+//! moved by the element's origin; a shape's mesh stands in the shape's own frame. Each mesh
+//! holds the sphere about the mean of its vertices that reaches the farthest one, reckoned
+//! once, when the mesh is built ([`FilterMesh::bounding_sphere`]).
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use nalgebra::{Isometry3, Point3, Vector3};
 
+use crate::gjk::enclosing_sphere;
 use crate::shapes::position_bits;
 use crate::urdf_collision::{Collision, CollisionGeometry, read_mesh, scaled};
 
@@ -196,17 +199,27 @@ const MERGE_DISTANCE_M: f64 = 1e-4;
 const EIGEN_DUMMY_PRECISION: f64 = 1e-12;
 
 /// A triangle mesh as MoveIt's mesh filter draws it: its vertices, the normal of each
-/// vertex, and its triangles, each three indices into the vertices.
+/// vertex, and its triangles, each three indices into the vertices, with the sphere that
+/// holds its vertices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilterMesh {
     vertices: Vec<Point3<f64>>,
     normals: Vec<Vector3<f64>>,
     triangles: Vec<[u32; 3]>,
+    center: Point3<f64>,
+    bound_radius: f64,
 }
 
 impl FilterMesh {
     pub fn vertices(&self) -> &[Point3<f64>] {
         &self.vertices
+    }
+
+    /// The center and the radius of a sphere that holds every vertex, and so every
+    /// triangle: the mean of the vertices, and its distance to the farthest one
+    /// ([`enclosing_sphere`]), reckoned once, when the mesh is built.
+    pub fn bounding_sphere(&self) -> (Point3<f64>, f64) {
+        (self.center, self.bound_radius)
     }
 
     /// The normal of each vertex, in the order of the vertices: a unit vector, or zero.
@@ -372,10 +385,23 @@ impl FilterMesh {
     /// On a triangle that names a vertex past the end of `vertices`.
     pub(crate) fn mesh(vertices: Vec<Point3<f64>>, triangles: Vec<[u32; 3]>) -> Self {
         let normals = vertex_normals(&vertices, &triangles);
+        Self::bounded(vertices, normals, triangles)
+    }
+
+    /// The mesh of `vertices`, the normal of each, and `triangles`, with the sphere that
+    /// holds the vertices.
+    fn bounded(
+        vertices: Vec<Point3<f64>>,
+        normals: Vec<Vector3<f64>>,
+        triangles: Vec<[u32; 3]>,
+    ) -> Self {
+        let (center, bound_radius) = enclosing_sphere(std::iter::once((vertices.as_slice(), 0.0)));
         Self {
             vertices,
             normals,
             triangles,
+            center,
+            bound_radius,
         }
     }
 
@@ -452,13 +478,14 @@ impl FilterMesh {
         Self::mesh(kept, triangles)
     }
 
-    /// The mesh moved by `pose`: its vertices placed and its normals turned.
+    /// The mesh moved by `pose`: its vertices placed and its normals turned, its sphere
+    /// reckoned about the placed vertices.
     fn placed(self, pose: &Isometry3<f64>) -> Self {
-        Self {
-            vertices: self.vertices.iter().map(|v| pose * v).collect(),
-            normals: self.normals.iter().map(|n| pose.rotation * n).collect(),
-            triangles: self.triangles,
-        }
+        Self::bounded(
+            self.vertices.iter().map(|v| pose * v).collect(),
+            self.normals.iter().map(|n| pose.rotation * n).collect(),
+            self.triangles,
+        )
     }
 }
 

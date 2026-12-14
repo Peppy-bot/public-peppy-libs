@@ -35,7 +35,8 @@ or messaging dependencies.
   holds the body they are placed on.
 - `filter_mesh::FilterMesh` is the triangle mesh that MoveIt's mesh filter draws of a
   `<collision>` element or a shape, each vertex with its normal, as geometric_shapes
-  meshes it (see Filter meshes); each piece of a chain and of a part it carries holds the
+  meshes it, with a sphere that bounds it (see Filter meshes); each piece of a chain and of
+  a part it carries holds the
   mesh of its element, each link of the body the meshes of its elements, and each shape
   its own.
 - `urdf_collision`, `stl` and `hull` read the collision elements of a URDF (meshes,
@@ -201,7 +202,10 @@ filter; `src/filter_mesh.rs` cites the source line of each rule.
   them.
 
 The normal of a vertex is the sum of the normals of the triangles about it, each
-weighted by the triangle's angle at the vertex, a unit vector or zero. A piece's mesh
+weighted by the triangle's angle at the vertex, a unit vector or zero. Each mesh holds the
+sphere about the mean of its vertices that reaches the farthest one
+(`FilterMesh::bounding_sphere`), reckoned once, when the mesh is built: the mesh filter
+reads it to pass over a mesh out of the camera's view. A piece's mesh
 (`Piece::filter_mesh`) stands in its link's frame, moved by the element's origin, and so
 does each of a carried part's (`CarriedPart::filter_meshes`), in the part's frame.
 `PlacedChain::filter_meshes` gives each piece's mesh with its link's pose in the frame
@@ -338,8 +342,10 @@ fits the limit, and one past it is refused however far past, counts past `u32::M
 among them; corners at one position join into
 the vertex of their first appearance, -0.0 joining 0.0; merged vertices keep MoveIt's
 counts on OpenArm v1, v2 and SO-101 meshes, and a vertex claimed twice names its last
-claimer; and a drawn mesh on a small grid, whose triangles often repeat a corner or lie
-on a line, has each vertex normal a unit vector or zero.
+claimer; a drawn mesh on a small grid, whose triangles often repeat a corner or lie
+on a line, has each vertex normal a unit vector or zero; and the bounding sphere of a
+shape's mesh, of a mesh element moved by a turned origin, of a box element and of each of
+OpenArm v2's elements is about the mean of its vertices and reaches the farthest one.
 
 `tests/ros_reference_chain_collision.rs` is the evidence for the chain geometry against
 MoveIt: at every configuration of the chain collision scenarios of the
