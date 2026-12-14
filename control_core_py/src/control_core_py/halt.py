@@ -59,7 +59,7 @@ NO_LISTING_REASON = (
 )
 
 # How long a follow of `changes` waits for the daemon to answer its start and its cancel: the 2 s
-# of waldo_commander's and xr_commander's calls of the fleet.
+# of xr_commander's calls of the fleet.
 FOLLOW_CALL_TIMEOUT_S = 2.0
 
 # How long a follow of `changes` waits after a start that failed, and after a follow that ended,
