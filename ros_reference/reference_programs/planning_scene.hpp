@@ -9,8 +9,7 @@
 // For each configuration it holds one signed distance per pair in their order, and
 // whether one body of the pair lies wholly inside the other's closed mesh where FCL finds
 // them apart. It gives the waypoints of each path of the scenario that MoveIt's path check
-// finds invalid, and, for each padding, whether each probe lies inside an object the calls
-// leave standing, as the octomap updater's shape mask grows it.
+// finds invalid.
 #pragma once
 
 #include <string>

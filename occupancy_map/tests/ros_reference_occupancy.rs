@@ -10,14 +10,14 @@
 //! the outputs that `ROS_REFERENCE_OUTPUTS` names, those of another image, the test counts
 //! the voxels that differ and bounds their share.
 //!
-//! A scenario's body is a sphere, which the test cuts out as a [`Ball`]: a point nearer
-//! its center than its radius lies inside, the strict test MoveIt's robot filter makes of
-//! a body's bounding sphere, which for a sphere is the sphere. The test runs neither
-//! `RobotCutout` nor collision_geometry's robot filter. The ball and MoveIt disagree only
-//! on the sphere's surface, where the rounding of the frame that a point is judged in
-//! decides: MoveIt judges a point in the sensor's frame, the map in its own. Every point
-//! of a scenario within the range lies farther than [`SURFACE_CLEARANCE`] from that
-//! surface, which the test checks, so no point lies where the frames disagree.
+//! A scenario's body is a sphere, which the test cuts out as a [`Ball`], a filter that
+//! labels a point cut out when it lies nearer the center than the radius, the strict
+//! test MoveIt's robot filter makes of a body's bounding sphere, which for a sphere is
+//! the sphere. The test runs no mesh filter. The ball and MoveIt disagree only on the
+//! sphere's surface, where the rounding of the frame that a point is judged in decides:
+//! MoveIt judges a point in the sensor's frame, the map in its own. Every point of a scenario within the range lies farther
+//! than [`SURFACE_CLEARANCE`] from that surface, which the test checks, so no point lies
+//! where the frames disagree.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -110,7 +110,7 @@ fn map_after(cases: &Cases) -> VoxelMap {
                 points: &cloud.points,
                 max_range_m,
             },
-            &[&ball],
+            Some(&ball),
         )
         .expect("the clouds stand in the map's frame");
     }

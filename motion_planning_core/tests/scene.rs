@@ -285,8 +285,9 @@ fn an_id_must_name_an_object() {
 }
 
 // A shape the contract does not describe is refused, and the message says what to send: a
-// kind of no shape, a box of two dimensions, a radius that is no length, an open mesh, and an
-// object of no shape.
+// kind of no shape, a box of two dimensions, a radius that is no length, a sphere and a
+// cylinder whose filter meshes have more than 2^20 vertices, an open mesh, and an object of
+// no shape.
 #[test]
 fn what_the_contract_does_not_describe_is_refused() {
     let refusal = |request: ObjectRequest| {
@@ -302,6 +303,14 @@ fn what_the_contract_does_not_describe_is_refused() {
     );
     assert!(refusal(one(shape("box", &[0.1, 0.2]))).contains("a box has 3 dimensions"));
     assert!(refusal(one(shape("sphere", &[-0.1]))).contains("radius is -0.1"));
+    assert!(
+        refusal(one(shape("sphere", &[200.0])))
+            .contains("a sphere of radius 200 meshes into more than 1048576 vertices")
+    );
+    assert!(
+        refusal(one(shape("cylinder", &[1.0, 1e-9])))
+            .contains("a cylinder of radius 0.000000001, 1 long, meshes into more than")
+    );
     let walls = ShapeFields {
         mesh_vertices: vec![
             0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,

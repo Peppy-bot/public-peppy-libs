@@ -1,22 +1,8 @@
 {
   "arms": [
     {
-      "bodies": [
-        {"center":[0.005183946647221313,0.03433283487791224,0.00022908563311756664],"link":"openarm_left_link1"},
-        {"center":[-0.011224130629829025,-0.0003710662700938166,-0.037461690201622544],"link":"openarm_left_link2"},
-        {"center":[-0.005613859474926192,0.0002179808632221962,-0.0549630682531477],"link":"openarm_left_link3"},
-        {"center":[-0.0053451479736538075,0.00010998199922159627,-0.060360331585740154],"link":"openarm_left_link4"},
-        {"center":[-6.688988175984396e-05,-7.827162673901493e-05,-0.03303797690943834],"link":"openarm_left_link5"},
-        {"center":[0.005201757224023978,-0.0007989585138821267,-5.163774124433308e-05],"link":"openarm_left_link6"},
-        {"center":[0.0049489422758637255,-0.002202331782767482,-0.07048282583793962],"link":"openarm_left_ee_base_link"}
-      ],
       "configurations": [
         {
-          "inside": [
-            [false,false,false,false,true,false,false,false,false,false,false,false,true,false,true,true,true,false,false,false,false,true,true,false,false,true,false,false],
-            [false,false,false,false,true,false,false,false,true,true,false,false,true,false,true,true,true,false,true,false,false,true,true,false,false,true,false,false],
-            [false,false,false,false,true,false,false,false,true,true,false,false,true,false,true,true,true,false,true,false,false,true,true,false,false,true,false,false]
-          ],
           "links": [
             {"link":"openarm_left_link1","rotation":[1,0,0,0,1,0,0,0,1],"translation":[0,0.0935,0.698]},
             {"link":"openarm_left_link2","rotation":[1,0,0,0,1,0,0,0,1],"translation":[0,0.1535000000000001,0.698]},
@@ -28,11 +14,6 @@
           ]
         },
         {
-          "inside": [
-            [false,false,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,false,false,false,false,false,false,false],
-            [false,false,true,false,false,false,false,true,true,false,false,true,true,false,false,false,false,false,false,false,true,false,false,false,false,true,false,false],
-            [false,false,true,false,false,false,false,false,true,false,false,false,false,false,false,false,false,false,false,false,true,false,false,false,false,false,false,false]
-          ],
           "links": [
             {"link":"openarm_left_link1","rotation":[-0.939678427505129,0,0.342059136526841,0,0.9999999999999999,0,-0.342059136526841,0,-0.939678427505129],"translation":[0,0.0935,0.698]},
             {"link":"openarm_left_link2","rotation":[-0.9396784275051289,-0.05938932915815862,-0.3368640088576278,0,-0.9848121944001762,0.1736229874201837,-0.34205913652684095,0.16314977579774104,0.925406774221833],"translation":[0,0.15350000000000008,0.698]},
@@ -44,11 +25,6 @@
           ]
         },
         {
-          "inside": [
-            [false,false,false,true,false,false,false,false,true,false,false,false,true,false,true,true,false,false,false,false,false,true,false,false,true,true,false,false],
-            [true,false,false,true,false,true,true,true,true,false,false,false,true,false,true,true,false,false,false,true,true,true,true,false,true,true,false,false],
-            [false,false,false,true,false,true,true,true,true,false,false,false,true,false,true,true,false,false,false,true,true,true,false,false,true,true,false,false]
-          ],
           "links": [
             {"link":"openarm_left_link1","rotation":[0.1736121351581071,0,0.9848141075989129,0,1,0,-0.9848141075989129,0,0.1736121351581071],"translation":[0,0.0935,0.698]},
             {"link":"openarm_left_link2","rotation":[0.1736121351581071,-0.17100833811232058,0.9698530686768513,0,0.9848082609635455,0.17364529690710673,-0.9848141075989129,-0.030146930756206253,0.17097466490722346],"translation":[0,0.1535000000000001,0.698]},
@@ -60,11 +36,6 @@
           ]
         },
         {
-          "inside": [
-            [false,false,false,false,false,true,false,false,false,false,false,false,false,false,false,true,false,false,false,true,true,false,true,true,false,false,false,false],
-            [true,false,true,true,true,true,false,true,true,true,false,false,false,false,false,true,false,false,true,true,true,true,true,true,false,false,false,true],
-            [false,false,false,false,false,true,false,true,true,false,false,false,false,false,false,true,false,false,true,true,true,true,true,true,false,false,false,false]
-          ],
           "links": [
             {"link":"openarm_left_link1","rotation":[-0.9300716568410523,0,-0.36737816094719056,0,1,0,0.36737816094719056,0,-0.9300716568410523],"translation":[0,0.0935,0.698]},
             {"link":"openarm_left_link2","rotation":[-0.9300716568410523,-0.0707792165812007,-0.3604955140374029,0,0.9812654979489185,-0.19266038133217994,0.36737816094719056,-0.17918796007324955,-0.9126472274783108],"translation":[0,0.1535000000000001,0.698]},
@@ -156,22 +127,8 @@
       ]
     },
     {
-      "bodies": [
-        {"center":[0.005183946647221313,-0.03433283487791224,0.00022908563311756664],"link":"openarm_right_link1"},
-        {"center":[-0.011224130629829025,0.0003710662700938166,-0.037461690201622544],"link":"openarm_right_link2"},
-        {"center":[-0.005613859474926192,0.0002179808632221962,-0.0549630682531477],"link":"openarm_right_link3"},
-        {"center":[-0.0053451479736538075,0.00010998199922159627,-0.060360331585740154],"link":"openarm_right_link4"},
-        {"center":[-6.688988175984396e-05,7.827162673901493e-05,-0.03303797690943834],"link":"openarm_right_link5"},
-        {"center":[0.005201757224023978,0.0007989585138821267,-5.163774124433308e-05],"link":"openarm_right_link6"},
-        {"center":[0.0049489422758637255,0.002202331782767482,-0.07048282583793962],"link":"openarm_right_ee_base_link"}
-      ],
       "configurations": [
         {
-          "inside": [
-            [false,false,false,true,false,false,false,false,true,false,false,false,true,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true],
-            [false,false,false,true,false,false,true,false,true,false,false,false,true,false,false,true,false,false,false,false,false,false,false,false,true,false,true,true],
-            [false,false,false,true,false,false,false,false,true,false,false,false,true,false,false,false,false,false,false,false,false,false,false,false,true,false,true,true]
-          ],
           "links": [
             {"link":"openarm_right_link1","rotation":[1,0,0,0,1,0,0,0,1],"translation":[0,-0.0935,0.698]},
             {"link":"openarm_right_link2","rotation":[1,0,0,0,1,0,0,0,1],"translation":[0,-0.1535000000000001,0.698]},
@@ -183,11 +140,6 @@
           ]
         },
         {
-          "inside": [
-            [false,false,true,false,false,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,false,false],
-            [false,false,true,false,true,true,false,false,true,false,false,false,false,true,true,false,true,true,false,true,false,true,false,false,false,true,true,true],
-            [false,false,true,false,false,true,false,false,true,false,false,false,false,false,true,false,true,true,false,false,false,false,false,false,false,true,false,false]
-          ],
           "links": [
             {"link":"openarm_right_link1","rotation":[0.1736121351581071,0,0.9848141075989129,0,1,0,-0.9848141075989129,0,0.1736121351581071],"translation":[0,-0.0935,0.698]},
             {"link":"openarm_right_link2","rotation":[0.1736121351581071,0.17100833811232058,0.9698530686768513,0,0.9848082609635455,-0.17364529690710673,-0.9848141075989129,0.030146930756206253,0.17097466490722346],"translation":[0,-0.1535000000000001,0.698]},
@@ -199,11 +151,6 @@
           ]
         },
         {
-          "inside": [
-            [false,false,false,false,false,false,false,false,false,false,false,false,true,false,true,false,false,false,false,false,true,false,true,false,false,false,false,false],
-            [true,true,false,false,true,false,true,true,false,false,false,true,true,false,true,true,true,false,false,false,true,false,true,false,false,false,true,false],
-            [true,false,false,false,false,false,true,false,false,false,false,false,true,false,true,false,true,false,false,false,true,false,true,false,false,false,false,false]
-          ],
           "links": [
             {"link":"openarm_right_link1","rotation":[-0.939678427505129,0,0.342059136526841,-0,0.9999999999999999,0,-0.342059136526841,0,-0.939678427505129],"translation":[0,-0.0935,0.698]},
             {"link":"openarm_right_link2","rotation":[-0.9396784275051289,0.05938932915815862,-0.3368640088576278,0,-0.9848121944001762,-0.1736229874201837,-0.34205913652684095,-0.16314977579774104,0.925406774221833],"translation":[0,-0.15350000000000008,0.698]},
@@ -215,19 +162,14 @@
           ]
         },
         {
-          "inside": [
-            [false,false,false,false,false,false,false,false,false,false,false,false,true,false,false,true,false,false,false,false,false,false,false,true,false,false,false,false],
-            [false,true,false,false,false,false,false,false,true,false,false,false,true,false,false,true,false,false,false,true,false,false,false,true,true,false,false,false],
-            [false,true,false,false,false,false,false,false,false,false,false,false,true,false,false,true,false,false,false,false,false,false,false,true,false,false,false,false]
-          ],
           "links": [
-            {"link":"openarm_right_link1","rotation":[0.9644685232220475,0,0.26419778143255274,0,1,0,-0.26419778143255274,0,0.9644685232220475],"translation":[0,-0.0935,0.698]},
-            {"link":"openarm_right_link2","rotation":[0.9644685232220475,0.02455153624598244,0.2630545376568234,0,0.9956727729902561,-0.09292862382438372,-0.26419778143255274,0.08962673258496054,0.9602950489783132],"translation":[0,-0.1535000000000001,0.698]},
-            {"link":"openarm_right_link3","rotation":[0.9309348862191171,0.25330327245883405,0.2630545376568234,-0.23688048149245186,0.9670842302312711,-0.09292862382438372,-0.2779350195785043,0.024198012307529146,0.9602950489783132],"translation":[-0.01742736311976476,-0.1473434786716346,0.634380453005186]},
-            {"link":"openarm_right_link4","rotation":[0.6849864675865146,0.25330327245883405,-0.6831039389324252,-0.19696569986462042,0.9670842302312711,0.1610981213882704,0.7014257282850329,0.024198012307529146,0.7123316670625949],"translation":[-0.05787199828450136,-0.13305570275863562,0.4867350892247703]},
-            {"link":"openarm_right_link5","rotation":[0.355811700972681,0.6377829113937854,-0.6831039389324252,-0.7783673825733395,0.6067879473350624,0.1610981213882704,0.5172448658003825,0.47438522837770614,0.7123316670625949],"translation":[0.007364427883545591,-0.14844057335121552,0.4187074150202922]},
-            {"link":"openarm_right_link6","rotation":[0.7313829918781812,0.6377829113937854,-0.241478523114142,-0.6702229091185568,0.6067879473350624,-0.42732849081422153,-0.1260165516270741,0.47438522837770614,0.8712511026179837],"translation":[0.08967845252490146,-0.16785289697850178,0.33287144913925093]},
-            {"link":"openarm_right_ee_base_link","rotation":[0.7313829918781812,0.20072539893744723,-0.6517578027248488,-0.6702229091185568,0.03496447349967746,-0.7413357793102591,-0.1260165516270741,0.9790233908412469,0.16010318204747814],"translation":[0.08967845252490146,-0.16785289697850178,0.33287144913925093]}
+            {"link":"openarm_right_link1","rotation":[-0.9610199346972179,0,-0.276479086215495,0,1,-0,0.276479086215495,0,-0.9610199346972179],"translation":[0,-0.0935,0.698]},
+            {"link":"openarm_right_link2","rotation":[-0.9610199346972179,0.10838252829150888,0.2543499806874288,0,-0.9199610146612746,0.39200986148743533,0.276479086215495,0.37672929148732054,0.8841008742337644],"translation":[0,-0.1535000000000001,0.698]},
+            {"link":"openarm_right_link3","rotation":[-0.6511336363164679,-0.7150741744613619,0.2543499806874288,0.7453396807265734,-0.5392559956375185,0.39200986148743533,-0.14315637600785766,0.444827939980607,0.8841008742337644],"translation":[-0.016850686220542362,-0.179470653323543,0.6394283170820123]},
+            {"link":"openarm_right_link4","rotation":[-0.17865903840115208,-0.7150741744613619,0.6758327256177947,0.7561799432784969,-0.5392559956375185,-0.3706681326366186,0.6295020582817064,0.444827939980607,0.6370677063167656],"translation":[-0.05595699575123454,-0.23974216952723618,0.503497807668571]},
+            {"link":"openarm_right_link5","rotation":[0.20882022365478653,-0.7068551769470091,0.6758327256177947,0.9252203789098207,-0.0810702528530044,-0.3706681326366186,0.31679861843564416,0.7026972128346336,0.6370677063167656],"translation":[-0.12049902104773427,-0.20434336286043892,0.4426578417153196]},
+            {"link":"openarm_right_link6","rotation":[-0.30269358933361645,-0.7068551769470091,0.639321788929131,0.9325274372830796,-0.0810702528530044,0.35188093556855543,-0.19689888189267063,0.7026972128346336,0.683701292512932],"translation":[-0.20193686448467718,-0.15967785287772712,0.3658911831041506]},
+            {"link":"openarm_right_ee_base_link","rotation":[-0.30269358933361645,-0.20730146718284947,0.9302702256227326,0.9325274372830796,0.13722740919111304,0.3340078096107137,-0.19689888189267063,0.9686045322372454,0.1517764488940342],"translation":[-0.20193686448467718,-0.15967785287772712,0.3658911831041506]}
           ]
         }
       ],

@@ -418,7 +418,8 @@ impl PlanningScene {
     /// voxel it intersects where the batch leaves it; an object a later request of the batch
     /// removes clears nothing. Refused: an empty id, an id that names a link or the voxel
     /// map, an unknown id for a move or a remove, an attached object, an add of no shape,
-    /// and a shape that cannot be built, an open mesh among them.
+    /// and a shape that cannot be built, an open mesh and a sphere or a cylinder whose
+    /// filter mesh has more than 2^20 vertices among them.
     pub fn apply_collision_objects(
         &mut self,
         requests: &[ObjectRequest],

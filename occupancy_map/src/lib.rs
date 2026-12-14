@@ -8,10 +8,9 @@
 //! - [`VoxelMap`]: the map in its frame, a
 //!   [`FrameName`](frame_tree::FrameName), over its [`Bounds`], its voxels
 //!   ([`Voxel`], each at a [`Key`]) and their boxes ([`VoxelBox`]), a
-//!   [`Scan`] inserted with the shapes it cuts out ([`Cutout`];
-//!   [`RobotCutout`] is the robot's body as `collision_geometry` places it,
-//!   and a [`ShapeCutout`] a collision object's shape grown by a padding),
-//!   each point of a scan read in the map's frame as the map inserts it
+//!   [`Scan`] inserted each point by the [`PointLabel`] that a
+//!   [`ScanFilter`] gives it, each point of a scan read in the map's frame
+//!   as the map inserts it
 //!   ([`Reading`]), the readings of a scan inserted with readings that clear
 //!   and mark nothing (`insert_clearing`),
 //!   the occupied voxels inside a box, `clear`, `clear_intersecting`,
@@ -22,6 +21,10 @@
 //!   ([`KnownColumn`]), and `clear_columns`, which clears every voxel of a
 //!   column, and the map `recentered` over other bounds, keeping the voxels
 //!   both hold.
+//! - [`MeshFilter`]: MoveIt's mesh filter, which draws the robot's meshes and
+//!   the collision objects' into a depth frame's image, each vertex moved out
+//!   by a padding, and labels each point of the frame against the depth drawn
+//!   at its pixel ([`MeshFilterSettings`], [`DrawnMesh`]).
 //! - [`depth_points`]: the points a z16 depth frame reads, from the rays of
 //!   its stream's pixels, which the caller makes one time from the stream's
 //!   pinhole model.
@@ -29,12 +32,13 @@
 //!   gradient capped as a propagation field caps it ([`DistanceGradient`]).
 //!
 //! A voxel is keyed, a ray walked and a log-odds updated by OctoMap 1.10's
-//! arithmetic, and a scan inserted by the rules of MoveIt 2.15.2's point
-//! cloud updater. A scan with no shape cut out still clears its far points to
-//! the range: MoveIt's updater marks them beyond range only while its shape
-//! mask holds a body. After the clouds of the ROS reference harness, with a
-//! sphere cut out and no padding, the map holds the voxels that MoveIt's
-//! amd64 build holds, at its log-odds, bit for bit, on every architecture
+//! arithmetic, and a scan's labeled points inserted by the rules of MoveIt
+//! 2.15.2's point cloud updater. A scan with nothing cut out still clears its
+//! far points to the range: MoveIt's updater marks them beyond range only
+//! while its shape mask holds a body. After the clouds of the ROS reference
+//! harness, each point inside a sphere labeled cut out as MoveIt's shape mask
+//! labels it, with no padding, the map holds the voxels that MoveIt's amd64
+//! build holds, at its log-odds, bit for bit, on every architecture
 //! (`tests/ros_reference_occupancy.rs`).
 #![forbid(unsafe_code)]
 
@@ -43,6 +47,7 @@ mod distance;
 mod grid;
 mod key;
 mod map;
+mod mesh_filter;
 mod ray;
 mod scan_updates;
 mod sensor_model;
@@ -51,6 +56,9 @@ pub use depth::{DepthError, depth_points};
 pub use distance::{DistanceField, DistanceGradient, NotANumber};
 pub use key::Key;
 pub use map::{
-    Bounds, Columns, Cutout, InsertError, KnownColumn, MapError, Reading, RobotCutout, Scan,
-    ShapeCutout, TOUCH_M, Voxel, VoxelBox, VoxelMap,
+    Bounds, Columns, InsertError, KnownColumn, MapError, PointLabel, Reading, Scan, ScanFilter,
+    TOUCH_M, Voxel, VoxelBox, VoxelMap,
+};
+pub use mesh_filter::{
+    ClippingPlanesError, DepthRangeError, DrawnMesh, MeshFilter, MeshFilterSettings,
 };

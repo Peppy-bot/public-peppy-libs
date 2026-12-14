@@ -2,7 +2,7 @@
 name = "occupancy_map"
 version = "0.1.0"
 edition = "2024"
-description = "A voxel map of what a depth sensor sees, in a frame the caller names: OctoMap's log-odds occupancy over a bounded grid, points inserted by the rules of MoveIt's point cloud updater with the robot and the collision objects cut out and read in the map's frame, the voxels a collision object intersects cleared, the voxels of a column cleared, the map recentered over other bounds, depth frames as points, and the distance to the nearest occupied voxel, center to center within half a voxel's diagonal inside the map and a lower bound outside it. No hardware or messaging deps."
+description = "A voxel map of what a depth sensor sees, in a frame the caller names: OctoMap's log-odds occupancy over a bounded grid, points inserted by the rules of MoveIt's point cloud updater and read in the map's frame, each labeled by a filter such as MoveIt's mesh filter, which draws the robot and the collision objects into a depth frame's image and cuts out the points on them, the voxels a collision object intersects cleared, the voxels of a column cleared, the map recentered over other bounds, depth frames as points, and the distance to the nearest occupied voxel, center to center within half a voxel's diagonal inside the map and a lower bound outside it. No hardware or messaging deps."
 
 [workspace]
 
@@ -10,14 +10,13 @@ description = "A voxel map of what a depth sensor sees, in a frame the caller na
 camera_core = { path = "../camera_core" }
 collision_geometry = { path = "../collision_geometry" }
 control_core = { path = "../control_core" }
-frame_tree = { path = "../frame_tree" }
+frame_tree = { path = "../frame_tree", features = ["nalgebra"] }
 nalgebra = "0.35"
 rustc-hash = "2.1"
 thiserror = "2"
 
 [dev-dependencies]
 chain_kinematics = { path = "../chain_kinematics" }
-frame_tree = { path = "../frame_tree", features = ["nalgebra"] }
 hegeltest = { version = "0.51", features = ["static-engine"] }
 robot_description = { path = "../robot_description", features = ["meshes"] }
 ros_reference = { path = "../ros_reference" }

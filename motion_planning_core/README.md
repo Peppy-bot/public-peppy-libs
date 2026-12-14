@@ -33,7 +33,8 @@ each chain.
   path, a `CheckRequest`, with the same checks.
 - The map's intake of a depth frame: `DepthCamera` reads its points, `JointHistory`
   gives the robot's joint positions at its stamp, and `insert_cut_out` inserts the
-  points with the robot there and the objects, a `RobotMask`, cut out.
+  points with the robot there and the objects, its `RobotMeshes`, cut out by MoveIt's
+  mesh filter.
 
 ## Quick start
 
@@ -111,25 +112,25 @@ A robot's node and a replay of its recorded frames, such as the example
 - `DepthCamera` holds the depth stream of a camera the robot carries: its depth optical
   frame in the robot frame, the color optical frame's pose there composed with the depth
   frame's offset in it (`DepthCamera::new`), the rays of its lens's pixels, which its
-  caller makes one time (`camera_core::pinhole::PixelRays`), its depth model and meters per
-  count.
-  `DepthCamera::points` reads a z16 frame's points in the depth optical frame, a sample
-  of 0 making none (`occupancy_map::depth_points`).
+  caller makes one time (`camera_core::pinhole::PixelRays`), its depth model and meters
+  per count. `DepthCamera::points` reads a z16 frame's points in the depth optical frame,
+  a sample of 0 making none (`occupancy_map::depth_points`).
 - `JointHistory` keeps the robot's measured positions over a span longer than the
   camera's delay, `N` values each, such as both arms' joints and the grippers' openings,
   and reads them at any instant inside it, interpolated between the measurements around
   it; a measurement no newer than the newest is dropped.
-- `RobotMask` is the robot at the frame's stamp grown by a padding: each chain at its
-  joint positions (`PosedChain`), the bodies its links carry, such as a gripper's fingers
-  at the gripper's opening and the shapes of the objects attached to its grasp link
-  (`PlanningScene::riders`), and the body fixed around the chains, each piece grown as
-  `collision_geometry` grows it for MoveIt's distance rule; `RobotMask::with_objects`
-  adds the shapes of the objects no link carries where they stand
-  (`PlanningScene::standing_shapes`), each shape grown by the same padding and rule
-  (`PlacedShape::contains`). `insert_cut_out` inserts the scan into the voxel map with
-  the mask cut out (`occupancy_map::RobotCutout` and `ShapeCutout`), the URDF root at the
-  origin of the scan's frame: a point inside it marks nothing, and its ray clears the
-  space before it.
+- `RobotMeshes` is the robot at the frame's stamp as MoveIt's mesh filter draws it, each
+  mesh placed in the frame of the URDF root (`collision_geometry::filter_mesh`): each
+  chain's links at its joint positions (`PosedChain`), the bodies its links carry, such as
+  a gripper's fingers at the gripper's opening and the shapes of the objects attached to
+  its grasp link (`PlanningScene::riders`), and the body fixed around the chains;
+  `RobotMeshes::with_objects` adds the shapes of the objects no link carries where they
+  stand (`PlanningScene::standing_shapes`). `insert_cut_out` inserts the scan into the
+  voxel map with the meshes drawn into the image of the depth stream of the lens it is
+  given by `occupancy_map::MeshFilter` at the settings it is given, the URDF root at the
+  origin of the scan's frame: each point goes in by the label the filter gives it, a hit
+  marking its voxel, a point cut out clearing its ray and its voxel, and a point ignored
+  changing nothing.
 
 ## A valid state
 
@@ -676,7 +677,8 @@ refusals (`SceneError`), each `rejected` but a link whose pose is not known yet
   places an object at a new pose; "remove" drops every pair that names the object.
   Refused: an empty id, an id that names a link or `"occupancy_map"`, an unknown id for
   "move" or "remove", an attached object, an add of no shape, and a shape that cannot be
-  built, an open mesh among them. A shape's pose is read by `control_core`'s one parse of
+  built, an open mesh and a sphere or a cylinder whose filter mesh has more than 2^20
+  vertices among them (`collision_geometry::filter_mesh::TooManyVertices`). A shape's pose is read by `control_core`'s one parse of
   the contracts' geometry (`pose_from_parts`): its position finite, and its orientation
   normalized where its squared norm lies within 0.01 of 1, the tolerance of tf2's buffer,
   and refused otherwise. MoveIt removes every object for a "remove" of an empty id; this
@@ -743,11 +745,3 @@ The departures from MoveIt, measured on that scenario:
   paths that MoveIt's dense probe, a state every 1e-3 rad, finds in contact nowhere and 2
   cm or more from the objects and the octomap passes this crate's check: the 16.6 mm a
   link reads nearer than FCL, and the 1 mm the check holds, rounded up.
-- MoveIt's shape mask grows a box and a cylinder by sharp planes, and a mesh as its convex
-  hull with each vertex moved the offset out from the hull's center, so a face moves out
-  by less than the offset; this crate rounds a primitive's edges, keeps a mesh concave and
-  grows it by the offset all round. At a scale of 1, a probe this crate's cut-out holds
-  and MoveIt's does not lies within the offset of a mesh. Of the scenario's 132 probes,
-  MoveIt's mask holds 3 that this crate's cut-out does not and this crate's none that
-  MoveIt's does not at no padding, none and 4 at an offset of 4 cm, and 1 and 2 at a scale
-  of 1.2 and an offset of 2 cm.

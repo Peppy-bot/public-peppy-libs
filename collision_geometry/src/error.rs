@@ -34,12 +34,6 @@ pub enum GeometryError {
     /// position, as chain_kinematics' `Tree` reads them.
     #[error(transparent)]
     Tree(#[from] chain_kinematics::TreeError),
-    /// A padding scale that is not a positive finite number, or a padding offset that
-    /// is not a non-negative finite number.
-    #[error(
-        "padding needs a positive finite scale and a non-negative finite offset, got scale {scale} and offset {offset}"
-    )]
-    Padding { scale: f64, offset: f64 },
     /// A lower-level geometry, URDF, or mesh failure.
     #[error("{0}")]
     Geometry(String),

@@ -2378,7 +2378,7 @@ pub(crate) mod tests {
                 points: &relative,
                 max_range_m: PositiveFinite::parse(10.0).expect("positive"),
             },
-            &[],
+            None,
         )
         .expect("the scan stands in the map's frame");
         let field = DistanceField::of(&map);

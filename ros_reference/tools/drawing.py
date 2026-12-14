@@ -1,8 +1,8 @@
 """What the scripts that write the scenarios of the ROS reference harness share: the
 paths, the generator of each scenario's draws, the --drawn option, the model directory of
 each robot the scenarios pose, its parsed URDF, its arms and the limits of its joints as
-robot_description_py reads its URDF and SRDF, the links of an arm's chain and of its
-gripper, the finger joint of a gripper that moves of its own,
+robot_description_py reads its URDF and SRDF, the links of an arm's gripper, the finger
+joint of a gripper that moves of its own,
 the configurations of a chain, the origin of a URDF element, the bounds of a link's
 collision elements, a rotation drawn uniformly, a shape of a collision object as
 motion_planning writes it, a closed box mesh and an L-shaped one, the pose of a link at
@@ -125,17 +125,6 @@ def moved_link(description, joint):
     """The link the URDF's joint `joint` of the model directory `description` moves: its
     child."""
     return joint_named(description, joint).find("child").get("link")
-
-
-def chain_links(description, arm):
-    """The links of the chain of `arm`, an arm of the model directory `description`, past
-    its base link, each the child of a joint of the URDF, base to grasp link."""
-    links = []
-    link = arm.grasp_link
-    while link != arm.base_link:
-        links.insert(0, link)
-        link = joint_above(description, link).find("parent").get("link")
-    return links
 
 
 def finger_links(arm):
