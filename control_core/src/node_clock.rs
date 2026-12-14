@@ -31,7 +31,7 @@ enum Source {
     Simulation {
         /// The time of the newest tick, 0 before the first.
         ticks: watch::Receiver<u64>,
-        /// The ticks so far that came before the tick before them.
+        /// The steps back the feed counted so far.
         steps_back: Arc<AtomicU64>,
     },
 }
@@ -52,6 +52,13 @@ impl TickFeed {
             self.steps_back.fetch_add(1, Ordering::Release);
         }
         self.ticks.send_replace(time_ns);
+    }
+
+    /// Counts a step back of the clock that no tick fed here shows, such as a tick before
+    /// the tick before it that a later tick replaced before it reached the feed. Each
+    /// [`BackSteps`] sees it at its next look.
+    pub fn step_back(&self) {
+        self.steps_back.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -128,9 +135,10 @@ impl NodeClock {
 
 /// Whether a node's clock went back between one look and the next, as tf2_ros's buffer
 /// watches its clock for a jump back in time (tf2_ros/src/buffer.cpp:70-80). A simulation
-/// clock's feed counts each tick before the tick before it, so a step back is seen even
-/// where the clock went forward again before the next look. The wall clock is read at each
-/// look, and a reading before the one at the look before is a step back.
+/// clock's feed counts each tick before the tick before it and each step back it is told
+/// of, so a step back is seen even where the clock went forward again before the next
+/// look. The wall clock is read at each look, and a reading before the one at the look
+/// before is a step back.
 #[derive(Debug)]
 pub struct BackSteps(Watched);
 
@@ -292,6 +300,18 @@ mod tests {
         assert!(!back_steps.went_back(), "each step back is seen once");
         feed.tick(10);
         assert!(back_steps.went_back());
+    }
+
+    #[test]
+    fn a_step_back_the_feed_is_told_of_is_seen_at_the_next_look_though_every_tick_went_forward() {
+        let (clock, feed) = NodeClock::simulation();
+        feed.tick(100);
+        let mut back_steps = clock.back_steps();
+        feed.step_back();
+        feed.tick(300);
+        assert!(back_steps.went_back(), "a step back no tick showed");
+        assert!(!back_steps.went_back(), "each step back is seen once");
+        assert_eq!(clock.now_ns(), 300, "a step back leaves the time as it is");
     }
 
     #[test]
