@@ -107,22 +107,23 @@ mod tests {
         assert_eq!(timeout(Some(2.5)).map(PositiveFinite::get), Some(2.5));
     }
 
-    // A present value that is not positive and finite is refused, 0 among them, and
-    // the refusal names the field, the value and what leaving the field out gives.
+    /// The refusals of an optional field, which control_core_py's suite holds too.
+    const REFUSALS: &str = include_str!("../tests/fixtures/optional_positive_refusals.tsv");
+
     #[test]
-    fn an_optional_field_that_is_not_positive_is_refused_saying_to_leave_it_out() {
-        for (value, shown) in [
-            (0.0, "0"),
-            (-1.5, "-1.5"),
-            (f64::NAN, "NaN"),
-            (f64::INFINITY, "inf"),
-        ] {
+    fn an_optional_field_is_refused_in_the_words_of_the_table() {
+        let rows = REFUSALS.lines().filter(|line| !line.starts_with('#'));
+        for row in rows.clone() {
+            let [value, field, when_absent, message] = row.split('\t').collect::<Vec<_>>()[..]
+            else {
+                panic!("a row gives a value, a field, its absence and a message: {row}");
+            };
+            let value = value.parse().expect("a number");
             assert_eq!(
-                PositiveFinite::parse_optional_field("timeout_s", Some(value), "no bound"),
-                Err(format!(
-                    "`timeout_s` must be above 0, got {shown}: leave it out for no bound"
-                ))
+                PositiveFinite::parse_optional_field(field, Some(value), when_absent),
+                Err(message.to_string())
             );
         }
+        assert!(rows.count() > 0, "the table holds refusals");
     }
 }

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import math
 
+from control_core_py.geometry import display
+
 
 def require_positive(name: str, value: float) -> float:
     """The value as a float. Coerced, not just checked: a whole-number f64
@@ -19,11 +21,13 @@ def require_positive_if_given(name: str, value: float | None, when_absent: str) 
     """The value of the `$optional` field `name` of a request as a float, or
     None when the request leaves it out, which gives `when_absent`, such as
     "no bound". The refusal names the field and its value and says to leave it
-    out for `when_absent`."""
+    out for `when_absent`, in the words of control_core's
+    PositiveFinite::parse_optional_field."""
     if value is None:
         return None
     if not _is_positive_finite(value):
-        raise ValueError(f"`{name}` must be above 0, got {value}: leave it out for {when_absent}")
+        shown = display(float(value))
+        raise ValueError(f"`{name}` must be above 0, got {shown}: leave it out for {when_absent}")
     return float(value)
 
 
