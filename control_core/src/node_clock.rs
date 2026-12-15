@@ -4,8 +4,8 @@
 //!
 //! A simulation clock reads the ticks of its domain, which the instance's clock
 //! receives: [`NodeClock::simulation`] gives the clock and the [`TickFeed`] that sets it,
-//! [`follow_ticks`] feeds it each tick of the instance's clock, and
-//! [`node_clock!`](crate::node_clock!) gives a node its clock, so fed in a simulation.
+//! and [`node_clock!`](crate::node_clock!) gives a node its clock, in a simulation one
+//! that a task feeds each tick of the instance's clock.
 //! Before its first tick a simulation clock reads 0. [`BackSteps`] tells whether a clock
 //! went back between two looks, [`Timeline`] counts the time a clock passes and no time
 //! across a step back, and [`wire_from_ns`] gives a time of a clock, in the signed
@@ -220,8 +220,9 @@ pub fn wire_from_ns(time_ns: i64) -> SystemTime {
 /// nanoseconds since the Unix epoch, until the follow is dropped. `steps_back` reads the
 /// instance's clock's count of steps back; a change of it since the tick before, or since
 /// the follow began, is fed as a step back ahead of the tick, so a step back whose low
-/// tick a later tick replaced before `next_tick` gave it is seen too. A node runs it
-/// through [`node_clock!`](crate::node_clock!).
+/// tick a later tick replaced before `next_tick` gave it is seen too. Public for
+/// [`node_clock!`](crate::node_clock!), which runs it in the crate of the node it expands in.
+#[doc(hidden)]
 pub async fn follow_ticks(
     mut next_tick: impl AsyncFnMut() -> u64,
     steps_back: impl Fn() -> u64,
@@ -242,7 +243,7 @@ pub async fn follow_ticks(
 /// The [`NodeClock`] of the node that expands it, fed by `clock`, a handle of the
 /// instance's clock (the one `peppygen::clock::init` gives, or a reference to it): the wall
 /// clock for a handle on wall time, which has no `origin`, else a simulation clock that a
-/// task of its own, on its own handle of `clock`, feeds each tick ([`follow_ticks`]) until
+/// task of its own, on its own handle of `clock`, feeds each tick and each step back until
 /// the cancellation token of `runner` stops it. `runner` is the node's `NodeRunner`, or an
 /// `Arc` of it.
 ///
