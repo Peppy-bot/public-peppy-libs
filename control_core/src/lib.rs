@@ -1,16 +1,17 @@
-//! Shared control-loop and runtime primitives: filtering, rate
-//! limiting, the timing of a motion, the health of a motor, a mobile base's
-//! footprint, its body velocity, its limiter and its wheel odometry, where a
-//! frame sits on the floor plane, the geometry types of the contracts, the
-//! setpoint stream, the single-flight move slot of a goal, the service,
-//! receive and ask loops, the fault that ends a node, the model a component is
-//! configured for, latched failure logging, a node's wall or simulation clock,
-//! a robot's tree of frames with the lookups that wait on that clock, waiting
-//! and locking from synchronous code, the reason a robot stop gives each move
-//! it ends, drive_link's window and follow_state, robot_leases' lease events,
-//! fleet changes and move refusals, the gate that holds a robot while the
-//! stack is halted, and the arms a request names, for robot nodes and the
-//! kinematics crates that plan their moves.
+//! Shared control-loop and runtime primitives: filtering, rate limiting, the
+//! timing of a motion, the health of a motor, a mobile base's footprint, its
+//! body velocity, its limiter and its wheel odometry, where a frame sits on
+//! the floor plane, the geometry types of the contracts, the setpoint stream,
+//! the steps of the loop that follows one, the single-flight move slot of a
+//! goal, the service, receive and ask loops, the fault that ends a node, the
+//! model a component is configured for, latched failure logging, a node's
+//! wall or simulation clock, a robot's tree of frames with the lookups that
+//! wait on that clock, waiting and locking from synchronous code, the reason
+//! a robot stop gives each move it ends, drive_link's window and
+//! follow_state, robot_leases' lease events, fleet changes and move refusals,
+//! the gate that holds a robot while the stack is halted, and the arms a
+//! request names, for robot nodes and the kinematics crates that plan their
+//! moves.
 //!
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
 //!   ([`chase_step`](chase::chase_step)), and the chase along the line to a
@@ -91,6 +92,8 @@
 //!   error the node exits with for it, and the task whose panic raises it.
 //! - [`component_model`]: the model of the robot a component is a part of, as
 //!   the robot's initializer names it on each readiness call.
+//! - [`setpoint_steps`]: the steps of a follower's control loop, one at each
+//!   setpoint as it arrives and one every period while the next is overdue.
 //! - [`setpoint_stream`]: the latest setpoint, published to a sink at each of
 //!   the caller's steps until cancelled, with one warning per failure burst.
 //! - [`throttle`]: admitting a repeating event at most once per window, and
@@ -166,6 +169,7 @@ pub mod requested_arms;
 pub mod robot_leases;
 pub mod robot_tree;
 pub mod serving;
+pub mod setpoint_steps;
 pub mod setpoint_stream;
 pub mod stop_reason;
 pub mod stream_window;
