@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 
 import pytest
+from control_core_py import runtime
 
 from control_core_py_testing import clock as clock_module
 from control_core_py_testing.clock import ManualClock, Step
@@ -36,6 +37,22 @@ async def harness_reply() -> None:
     the tasks that can run."""
     for _ in range(100):
         await asyncio.sleep(0)
+
+
+class Token:
+    """A cancellation token the test cancels."""
+
+    def __init__(self) -> None:
+        self._cancelled = asyncio.Event()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    async def cancelled(self) -> None:
+        await self._cancelled.wait()
 
 
 async def answer_of(answer: asyncio.Future[str]) -> str:
@@ -235,6 +252,35 @@ async def test_a_parked_task_that_never_comes_back_to_the_clock_fails_the_advanc
     stuck.cancel()
 
 
+async def test_a_parked_task_waits_on_the_clock_while_it_awaits_a_bound_on_it():
+    clock = ManualClock()
+    readings: list[float] = []
+
+    async def bounded_then_reply() -> None:
+        await timed_out_at(clock, (1.0,), readings)
+        await harness_reply()
+
+    task = asyncio.create_task(bounded_then_reply())
+    await clock.advance(1.0, parked=[task])
+    assert readings == [1.0]
+    assert task.done(), "the advance waits for its parked task to end after the timeout"
+
+
+async def test_a_late_step_cancelled_at_its_turn_moves_no_deadline():
+    clock = ManualClock()
+    loop_steps = clock.steps(PERIOD_S)
+    await clock.advance(0.25)
+    stepping = asyncio.create_task(loop_steps.next_step())
+    await asyncio.sleep(0)
+    stepping.cancel()
+    await asyncio.wait([stepping])
+    await clock.advance(0.05)
+    following = asyncio.create_task(loop_steps.next_step())
+    await clock.advance(0.0)
+    assert following.done(), "the deadline stands where the cancelled step found it"
+    assert following.result() == Step(0.3, pytest.approx(0.2))
+
+
 async def test_a_parked_task_whose_wait_was_cancelled_is_waited_for_until_it_waits_again_or_ends():
     clock = ManualClock()
     replied_at: list[float] = []
@@ -250,3 +296,26 @@ async def test_a_parked_task_whose_wait_was_cancelled_is_waited_for_until_it_wai
     task.cancel()
     await clock.advance(1.0, parked=[task])
     assert replied_at == [0.0]
+
+
+async def test_a_loop_on_runtime_steps_counts_as_parked_and_its_stopped_wait_loses_no_step():
+    clock = ManualClock()
+    token = Token()
+    loop_steps = clock.steps(PERIOD_S)
+    steps: list[Step] = []
+
+    async def loop() -> None:
+        async for step in runtime.steps(loop_steps, token):
+            steps.append(step)
+            await harness_reply()
+
+    task = asyncio.create_task(loop())
+    await clock.advance(2 * PERIOD_S, parked=[task])
+    assert steps == [Step(PERIOD_S, 0.0), Step(2 * PERIOD_S, 0.0)]
+
+    token.cancel()
+    await clock.advance(0.0, parked=[task])
+    assert task.done()
+    following = asyncio.create_task(loop_steps.next_step())
+    await clock.advance(PERIOD_S)
+    assert following.result() == Step(pytest.approx(3 * PERIOD_S), 0.0)

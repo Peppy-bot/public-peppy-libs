@@ -216,22 +216,41 @@ async def serve(node_runner, service_module, handler, label: str) -> None:
 async def unless_cancelled(
     start: Callable[[], Awaitable[_Answer]], token: CancellationToken
 ) -> tuple[bool, _Answer | None]:
-    """Await what `start` gives unless the token cancels first: (True, its
-    result), or (False, None) on a cancel, which wins a tie. A token cancelled
-    already starts nothing. An error of the awaited work propagates."""
+    """Await what `start` gives in this task unless the token cancels first:
+    (True, its result), or (False, None) on a cancel, which wins a tie. A token
+    cancelled already starts nothing. The cancel ends the await by cancelling
+    this task and takes that cancel back, as `asyncio.timeout` does; a cancel
+    of this task from elsewhere propagates, as does an error of the awaited
+    work."""
     if token.is_cancelled():
         return False, None
-    cancelled = asyncio.ensure_future(token.cancelled())
-    work = asyncio.ensure_future(start())
+    task = asyncio.current_task()
+    awaiting = True
+    cancelled_here = False
+
+    def cancel_the_await(watch: asyncio.Future[None]) -> None:
+        nonlocal cancelled_here
+        if awaiting and not watch.cancelled():
+            cancelled_here = True
+            task.cancel()
+
+    watch = asyncio.ensure_future(token.cancelled())
+    watch.add_done_callback(cancel_the_await)
     try:
-        await asyncio.wait([cancelled, work], return_when=asyncio.FIRST_COMPLETED)
-        if cancelled.done() or not work.done():
-            return False, None
-        return True, work.result()
+        answer = await start()
+    except asyncio.CancelledError:
+        if not cancelled_here or task.uncancel() > 0:
+            raise
+        return False, None
     finally:
-        cancelled.cancel()
-        work.cancel()
-        await asyncio.gather(cancelled, work, return_exceptions=True)
+        awaiting = False
+        watch.cancel()
+    if cancelled_here:
+        # The awaited work took this cancel and answered.
+        task.uncancel()
+    if token.is_cancelled():
+        return False, None
+    return True, answer
 
 
 async def ask(

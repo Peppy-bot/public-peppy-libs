@@ -59,8 +59,9 @@ class Steps:
     """The steps of a loop every `period` seconds on a `ManualClock`, by the rule of
     `PeppyClock.wall()`'s steps: the deadlines lie one period apart from one period after the steps
     were made. A step on time comes at its deadline, with `at` the deadline and `late` zero; a
-    deadline that has passed when the loop asks gives the step once the other tasks that can run
-    have run, with `at` now and `late` how far past, and the deadlines start again from now."""
+    deadline that has passed when the loop asks gives the step after one turn of the event loop,
+    with `at` the time the loop asked and `late` how far past, and the deadlines start again from
+    then. A cancelled `next_step` moves nothing."""
 
     def __init__(self, clock: ManualClock, period_s: float) -> None:
         self._clock = clock
@@ -77,8 +78,9 @@ class Steps:
         deadline_s = self._last_s + self._period_s
         now_s = self._clock.monotonic()
         if deadline_s < now_s:
-            self._last_s = now_s
+            # The turn lets the other tasks run while the loop's body overruns its period.
             await asyncio.sleep(0)
+            self._last_s = now_s
             return Step(now_s, now_s - deadline_s)
         await self._clock.sleep_until(deadline_s)
         self._last_s = deadline_s
@@ -89,8 +91,8 @@ class ManualClock:
     """The instance's clock in a test, with the methods of peppylib's `PeppyClock` that a node
     reads: its `monotonic()` reading stands at 0.0 until the test moves it with `advance`, and
     `now_ns()` reads `start_ns` plus the reading. A wait ends once the reading comes within
-    `REACHED_WITHIN_S` of its deadline. A task waits on this clock while it awaits `sleep_until`,
-    as it does for a step on time of `steps`."""
+    `REACHED_WITHIN_S` of its deadline. A task waits on this clock while it awaits `sleep_until`
+    or `timeout_at`, as it does for a step on time of `steps`."""
 
     def __init__(self, start_ns: int = 0) -> None:
         self._start_ns = start_ns
@@ -116,6 +118,10 @@ class ManualClock:
     async def sleep_until(self, deadline_s: float) -> None:
         """Wait until the reading reaches `deadline_s`. Raises `ValueError` on a deadline that is
         not finite."""
+        await self._wait_until(deadline_s, asyncio.current_task())
+
+    async def _wait_until(self, deadline_s: float, task: asyncio.Task[object] | None) -> None:
+        """`sleep_until`, with `task` the task that waits on this clock."""
         if not math.isfinite(deadline_s):
             raise ValueError(f"deadline_s must be a finite number of seconds, got {deadline_s}")
         if self._reached(deadline_s):
@@ -123,7 +129,7 @@ class ManualClock:
         wait = _Wait(
             deadline_s,
             next(self._order),
-            asyncio.current_task(),
+            task,
             asyncio.get_running_loop().create_future(),
         )
         heapq.heappush(self._waits, wait)
@@ -136,7 +142,7 @@ class ManualClock:
         included; else it cancels the awaitable and raises `TimeoutError`. Raises `ValueError` on
         a deadline that is not finite."""
         work = asyncio.ensure_future(awaitable)
-        deadline = asyncio.ensure_future(self.sleep_until(deadline_s))
+        deadline = asyncio.ensure_future(self._wait_until(deadline_s, asyncio.current_task()))
         try:
             await asyncio.wait((work, deadline), return_when=asyncio.FIRST_COMPLETED)
             if not work.done():
