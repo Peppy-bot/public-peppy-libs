@@ -68,11 +68,6 @@ class Steps:
         self._period_s = period_s
         self._last_s = clock.monotonic()
 
-    @property
-    def period(self) -> float:
-        """The period the loop steps on, in seconds."""
-        return self._period_s
-
     async def next_step(self) -> Step:
         """Wait for the loop's next step."""
         deadline_s = self._last_s + self._period_s

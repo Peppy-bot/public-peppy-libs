@@ -198,7 +198,6 @@ async def test_a_loop_on_time_takes_each_step_at_its_deadline_within_one_advance
     await clock.advance(3 * PERIOD_S)
     assert loop.done()
     assert steps == [Step(pytest.approx(n * PERIOD_S), 0.0) for n in (1, 2, 3)]
-    assert clock.steps(PERIOD_S).period == PERIOD_S
 
 
 async def test_a_step_asked_past_its_deadline_comes_at_once_with_its_lateness_and_the_deadlines_start_again():
