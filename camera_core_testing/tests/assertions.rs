@@ -248,6 +248,29 @@ fn a_relay_that_forwards_under_the_camera_with_no_robot_passes() {
 }
 
 #[test]
+fn an_answer_held_in_a_variable_goes_to_the_model() {
+    let model = Model::default();
+    let relay = forwarding_relay(&model, CAMERA, None);
+    let answer = TwinResponse::new(10);
+    run(async {
+        assert_forwards!(
+            harness: relay,
+            model: model,
+            camera: CAMERA,
+            timeout: TIMEOUT,
+            set_gain => set_camera_gain {
+                request: set_gain::RequestData { value: 12 },
+                answer: answer,
+                reading: current_value,
+                expect: |request: &TwinRequest| assert_eq!(request.value, 12),
+            },
+        );
+        Ok::<(), CallFailed>(())
+    })
+    .unwrap();
+}
+
+#[test]
 #[should_panic(expected = "set_gain relays the model's answer")]
 fn a_relay_that_alters_the_models_answer_fails() {
     let model = Model::default();

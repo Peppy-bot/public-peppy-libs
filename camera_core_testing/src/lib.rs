@@ -66,11 +66,13 @@ macro_rules! assert_forwards {
         }),+ $(,)?
     ) => {
         $({
-            $model.$twin.enqueue_response($answer)?;
+            let answer = $answer;
+            let expected = answer.$reading.clone();
+            $model.$twin.enqueue_response(answer)?;
             let response = $service::poll(&$harness, &$request, $timeout).await?;
             assert_eq!(
                 response.$reading,
-                $answer.$reading,
+                expected,
                 concat!(stringify!($service), " relays the model's answer")
             );
             let captured = $model.$twin.captured()?;
