@@ -94,8 +94,8 @@
 //!   error the node exits with for it, and the task whose panic raises it.
 //! - [`component_model`]: the model of the robot a component is a part of, as
 //!   the robot's initializer names it on each readiness call.
-//! - [`setpoint_stream`]: the latest setpoint, published to a sink on a fixed
-//!   interval until cancelled, with one warning per failure burst.
+//! - [`setpoint_stream`]: the latest setpoint, published to a sink at each of
+//!   the caller's steps until cancelled, with one warning per failure burst.
 //! - [`throttle`]: admitting a repeating event at most once per window, and
 //!   the window of a node's throttled failure log.
 //! - [`report_once`]: marking a run of repeated failures, so only its first is
