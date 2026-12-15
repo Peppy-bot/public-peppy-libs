@@ -455,11 +455,39 @@ pub const HEALTH_PERIOD: std::time::Duration = std::time::Duration::from_millis(
 /// silent. Shared so every producer names a quiet source on the same clock.
 pub const STATE_STALE_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Whether a motor whose last state was decoded at `decoded_at`, `None` before
+/// its first, is silent at `now`: no state for [`STATE_STALE_AFTER`].
+pub fn is_silent(decoded_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    decoded_at.is_none_or(|at| now.saturating_duration_since(at) >= STATE_STALE_AFTER)
+}
+
 /// How long a motor may be not driving, with its loop still ticking, before
 /// its follower stops the node instead of retrying: long enough to ride out
 /// a transient power blip, short enough that a joint does not hang limp
 /// under a held load.
 pub const NOT_DRIVING_ESCALATE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The unbroken stretch for which a motor has been not driving, if any.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NotDriving {
+    since: Option<std::time::Instant>,
+}
+
+impl NotDriving {
+    /// Takes whether the motor is `driving` at `now`, which ends the stretch,
+    /// or starts or continues one. Whether it started one.
+    pub fn observe(&mut self, driving: bool, now: std::time::Instant) -> bool {
+        let starts = !driving && self.since.is_none();
+        self.since = (!driving).then(|| self.since.unwrap_or(now));
+        starts
+    }
+
+    /// Whether the stretch has lasted [`NOT_DRIVING_ESCALATE_AFTER`] at `now`.
+    pub fn escalates(&self, now: std::time::Instant) -> bool {
+        self.since
+            .is_some_and(|since| now.saturating_duration_since(since) >= NOT_DRIVING_ESCALATE_AFTER)
+    }
+}
 
 /// How often a producer re-publishes its unchanged alert set.
 ///
@@ -1022,6 +1050,36 @@ mod tests {
         for junk in [5, 6, 255] {
             assert_eq!(HealthLevel::from_wire(junk), None);
         }
+    }
+
+    const NANOSECOND: std::time::Duration = std::time::Duration::from_nanos(1);
+
+    #[test]
+    fn a_motor_is_silent_before_its_first_state_and_from_the_stale_window_after_its_last() {
+        let decoded_at = std::time::Instant::now();
+        let silent_after = |age| is_silent(Some(decoded_at), decoded_at + age);
+        assert!(is_silent(None, decoded_at));
+        assert!(!silent_after(std::time::Duration::ZERO));
+        assert!(!silent_after(STATE_STALE_AFTER - NANOSECOND));
+        assert!(silent_after(STATE_STALE_AFTER));
+    }
+
+    #[test]
+    fn a_not_driving_stretch_escalates_by_its_age_and_ends_as_the_motor_drives() {
+        let start = std::time::Instant::now();
+        let mut stretch = NotDriving::default();
+        assert!(!stretch.observe(true, start));
+        assert!(!stretch.escalates(start + NOT_DRIVING_ESCALATE_AFTER));
+        assert!(stretch.observe(false, start), "a stretch starts");
+        let last = start + NOT_DRIVING_ESCALATE_AFTER - NANOSECOND;
+        assert!(!stretch.observe(false, last), "the stretch goes on");
+        assert!(!stretch.escalates(last));
+        assert!(stretch.escalates(last + NANOSECOND));
+
+        assert!(!stretch.observe(true, last));
+        assert!(stretch.observe(false, last), "the next stretch starts");
+        assert!(!stretch.escalates(last + NANOSECOND));
+        assert!(stretch.escalates(last + NOT_DRIVING_ESCALATE_AFTER));
     }
 }
 
