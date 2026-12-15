@@ -88,7 +88,16 @@ mod peppygen {
 
 impl fmt::Display for peppygen::Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Refused(failure) => f.write_str(&failure.message),
+            Self::ServiceTimeout { service_name } => {
+                write!(f, "{service_name} gave no answer in time")
+            }
+            Self::ServiceUnreachable { service_name } => {
+                write!(f, "{service_name} has no node behind it")
+            }
+            Self::Deserialization(reason) => f.write_str(reason),
+        }
     }
 }
 
