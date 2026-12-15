@@ -33,8 +33,9 @@
 //! - [`node_clock`](mod@node_clock): the clock a node reads, the wall clock
 //!   or a simulation clock fed the ticks of the instance's clock
 //!   ([`node_clock!`](crate::node_clock!)), the time now, a wait until a
-//!   deadline on it, whether it went back between two looks, the time it
-//!   passed that never goes back, and a time of it on the wire.
+//!   deadline on it, a wait for a future that such a deadline bounds, whether
+//!   it went back between two looks, the time it passed that never goes back,
+//!   and a time of it on the wire.
 //! - [`robot_tree`]: a robot's tree of frames as a node holds it, its followers
 //!   that fill it from the messages of transforms, the lookups in it that wait
 //!   on the node's clock until the tree answers them

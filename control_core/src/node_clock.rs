@@ -1,6 +1,8 @@
 //! The clock a node reads: the wall clock, or the simulation clock of the domain the
-//! node is bound to. It gives the time now and a wait until a deadline on it, each in
-//! nanoseconds since the Unix epoch.
+//! node is bound to. It gives the time now, a wait until a deadline on it, and a wait for
+//! a future that such a deadline bounds ([`NodeClock::timeout_at`]), each time in
+//! nanoseconds since the Unix epoch; [`duration_ns`] gives a duration in those
+//! nanoseconds, to set a deadline that far past now.
 //!
 //! A simulation clock reads the ticks of its domain, which the instance's clock
 //! receives: [`NodeClock::simulation`] gives the clock and the [`TickFeed`] that sets it,
@@ -122,6 +124,23 @@ impl NodeClock {
         }
     }
 
+    /// Waits for `future`, bounded by `deadline_ns` on this clock: the future's output when
+    /// it completes first, [`Elapsed`] once the clock reads the deadline, as
+    /// [`until`](Self::until) reaches it. The future is polled first, so it wins when it
+    /// completes as the clock reaches the deadline, or is ready at a deadline the clock
+    /// passed. It is the node's clock's counterpart of [`tokio::time::timeout_at`].
+    pub async fn timeout_at<F: Future>(
+        &self,
+        deadline_ns: u64,
+        future: F,
+    ) -> Result<F::Output, Elapsed> {
+        tokio::select! {
+            biased;
+            output = future => Ok(output),
+            () = self.until(deadline_ns) => Err(Elapsed),
+        }
+    }
+
     /// The ticks of a simulation clock, which change at each tick and close when its feed
     /// is dropped; none for the wall clock.
     pub fn ticks(&self) -> Option<watch::Receiver<u64>> {
@@ -130,6 +149,18 @@ impl NodeClock {
             Source::Simulation { ticks, .. } => Some(ticks.clone()),
         }
     }
+}
+
+/// The deadline of [`NodeClock::timeout_at`] passed on the node's clock before its future
+/// completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the deadline passed on the node's clock before the wait completed")]
+pub struct Elapsed;
+
+/// `duration` in nanoseconds of a node's clock, [`u64::MAX`] for a duration longer than a
+/// `u64` holds.
+pub fn duration_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Whether a node's clock went back between one look and the next, as tf2_ros's buffer
@@ -205,9 +236,7 @@ impl Timeline {
 fn wall_now_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-        })
+        .map_or(0, duration_ns)
 }
 
 /// `time_ns`, nanoseconds of a node's clock, as a time on the wire: the time of their
@@ -409,6 +438,102 @@ mod tests {
         assert!(now >= before && now > 0);
         clock.until(now).await;
         assert!(clock.ticks().is_none());
+    }
+
+    #[test]
+    fn a_duration_is_its_nanoseconds_up_to_the_most_a_u64_holds() {
+        assert_eq!(duration_ns(Duration::from_millis(1_500)), 1_500_000_000);
+        assert_eq!(duration_ns(Duration::MAX), u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn a_bounded_wait_on_a_simulation_clock_elapses_at_the_first_tick_at_its_deadline() {
+        let (clock, feed) = NodeClock::simulation();
+        feed.tick(100);
+        let waiting = tokio::spawn({
+            let clock = clock.clone();
+            async move { clock.timeout_at(130, std::future::pending::<()>()).await }
+        });
+        tokio::task::yield_now().await;
+        feed.tick(129);
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "129 ns is 1 ns before the deadline");
+        feed.tick(130);
+        tokio::task::yield_now().await;
+        assert!(waiting.is_finished(), "the wait ends at the tick of 130 ns");
+        assert_eq!(waiting.await.expect("the wait's task ends"), Err(Elapsed));
+    }
+
+    #[tokio::test]
+    async fn a_future_ready_by_the_deadline_of_a_bounded_wait_on_a_simulation_clock_wins() {
+        let (clock, feed) = NodeClock::simulation();
+        feed.tick(200);
+        assert_eq!(clock.timeout_at(300, std::future::ready(7)).await, Ok(7));
+        assert_eq!(
+            clock.timeout_at(100, std::future::ready(7)).await,
+            Ok(7),
+            "a ready future wins over a deadline the clock passed"
+        );
+        assert_eq!(
+            clock.timeout_at(100, std::future::pending::<()>()).await,
+            Err(Elapsed)
+        );
+        let answering = tokio::spawn({
+            let clock = clock.clone();
+            async move {
+                let answer = async {
+                    clock.until(300).await;
+                    7
+                };
+                clock.timeout_at(300, answer).await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!answering.is_finished(), "the clock reads 200 ns");
+        feed.tick(300);
+        assert_eq!(
+            answering.await.expect("the wait's task ends"),
+            Ok(7),
+            "a future that completes at the tick that reaches the deadline wins"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bounded_wait_on_the_wall_clock_elapses_once_paused_time_reaches_its_deadline() {
+        const HOUR: Duration = Duration::from_secs(3_600);
+        const MINUTE: Duration = Duration::from_secs(60);
+        let clock = NodeClock::wall();
+        assert_eq!(
+            clock.timeout_at(0, std::future::ready(7)).await,
+            Ok(7),
+            "a ready future wins over a deadline the clock passed"
+        );
+        assert_eq!(
+            clock.timeout_at(0, std::future::pending::<()>()).await,
+            Err(Elapsed)
+        );
+        let deadline_ns = clock.now_ns().saturating_add(duration_ns(HOUR));
+        assert_eq!(
+            clock.timeout_at(deadline_ns, std::future::ready(7)).await,
+            Ok(7)
+        );
+        let waiting = tokio::spawn({
+            let clock = clock.clone();
+            async move {
+                clock
+                    .timeout_at(deadline_ns, std::future::pending::<()>())
+                    .await
+            }
+        });
+        // The wait sleeps on tokio's paused time from the machine's clock at its start to
+        // the deadline: the hour less the real time since the deadline was read, far under
+        // the minute this checks before the hour.
+        tokio::task::yield_now().await;
+        tokio::time::advance(HOUR - MINUTE).await;
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "a minute before the deadline");
+        tokio::time::advance(MINUTE).await;
+        assert_eq!(waiting.await.expect("the wait's task ends"), Err(Elapsed));
     }
 
     #[tokio::test]
