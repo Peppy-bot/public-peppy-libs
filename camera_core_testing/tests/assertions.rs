@@ -225,7 +225,7 @@ fn a_relay_without_a_model_that_refuses_with_the_vacant_slot_message_passes() {
 }
 
 #[test]
-#[should_panic(expected = "set_gain must give an error reply without a response model")]
+#[should_panic(expected = "set_gain must give an error reply")]
 fn a_relay_that_answers_without_a_model_fails() {
     let model = Model::default();
     model

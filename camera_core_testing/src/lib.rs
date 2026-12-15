@@ -2,14 +2,14 @@
 //!
 //! - [`FakeDevice`]: a camera's device played in memory, for a node that
 //!   writes a control and answers what the device holds.
-//! - [`assert_refuses!`]: each exposed control of a simulated camera's relay
-//!   whose control slot is vacant gives an error reply with `rejected` and the
-//!   message of the vacant slot.
+//! - [`assert_refuses!`]: each exposed control gives an error reply with
+//!   `rejected` and one message, such as a relay whose control slot is vacant
+//!   or a camera asked for a setpoint its mode does not take.
 //! - [`assert_forwards!`]: each exposed control of a relay goes to its twin on
 //!   the response model with the request's own fields under the camera's
 //!   name with no robot, and the model's answer comes back verbatim.
 //!
-//! Each assertion takes the relay's generated members by their modules, and
+//! Each assertion takes the node's generated members by their modules, and
 //! the harness, the mock of the response model, the timeout, the camera and
 //! the expected message from the test, so a test reads what it checks at its
 //! call. Each expands inside an async test that returns a `Result`, with the
@@ -19,9 +19,9 @@ mod device;
 
 pub use device::FakeDevice;
 
-/// Asserts that each exposed control `$service` of a relay without a
-/// response model, polled on `$harness` with `$request` within `$timeout`,
-/// gives an error reply with `rejected` and `$message`.
+/// Asserts that each exposed control `$service`, polled on `$harness` with
+/// `$request` within `$timeout`, gives an error reply with `rejected` and
+/// `$message`.
 #[macro_export]
 macro_rules! assert_refuses {
     (
@@ -33,10 +33,7 @@ macro_rules! assert_refuses {
         $({
             let error = $service::poll(&$harness, &$request, $timeout)
                 .await
-                .expect_err(concat!(
-                    stringify!($service),
-                    " must give an error reply without a response model"
-                ));
+                .expect_err(concat!(stringify!($service), " must give an error reply"));
             assert_eq!(
                 $service::Failure::of(&error),
                 Some($service::Failure::new(
