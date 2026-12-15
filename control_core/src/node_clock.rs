@@ -2,9 +2,9 @@
 //! node is bound to. It gives the time now and a wait until a deadline on it, each in
 //! nanoseconds since the Unix epoch.
 //!
-//! A simulation clock reads the ticks of its domain, which the node's framework clock
+//! A simulation clock reads the ticks of its domain, which the instance's clock
 //! receives: [`NodeClock::simulation`] gives the clock and the [`TickFeed`] that sets it,
-//! [`follow_ticks`] feeds it each tick of the framework clock, and
+//! [`follow_ticks`] feeds it each tick of the instance's clock, and
 //! [`node_clock!`](crate::node_clock!) gives a node its clock, so fed in a simulation.
 //! Before its first tick a simulation clock reads 0. [`BackSteps`] tells whether a clock
 //! went back between two looks, [`Timeline`] counts the time a clock passes and no time
@@ -216,9 +216,9 @@ pub fn wire_from_ns(time_ns: i64) -> SystemTime {
     Stamp::from_nanos(time_ns.max(0).unsigned_abs()).time()
 }
 
-/// Feeds `feed` each tick of a node's framework clock that `next_tick` gives, its time in
+/// Feeds `feed` each tick of the instance's clock that `next_tick` gives, its time in
 /// nanoseconds since the Unix epoch, until the follow is dropped. `steps_back` reads the
-/// framework clock's count of steps back; a change of it since the tick before, or since
+/// instance's clock's count of steps back; a change of it since the tick before, or since
 /// the follow began, is fed as a step back ahead of the tick, so a step back whose low
 /// tick a later tick replaced before `next_tick` gave it is seen too. A node runs it
 /// through [`node_clock!`](crate::node_clock!).
@@ -239,8 +239,8 @@ pub async fn follow_ticks(
     }
 }
 
-/// The [`NodeClock`] of the node that expands it, fed by `clock`, a handle of the node's
-/// framework clock (the one `peppygen::clock::init` gives, or a reference to it): the wall
+/// The [`NodeClock`] of the node that expands it, fed by `clock`, a handle of the
+/// instance's clock (the one `peppygen::clock::init` gives, or a reference to it): the wall
 /// clock for a handle on wall time, which has no `origin`, else a simulation clock that a
 /// task of its own, on its own handle of `clock`, feeds each tick ([`follow_ticks`]) until
 /// the cancellation token of `runner` stops it. `runner` is the node's `NodeRunner`, or an
@@ -414,7 +414,7 @@ mod tests {
     async fn the_ticks_followed_set_the_clock_and_a_change_of_the_steps_back_is_a_step_back() {
         let (clock, feed) = NodeClock::simulation();
         let mut back_steps = clock.back_steps();
-        // Each tick's time and the framework's count of steps back once it landed.
+        // Each tick's time and the instance's clock's count of steps back once it landed.
         let mut ticks = [(100, 2), (200, 2), (300, 3), (400, 3)].into_iter();
         let steps_back = Cell::new(2);
         let mut looks = Vec::new();
@@ -445,7 +445,7 @@ mod tests {
                 (400, false)
             ],
             "the steps back before the follow began are no step back, and 300 ns came after \
-             a step back the framework counted"
+             a step back the instance's clock counted"
         );
     }
 }

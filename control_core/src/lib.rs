@@ -31,7 +31,7 @@
 //! - [`timing`]: the clock a motion plays on and the duration a caller may ask
 //!   of it.
 //! - [`node_clock`](mod@node_clock): the clock a node reads, the wall clock
-//!   or a simulation clock fed the ticks of the node's framework clock
+//!   or a simulation clock fed the ticks of the instance's clock
 //!   ([`node_clock!`](crate::node_clock!)), the time now, a wait until a
 //!   deadline on it, whether it went back between two looks, the time it
 //!   passed that never goes back, and a time of it on the wire.
