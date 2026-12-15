@@ -123,7 +123,8 @@ impl RunConfig {
             &mut refusals,
         );
         let start_stage: Option<Name> = taken(
-            start_stage_of(arguments.start_stage.as_ref()),
+            given_start_stage(arguments.start_stage.as_deref())
+                .and_then(|id| of_value("start_stage", id.as_ref())),
             &mut refusals,
         );
         Refusals::or_ok(refusals, ())?;
@@ -208,6 +209,19 @@ impl TrialConfig {
     }
 }
 
+/// The text of the argument `start_stage` of a run, none when its caller
+/// leaves it out. An empty text is a placeholder, refused with what to send.
+/// [`RunConfig::of_arguments`] reads the text as the id of a stage.
+pub fn given_start_stage(start_stage: Option<&str>) -> Result<Option<&str>, Refusal> {
+    if start_stage.is_some_and(str::is_empty) {
+        return Err(Refusal::new(
+            At::field("start_stage"),
+            "is empty, a placeholder; leave it out to start at the first stage",
+        ));
+    }
+    Ok(start_stage)
+}
+
 /// The value of the argument `field` from its JSON5 text, or the default of
 /// an argument that the caller leaves out.
 fn of_text<T: DeserializeOwned + Default>(field: &str, text: Option<&str>) -> Result<T, Refusal> {
@@ -238,18 +252,6 @@ fn of_tree<T: DeserializeOwned>(field: &str, tree: Value) -> Result<T, Refusal> 
 
 fn tree_of(value: &impl Serialize) -> Value {
     documents_core::tree_of(value).expect("an argument serializes to a value tree")
-}
-
-/// The stage that the argument `start_stage` names, none when the caller
-/// leaves it out. An empty id is a placeholder, refused with what to send.
-fn start_stage_of(argument: Option<&String>) -> Result<Option<Name>, Refusal> {
-    match argument {
-        Some(id) if id.is_empty() => Err(Refusal::new(
-            At::field("start_stage"),
-            "is empty, a placeholder; leave it out to start at the first stage",
-        )),
-        argument => of_value("start_stage", argument),
-    }
 }
 
 /// The JSON5 text of the argument that gives `value`.
@@ -445,6 +447,18 @@ mod tests {
         assert_eq!(
             texts(RunConfig::of_arguments(&workflow, &arguments).unwrap_err()),
             ["start_stage: is empty, a placeholder; leave it out to start at the first stage"]
+        );
+    }
+
+    // The text passes as it stands, also one that is no id, which the settings refuse.
+    #[test]
+    fn a_given_start_stage_is_any_text_but_the_empty_placeholder() {
+        for start_stage in [None, Some("home"), Some("Go Home")] {
+            assert_eq!(given_start_stage(start_stage), Ok(start_stage));
+        }
+        assert_eq!(
+            given_start_stage(Some("")).unwrap_err().to_string(),
+            "start_stage: is empty, a placeholder; leave it out to start at the first stage"
         );
     }
 
