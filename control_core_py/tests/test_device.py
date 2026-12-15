@@ -64,12 +64,17 @@ class GivenSteps:
 
 
 class FakeClock:
-    """The machine's clock: the steps it makes are `given`, and `events` keeps when it made
-    them. It refuses a period that is not above zero, as `PeppyClock.steps` does."""
+    """The machine's clock, or a simulated domain's with `domain`: the steps it makes are
+    `given`, and `events` keeps when it made them. It refuses a period that is not above zero,
+    as `PeppyClock.steps` does."""
 
-    def __init__(self, events):
+    def __init__(self, events, domain=False):
         self.given = GivenSteps()
         self._events = events
+        self._domain = domain
+
+    def origin(self):
+        return 0.0 if self._domain else None
 
     def steps(self, period_s):
         if not period_s > 0.0:
@@ -79,9 +84,11 @@ class FakeClock:
 
 
 class TickingLoop(device.DeviceThread):
-    def __init__(self, hardware, first_read_error: Exception | None = None, period_s=PERIOD_S):
+    def __init__(
+        self, hardware, first_read_error: Exception | None = None, period_s=PERIOD_S, domain=False
+    ):
         self.events = []
-        self.clock = FakeClock(self.events)
+        self.clock = FakeClock(self.events, domain)
         super().__init__(hardware, self.clock, period_s, thread_name="test-device")
         self.first_read_error = first_read_error
         self.ticked = 0
@@ -144,6 +151,16 @@ def test_a_step_that_raises_ends_the_thread_and_releases_the_hardware(monkeypatc
     assert raised == [failure], "the step's error ends the thread"
     assert not loop.ready()
     assert hardware.disconnected
+
+
+def test_a_clock_of_a_simulated_domain_fails_the_launch_and_releases_the_port():
+    hardware = FakeHardware()
+    loop = TickingLoop(hardware, domain=True)
+    with pytest.raises(ValueError, match=r"PeppyClock\.wall\(\)"):
+        loop.start()
+    assert hardware.disconnected
+    assert not loop.ready()
+    assert ("steps", PERIOD_S) not in loop.events
 
 
 def test_a_period_the_clock_refuses_fails_the_launch_and_releases_the_port():

@@ -50,8 +50,8 @@ class DeviceThread(ABC):
     """Owns the hardware thread. Start blocks until bringup succeeds or
     raises, so a node that cannot serve never reports as launched. Bringup
     ends by making `clock.steps(period_s)` on the machine's clock,
-    `PeppyClock.wall()`, so the steps start with the tick loop, and a period
-    the clock refuses fails the launch. After each tick the thread waits for
+    `PeppyClock.wall()`, so the steps start with the tick loop; a clock bound
+    to a simulated domain, or a period the clock refuses, fails the launch. After each tick the thread waits for
     the next step with `next_step_blocking()`, so it sees a stop at the next
     step, within one period."""
 
@@ -96,7 +96,7 @@ class DeviceThread(ABC):
         try:
             self._hardware.connect()
             self._verify_first_read()
-            steps = self._clock.steps(self._period_s)
+            steps = self._wall_steps()
         except Exception as e:
             self._bringup_error = e
             # Connect may have claimed the port or enabled torque before the
@@ -114,6 +114,17 @@ class DeviceThread(ABC):
             # A step that raises ends the thread, and the release runs on
             # that exit too.
             self._disconnect("disconnect failed")
+
+    def _wall_steps(self):
+        """The steps of `clock`, which reads the machine's clock: a domain's
+        steps come at its ticks in the node's event loop, and a thread cannot
+        block on them."""
+        if self._clock.origin() is not None:
+            raise ValueError(
+                "a device thread steps on the machine's clock: pass PeppyClock.wall(), "
+                "and keep the instance's clock for the node's event loop"
+            )
+        return self._clock.steps(self._period_s)
 
     def _disconnect(self, failure: str) -> None:
         """Release the hardware; a release that raises logs `failure` with
