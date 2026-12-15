@@ -9,9 +9,8 @@
 //! and [`node_clock!`](crate::node_clock!) gives a node its clock, in a simulation one
 //! that a task feeds each tick of the instance's clock.
 //! Before its first tick a simulation clock reads 0. [`BackSteps`] tells whether a clock
-//! went back between two looks, [`Timeline`] counts the time a clock passes and no time
-//! across a step back, and [`wire_from_ns`] gives a time of a clock, in the signed
-//! nanoseconds a node compares times in, as a time on the wire.
+//! went back between two looks, and [`wire_from_ns`] gives a time of a clock, in the
+//! signed nanoseconds a node compares times in, as a time on the wire.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +18,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use frame_tree::Stamp;
 use tokio::sync::watch;
-
-use crate::time::elapsed_ns;
 
 /// A node's clock: the wall clock or a simulation clock. Clones read one clock.
 #[derive(Clone, Debug)]
@@ -208,31 +205,6 @@ impl BackSteps {
     }
 }
 
-/// The time a node's clock passed, in nanoseconds, which never goes back: a reading before
-/// the one before it passes no time, so every age a node counts on it, of a command or of
-/// a report, stays what it was across a clock that steps back.
-#[derive(Debug, Default)]
-pub struct Timeline {
-    last_reading_ns: Option<i64>,
-    elapsed_ns: i64,
-}
-
-impl Timeline {
-    /// The time on the timeline at the clock's reading `reading_ns`, 0 at the first
-    /// reading, or `None` while the clock has given no time, as a simulation clock before
-    /// its first tick. A clock that gives no time after it gave one stands still.
-    pub fn at(&mut self, reading_ns: Option<i64>) -> Option<i64> {
-        let Some(reading_ns) = reading_ns else {
-            return self.last_reading_ns.map(|_| self.elapsed_ns);
-        };
-        if let Some(last_ns) = self.last_reading_ns {
-            self.elapsed_ns += elapsed_ns(last_ns, reading_ns).max(0);
-        }
-        self.last_reading_ns = Some(reading_ns);
-        Some(self.elapsed_ns)
-    }
-}
-
 /// Now on the wall clock of the machine, in nanoseconds since the Unix epoch; 0 for a
 /// clock set before the epoch.
 fn wall_now_ns() -> u64 {
@@ -320,25 +292,6 @@ mod tests {
             UNIX_EPOCH + Duration::from_millis(1_500)
         );
         assert_eq!(wire_from_ns(-1), UNIX_EPOCH);
-    }
-
-    #[test]
-    fn the_timeline_follows_the_clock_forward_and_stands_still_when_it_goes_back() {
-        let mut timeline = Timeline::default();
-        assert_eq!(timeline.at(None), None, "no time before the clock's first");
-        assert_eq!(timeline.at(Some(5_000)), Some(0));
-        assert_eq!(timeline.at(Some(5_300)), Some(300));
-        assert_eq!(
-            timeline.at(Some(1_000)),
-            Some(300),
-            "a step back passes no time"
-        );
-        assert_eq!(timeline.at(Some(1_200)), Some(500));
-        assert_eq!(
-            timeline.at(None),
-            Some(500),
-            "a clock that gives no time stands still"
-        );
     }
 
     #[test]
