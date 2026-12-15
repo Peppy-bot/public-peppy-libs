@@ -52,7 +52,8 @@ macro_rules! assert_refuses {
 /// `$request` within `$timeout`, goes to its twin `$twin` on the mock of the
 /// response model `$model` once, naming `$camera` and no robot, and that the
 /// relay answers the `$reading` of the model's scripted `$answer`. `$expect`
-/// checks the rest of the captured request.
+/// checks the rest of the captured request. An answer that differs from the
+/// request's value tells a relayed answer from an echoed request.
 #[macro_export]
 macro_rules! assert_forwards {
     (
@@ -70,7 +71,11 @@ macro_rules! assert_forwards {
         $({
             $model.$twin.enqueue_response($answer)?;
             let response = $service::poll(&$harness, &$request, $timeout).await?;
-            assert_eq!(response.$reading, $answer.$reading);
+            assert_eq!(
+                response.$reading,
+                $answer.$reading,
+                concat!(stringify!($service), " relays the model's answer")
+            );
             let captured = $model.$twin.captured()?;
             assert_eq!(captured.len(), 1, stringify!($twin));
             assert_eq!(captured[0].camera, $camera);

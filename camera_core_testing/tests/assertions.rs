@@ -77,12 +77,19 @@ struct Model {
 }
 
 /// A relay as its harness reaches it: forwarding to `model` under `camera`
-/// and `robot`, or, with no model, refusing with `refusal`.
+/// and `robot` and answering `answer_of` the request's value and the model's
+/// answer, or, with no model, refusing with `refusal`.
 struct Relay<'a> {
     model: Option<&'a Model>,
     camera: &'static str,
     robot: Option<String>,
+    answer_of: fn(i32, TwinResponse) -> i32,
     refusal: &'static str,
+}
+
+/// The answer of a relay that passes the model's on.
+fn the_models_answer(_requested: i32, answer: TwinResponse) -> i32 {
+    answer.current_value
 }
 
 impl Relay<'_> {
@@ -101,7 +108,7 @@ impl Relay<'_> {
         });
         let answer = twin.answers.borrow_mut().remove(0);
         Ok(set_gain::Response {
-            current_value: answer.current_value,
+            current_value: (self.answer_of)(value, answer),
         })
     }
 }
@@ -168,6 +175,7 @@ fn vacant_relay(refusal: &'static str) -> Relay<'static> {
         model: None,
         camera: CAMERA,
         robot: None,
+        answer_of: the_models_answer,
         refusal,
     }
 }
@@ -181,6 +189,7 @@ fn forwarding_relay<'a>(
         model: Some(model),
         camera,
         robot,
+        answer_of: the_models_answer,
         refusal: VACANT_SLOT_MESSAGE,
     }
 }
@@ -202,7 +211,7 @@ async fn forwards(relay: Relay<'_>, model: &Model) -> Result<(), CallFailed> {
         timeout: TIMEOUT,
         set_gain => set_camera_gain {
             request: set_gain::RequestData { value: 12 },
-            answer: TwinResponse::new(12),
+            answer: TwinResponse::new(10),
             reading: current_value,
             expect: |request: &TwinRequest| assert_eq!(request.value, 12),
         },
@@ -236,6 +245,28 @@ fn a_relay_that_refuses_with_another_message_fails() {
 fn a_relay_that_forwards_under_the_camera_with_no_robot_passes() {
     let model = Model::default();
     run(forwards(forwarding_relay(&model, CAMERA, None), &model)).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "set_gain relays the model's answer")]
+fn a_relay_that_alters_the_models_answer_fails() {
+    let model = Model::default();
+    let altering = Relay {
+        answer_of: |_requested, answer| answer.current_value + 1,
+        ..forwarding_relay(&model, CAMERA, None)
+    };
+    run(forwards(altering, &model)).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "set_gain relays the model's answer")]
+fn a_relay_that_echoes_the_request_fails() {
+    let model = Model::default();
+    let echoing = Relay {
+        answer_of: |requested, _answer| requested,
+        ..forwarding_relay(&model, CAMERA, None)
+    };
+    run(forwards(echoing, &model)).unwrap();
 }
 
 #[test]

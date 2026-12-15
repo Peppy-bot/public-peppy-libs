@@ -33,7 +33,7 @@ assert_forwards!(
     timeout: TIMEOUT,
     set_gain => set_camera_gain {
         request: set_gain::RequestData { value: 12 },
-        answer: control_mock::set_camera_gain::ResponseData::new(12),
+        answer: control_mock::set_camera_gain::ResponseData::new(10),
         reading: current_value,
         expect: |request: &control_mock::set_camera_gain::Request| assert_eq!(request.value, 12),
     },
