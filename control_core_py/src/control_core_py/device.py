@@ -3,9 +3,9 @@ thread lifecycle and latest-wins slots only; what a device reads and how it
 calibrates belongs to its robot's description.
 
 Serial I/O blocks, so one OS thread owns the bus for the process lifetime:
-connect, the tick loop on the machine's clock's blocking steps, and the
-shutdown release all run on it. The asyncio side exchanges data through latest-wins
-slots under a lock, and neither side ever waits on the other.
+connect, the tick loop, and the shutdown release all run on it. The asyncio
+side exchanges data through latest-wins slots under a lock, and never waits on
+the thread.
 """
 
 from __future__ import annotations
@@ -51,9 +51,9 @@ class DeviceThread(ABC):
     raises, so a node that cannot serve never reports as launched. Bringup
     ends by making `clock.steps(period_s)` on the machine's clock,
     `PeppyClock.wall()`, so the steps start with the tick loop; a clock bound
-    to a simulated domain, or a period the clock refuses, fails the launch. After each tick the thread waits for
-    the next step with `next_step_blocking()`, so it sees a stop at the next
-    step, within one period."""
+    to a simulated domain, or a period the clock refuses, fails the launch.
+    Between ticks the thread is in `_wait_for_next_tick()`, and it sees a stop
+    once that returns."""
 
     stop_warning = "device thread did not stop cleanly"
 
@@ -92,11 +92,16 @@ class DeviceThread(ABC):
     def _tick(self) -> None:
         """One period of hardware work; must not raise."""
 
+    def _wait_for_next_tick(self) -> None:
+        """Wait for the next step of the machine's clock, within one period. A
+        loop that ticks at what it receives overrides this."""
+        self._steps.next_step_blocking()
+
     def _run(self) -> None:
         try:
             self._hardware.connect()
             self._verify_first_read()
-            steps = self._wall_steps()
+            self._steps = self._wall_steps()
         except Exception as e:
             self._bringup_error = e
             # Connect may have claimed the port or enabled torque before the
@@ -109,7 +114,7 @@ class DeviceThread(ABC):
         try:
             while not self._stop.is_set():
                 self._tick()
-                steps.next_step_blocking()
+                self._wait_for_next_tick()
         finally:
             # A step that raises ends the thread, and the release runs on
             # that exit too.

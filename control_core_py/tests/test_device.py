@@ -137,6 +137,24 @@ def test_each_step_gives_one_tick():
     loop.stop()
 
 
+def test_a_loop_ticks_at_the_wait_it_overrides():
+    received = GivenSteps()
+
+    class ReceivingLoop(TickingLoop):
+        def _wait_for_next_tick(self):
+            received.next_step_blocking()
+
+    loop = ReceivingLoop(FakeHardware())
+    loop.start()
+    received.wait_asked(1)
+    received.give(2)
+    received.wait_asked(3)
+    assert loop.ticked == 3
+    assert loop.clock.given.asked == 0
+    received.close()
+    loop.stop()
+
+
 def test_a_step_that_raises_ends_the_thread_and_releases_the_hardware(monkeypatch):
     raised = []
     monkeypatch.setattr(threading, "excepthook", lambda args: raised.append(args.exc_value))
