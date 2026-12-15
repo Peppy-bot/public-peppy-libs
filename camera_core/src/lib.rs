@@ -6,8 +6,9 @@
 //!
 //! - [`controls`]: why a control write gave no value, by the failure kind of
 //!   peppy, the value a control answers when it has none, and the auto/manual
-//!   mode of a control with a setpoint, with the `control_failure!` macro that
-//!   maps a failure onto a generated service's own kinds.
+//!   mode of a control with a setpoint with the setting a request asks of it,
+//!   with the `control_failure!` macro that maps a failure onto a generated
+//!   service's own kinds.
 //! - [`encoding`]: the color encodings a camera publishes and the depth one,
 //!   and a z16 depth frame read pixel by pixel.
 //! - [`v4l2`]: the V4L2 control ids and values the UVC cameras drive.

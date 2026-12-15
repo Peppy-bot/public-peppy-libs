@@ -8,7 +8,7 @@ node maps these onto its own generated contract members.
 
 | Module | What it holds |
 |---|---|
-| `controls` | `ControlFailure` and `ControlFailureKind`: why a control write gave no value, by the failure kind of peppy, with the kind of a write the driver refused by its errno. `VALUE_UNAVAILABLE`: the value a control answers when it has none to report. `AutoManualMode`: the mode of a control with a setpoint, by its exact name. `control_failure!`: the error reply of a generated service for a `ControlFailure`. |
+| `controls` | `ControlFailure` and `ControlFailureKind`: why a control write gave no value, by the failure kind of peppy, with the kind of a write the driver refused by its errno. `VALUE_UNAVAILABLE`: the value a control answers when it has none to report. `AutoManualMode`: the mode of a control with a setpoint, by its exact name. `AutoManualSetting`: the setting a request asks of such a control, its automatic mode or its manual mode at a setpoint, of the request's mode and its optional setpoint field. `control_failure!`: the error reply of a generated service for a `ControlFailure`. |
 | `encoding` | `ColorEncoding`: the color encodings by the names a topic spells (`rgb8`, `bgr8`, `mjpeg`, `yuyv`). `DEPTH_ENCODING`: `z16`. `DepthFrame`: a z16 frame parsed against its width and height, read pixel by pixel. |
 | `v4l2` | The V4L2 control ids and exposure values the UVC cameras drive, from `<linux/v4l2-controls.h>`. |
 | `geometry` | The checks a pinhole model, a depth range and a depth unit pass before a consumer computes with them, the `z` depth model, and the refusal a color camera gives for its depth members. |

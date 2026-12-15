@@ -1,5 +1,5 @@
 //! Camera controls: why a write gave no value, and the auto/manual mode of a
-//! control with a setpoint.
+//! control with a setpoint with the setting a request asks of it.
 
 use std::io;
 
@@ -102,9 +102,33 @@ impl AutoManualMode {
             _ => None,
         }
     }
+}
 
-    pub fn is_auto(self) -> bool {
-        matches!(self, Self::Auto)
+/// The setting a request asks of a control with a setpoint: its automatic
+/// mode, or its manual mode at the setpoint, in the unit of the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoManualSetting {
+    Auto,
+    Manual(i32),
+}
+
+impl AutoManualSetting {
+    /// The setting of a request in `mode` whose optional field `field`
+    /// holds `setpoint`: manual mode requires the setpoint and automatic
+    /// mode takes none. The refusal of either names `field`.
+    pub fn of_request(
+        mode: AutoManualMode,
+        setpoint: Option<i32>,
+        field: &str,
+    ) -> Result<Self, String> {
+        match (mode, setpoint) {
+            (AutoManualMode::Auto, None) => Ok(Self::Auto),
+            (AutoManualMode::Manual, Some(setpoint)) => Ok(Self::Manual(setpoint)),
+            (AutoManualMode::Auto, Some(_)) => {
+                Err(format!("auto mode takes no `{field}`: leave it out"))
+            }
+            (AutoManualMode::Manual, None) => Err(format!("manual mode requires `{field}`")),
+        }
     }
 }
 
@@ -189,9 +213,41 @@ mod tests {
     }
 
     #[test]
-    fn only_auto_is_auto() {
-        assert!(AutoManualMode::Auto.is_auto());
-        assert!(!AutoManualMode::Manual.is_auto());
+    fn auto_mode_without_a_setpoint_is_the_automatic_setting() {
+        assert_eq!(
+            AutoManualSetting::of_request(AutoManualMode::Auto, None, "value"),
+            Ok(AutoManualSetting::Auto)
+        );
+    }
+
+    #[test]
+    fn auto_mode_with_a_setpoint_is_refused_naming_the_field() {
+        for setpoint in [0, 120] {
+            assert_eq!(
+                AutoManualSetting::of_request(AutoManualMode::Auto, Some(setpoint), "temperature"),
+                Err("auto mode takes no `temperature`: leave it out".to_owned()),
+                "{setpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_mode_takes_its_setpoint_zero_included() {
+        for setpoint in [0, 4600, -3] {
+            assert_eq!(
+                AutoManualSetting::of_request(AutoManualMode::Manual, Some(setpoint), "value"),
+                Ok(AutoManualSetting::Manual(setpoint)),
+                "{setpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_mode_without_a_setpoint_is_refused_naming_the_field() {
+        assert_eq!(
+            AutoManualSetting::of_request(AutoManualMode::Manual, None, "value"),
+            Err("manual mode requires `value`".to_owned())
+        );
     }
 
     /// A generated service module, as `control_failure!` reads one.
