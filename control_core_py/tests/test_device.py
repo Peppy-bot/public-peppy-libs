@@ -36,6 +36,8 @@ class GivenSteps:
         self._asking = threading.Condition()
         self._closed = False
         self.asked = 0
+        # What the next step the test gives raises, when set.
+        self.failure: Exception | None = None
 
     def give(self, count=1):
         self._given.release(count)
@@ -55,6 +57,8 @@ class GivenSteps:
             self.asked += 1
             self._asking.notify_all()
         self._given.acquire()
+        if self.failure is not None:
+            raise self.failure
         if self._closed:
             self._given.release()
 
@@ -124,6 +128,22 @@ def test_each_step_gives_one_tick():
     loop.clock.given.wait_asked(3)
     assert loop.ticked == 3
     loop.stop()
+
+
+def test_a_step_that_raises_ends_the_thread_and_releases_the_hardware(monkeypatch):
+    raised = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: raised.append(args.exc_value))
+    hardware = FakeHardware()
+    loop = TickingLoop(hardware)
+    loop.start()
+    loop.clock.given.wait_asked(1)
+    failure = RuntimeError("the steps of a simulated domain come at its ticks")
+    loop.clock.given.failure = failure
+    loop.clock.given.give()
+    loop._thread.join(timeout=1.0)
+    assert raised == [failure], "the step's error ends the thread"
+    assert not loop.ready()
+    assert hardware.disconnected
 
 
 def test_a_period_the_clock_refuses_fails_the_launch_and_releases_the_port():

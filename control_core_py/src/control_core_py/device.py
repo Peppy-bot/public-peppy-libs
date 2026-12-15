@@ -101,19 +101,24 @@ class DeviceThread(ABC):
             self._bringup_error = e
             # Connect may have claimed the port or enabled torque before the
             # failure; a failed launch must leave neither behind.
-            try:
-                self._hardware.disconnect()
-            except Exception as release_error:
-                log(f"bringup cleanup failed: {release_error!r}")
+            self._disconnect("bringup cleanup failed")
             self._ready.set()
             return
         self._ready.set()
 
-        while not self._stop.is_set():
-            self._tick()
-            steps.next_step_blocking()
+        try:
+            while not self._stop.is_set():
+                self._tick()
+                steps.next_step_blocking()
+        finally:
+            # A step that raises ends the thread, and the release runs on
+            # that exit too.
+            self._disconnect("disconnect failed")
 
+    def _disconnect(self, failure: str) -> None:
+        """Release the hardware; a release that raises logs `failure` with
+        its error."""
         try:
             self._hardware.disconnect()
         except Exception as e:
-            log(f"disconnect failed: {e!r}")
+            log(f"{failure}: {e!r}")
