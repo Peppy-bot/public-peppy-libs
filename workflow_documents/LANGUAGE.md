@@ -100,9 +100,10 @@ new look gives. A step whose `timeout_s` passed fails, and no `retry` runs it ag
 ## Arguments
 
 The `args` of a call give each field of the request of its member that the contract does
-not mark `$optional`, also a field that the member does not read in some cases, such as a
-target beside an item id. An argument is a literal, an object or a list of arguments, or
-a reference:
+not mark `$optional`. A call leaves out each `$optional` field that it gives no value of:
+the absence of the field means what its description says. A call also leaves out each field
+that the member does not read in that call, such as the `target` of a grab that names an
+item id. An argument is a literal, an object or a list of arguments, or a reference:
 
 - `{ $ref: "<name>.<path>" }`: a named result before it on every path of its stage, an
   observation, or a loop element. A name that each case of a `match` defines is defined after the `match`
