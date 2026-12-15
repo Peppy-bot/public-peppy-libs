@@ -49,16 +49,16 @@ impl TickFeed {
     /// back, counted before the clock reads it, so a reader that sees the tick sees the
     /// step back too.
     pub fn tick(&self, time_ns: u64) {
-        self.tick_after(time_ns, false);
+        // The read of the tick before ends here, ahead of the send that replaces it.
+        let stepped_back = time_ns < *self.ticks.borrow();
+        self.tick_after(time_ns, stepped_back);
     }
 
-    /// Sets the clock to the tick at `time_ns`, as [`Self::tick`] does, and counts one step
-    /// back when the tick comes before the one before it or `stepped_back` says the clock
-    /// stepped back since that tick, as when a tick before it came and a later tick replaced
-    /// it before it reached the feed. One count for both, so each [`BackSteps`] sees the step
-    /// back once, at its next look.
+    /// Sets the clock to the tick at `time_ns` and counts one step back when `stepped_back`
+    /// says the clock stepped back since the tick before, before the clock reads the tick, so
+    /// each [`BackSteps`] sees the step back once, at its next look.
     fn tick_after(&self, time_ns: u64, stepped_back: bool) {
-        if stepped_back || time_ns < *self.ticks.borrow() {
+        if stepped_back {
             self.steps_back.fetch_add(1, Ordering::Release);
         }
         self.ticks.send_replace(time_ns);
@@ -249,9 +249,11 @@ pub fn wire_from_ns(time_ns: i64) -> SystemTime {
 
 /// Feeds `feed` each tick of the instance's clock that `next_tick` gives, its time in
 /// nanoseconds since the Unix epoch, until the follow is dropped. `steps_back` reads the
-/// instance's clock's count of steps back; a change of it since the tick before, or since
-/// the follow began, is fed with the tick as one step back, so a step back whose low
-/// tick a later tick replaced before `next_tick` gave it is seen too. Public for
+/// instance's clock's count of steps back, which counts each of its ticks that comes before
+/// the tick before it; a change of it since the tick before, or since the follow began, is
+/// fed with the tick as one step back, and the count alone tells a step back. A step back
+/// whose low tick a later tick replaced before `next_tick` gave it is seen too, and a low
+/// tick that lands between a tick and the look at the count is counted once. Public for
 /// [`node_clock!`](crate::node_clock!), which runs it in the crate of the node it expands in.
 #[doc(hidden)]
 pub async fn follow_ticks(
@@ -575,9 +577,31 @@ mod tests {
 
     #[tokio::test]
     async fn a_step_back_that_the_tick_and_the_steps_back_both_show_is_counted_once() {
-        let (clock, feed) = NodeClock::simulation();
         // 50 ns comes before 100 ns, and the instance's clock counted that step back.
-        let mut ticks = [(100, 0), (50, 1), (60, 1)].into_iter();
+        assert_eq!(
+            steps_back_at_each_look([(100, 0), (50, 1), (60, 1)]).await,
+            [0, 0, 1, 1],
+            "a look between two counts of one step back would see it twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_low_tick_that_lands_between_a_tick_and_the_look_at_the_count_is_counted_once() {
+        // 150 ns lands after `next_tick` gave 200 ns and before the follow looked at the
+        // count, which counted it then; the next pass gives 150 ns.
+        assert_eq!(
+            steps_back_at_each_look([(100, 0), (200, 1), (150, 1), (300, 1)]).await,
+            [0, 0, 1, 1, 1],
+            "the step back to 150 ns is counted with 200 ns, and not again when 150 ns comes"
+        );
+    }
+
+    /// The steps back a followed simulation clock counted at each look of the follow for its
+    /// next tick, fed `ticks`: each tick's time and the instance's clock's count of steps
+    /// back once the follow has the tick.
+    async fn steps_back_at_each_look<const N: usize>(ticks: [(u64, u64); N]) -> Vec<u64> {
+        let (clock, feed) = NodeClock::simulation();
+        let mut ticks = ticks.into_iter();
         let steps_back = Cell::new(0);
         let mut counted = Vec::new();
         let follow = follow_ticks(
@@ -597,11 +621,7 @@ mod tests {
             () = follow => panic!("the follow ends only with its node"),
             () = std::future::ready(()) => {}
         }
-        assert_eq!(
-            counted,
-            [0, 0, 1, 1],
-            "a look between two counts of one step back would see it twice"
-        );
+        counted
     }
 
     fn steps_back_counted(clock: &NodeClock) -> u64 {
