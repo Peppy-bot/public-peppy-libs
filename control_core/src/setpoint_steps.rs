@@ -44,16 +44,28 @@ impl<T: Copy> SetpointSteps<T> {
         // its period.
         tokio::task::yield_now().await;
         let due = self.due.max(Instant::now());
+        // A clone waits, so the setpoint stays unseen until `take` reads it.
+        let mut arrivals = self.setpoints.clone();
         let arrival = async {
-            if self.setpoints.changed().await.is_err() {
+            if arrivals.changed().await.is_err() {
                 pending::<()>().await;
             }
         };
-        self.due = match timeout_at(due, arrival).await {
-            Ok(()) => Instant::now() + OVERDUE_AFTER_PERIODS * self.period,
-            Err(_) => due + self.period,
+        let _ = timeout_at(due, arrival).await;
+        self.take(due)
+    }
+
+    /// Takes the newest setpoint, for the step that was due at `due`. The next
+    /// step is due two periods from now if this setpoint is a new one, and a
+    /// period after `due` if an earlier step gave it.
+    fn take(&mut self, due: Instant) -> T {
+        let setpoint = self.setpoints.borrow_and_update();
+        self.due = if setpoint.has_changed() {
+            Instant::now() + OVERDUE_AFTER_PERIODS * self.period
+        } else {
+            due + self.period
         };
-        *self.setpoints.borrow_and_update()
+        *setpoint
     }
 }
 
@@ -144,6 +156,22 @@ mod tests {
             [(0, 0), (10, 0), (13, 1), (33, 1), (43, 1)].map(|(at, k)| (ms(at), Some(k)))
         );
         stream.await.expect("the stream ends");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_setpoint_that_lands_after_the_wait_timed_out_is_given_once() {
+        let (sender, setpoints) = watch::channel(Some(0));
+        let mut steps = SetpointSteps::new(setpoints, PERIOD);
+        let start = Instant::now();
+        assert_eq!(steps.next_step().await, Some(0));
+        advance(PERIOD).await;
+        // The wait for the step due now timed out, and then a setpoint landed.
+        sender.send_replace(Some(1));
+        assert_eq!(steps.take(Instant::now()), Some(1));
+        assert_eq!(
+            steps_taken(&mut steps, start, ms(2), 2).await,
+            [30, 40].map(|at| (ms(at), Some(1)))
+        );
     }
 
     #[tokio::test(start_paused = true)]
