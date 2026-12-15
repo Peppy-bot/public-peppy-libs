@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from camera_core_py.controls import SettingError, setpoint_of_request
+from camera_core_py.controls import VALUE_UNAVAILABLE, SettingError, setpoint_of_request
 
 # The refusals camera_core::controls gives in the same words: a mode, a
 # setpoint, its field and the message on each line, tab-separated.
@@ -36,3 +36,7 @@ def test_auto_mode_without_a_setpoint_is_the_auto_setting():
 @pytest.mark.parametrize("setpoint", [0, 4600, -3])
 def test_manual_mode_takes_its_setpoint_zero_included(setpoint):
     assert setpoint_of_request("manual", setpoint, "value") == setpoint
+
+
+def test_a_control_with_no_value_to_report_answers_minus_one():
+    assert VALUE_UNAVAILABLE == -1
