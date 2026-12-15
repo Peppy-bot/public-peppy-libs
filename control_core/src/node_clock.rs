@@ -1,16 +1,7 @@
 //! The clock a node reads: the wall clock, or the simulation clock of the domain the
-//! node is bound to. It gives the time now, a wait until a deadline on it, and a wait for
-//! a future that such a deadline bounds ([`NodeClock::timeout_at`]), each time in
-//! nanoseconds since the Unix epoch; [`duration_ns`] gives a duration in those
-//! nanoseconds, to set a deadline that far past now.
-//!
-//! A simulation clock reads the ticks of its domain, which the instance's clock
-//! receives: [`NodeClock::simulation`] gives the clock and the [`TickFeed`] that sets it,
-//! and [`node_clock!`](crate::node_clock!) gives a node its clock, in a simulation one
-//! that a task feeds each tick of the instance's clock.
-//! Before its first tick a simulation clock reads 0. [`BackSteps`] tells whether a clock
-//! went back between two looks, and [`wire_from_ns`] gives a time of a clock, in the
-//! signed nanoseconds a node compares times in, as a time on the wire.
+//! node is bound to, in nanoseconds since the Unix epoch. [`node_clock!`](crate::node_clock!)
+//! gives a node its clock. [`NodeClock::simulation`] gives a simulation clock, which reads 0
+//! before its first tick, and the [`TickFeed`] that sets it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,18 +33,15 @@ pub struct TickFeed {
 }
 
 impl TickFeed {
-    /// Sets the clock to the tick at `time_ns`. A tick before the one before it is a step
-    /// back, counted before the clock reads it, so a reader that sees the tick sees the
-    /// step back too.
+    /// Sets the clock to the tick at `time_ns`, a step back when it comes before the last.
     pub fn tick(&self, time_ns: u64) {
         // The read of the tick before ends here, ahead of the send that replaces it.
         let stepped_back = time_ns < *self.ticks.borrow();
         self.tick_after(time_ns, stepped_back);
     }
 
-    /// Sets the clock to the tick at `time_ns` and counts one step back when `stepped_back`
-    /// says the clock stepped back since the tick before, before the clock reads the tick, so
-    /// each [`BackSteps`] sees the step back once, at its next look.
+    /// Counts a step back when `stepped_back`, then sets the clock to the tick at `time_ns`,
+    /// so a reader that sees the tick sees the step back too.
     fn tick_after(&self, time_ns: u64, stepped_back: bool) {
         if stepped_back {
             self.steps_back.fetch_add(1, Ordering::Release);
@@ -123,11 +111,8 @@ impl NodeClock {
         }
     }
 
-    /// Waits for `future`, bounded by `deadline_ns` on this clock: the future's output when
-    /// it completes first, [`Elapsed`] once the clock reads the deadline, as
-    /// [`until`](Self::until) reaches it. The future is polled first, so it wins when it
-    /// completes as the clock reaches the deadline, or is ready at a deadline the clock
-    /// passed. It is the node's clock's counterpart of [`tokio::time::timeout_at`].
+    /// [`tokio::time::timeout_at`] on this clock: the output of `future`, or [`Elapsed`] once
+    /// the clock reads `deadline_ns`. The future is polled first, so it wins a tie.
     pub async fn timeout_at<F: Future>(
         &self,
         deadline_ns: u64,
@@ -150,24 +135,21 @@ impl NodeClock {
     }
 }
 
-/// The deadline of [`NodeClock::timeout_at`] passed on the node's clock before its future
-/// completed.
+/// The deadline of [`NodeClock::timeout_at`] passed before its future completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the deadline passed on the node's clock before the wait completed")]
 pub struct Elapsed;
 
-/// `duration` in nanoseconds of a node's clock, [`u64::MAX`] for a duration longer than a
-/// `u64` holds.
+/// `duration` in nanoseconds, [`u64::MAX`] for one longer than a `u64` holds.
 pub fn duration_ns(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Whether a node's clock went back between one look and the next, as tf2_ros's buffer
 /// watches its clock for a jump back in time (tf2_ros/src/buffer.cpp:70-80). A simulation
-/// clock's feed counts each tick before the tick before it and each step back it is told
-/// of, so a step back is seen even where the clock went forward again before the next
-/// look. The wall clock is read at each look, and a reading before the one at the look
-/// before is a step back.
+/// clock's feed counts each step back, so one is seen even where the clock went forward
+/// again before the next look. The wall clock is read at each look, and a reading before
+/// the one at the look before is a step back.
 #[derive(Debug)]
 pub struct BackSteps(Watched);
 
@@ -219,14 +201,10 @@ pub fn wire_from_ns(time_ns: i64) -> SystemTime {
     Stamp::from_nanos(time_ns.max(0).unsigned_abs()).time()
 }
 
-/// Feeds `feed` each tick of the instance's clock that `next_tick` gives, its time in
-/// nanoseconds since the Unix epoch, until the follow is dropped. `steps_back` reads the
-/// instance's clock's count of steps back, which counts each of its ticks that comes before
-/// the tick before it; a change of it since the tick before, or since the follow began, is
-/// fed with the tick as one step back, and the count alone tells a step back. A step back
-/// whose low tick a later tick replaced before `next_tick` gave it is seen too, and a low
-/// tick that lands between a tick and the look at the count is counted once. Public for
-/// [`node_clock!`](crate::node_clock!), which runs it in the crate of the node it expands in.
+/// Feeds `feed` each tick `next_tick` gives, with a step back when the count `steps_back`
+/// reads has changed since the tick before: the count also shows a low tick that a later
+/// tick replaced before `next_tick` gave it. Public for
+/// [`node_clock!`](crate::node_clock!), which expands in the crate of the node.
 #[doc(hidden)]
 pub async fn follow_ticks(
     mut next_tick: impl AsyncFnMut() -> u64,
@@ -242,12 +220,9 @@ pub async fn follow_ticks(
     }
 }
 
-/// The [`NodeClock`] of the node that expands it, fed by `clock`, a handle of the
-/// instance's clock (the one `peppygen::clock::init` gives, or a reference to it): the wall
-/// clock for a handle on wall time, which has no `origin`, else a simulation clock that a
-/// task of its own, on its own handle of `clock`, feeds each tick and each step back until
-/// the cancellation token of `runner` stops it. `runner` is the node's `NodeRunner`, or an
-/// `Arc` of it.
+/// The [`NodeClock`] of the node `runner` (a `NodeRunner` or an `Arc` of it) on `clock`, the
+/// handle `peppygen::clock::init` gives: the wall clock for a handle on wall time, else a
+/// simulation clock that a task feeds each tick of `clock` until the node stops.
 ///
 /// ```ignore
 /// let clock = peppygen::clock::init(&runner).await?;
