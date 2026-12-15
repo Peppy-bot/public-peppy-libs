@@ -32,8 +32,9 @@
 //!   carries its alignment and names its frame.
 //! - [`laser_scan`]: the scans of a 2-D lidar as lidar_2d:v1 carries them,
 //!   each ray's hit placed where the sensor stood at the ray's time.
-//! - [`relay`]: the pieces of a simulated camera's relay: why a forwarded
-//!   call has no answer, the bounds and messages of the relay, and the
+//! - [`relay`]: the pieces of a simulated camera's relay: the route its
+//!   calls take to the simulation's camera response model, why a call has no
+//!   answer, the bounds and messages of the relay, and the
 //!   `relayed_failure!` and `spawn_forwarding_control!` macros that map them
 //!   onto the generated members a relay names.
 //! - [`sensor_mounts`]: the sensor a node runs as, of a class that holds the

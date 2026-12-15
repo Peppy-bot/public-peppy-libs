@@ -1,13 +1,18 @@
-//! The pieces of a simulated camera's relay: why a call it forwards to the
-//! simulation's camera response model has no answer, the bounds and messages
-//! of the relay, and the macros that map them onto the generated members a
-//! relay names ([`relayed_failure!`](crate::relayed_failure) and
+//! The pieces of a simulated camera's relay: the route its calls take to the
+//! simulation's camera response model ([`ControlRoute`]), why a call has no
+//! answer, the bounds and messages of the relay, and the macros that map them
+//! onto the generated members a relay names
+//! ([`relayed_failure!`](crate::relayed_failure) and
 //! [`spawn_forwarding_control!`](crate::spawn_forwarding_control)). The relay
 //! holds a relayed value's frame to the camera's with
 //! [`check_relayed_frame`](crate::sensor_mounts::check_relayed_frame).
 
 use std::fmt::Display;
+use std::future::Future;
 use std::time::Duration;
+
+use control_core::latched_log::LatchedLog;
+use control_core::sync::wait_for;
 
 /// Bounds every call forwarded to the simulation's camera response model. A
 /// control is one round trip through the simulation's device model, so an
@@ -74,6 +79,73 @@ impl Unanswered {
     }
 }
 
+/// The route from a relay's exposed controls to the simulation's camera
+/// response model, shared by the task of every forwarded control. `R` is what
+/// the relay polls the model with, its node runner.
+pub struct ControlRoute<R> {
+    runner: R,
+    /// The camera every forwarded request names: the relay's name in its
+    /// copy.
+    camera: String,
+    /// The run of forwarded calls failing in transport. The first failure of
+    /// the run is logged and the rest are suppressed until a call reaches the
+    /// model, so a caller retrying against a simulation that is gone leaves
+    /// one line for the whole run.
+    transport_failures: LatchedLog,
+}
+
+impl<R> ControlRoute<R> {
+    pub fn new(runner: R, camera: String) -> Self {
+        Self {
+            runner,
+            camera,
+            transport_failures: LatchedLog::warn("forwarding to the camera response model"),
+        }
+    }
+
+    pub fn runner(&self) -> &R {
+        &self.runner
+    }
+
+    /// Forwards one call. `bound` is the control slot's producer, `call`
+    /// polls the response model for this relay's camera on it, and the
+    /// model's answer relays verbatim. `unanswered_of` reads why a poll
+    /// failed in its error. Every way the call gets no answer is an `Err`
+    /// that says why: the vacant slot first, fixed for the life of the node;
+    /// then the model's error reply or the transport. The pairing is no
+    /// condition here: the model tells the relay's robot by the pair the
+    /// relay holds, so a relay holding none gets the model's own error reply,
+    /// relayed like any other. Legal only on a multi-thread runtime, as
+    /// [`wait_for`] is.
+    pub fn forward<P, T, E, Fut>(
+        &self,
+        bound: Option<&P>,
+        call: impl FnOnce(String, P) -> Fut,
+        unanswered_of: impl FnOnce(&E) -> Unanswered,
+    ) -> Result<T, Unanswered>
+    where
+        P: Clone,
+        E: Display,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let target = bound.ok_or(Unanswered::NoModel)?;
+        let error = match wait_for(call(self.camera.clone(), target.clone())) {
+            Ok(answer) => {
+                self.transport_failures.success();
+                return Ok(answer);
+            }
+            Err(error) => error,
+        };
+        let unanswered = unanswered_of(&error);
+        if unanswered.in_transport() {
+            self.transport_failures.failure(error);
+        } else {
+            self.transport_failures.success();
+        }
+        Err(unanswered)
+    }
+}
+
 /// The error reply of the exposed member `$service`, a generated service
 /// module, for a forwarded call that has no answer, `$unanswered`, an
 /// [`Unanswered`]. An error reply of the model passes on with its kind and
@@ -127,45 +199,63 @@ macro_rules! relayed_failure {
 /// `$reading` names the one field of the response: a temperature for white
 /// balance, a value for the other controls, the profile JSON for
 /// get_camera_profile; reset_camera answers none. Each call waits
-/// [`CONTROL_TIMEOUT`] at most.
+/// [`CONTROL_TIMEOUT`](crate::relay::CONTROL_TIMEOUT) at most.
 ///
-/// It expands in the relay, beside the two pieces that name the relay's own
-/// generated types: `spawn_forwarding_service!($route, $service, $answer)`,
-/// which serves `$service` with `$answer`, and `ControlRoute`, whose `runner`
-/// polls `$control` and whose `forward` makes the call.
+/// `$route` is the relay's `Arc` of its
+/// [`ControlRoute`](crate::relay::ControlRoute), and `$serve` the relay's
+/// macro that serves a member: `$serve!(runner, $service, respond)`, where
+/// `respond` maps each request to its response or its failure. The generated
+/// modules and `peppygen::Error` are the relay's own.
 #[macro_export]
 macro_rules! spawn_forwarding_control {
-    ($route:expr, $service:ident => $control:ident, [$($field:ident),*] $(, $reading:ident)?) => {
-        spawn_forwarding_service!(
-            $route,
-            $service,
-            |route: &ControlRoute, _request: $service::Request| {
-                $(let $field = _request.data.$field;)*
-                route
-                    .forward(
-                        $control::bound_producer(&route.runner),
-                        |camera, target| async move {
-                            let request =
-                                $control::Request::new(None, camera $(, $field)*);
-                            $control::poll(
-                                &route.runner,
-                                &target,
-                                $crate::relay::CONTROL_TIMEOUT,
-                                request,
-                            )
-                            .await
-                            $(.map(|response| response.data.$reading))?
+    (
+        $serve:ident,
+        $route:expr,
+        $service:ident => $control:ident,
+        [$($field:ident),*] $(, $reading:ident)? $(,)?
+    ) => {{
+        let route: ::std::sync::Arc<$crate::relay::ControlRoute<_>> = $route.clone();
+        let runner = route.runner().clone();
+        $serve!(runner, $service, move |_request: $service::Request| {
+            $(let $field = _request.data.$field;)*
+            let route = &route;
+            route
+                .forward(
+                    $control::bound_producer(route.runner()),
+                    |camera, target| async move {
+                        let request = $control::Request::new(None, camera $(, $field)*);
+                        $control::poll(
+                            route.runner(),
+                            &target,
+                            $crate::relay::CONTROL_TIMEOUT,
+                            request,
+                        )
+                        .await
+                        $(.map(|response| response.data.$reading))?
+                    },
+                    |error: &peppygen::Error| match $control::Failure::of(error) {
+                        Some(failure) => $crate::relay::Unanswered::Refused {
+                            kind: failure.kind.as_str(),
+                            message: failure.message,
                         },
-                        |error| {
-                            $control::Failure::of(error)
-                                .map(|failure| (failure.kind.as_str(), failure.message))
-                        },
-                    )
-                    $(.map(|$reading| $service::Response::new($reading)))?
-                    .map_err(|unanswered| $crate::relayed_failure!($service, unanswered))
-            }
-        )
-    };
+                        None => $crate::relay::Unanswered::of_transport(
+                            match error {
+                                peppygen::Error::ServiceTimeout { .. } => {
+                                    $crate::relay::TransportFailure::TimedOut
+                                }
+                                peppygen::Error::ServiceUnreachable { .. } => {
+                                    $crate::relay::TransportFailure::Unreachable
+                                }
+                                _ => $crate::relay::TransportFailure::Broken,
+                            },
+                            error,
+                        ),
+                    },
+                )
+                $(.map(|$reading| $service::Response::new($reading)))?
+                .map_err(|unanswered| $crate::relayed_failure!($service, unanswered))
+        })
+    }};
 }
 
 #[cfg(test)]
