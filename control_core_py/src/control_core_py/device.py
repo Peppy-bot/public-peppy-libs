@@ -3,9 +3,9 @@ thread lifecycle and latest-wins slots only; what a device reads and how it
 calibrates belongs to its robot's description.
 
 Serial I/O blocks, so one OS thread owns the bus for the process lifetime:
-connect, the tick loop, and the shutdown release all run on it. The asyncio
-side exchanges data through latest-wins slots under a lock, and neither side
-ever waits on the other.
+connect, the tick loop on the caller's blocking steps, and the shutdown
+release all run on it. The asyncio side exchanges data through latest-wins
+slots under a lock, and neither side ever waits on the other.
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ from __future__ import annotations
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
-from control_core_py.params import require_positive
 from control_core_py.runtime import log
 
 # Bringup budget: connect plus calibration verification plus the first read.
@@ -49,15 +49,16 @@ class LatestSlot:
 
 class DeviceThread(ABC):
     """Owns the hardware thread. Start blocks until bringup succeeds or
-    raises, so a node that cannot serve never reports as launched."""
+    raises, so a node that cannot serve never reports as launched. After
+    each tick the thread waits for the next step of `next_step`, the
+    blocking step of the caller's steps:
+    `PeppyClock.wall().steps(period_s).next_step_blocking`."""
 
     stop_warning = "device thread did not stop cleanly"
 
-    def __init__(self, hardware, period_s: float, thread_name: str):
+    def __init__(self, hardware, next_step: Callable[[], object], thread_name: str):
         self._hardware = hardware
-        # A non-positive or NaN period would turn the tick loop into a busy
-        # loop commanding the bus at an unbounded rate.
-        self._period_s = require_positive("period_s", period_s)
+        self._next_step = next_step
         self._ready = threading.Event()
         self._stop = threading.Event()
         self._bringup_error: Exception | None = None
@@ -105,16 +106,9 @@ class DeviceThread(ABC):
             return
         self._ready.set()
 
-        deadline = time.monotonic()
         while not self._stop.is_set():
             self._tick()
-            deadline += self._period_s
-            delay = deadline - time.monotonic()
-            if delay > 0.0:
-                self._stop.wait(delay)
-            else:
-                # A slipped tick resyncs instead of bursting.
-                deadline = time.monotonic()
+            self._next_step()
 
         try:
             self._hardware.disconnect()
