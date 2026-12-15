@@ -32,6 +32,23 @@ impl PositiveFinite {
         Self::parse(value).map_err(|refusal| format!("{field} {refusal}"))
     }
 
+    /// The value of the `$optional` field `field` of a request off the wire:
+    /// none when the request leaves it out, which gives `when_absent`, such as
+    /// "no bound"; or the refusal, naming the field and its value and saying
+    /// to leave it out for `when_absent`.
+    pub fn parse_optional_field(
+        field: &str,
+        value: Option<f64>,
+        when_absent: &str,
+    ) -> Result<Option<Self>, String> {
+        value
+            .map(Self::parse)
+            .transpose()
+            .map_err(|NotPositiveFinite(value)| {
+                format!("`{field}` must be above 0, got {value}: leave it out for {when_absent}")
+            })
+    }
+
     pub fn get(self) -> f64 {
         self.0
     }
@@ -80,5 +97,32 @@ mod tests {
                 .map(PositiveFinite::get),
             Err("settle_position_tolerance_m must be a positive finite number, got 0".to_string())
         );
+    }
+
+    #[test]
+    fn an_optional_field_left_out_is_none_and_a_positive_one_is_held() {
+        let timeout =
+            |value| PositiveFinite::parse_optional_field("timeout_s", value, "no bound").unwrap();
+        assert_eq!(timeout(None), None);
+        assert_eq!(timeout(Some(2.5)).map(PositiveFinite::get), Some(2.5));
+    }
+
+    // A present value that is not positive and finite is refused, 0 among them, and
+    // the refusal names the field, the value and what leaving the field out gives.
+    #[test]
+    fn an_optional_field_that_is_not_positive_is_refused_saying_to_leave_it_out() {
+        for (value, shown) in [
+            (0.0, "0"),
+            (-1.5, "-1.5"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "inf"),
+        ] {
+            assert_eq!(
+                PositiveFinite::parse_optional_field("timeout_s", Some(value), "no bound"),
+                Err(format!(
+                    "`timeout_s` must be above 0, got {shown}: leave it out for no bound"
+                ))
+            );
+        }
     }
 }
