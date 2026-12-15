@@ -1,4 +1,4 @@
-//! Shared control-loop and runtime primitives: overrun reports, filtering, rate
+//! Shared control-loop and runtime primitives: filtering, rate
 //! limiting, the timing of a motion, the health of a motor, a mobile base's
 //! footprint, its body velocity, its limiter and its wheel odometry, where a
 //! frame sits on the floor plane, the geometry types of the contracts, the
@@ -12,8 +12,6 @@
 //! stack is halted, and the arms a request names, for robot nodes and the
 //! kinematics crates that plan their moves.
 //!
-//! - [`overruns`]: the tally of a fixed-rate loop's late steps with its throttled
-//!   report.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
 //!   ([`chase_step`](chase::chase_step)), and the chase along the line to a
 //!   target ([`chase_along`](chase::chase_along)).
@@ -159,7 +157,6 @@ pub mod move_slot;
 pub mod node_clock;
 pub mod non_negative_finite;
 pub mod odometry;
-pub mod overruns;
 pub mod path_timing;
 pub mod planar_pose;
 pub mod positive_finite;
