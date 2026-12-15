@@ -1,5 +1,5 @@
-//! Camera controls: why a write gave no value, and the auto/manual mode of a
-//! control with a setpoint with the setting a request asks of it.
+//! Camera controls: why a write gave no value, and the setting a request asks
+//! of a control with an auto and a manual mode.
 
 use std::io;
 
@@ -84,28 +84,9 @@ impl ControlFailure {
     }
 }
 
-/// The mode of a control that runs either on its own or at a setpoint
-/// (exposure, white balance).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutoManualMode {
-    Auto,
-    Manual,
-}
-
-impl AutoManualMode {
-    /// The mode `name` spells exactly, `"auto"` or `"manual"`. Each node
-    /// words its own refusal of any other name.
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "auto" => Some(Self::Auto),
-            "manual" => Some(Self::Manual),
-            _ => None,
-        }
-    }
-}
-
-/// The setting a request asks of a control with a setpoint: its automatic
-/// mode, or its manual mode at the setpoint, in the unit of the device.
+/// The setting a request asks of a control that runs either on its own or at
+/// a setpoint (exposure, white balance): its auto mode, or its manual mode at
+/// the setpoint, in the unit of the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoManualSetting {
     Auto,
@@ -113,21 +94,28 @@ pub enum AutoManualSetting {
 }
 
 impl AutoManualSetting {
-    /// The setting of a request in `mode` whose optional field `field`
-    /// holds `setpoint`: manual mode requires the setpoint and automatic
-    /// mode takes none. The refusal of either names `field`.
+    /// The setting of a request whose field `mode` spells `mode` and whose
+    /// optional field `field` holds `setpoint`. The mode is exactly `"auto"`
+    /// or `"manual"`, as the camera contracts spell it; manual mode requires
+    /// the setpoint and auto mode takes none. Every camera node gives this
+    /// one refusal, `rejected`, which names the field to change.
     pub fn of_request(
-        mode: AutoManualMode,
+        mode: &str,
         setpoint: Option<i32>,
         field: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ControlFailure> {
         match (mode, setpoint) {
-            (AutoManualMode::Auto, None) => Ok(Self::Auto),
-            (AutoManualMode::Manual, Some(setpoint)) => Ok(Self::Manual(setpoint)),
-            (AutoManualMode::Auto, Some(_)) => {
-                Err(format!("auto mode takes no `{field}`: leave it out"))
-            }
-            (AutoManualMode::Manual, None) => Err(format!("manual mode requires `{field}`")),
+            ("auto", None) => Ok(Self::Auto),
+            ("manual", Some(setpoint)) => Ok(Self::Manual(setpoint)),
+            ("auto", Some(_)) => Err(ControlFailure::rejected(format!(
+                "auto mode takes no `{field}`: leave it out"
+            ))),
+            ("manual", None) => Err(ControlFailure::rejected(format!(
+                "manual mode requires `{field}`"
+            ))),
+            _ => Err(ControlFailure::rejected(format!(
+                "`mode` must be \"auto\" or \"manual\", got {mode:?}"
+            ))),
         }
     }
 }
@@ -197,57 +185,44 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_modes_are_spelled_exactly() {
-        assert_eq!(
-            AutoManualMode::from_name("auto"),
-            Some(AutoManualMode::Auto)
-        );
-        assert_eq!(
-            AutoManualMode::from_name("manual"),
-            Some(AutoManualMode::Manual)
-        );
-        for other in ["Auto", "AUTO", "Manual", "", "dim"] {
-            assert_eq!(AutoManualMode::from_name(other), None, "{other:?}");
-        }
-    }
+    /// The refusals of a camera request's mode and setpoint, which
+    /// camera_core_py's suite holds too.
+    const REFUSALS: &str = include_str!("../tests/fixtures/auto_manual_refusals.tsv");
 
     #[test]
-    fn auto_mode_without_a_setpoint_is_the_automatic_setting() {
-        assert_eq!(
-            AutoManualSetting::of_request(AutoManualMode::Auto, None, "value"),
-            Ok(AutoManualSetting::Auto)
-        );
-    }
-
-    #[test]
-    fn auto_mode_with_a_setpoint_is_refused_naming_the_field() {
-        for setpoint in [0, 120] {
+    fn a_request_is_refused_in_the_words_of_the_table() {
+        let rows = REFUSALS.lines().filter(|line| !line.starts_with('#'));
+        for row in rows.clone() {
+            let [mode, setpoint, field, message] = row.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("a row gives a mode, a setpoint, a field and a message: {row}");
+            };
+            let setpoint = (!setpoint.is_empty()).then(|| setpoint.parse().unwrap());
             assert_eq!(
-                AutoManualSetting::of_request(AutoManualMode::Auto, Some(setpoint), "temperature"),
-                Err("auto mode takes no `temperature`: leave it out".to_owned()),
-                "{setpoint}"
+                AutoManualSetting::of_request(mode, setpoint, field),
+                Err(ControlFailure::rejected(message)),
+                "{row}"
             );
         }
+        assert!(rows.count() > 0, "the table holds refusals");
+    }
+
+    #[test]
+    fn auto_mode_without_a_setpoint_is_the_auto_setting() {
+        assert_eq!(
+            AutoManualSetting::of_request("auto", None, "value"),
+            Ok(AutoManualSetting::Auto)
+        );
     }
 
     #[test]
     fn manual_mode_takes_its_setpoint_zero_included() {
         for setpoint in [0, 4600, -3] {
             assert_eq!(
-                AutoManualSetting::of_request(AutoManualMode::Manual, Some(setpoint), "value"),
+                AutoManualSetting::of_request("manual", Some(setpoint), "value"),
                 Ok(AutoManualSetting::Manual(setpoint)),
                 "{setpoint}"
             );
         }
-    }
-
-    #[test]
-    fn manual_mode_without_a_setpoint_is_refused_naming_the_field() {
-        assert_eq!(
-            AutoManualSetting::of_request(AutoManualMode::Manual, None, "value"),
-            Err("manual mode requires `value`".to_owned())
-        );
     }
 
     /// A generated service module, as `control_failure!` reads one.
