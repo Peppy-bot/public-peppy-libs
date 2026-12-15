@@ -110,6 +110,9 @@ item id. An argument is a literal, an object or a list of arguments, or a refere
   only when it has an `otherwise` that defines it too. A call reads each observation that
   its arguments name once, as it sends its request. A field that holds an item id takes only
   a `$ref` to an item id that a call or an observation of the same node instance gives.
+  A `$ref` to an object, or to a list of objects, gives the field the fields that the field
+  takes, at every depth: a record that holds more fields than its field takes goes with
+  those fields alone.
 - `{ $table: "<table>", key: <$ref or $param> }`: the row the key selects.
 - `{ $location: "<name>" }`: a location that `locations` declares, admitted only in a field
   with the mark `location`. Such a field holds only a `$location`, directly, through a table
