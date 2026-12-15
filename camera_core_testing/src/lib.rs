@@ -1,18 +1,23 @@
-//! The assertions the harness tests of the simulated camera relays,
-//! sim_rgb_camera and sim_rgbd_camera, share. Each takes the relay's
-//! generated members by their modules, and the harness, the mock of the
-//! response model, the timeout, the camera and the expected message from the
-//! test, so a test reads what it checks at its call.
+//! What the tests of the camera nodes share.
 //!
-//! - [`assert_refuses!`]: each exposed control of a relay whose control slot
-//!   is vacant gives an error reply with `rejected` and the message of the
-//!   vacant slot.
+//! - [`FakeDevice`]: a camera's device played in memory, for a node that
+//!   writes a control and answers what the device holds.
+//! - [`assert_refuses!`]: each exposed control of a simulated camera's relay
+//!   whose control slot is vacant gives an error reply with `rejected` and the
+//!   message of the vacant slot.
 //! - [`assert_forwards!`]: each exposed control of a relay goes to its twin on
 //!   the response model with the request's own fields under the camera's
 //!   name with no robot, and the model's answer comes back verbatim.
 //!
-//! Each expands inside an async test that returns a `Result`, with the
+//! Each assertion takes the relay's generated members by their modules, and
+//! the harness, the mock of the response model, the timeout, the camera and
+//! the expected message from the test, so a test reads what it checks at its
+//! call. Each expands inside an async test that returns a `Result`, with the
 //! modules of the members it names in scope.
+
+mod device;
+
+pub use device::FakeDevice;
 
 /// Asserts that each exposed control `$service` of a relay without a
 /// response model, polled on `$harness` with `$request` within `$timeout`,

@@ -1,20 +1,21 @@
 # camera_core_testing
 
-The assertions the harness tests of the simulated camera relays,
-`sim_rgb_camera` and `sim_rgbd_camera` of the nodes hub, share. A relay takes it
-as a dev-dependency, as it takes [`camera_core`](../camera_core):
+What the tests of the camera nodes of the nodes hub share. A node takes it as a
+dev-dependency, as it takes [`camera_core`](../camera_core), and both at one
+commit, so that the types of the one are the types of the other:
 
 ```toml
 [dev-dependencies]
 camera_core_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "camera_core_testing" }
 ```
 
-| Item | What it asserts |
+| Item | What it is |
 |---|---|
-| `assert_refuses!` | each exposed control of a relay whose control slot is vacant gives an error reply with `rejected` and the message of the vacant slot |
-| `assert_forwards!` | each exposed control goes to its twin on the response model once, under the camera's name with no robot, and the relay answers the reading of the model's answer |
+| `FakeDevice` | a camera's device played in memory, a `camera_core::controls::ControlDevice`: it rounds what is written to it to a multiple of its step, or gives no reading, or refuses the writes of one control, and keeps the writes in their order |
+| `assert_refuses!` | asserts that each exposed control of a simulated camera's relay whose control slot is vacant gives an error reply with `rejected` and the message of the vacant slot |
+| `assert_forwards!` | asserts that each exposed control goes to its twin on the response model once, under the camera's name with no robot, and the relay answers the reading of the model's answer |
 
-Each takes the relay's generated members by their modules, and the harness, the
+Each assertion takes the relay's generated members by their modules, and the harness, the
 mock of the response model, the timeout, the camera and the expected message
 from the test:
 
@@ -40,4 +41,5 @@ assert_forwards!(
 ```
 
 Each expands inside an async test that returns a `Result`. The crate's own tests
-run the assertions over a relay played in memory.
+run the assertions over a relay played in memory, and
+[`camera_core`'s](../camera_core/tests/controls.rs) run `FakeDevice`.

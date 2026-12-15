@@ -5,8 +5,9 @@
 //! geometry. Each node maps these onto its own generated contract members.
 //!
 //! - [`controls`]: why a control write gave no value, by the failure kind of
-//!   peppy, the value a control answers when it has none, and the
-//!   setting a request asks of a control with an auto and a manual mode,
+//!   peppy, the value a control answers when it has none, the setting a
+//!   request asks of a control with an auto and a manual mode, and the write
+//!   of a control over a camera's device with the reading its setter answers,
 //!   with the `control_failure!` macro that maps a failure onto a generated
 //!   service's own kinds.
 //! - [`encoding`]: the color encodings a camera publishes and the depth one,

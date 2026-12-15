@@ -1,5 +1,6 @@
-//! Camera controls: why a write gave no value, and the setting a request asks
-//! of a control with an auto and a manual mode.
+//! Camera controls: why a write gave no value, the setting a request asks of
+//! a control with an auto and a manual mode, and the write of a control over a
+//! camera's device with the reading its setter answers.
 
 use std::io;
 
@@ -116,6 +117,77 @@ impl AutoManualSetting {
             _ => Err(ControlFailure::rejected(format!(
                 "`mode` must be \"auto\" or \"manual\", got {mode:?}"
             ))),
+        }
+    }
+}
+
+/// The device of a camera, as its driver writes and reads the controls.
+pub trait ControlDevice {
+    /// What names a control of the device, such as a V4L2 control id.
+    type Control: Copy;
+
+    /// Writes `value` to `control`, in the unit of the device.
+    fn write(&mut self, control: Self::Control, value: i32) -> Result<(), ControlFailure>;
+
+    /// The driver's reading of `control`, or none when it gives none.
+    fn read(&self, control: Self::Control) -> Option<i32>;
+}
+
+/// Writes `value` to `control` of `device` and answers the value the device
+/// holds after the write, which it can have clamped or rounded.
+pub fn set_level<D: ControlDevice>(
+    device: &mut D,
+    control: D::Control,
+    value: i32,
+) -> Result<i32, ControlFailure> {
+    device.write(control, value)?;
+    Ok(answer_of(device, control))
+}
+
+/// What a setter answers for `control` of `device`: the driver's reading, or
+/// [`VALUE_UNAVAILABLE`] when it gives none.
+fn answer_of<D: ControlDevice>(device: &D, control: D::Control) -> i32 {
+    device.read(control).unwrap_or(VALUE_UNAVAILABLE)
+}
+
+/// A control that runs on its own or at a setpoint, as a device holds it.
+#[derive(Debug, Clone, Copy)]
+pub struct AutoManualControl<C> {
+    /// The control that switches between the modes.
+    pub switch: C,
+    /// The value of `switch` in auto mode.
+    pub auto: i32,
+    /// The value of `switch` in manual mode.
+    pub manual: i32,
+    /// The control that holds the setpoint.
+    pub setpoint: C,
+    /// Whether the reading of `setpoint` in auto mode is the value the
+    /// device runs at. A setter answers [`VALUE_UNAVAILABLE`] in auto mode
+    /// where it is not.
+    pub setpoint_follows_auto: bool,
+}
+
+impl<C: Copy> AutoManualControl<C> {
+    /// Puts the control of `device` to `setting`, its mode first, and answers
+    /// the value the device runs at.
+    pub fn set(
+        &self,
+        device: &mut impl ControlDevice<Control = C>,
+        setting: AutoManualSetting,
+    ) -> Result<i32, ControlFailure> {
+        match setting {
+            AutoManualSetting::Auto => {
+                device.write(self.switch, self.auto)?;
+                Ok(if self.setpoint_follows_auto {
+                    answer_of(device, self.setpoint)
+                } else {
+                    VALUE_UNAVAILABLE
+                })
+            }
+            AutoManualSetting::Manual(setpoint) => {
+                device.write(self.switch, self.manual)?;
+                set_level(device, self.setpoint, setpoint)
+            }
         }
     }
 }
