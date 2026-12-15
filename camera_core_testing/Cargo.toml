@@ -1,0 +1,7 @@
+[package]
+name = "camera_core_testing"
+version = "0.1.0"
+edition = "2024"
+description = "The assertions the harness tests of the simulated camera relays share: each exposed control of a relay without a response model refused with the message of a vacant control slot, and each forwarded to its twin on the response model under the camera's name with no robot, its answer relayed verbatim. A dev-dependency of sim_rgb_camera and sim_rgbd_camera."
+
+[workspace]
