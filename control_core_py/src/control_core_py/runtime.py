@@ -1,7 +1,7 @@
 """Asyncio plumbing shared by Python peppy nodes' stream tasks: logging,
-subscription receive, gated wire-input consumption, service serving, an await
-that the node's stop ends, asking another node until it answers, and wire
-timestamps."""
+subscription receive, a loop's steps until the node stops, gated wire-input
+consumption, service serving, an await that the node's stop ends, asking
+another node until it answers, and wire timestamps."""
 
 from __future__ import annotations
 
@@ -134,6 +134,17 @@ async def messages(
         if received is None:
             return
         yield received
+
+
+async def steps(loop_steps, token: CancellationToken) -> AsyncIterator[Any]:
+    """Each step of `loop_steps`, the steps of a loop from a clock's
+    `steps(period_s)`, until the token cancels: no step comes once it has
+    cancelled, and a wait for a step ends at the cancel."""
+    while True:
+        stepped, step = await unless_cancelled(loop_steps.next_step, token)
+        if not stepped:
+            return
+        yield step
 
 
 async def consume_gated(

@@ -1,5 +1,5 @@
-"""The shared stream plumbing: latching, the gated consume, and capture-time
-wire stamps."""
+"""The shared stream plumbing: latching, a loop's steps until the node stops,
+the gated consume, and capture-time wire stamps."""
 
 import asyncio
 import gc
@@ -133,6 +133,49 @@ async def test_failed_receives_are_logged_once_a_run_where_the_caller_logs(monke
         "arms setpoints receive error: RuntimeError('a frame that does not read'); suppressing repeats"
     ]
     assert capsys.readouterr().out == ""
+
+
+class ReadySteps:
+    """Steps of a loop, each ready at once and numbered from 1."""
+
+    def __init__(self):
+        self.taken = 0
+
+    async def next_step(self):
+        await asyncio.sleep(0)
+        self.taken += 1
+        return self.taken
+
+
+async def test_steps_come_until_the_token_cancels_and_none_after_it():
+    token = FakeToken()
+    loop_steps = ReadySteps()
+
+    async def run_loop():
+        seen = []
+        async for step in runtime.steps(loop_steps, token):
+            seen.append(step)
+            if step == 2:
+                token.cancel()
+        return seen
+
+    assert await asyncio.wait_for(run_loop(), 1.0) == [1, 2]
+    assert loop_steps.taken == 2
+
+
+async def test_the_wait_for_a_step_ends_at_the_cancel():
+    token = FakeToken()
+    waiting = asyncio.Event()
+
+    class StepsThatNeverCome:
+        async def next_step(self):
+            waiting.set()
+            await asyncio.Event().wait()
+
+    stepping = asyncio.ensure_future(anext(runtime.steps(StepsThatNeverCome(), token), None))
+    await waiting.wait()
+    token.cancel()
+    assert await asyncio.wait_for(stepping, 1.0) is None
 
 
 async def test_next_message_prefers_cancellation_over_a_ready_message():
