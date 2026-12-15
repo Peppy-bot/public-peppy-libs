@@ -4,7 +4,7 @@
 //! workflow (`roles`, `work_cell` and `watch`) is JSON5 text, since the
 //! message format of a contract has no type for an object with such keys,
 //! and a word of a closed set (`attendance`, `versions`, a severity) is a
-//! string. `start_stage` is the id of a stage, and an empty one gives no
+//! string. `start_stage` is the id of a stage, absent for the first
 //! stage.
 
 use documents_core::{Manifest, Revision};
@@ -45,7 +45,7 @@ pub struct RunArguments {
     /// `{ unit, observation }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<String>,
-    /// The id of the stage that the run starts at; empty for the first.
+    /// The id of the stage that the run starts at; absent for the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_stage: Option<String>,
 }
@@ -91,8 +91,8 @@ impl RunConfig {
     /// A role that `roles` leaves out takes `"auto"`, and a run whose caller
     /// leaves the argument out is attended, confirms nothing, has no monitor,
     /// no work cell value and no watch parameter, refuses a difference from
-    /// a lock, and starts at the first stage, as a run with an empty
-    /// `start_stage` does. Each refusal names its argument.
+    /// a lock, and starts at the first stage. An empty `start_stage` is a
+    /// placeholder, refused. Each refusal names its argument.
     pub fn of_arguments(
         workflow: &Workflow,
         arguments: &RunArguments,
@@ -123,10 +123,7 @@ impl RunConfig {
             &mut refusals,
         );
         let start_stage: Option<Name> = taken(
-            of_value(
-                "start_stage",
-                arguments.start_stage.as_ref().filter(|id| !id.is_empty()),
-            ),
+            start_stage_of(arguments.start_stage.as_ref()),
             &mut refusals,
         );
         Refusals::or_ok(refusals, ())?;
@@ -243,6 +240,18 @@ fn tree_of(value: &impl Serialize) -> Value {
     documents_core::tree_of(value).expect("an argument serializes to a value tree")
 }
 
+/// The stage that the argument `start_stage` names, none when the caller
+/// leaves it out. An empty id is a placeholder, refused with what to send.
+fn start_stage_of(argument: Option<&String>) -> Result<Option<Name>, Refusal> {
+    match argument {
+        Some(id) if id.is_empty() => Err(Refusal::new(
+            At::field("start_stage"),
+            "is empty, a placeholder; leave it out to start at the first stage",
+        )),
+        argument => of_value("start_stage", argument),
+    }
+}
+
 /// The JSON5 text of the argument that gives `value`.
 fn text_of(value: &impl Serialize) -> String {
     json5::to_string(&tree_of(value)).expect("a value tree serializes to JSON5")
@@ -341,6 +350,7 @@ mod tests {
             config,
             RunConfig::of_roles(&workflow, BTreeMap::new()).unwrap()
         );
+        assert_eq!(config.start_stage, None);
         assert_eq!(config.attendance, Attendance::Attended);
         assert_eq!(config.versions, VersionPolicy::Refuse);
         assert_eq!(
@@ -426,17 +436,15 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_start_stage_starts_the_run_at_the_first_stage() {
+    fn an_empty_start_stage_is_refused_as_a_placeholder() {
         let workflow = workflow();
         let arguments = RunArguments {
             start_stage: Some(String::new()),
             ..RunArguments::default()
         };
-        let config = RunConfig::of_arguments(&workflow, &arguments).unwrap();
-        assert_eq!(config.start_stage, None);
         assert_eq!(
-            config,
-            RunConfig::of_roles(&workflow, BTreeMap::new()).unwrap()
+            texts(RunConfig::of_arguments(&workflow, &arguments).unwrap_err()),
+            ["start_stage: is empty, a placeholder; leave it out to start at the first stage"]
         );
     }
 
