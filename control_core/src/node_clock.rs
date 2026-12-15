@@ -49,17 +49,19 @@ impl TickFeed {
     /// back, counted before the clock reads it, so a reader that sees the tick sees the
     /// step back too.
     pub fn tick(&self, time_ns: u64) {
-        if time_ns < *self.ticks.borrow() {
+        self.tick_after(time_ns, false);
+    }
+
+    /// Sets the clock to the tick at `time_ns`, as [`Self::tick`] does, and counts one step
+    /// back when the tick comes before the one before it or `stepped_back` says the clock
+    /// stepped back since that tick, as when a tick before it came and a later tick replaced
+    /// it before it reached the feed. One count for both, so each [`BackSteps`] sees the step
+    /// back once, at its next look.
+    fn tick_after(&self, time_ns: u64, stepped_back: bool) {
+        if stepped_back || time_ns < *self.ticks.borrow() {
             self.steps_back.fetch_add(1, Ordering::Release);
         }
         self.ticks.send_replace(time_ns);
-    }
-
-    /// Counts a step back of the clock that no tick fed here shows, such as a tick before
-    /// the tick before it that a later tick replaced before it reached the feed. Each
-    /// [`BackSteps`] sees it at its next look.
-    fn step_back(&self) {
-        self.steps_back.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -248,7 +250,7 @@ pub fn wire_from_ns(time_ns: i64) -> SystemTime {
 /// Feeds `feed` each tick of the instance's clock that `next_tick` gives, its time in
 /// nanoseconds since the Unix epoch, until the follow is dropped. `steps_back` reads the
 /// instance's clock's count of steps back; a change of it since the tick before, or since
-/// the follow began, is fed as a step back ahead of the tick, so a step back whose low
+/// the follow began, is fed with the tick as one step back, so a step back whose low
 /// tick a later tick replaced before `next_tick` gave it is seen too. Public for
 /// [`node_clock!`](crate::node_clock!), which runs it in the crate of the node it expands in.
 #[doc(hidden)]
@@ -261,11 +263,8 @@ pub async fn follow_ticks(
     loop {
         let time_ns = next_tick().await;
         let count = steps_back();
-        if count != seen {
-            feed.step_back();
-            seen = count;
-        }
-        feed.tick(time_ns);
+        feed.tick_after(time_ns, count != seen);
+        seen = count;
     }
 }
 
@@ -374,8 +373,7 @@ mod tests {
         let (clock, feed) = NodeClock::simulation();
         feed.tick(100);
         let mut back_steps = clock.back_steps();
-        feed.step_back();
-        feed.tick(300);
+        feed.tick_after(300, true);
         assert!(back_steps.went_back(), "a step back no tick showed");
         assert!(!back_steps.went_back(), "each step back is seen once");
         assert_eq!(clock.now_ns(), 300, "a step back leaves the time as it is");
@@ -573,5 +571,43 @@ mod tests {
             "the steps back before the follow began are no step back, and 300 ns came after \
              a step back the instance's clock counted"
         );
+    }
+
+    #[tokio::test]
+    async fn a_step_back_that_the_tick_and_the_steps_back_both_show_is_counted_once() {
+        let (clock, feed) = NodeClock::simulation();
+        // 50 ns comes before 100 ns, and the instance's clock counted that step back.
+        let mut ticks = [(100, 0), (50, 1), (60, 1)].into_iter();
+        let steps_back = Cell::new(0);
+        let mut counted = Vec::new();
+        let follow = follow_ticks(
+            async || {
+                counted.push(steps_back_counted(&clock));
+                let Some((time_ns, count)) = ticks.next() else {
+                    return std::future::pending().await;
+                };
+                steps_back.set(count);
+                time_ns
+            },
+            || steps_back.get(),
+            feed,
+        );
+        tokio::select! {
+            biased;
+            () = follow => panic!("the follow ends only with its node"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            counted,
+            [0, 0, 1, 1],
+            "a look between two counts of one step back would see it twice"
+        );
+    }
+
+    fn steps_back_counted(clock: &NodeClock) -> u64 {
+        match &clock.0 {
+            Source::Simulation { steps_back, .. } => steps_back.load(Ordering::Acquire),
+            Source::Wall => panic!("a wall clock counts no steps back"),
+        }
     }
 }
