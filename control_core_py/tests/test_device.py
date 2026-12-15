@@ -23,9 +23,13 @@ class FakeHardware:
         self.disconnected = True
 
 
+# The period of the device loops in the tests (s).
+PERIOD_S = 0.01
+
+
 class GivenSteps:
-    """A blocking step source whose steps the test gives; `asked` counts the steps the thread
-    asked for."""
+    """Blocking steps whose steps the test gives; `asked` counts the steps the thread asked
+    for."""
 
     def __init__(self):
         self._given = threading.Semaphore(0)
@@ -46,7 +50,7 @@ class GivenSteps:
         with self._asking:
             assert self._asking.wait_for(lambda: self.asked >= count, timeout=1.0)
 
-    def next_step(self):
+    def next_step_blocking(self):
         with self._asking:
             self.asked += 1
             self._asking.notify_all()
@@ -55,14 +59,31 @@ class GivenSteps:
             self._given.release()
 
 
+class FakeClock:
+    """The machine's clock: the steps it makes are `given`, and `events` keeps when it made
+    them. It refuses a period that is not above zero, as `PeppyClock.steps` does."""
+
+    def __init__(self, events):
+        self.given = GivenSteps()
+        self._events = events
+
+    def steps(self, period_s):
+        if not period_s > 0.0:
+            raise ValueError(f"period_s must be above zero, got {period_s}")
+        self._events.append(("steps", period_s))
+        return self.given
+
+
 class TickingLoop(device.DeviceThread):
-    def __init__(self, hardware, first_read_error: Exception | None = None):
-        self.steps = GivenSteps()
-        super().__init__(hardware, next_step=self.steps.next_step, thread_name="test-device")
+    def __init__(self, hardware, first_read_error: Exception | None = None, period_s=PERIOD_S):
+        self.events = []
+        self.clock = FakeClock(self.events)
+        super().__init__(hardware, self.clock, period_s, thread_name="test-device")
         self.first_read_error = first_read_error
         self.ticked = 0
 
     def _verify_first_read(self):
+        self.events.append("first read")
         if self.first_read_error is not None:
             raise self.first_read_error
 
@@ -70,7 +91,7 @@ class TickingLoop(device.DeviceThread):
         self.ticked += 1
 
     def stop(self):
-        self.steps.close()
+        self.clock.given.close()
         super().stop()
 
 
@@ -79,23 +100,39 @@ def test_start_runs_ticks_and_stop_disconnects():
     loop = TickingLoop(hardware)
     loop.start()
     assert loop.ready()
-    loop.steps.wait_asked(1)
+    loop.clock.given.wait_asked(1)
     assert loop.ticked == 1
     loop.stop()
     assert hardware.disconnected
     assert not loop.ready()
 
 
-def test_each_step_of_the_source_gives_one_tick():
+def test_the_steps_start_after_the_first_read():
+    loop = TickingLoop(FakeHardware())
+    loop.start()
+    assert loop.events == ["first read", ("steps", PERIOD_S)]
+    loop.stop()
+
+
+def test_each_step_gives_one_tick():
     loop = TickingLoop(FakeHardware())
     loop.start()
     # The first tick comes at bringup; each later one comes at a step.
-    loop.steps.wait_asked(1)
+    loop.clock.given.wait_asked(1)
     assert loop.ticked == 1
-    loop.steps.give(2)
-    loop.steps.wait_asked(3)
+    loop.clock.given.give(2)
+    loop.clock.given.wait_asked(3)
     assert loop.ticked == 3
     loop.stop()
+
+
+def test_a_period_the_clock_refuses_fails_the_launch_and_releases_the_port():
+    hardware = FakeHardware()
+    loop = TickingLoop(hardware, period_s=0.0)
+    with pytest.raises(ValueError, match="period_s"):
+        loop.start()
+    assert hardware.disconnected
+    assert not loop.ready()
 
 
 def test_failed_connect_raises_and_never_reports_ready():

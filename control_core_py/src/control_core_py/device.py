@@ -3,8 +3,8 @@ thread lifecycle and latest-wins slots only; what a device reads and how it
 calibrates belongs to its robot's description.
 
 Serial I/O blocks, so one OS thread owns the bus for the process lifetime:
-connect, the tick loop on the caller's blocking steps, and the shutdown
-release all run on it. The asyncio side exchanges data through latest-wins
+connect, the tick loop on the machine's clock's blocking steps, and the
+shutdown release all run on it. The asyncio side exchanges data through latest-wins
 slots under a lock, and neither side ever waits on the other.
 """
 
@@ -13,7 +13,6 @@ from __future__ import annotations
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 
 from control_core_py.runtime import log
 
@@ -49,16 +48,19 @@ class LatestSlot:
 
 class DeviceThread(ABC):
     """Owns the hardware thread. Start blocks until bringup succeeds or
-    raises, so a node that cannot serve never reports as launched. After
-    each tick the thread waits for the next step of `next_step`, the
-    blocking step of the caller's steps:
-    `PeppyClock.wall().steps(period_s).next_step_blocking`."""
+    raises, so a node that cannot serve never reports as launched. Bringup
+    ends by making `clock.steps(period_s)` on the machine's clock,
+    `PeppyClock.wall()`, so the steps start with the tick loop, and a period
+    the clock refuses fails the launch. After each tick the thread waits for
+    the next step with `next_step_blocking()`, so it sees a stop at the next
+    step, within one period."""
 
     stop_warning = "device thread did not stop cleanly"
 
-    def __init__(self, hardware, next_step: Callable[[], object], thread_name: str):
+    def __init__(self, hardware, clock, period_s: float, thread_name: str):
         self._hardware = hardware
-        self._next_step = next_step
+        self._clock = clock
+        self._period_s = period_s
         self._ready = threading.Event()
         self._stop = threading.Event()
         self._bringup_error: Exception | None = None
@@ -94,6 +96,7 @@ class DeviceThread(ABC):
         try:
             self._hardware.connect()
             self._verify_first_read()
+            steps = self._clock.steps(self._period_s)
         except Exception as e:
             self._bringup_error = e
             # Connect may have claimed the port or enabled torque before the
@@ -108,7 +111,7 @@ class DeviceThread(ABC):
 
         while not self._stop.is_set():
             self._tick()
-            self._next_step()
+            steps.next_step_blocking()
 
         try:
             self._hardware.disconnect()
