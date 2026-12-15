@@ -1,8 +1,9 @@
-//! The pieces of a simulated camera's relay that name no generated type: why a
-//! call it forwards to the simulation's camera response model has no answer,
-//! and the bounds and messages of the relay. The relay node maps each onto its
-//! own generated contract members; it holds a relayed value's frame to the
-//! camera's with
+//! The pieces of a simulated camera's relay: why a call it forwards to the
+//! simulation's camera response model has no answer, the bounds and messages
+//! of the relay, and the macros that map them onto the generated members a
+//! relay names ([`relayed_failure!`](crate::relayed_failure) and
+//! [`spawn_forwarding_control!`](crate::spawn_forwarding_control)). The relay
+//! holds a relayed value's frame to the camera's with
 //! [`check_relayed_frame`](crate::sensor_mounts::check_relayed_frame).
 
 use std::fmt::Display;
@@ -73,9 +74,201 @@ impl Unanswered {
     }
 }
 
+/// The error reply of the exposed member `$service`, a generated service
+/// module, for a forwarded call that has no answer, `$unanswered`, an
+/// [`Unanswered`]. An error reply of the model passes on with its kind and
+/// its message: the members of sim_camera_control and the members a relay
+/// exposes declare the kinds of peppy alone, so a kind of the one is a kind
+/// of the other. A vacant control slot gives `rejected` with
+/// [`NO_RESPONSE_MODEL_MESSAGE`], as a model gives for a control it does not
+/// model; a model that does not answer in time gives `timeout`; a model that
+/// is not there gives `resource_unavailable`; any other failure gives
+/// `attempt_failed`.
+#[macro_export]
+macro_rules! relayed_failure {
+    ($service:ident, $unanswered:expr) => {
+        match $unanswered {
+            $crate::relay::Unanswered::Refused { kind, message } => match $service::FailureKind::parse(kind) {
+                Some(kind) => $service::Failure::new(kind, message),
+                None => $service::Failure::new(
+                    $service::FailureKind::AttemptFailed,
+                    format!(
+                        "the simulation's camera response model gave the failure kind `{kind}`, which {} does not declare: {message}",
+                        stringify!($service)
+                    ),
+                ),
+            },
+            $crate::relay::Unanswered::NoModel => $service::Failure::new(
+                $service::FailureKind::Rejected,
+                $crate::relay::NO_RESPONSE_MODEL_MESSAGE,
+            ),
+            $crate::relay::Unanswered::Transport {
+                failure: $crate::relay::TransportFailure::TimedOut,
+                message,
+            } => $service::Failure::new($service::FailureKind::Timeout, message),
+            $crate::relay::Unanswered::Transport {
+                failure: $crate::relay::TransportFailure::Unreachable,
+                message,
+            } => $service::Failure::new($service::FailureKind::ResourceUnavailable, message),
+            $crate::relay::Unanswered::Transport {
+                failure: $crate::relay::TransportFailure::Broken,
+                message,
+            } => $service::Failure::new($service::FailureKind::AttemptFailed, message),
+        }
+    };
+}
+
+/// One camera control of a relay forwarded to its response-model twin: the
+/// exposed member `$service`'s request fields `$field` go through to the
+/// sim_camera_control member `$control` under the camera's name with no
+/// robot, and the model's response relays verbatim, as does the kind and the
+/// message of its error reply. A call that gets no answer of the model gets
+/// the error reply [`relayed_failure!`](crate::relayed_failure) names.
+/// `$reading` names the one field of the response: a temperature for white
+/// balance, a value for the other controls, the profile JSON for
+/// get_camera_profile; reset_camera answers none. Each call waits
+/// [`CONTROL_TIMEOUT`] at most.
+///
+/// It expands in the relay, beside the two pieces that name the relay's own
+/// generated types: `spawn_forwarding_service!($route, $service, $answer)`,
+/// which serves `$service` with `$answer`, and `ControlRoute`, whose `runner`
+/// polls `$control` and whose `forward` makes the call.
+#[macro_export]
+macro_rules! spawn_forwarding_control {
+    ($route:expr, $service:ident => $control:ident, [$($field:ident),*] $(, $reading:ident)?) => {
+        spawn_forwarding_service!(
+            $route,
+            $service,
+            |route: &ControlRoute, _request: $service::Request| {
+                $(let $field = _request.data.$field;)*
+                route
+                    .forward(
+                        $control::bound_producer(&route.runner),
+                        |camera, target| async move {
+                            let request =
+                                $control::Request::new(None, camera $(, $field)*);
+                            $control::poll(
+                                &route.runner,
+                                &target,
+                                $crate::relay::CONTROL_TIMEOUT,
+                                request,
+                            )
+                            .await
+                            $(.map(|response| response.data.$reading))?
+                        },
+                        |error| {
+                            $control::Failure::of(error)
+                                .map(|failure| (failure.kind.as_str(), failure.message))
+                        },
+                    )
+                    $(.map(|$reading| $service::Response::new($reading)))?
+                    .map_err(|unanswered| $crate::relayed_failure!($service, unanswered))
+            }
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A generated service module, as `relayed_failure!` reads one: the
+    /// failure kinds of peppy, by their wire names.
+    mod set_gain {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum FailureKind {
+            Rejected,
+            Timeout,
+            ResourceUnavailable,
+            AttemptFailed,
+        }
+
+        impl FailureKind {
+            pub fn parse(name: &str) -> Option<Self> {
+                match name {
+                    "rejected" => Some(Self::Rejected),
+                    "timeout" => Some(Self::Timeout),
+                    "resource_unavailable" => Some(Self::ResourceUnavailable),
+                    "attempt_failed" => Some(Self::AttemptFailed),
+                    _ => None,
+                }
+            }
+        }
+
+        #[derive(Debug, PartialEq)]
+        pub struct Failure {
+            pub kind: FailureKind,
+            pub message: String,
+        }
+
+        impl Failure {
+            pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+                Self {
+                    kind,
+                    message: message.into(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_reply_of_the_model_passes_on_with_its_kind_and_its_message() {
+        let refused = Unanswered::Refused {
+            kind: "timeout",
+            message: "gain 9000 is above 255".to_owned(),
+        };
+        assert_eq!(
+            crate::relayed_failure!(set_gain, refused),
+            set_gain::Failure::new(set_gain::FailureKind::Timeout, "gain 9000 is above 255")
+        );
+    }
+
+    #[test]
+    fn a_kind_the_member_does_not_declare_is_a_failed_attempt_that_names_it() {
+        let refused = Unanswered::Refused {
+            kind: "out_of_paper",
+            message: "the printer is empty".to_owned(),
+        };
+        assert_eq!(
+            crate::relayed_failure!(set_gain, refused),
+            set_gain::Failure::new(
+                set_gain::FailureKind::AttemptFailed,
+                "the simulation's camera response model gave the failure kind `out_of_paper`, which set_gain does not declare: the printer is empty"
+            )
+        );
+    }
+
+    #[test]
+    fn a_vacant_control_slot_is_rejected_with_its_message() {
+        assert_eq!(
+            crate::relayed_failure!(set_gain, Unanswered::NoModel),
+            set_gain::Failure::new(set_gain::FailureKind::Rejected, NO_RESPONSE_MODEL_MESSAGE)
+        );
+    }
+
+    #[test]
+    fn a_call_that_fails_in_transport_gives_the_kind_of_its_cause() {
+        for (failure, kind) in [
+            (TransportFailure::TimedOut, set_gain::FailureKind::Timeout),
+            (
+                TransportFailure::Unreachable,
+                set_gain::FailureKind::ResourceUnavailable,
+            ),
+            (
+                TransportFailure::Broken,
+                set_gain::FailureKind::AttemptFailed,
+            ),
+        ] {
+            assert_eq!(
+                crate::relayed_failure!(set_gain, Unanswered::of_transport(failure, "no answer")),
+                set_gain::Failure::new(
+                    kind,
+                    "forwarding to the simulation's camera response model failed: no answer"
+                ),
+                "{failure:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_transport_failure_names_the_model_and_the_error() {
