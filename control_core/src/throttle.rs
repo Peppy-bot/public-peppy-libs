@@ -10,8 +10,8 @@ pub const LOG_WINDOW: Duration = Duration::from_secs(1);
 /// Admits at most one event per window, so a condition that persists at loop
 /// or producer rate stays visible without burying everything else.
 ///
-/// Unlike [`Pacer`](crate::pacer::Pacer) this never sleeps: it answers whether
-/// now is a moment to act and leaves the caller running at its own rate.
+/// It never sleeps: it answers whether now is a moment to act and leaves the caller
+/// running at its own rate.
 ///
 /// The first call always admits. A condition's onset is the report worth most
 /// and the one a fresh window would otherwise swallow.

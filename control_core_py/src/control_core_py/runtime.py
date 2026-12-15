@@ -45,8 +45,7 @@ def log(message: str) -> None:
 
 class RateMeter:
     """Measured cadence of a loop, logged periodically so a launch shows
-    whether the loop actually runs at its configured rate (control_core's
-    Pacer keeps the same accounting for the Rust nodes). One line per report
+    whether the loop actually runs at its configured rate. One line per report
     window; silent between reports."""
 
     def __init__(self, label: str, target_hz: float, report_period_s: float = 10.0):
