@@ -25,13 +25,23 @@ class PositionSample:
     captured_monotonic: float
 
 
+def _put_newest(queue: asyncio.Queue, capture: tuple[float, PositionSample]) -> None:
+    """Put `capture` in `queue`, in place of the oldest one of a full queue."""
+    if queue.full():
+        queue.get_nowait()
+    queue.put_nowait(capture)
+
+
 def captures_into(
     loop: asyncio.AbstractEventLoop, queues: tuple[asyncio.Queue, ...], now: Callable[[], float]
 ) -> Callable[[PositionSample], None]:
     """The device thread's hand-over of each capture to every queue, on
     `loop`, as (stamp, sample): the stamp is the instance's time, `now()`, at
-    the capture. A capture from before that clock has time to give goes to no
-    queue."""
+    the capture. A full queue gives up its oldest capture, so each queue needs
+    a `maxsize`: a queue of one holds the newest capture. A capture from before
+    that clock has time to give goes to no queue."""
+    if any(queue.maxsize < 1 for queue in queues):
+        raise ValueError("a capture queue needs a maxsize, such as asyncio.Queue(maxsize=1)")
 
     def hand_over(sample: PositionSample) -> None:
         # `now` raises before the clock's first tick, and the loop is closed
@@ -39,7 +49,7 @@ def captures_into(
         with contextlib.suppress(RuntimeError):
             capture = (now(), sample)
             for queue in queues:
-                loop.call_soon_threadsafe(queue.put_nowait, capture)
+                loop.call_soon_threadsafe(_put_newest, queue, capture)
 
     return hand_over
 

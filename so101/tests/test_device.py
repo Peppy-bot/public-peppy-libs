@@ -64,7 +64,7 @@ def test_a_capture_reaches_every_queue_stamped_with_the_time_at_the_capture():
     times = iter((12.5, 13.5))
 
     async def scenario():
-        queues = (asyncio.Queue(), asyncio.Queue())
+        queues = (asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2))
         hand_over = device.captures_into(
             asyncio.get_running_loop(), queues, lambda: next(times)
         )
@@ -77,13 +77,31 @@ def test_a_capture_reaches_every_queue_stamped_with_the_time_at_the_capture():
     assert asyncio.run(scenario()) == [[(12.5, sample), (13.5, sample)]] * 2
 
 
+def test_a_queue_with_no_room_keeps_its_newest_captures():
+    sample = device.read_position_sample(FakeHardware())
+    times = iter((1.0, 2.0, 3.0))
+
+    async def scenario():
+        queues = (asyncio.Queue(maxsize=1), asyncio.Queue(maxsize=2))
+        hand_over = device.captures_into(
+            asyncio.get_running_loop(), queues, lambda: next(times)
+        )
+        for _ in range(3):
+            await asyncio.to_thread(hand_over, sample)
+        # One turn of the loop runs every hand-over the thread left it.
+        await asyncio.sleep(0)
+        return [[queue.get_nowait()[0] for _ in range(queue.qsize())] for queue in queues]
+
+    assert asyncio.run(scenario()) == [[3.0], [2.0, 3.0]]
+
+
 def test_a_capture_before_the_clocks_first_tick_reaches_no_queue():
     def now():
         raise RuntimeError("the domain has not ticked")
 
     async def scenario():
         loop = asyncio.get_running_loop()
-        queue = asyncio.Queue()
+        queue = asyncio.Queue(maxsize=1)
         hand_over = device.captures_into(loop, (queue,), now)
         await asyncio.to_thread(hand_over, device.read_position_sample(FakeHardware()))
         # One turn of the loop runs every hand-over the thread left it.
@@ -93,10 +111,15 @@ def test_a_capture_before_the_clocks_first_tick_reaches_no_queue():
     assert asyncio.run(scenario())
 
 
+def test_a_queue_of_no_maxsize_is_refused():
+    with pytest.raises(ValueError, match="needs a maxsize"):
+        device.captures_into(None, (asyncio.Queue(),), time.monotonic)
+
+
 def test_a_capture_after_the_loop_closed_is_dropped():
     loop = asyncio.new_event_loop()
     loop.close()
-    hand_over = device.captures_into(loop, (asyncio.Queue(),), time.monotonic)
+    hand_over = device.captures_into(loop, (asyncio.Queue(maxsize=1),), time.monotonic)
     hand_over(device.read_position_sample(FakeHardware()))
 
 
