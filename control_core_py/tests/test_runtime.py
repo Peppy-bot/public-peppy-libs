@@ -1,5 +1,5 @@
-"""The shared stream plumbing: latching, pacing, the gated consume, and
-capture-time wire stamps."""
+"""The shared stream plumbing: latching, the gated consume, and capture-time
+wire stamps."""
 
 import asyncio
 import gc
@@ -133,26 +133,6 @@ async def test_failed_receives_are_logged_once_a_run_where_the_caller_logs(monke
         "arms setpoints receive error: RuntimeError('a frame that does not read'); suppressing repeats"
     ]
     assert capsys.readouterr().out == ""
-
-
-async def test_ticks_pace_and_stop_on_cancel():
-    token = FakeToken()
-    seen = 0
-    start = time.monotonic()
-    async for _ in runtime.ticks(0.01, token):
-        seen += 1
-        if seen == 5:
-            token.cancel()
-    # Five deadline-paced ticks take at least four full periods.
-    assert time.monotonic() - start >= 0.04
-    assert seen == 5
-
-
-@pytest.mark.parametrize("period_s", [0.0, -0.01, float("nan")])
-async def test_ticks_reject_an_invalid_period(period_s):
-    with pytest.raises(ValueError):
-        async for _ in runtime.ticks(period_s, FakeToken()):
-            pass
 
 
 async def test_next_message_prefers_cancellation_over_a_ready_message():

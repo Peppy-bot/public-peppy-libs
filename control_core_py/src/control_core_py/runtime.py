@@ -1,7 +1,7 @@
 """Asyncio plumbing shared by Python peppy nodes' stream tasks: logging,
-pacing, subscription receive, gated wire-input consumption, service serving,
-an await that the node's stop ends, asking another node until it answers, and
-wire timestamps."""
+subscription receive, gated wire-input consumption, service serving, an await
+that the node's stop ends, asking another node until it answers, and wire
+timestamps."""
 
 from __future__ import annotations
 
@@ -86,24 +86,6 @@ class Latch:
 
     def clear(self) -> None:
         self._tripped = False
-
-
-async def ticks(period_s: float, token: CancellationToken) -> AsyncIterator[None]:
-    """Yield once per period until the token cancels. Deadline-paced so the
-    cadence does not drift; a slipped tick resyncs instead of bursting."""
-    require_positive("period_s", period_s)
-    deadline = time.monotonic()
-    while not token.is_cancelled():
-        deadline += period_s
-        delay = deadline - time.monotonic()
-        if delay > 0.0:
-            await asyncio.sleep(delay)
-        else:
-            deadline = time.monotonic()
-            await asyncio.sleep(0)
-        if token.is_cancelled():
-            return
-        yield
 
 
 async def _next_message(subscription, token: CancellationToken) -> Any:
