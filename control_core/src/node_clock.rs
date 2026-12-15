@@ -56,7 +56,7 @@ impl TickFeed {
     /// Counts a step back of the clock that no tick fed here shows, such as a tick before
     /// the tick before it that a later tick replaced before it reached the feed. Each
     /// [`BackSteps`] sees it at its next look.
-    pub fn step_back(&self) {
+    fn step_back(&self) {
         self.steps_back.fetch_add(1, Ordering::Release);
     }
 }
@@ -239,11 +239,12 @@ pub async fn follow_ticks(
     }
 }
 
-/// The [`NodeClock`] of the node that expands it, fed by `clock`, the node's framework
-/// clock (the handle `peppygen::clock::init` gives, or a reference to it): the wall clock
-/// for a node the launcher binds to wall time, else a simulation clock that a task of its
-/// own, on its own handle of `clock`, feeds each tick ([`follow_ticks`]) until the node's
-/// cancellation token stops it. `runner` is the node's `NodeRunner`, or an `Arc` of it.
+/// The [`NodeClock`] of the node that expands it, fed by `clock`, a handle of the node's
+/// framework clock (the one `peppygen::clock::init` gives, or a reference to it): the wall
+/// clock for a handle on wall time, which has no `origin`, else a simulation clock that a
+/// task of its own, on its own handle of `clock`, feeds each tick ([`follow_ticks`]) until
+/// the cancellation token of `runner` stops it. `runner` is the node's `NodeRunner`, or an
+/// `Arc` of it.
 ///
 /// ```ignore
 /// let clock = peppygen::clock::init(&runner).await?;
@@ -253,10 +254,10 @@ pub async fn follow_ticks(
 macro_rules! node_clock {
     ($runner:expr, $clock:expr $(,)?) => {{
         let runner: &peppygen::NodeRunner = &$runner;
-        if runner.processor().clock().domain().is_none() {
+        let mut ticks = ($clock).clone();
+        if ticks.origin().is_none() {
             $crate::node_clock::NodeClock::wall()
         } else {
-            let mut ticks = ($clock).clone();
             let counts = ::std::clone::Clone::clone(&ticks);
             let stopping = ::std::clone::Clone::clone(runner.cancellation_token());
             let (clock, feed) = $crate::node_clock::NodeClock::simulation();
