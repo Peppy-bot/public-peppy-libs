@@ -1,12 +1,18 @@
 """The lerobot device boundary: calibrated connect, the flat read and its
-stamped sample, and the channel-name convention on either side of it."""
+stamped sample, the hand-over of a sample to the event loop, and the
+channel-name convention on either side of it."""
 
+import asyncio
 import time
 
 import pytest
 
 from so101 import device
 from so101.units import GRIPPER_NAME, MOTOR_NAMES, NUM_JOINTS
+
+
+# Bounds every wait for a capture: a hang guard.
+TIMEOUT_S = 10.0
 
 
 class FakeHardware:
@@ -51,6 +57,47 @@ def test_read_position_sample_raises_as_the_validated_read_does():
     hardware.positions["elbow_flex"] = float("nan")
     with pytest.raises(ValueError, match="non-finite"):
         device.read_position_sample(hardware)
+
+
+def test_a_capture_reaches_every_queue_stamped_with_the_time_at_the_capture():
+    sample = device.read_position_sample(FakeHardware())
+    times = iter((12.5, 13.5))
+
+    async def scenario():
+        queues = (asyncio.Queue(), asyncio.Queue())
+        hand_over = device.captures_into(
+            asyncio.get_running_loop(), queues, lambda: next(times)
+        )
+        for _ in range(2):
+            await asyncio.to_thread(hand_over, sample)
+        return [
+            [await asyncio.wait_for(queue.get(), TIMEOUT_S) for _ in range(2)] for queue in queues
+        ]
+
+    assert asyncio.run(scenario()) == [[(12.5, sample), (13.5, sample)]] * 2
+
+
+def test_a_capture_before_the_clocks_first_tick_reaches_no_queue():
+    def now():
+        raise RuntimeError("the domain has not ticked")
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        queue = asyncio.Queue()
+        hand_over = device.captures_into(loop, (queue,), now)
+        await asyncio.to_thread(hand_over, device.read_position_sample(FakeHardware()))
+        # One turn of the loop runs every hand-over the thread left it.
+        await asyncio.sleep(0)
+        return queue.empty()
+
+    assert asyncio.run(scenario())
+
+
+def test_a_capture_after_the_loop_closed_is_dropped():
+    loop = asyncio.new_event_loop()
+    loop.close()
+    hand_over = device.captures_into(loop, (asyncio.Queue(),), time.monotonic)
+    hand_over(device.read_position_sample(FakeHardware()))
 
 
 class FakeRobot:

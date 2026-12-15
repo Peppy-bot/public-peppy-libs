@@ -1,11 +1,15 @@
 """The SO-family device boundary over lerobot: calibrated connection, the
 flat motor-list read (five joints then the gripper) and its stamped sample,
-and the position channel names on either side of lerobot."""
+the hand-over of each sample from the device thread to the event loop, and
+the position channel names on either side of lerobot."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from so101.units import MOTOR_NAMES, NUM_JOINTS
@@ -19,6 +23,25 @@ class PositionSample:
     positions_deg: tuple[float, ...]
     gripper_percent: float
     captured_monotonic: float
+
+
+def captures_into(
+    loop: asyncio.AbstractEventLoop, queues: tuple[asyncio.Queue, ...], now: Callable[[], float]
+) -> Callable[[PositionSample], None]:
+    """The device thread's hand-over of each capture to every queue, on
+    `loop`, as (stamp, sample): the stamp is the instance's time, `now()`, at
+    the capture. A capture from before that clock has time to give goes to no
+    queue."""
+
+    def hand_over(sample: PositionSample) -> None:
+        # `now` raises before the clock's first tick, and the loop is closed
+        # once a device thread outlives the shutdown.
+        with contextlib.suppress(RuntimeError):
+            capture = (now(), sample)
+            for queue in queues:
+                loop.call_soon_threadsafe(queue.put_nowait, capture)
+
+    return hand_over
 
 
 def connect_calibrated(robot, what: str) -> None:
