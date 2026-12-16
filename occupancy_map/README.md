@@ -18,15 +18,14 @@ nearest occupied voxel, with its gradient. No hardware or messaging dependencies
   readings of a scan with more readings that clear and mark nothing.
 - `MeshFilter` is MoveIt's mesh filter: it draws the robot's meshes and the collision
   objects' (`collision_geometry::filter_mesh`) into a depth frame's image, each vertex
-  moved out by a padding, and each mesh as it stands, its part nearer than the near
-  plane on the plane, and labels each point of the frame against the depth drawn at its
-  pixel (`MeshFilterSettings`, `DrawnMesh`). It passes over a mesh whose bounding sphere
+  moved out by a padding, and each mesh as it stands. Both drawings clamp depths at
+  the near plane and the filter labels each point against the depths at its pixel
+  (`MeshFilterSettings`, `DrawnMesh`). It passes over a mesh whose bounding sphere
   keeps it out of the image. `MeshFilterSettings::new` takes the
   near and the far clipping plane, as MoveIt's depth image updater does;
   `MeshFilterSettings::for_depth_range` takes them from the least and the most depth a
   depth stream reports: the far plane at the most, and the near plane the padding's
-  offset short of the least, so the robot padded where the camera first reads it is drawn
-  whole, 1 cm from the lens at the nearest (`DepthRangeError`).
+  offset short of the least, 1 cm from the lens at the nearest (`DepthRangeError`).
 - `depth_points` reads a z16 depth frame as the points of its valid samples, through
   the rays of its stream's pixels (`camera_core::pinhole::PixelRays`), which the caller
   makes one time from the stream's pinhole model and keeps.
@@ -183,7 +182,7 @@ lens, and for each scan:
 | MoveIt | `MeshFilter` |
 |---|---|
 | Each vertex moves along its normal by `padding_offset` plus `padding_scale` times the disparity resolution over the focal length times the baseline of its registered camera model (0.125 / (525 * 0.075)) times the vertex's depth squared (`mesh_filter/src/stereo_camera_model.cpp:51`, `:111`, `:122-124`; `mesh_filter_base.cpp:326-328`) | The same |
-| The triangles that face the camera are drawn with a depth test, nearest kept, between the near and the far clipping plane, the projection from fx, fy, cx, cy, a pixel sampled at its center (`mesh_filter_base.cpp:314-337`, `gl_renderer.cpp:112-127`) | The same on the CPU: each triangle clipped by the planes, and each pixel whose center, half a pixel past its index, it covers drawn at the depth of its plane on the center's ray |
+| The triangles that face the camera are drawn with a depth test, nearest kept, between the near and the far clipping plane, the projection from fx, fy, cx, cy, a pixel sampled at its center (`mesh_filter_base.cpp:314-337`, `gl_renderer.cpp:112-127`) | Each covered pixel samples the triangle at its center, half a pixel past its index. The rules below keep close padding separate from surfaces that cast shadows. |
 | A pixel whose center lies on an edge two triangles share is drawn by exactly one of them (OpenGL 2.1 specification, 3.5.1, p. 109) | The same: the image's edge functions are reckoned from each edge's endpoints in one order, so two triangles read opposite values on their shared edge, and one of them owns the centers on it; a clipping plane cuts a shared edge at the same point in both |
 | Each pixel of the depth image is labeled where it stands (`depth_image_octomap_updater.cpp:546-569`) | Each point at the pixel its lens takes it to, rounded, which is the pixel it was read from |
 | Each pixel is labeled by the sensor's depth, clamped at the far plane by the depth texture (`mesh_filter_base.cpp:362-380`), against the drawn depth, a pixel with no mesh at the far plane: no deeper than near, near clip; in front of the drawn depth and before far, background; more than `shadow_threshold` behind it, shadow; at far, far clip; else, on a mesh, the mesh's label (`stereo_camera_model.cpp:144-182`) | Each point: near clip and shadow `Ignored`, background `Hit`, far clip and a mesh `CutOut` |
@@ -192,11 +191,11 @@ lens, and for each scan:
 A convex mesh that holds the camera shows it no face, each facing away, so it is not
 drawn. A mesh whose bounding sphere (`FilterMesh::bounding_sphere`), grown by the padding
 at the sphere's farthest depth from the lens's plane, lies wholly nearer than the clip of
-the drawing as it stands, wholly past the far plane, or wholly past a plane through the lens
+both drawings, wholly past the far plane, or wholly past a plane through the lens
 and an edge of the image reaches no pixel, padded or as it stands: `MeshFilter` passes it
 over before it places or pads a vertex of it.
 
-`MeshFilter` departs from MoveIt in four rules:
+`MeshFilter` departs from MoveIt in five rules.
 
 - A mirrored mesh, one whose URDF scale has a negative determinant, is drawn wound
   outward (`collision_geometry::filter_mesh`). geometric_shapes keeps the file's
@@ -205,15 +204,22 @@ over before it places or pads a vertex of it.
   it stands. MoveIt's shader normalizes that zero normal, which GLSL leaves undefined.
 - `MeshFilterSettings` takes a padding offset and scale of 0 or more, and refuses a near
   plane at or past the far one. MoveIt takes any number for each.
-- Each mesh is also drawn as it stands, unpadded, its part nearer than the near plane on
-  the plane, and each pixel keeps the nearer depth of the two drawings: a camera can give
-  a depth behind a part of the robot nearer than the plane, and a reading behind that part
-  is the robot, whatever depth the camera gives it. The chest ZED of the physical OpenArm
-  v2 read its forearm, standing 13 to 19 cm from the lens, at 0.200 to 0.202 m, the floor
-  of its search. MoveIt clips each triangle at the near plane
-  (`gl_renderer.cpp:121`) and culls the faces that face away from the camera
-  (`mesh_filter_base.cpp:320-321`), so such a pixel holds no mesh and its reading is
-  background (`stereo_camera_model.cpp:168`), an occupied cell.
+- The filter draws both the padded and unpadded mesh, projecting faces down to 1% of
+  the near depth and clamping depths to the near plane. MoveIt clips at
+  the near plane (`gl_renderer.cpp:121`). A padded upper arm can cross that plane
+  even while the camera sees its edge.
+- A padded mount close to the lens can cover a visible table beyond the mount's
+  outline. At each pixel the filter keeps padded faces whose projected depth
+  is below `near + min(padding_offset, shadow_threshold)` separate from the
+  surfaces that cast shadows. Each such face cuts out readings from its depth,
+  clamped at the near plane, through one shadow threshold behind it. These
+  intervals overlap, so their outer limits suffice even for several mounts.
+  The nearest remaining face, including every unpadded surface, determines
+  shadows. A reading in a true shadow stays ignored.
+
+`tests/openarm_depth.rs` inserts chest camera samples from OpenArm v2 in Waldo.
+The desk corner marks its voxel with the arms down and the upper arm clears its
+voxel after a drop.
 
 `tests/mesh_filter.rs` checks each rule on a box, whose geometric_shapes mesh moves each
 corner along its diagonal, so each face moves out by the padding over the square root of
