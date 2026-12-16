@@ -9,7 +9,7 @@ use crate::names::Name;
 fn clear_table() -> Value {
     let tree = json!({ "id": "clear", "timeout_s": 900, "repeat_until": "crate.item_id == ''", "max_iterations": 3, "body": {
         "id": "pass", "sequence": [
-            { "id": "scan", "call": { "member": "perception.scan_items", "args": { "timeout_s": 0 }, "as": "found" } },
+            { "id": "scan", "call": { "member": "perception.scan_items", "args": { "timeout_s": 5 }, "as": "found" } },
             { "id": "each", "for_each": { "list": "found.item_ids", "as": "item" }, "max_items": 20, "body": {
                 "id": "grab", "retry": 1, "call": {
                     "member": "manipulation.grab_item",
@@ -33,7 +33,7 @@ fn clear_table() -> Value {
         "roles": { "clearer": {} },
         "tables": { "speed": { "slow": 3, "fast": 1 } },
         "observations": {
-            "crate": { "member": "perception.identify_item", "role": "clearer", "args": { "description": "crate", "timeout_s": 0 } },
+            "crate": { "member": "perception.identify_item", "role": "clearer", "args": { "description": "crate", "timeout_s": 5 } },
             "pose": { "topic": "limbs.joint_states", "role": "clearer", "max_age_s": 0.5 },
         },
         "assumptions": {
@@ -766,7 +766,7 @@ fn an_observation_reads_for_a_role_of_the_workflow() {
 /// `match` defines after it only what each case and its `otherwise` define.
 #[test]
 fn a_name_is_defined_after_a_parallel_or_a_match_only_where_every_path_defines_it() {
-    let scan = json!({ "id": "scan", "call": { "member": "perception.scan_items", "args": { "timeout_s": 0 }, "as": "found" } });
+    let scan = json!({ "id": "scan", "call": { "member": "perception.scan_items", "args": { "timeout_s": 5 }, "as": "found" } });
     let rest = json!({ "id": "rest", "call": { "member": "postures.move_to_home" } });
     let each = json!({ "id": "each", "for_each": { "list": "found.item_ids", "as": "item" }, "max_items": 2,
         "body": { "id": "home2", "call": { "member": "postures.move_to_home" } } });
@@ -786,7 +786,7 @@ fn a_name_is_defined_after_a_parallel_or_a_match_only_where_every_path_defines_i
     let matched = with(
         "/stages/0/actions/clearer/tree/body/sequence",
         json!([
-            { "id": "look", "call": { "member": "perception.scan_items", "args": { "timeout_s": 0 }, "as": "seen" } },
+            { "id": "look", "call": { "member": "perception.scan_items", "args": { "timeout_s": 5 }, "as": "seen" } },
             { "id": "which", "match": "seen.mode", "cases": { "slow": scan.clone() }, "otherwise": rest.clone() },
             each.clone(),
         ]),

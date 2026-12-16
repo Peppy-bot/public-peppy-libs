@@ -72,9 +72,11 @@ holds them: `roles`, `work_cell` and `watch`, whose keys are names of the
 workflow, are JSON5 text, and `attendance`, `versions`, `start_stage` and
 each severity of `incidents` (`IncidentArguments`) are strings.
 `RunConfig::of_arguments` reads them, each refusal at the name of its
-argument, a role that `roles` leaves out takes `"auto"`, an empty
-`start_stage` gives no stage, and `RunConfig::arguments` gives the arguments
-of the settings back.
+argument, a role that `roles` leaves out takes `"auto"`, an absent
+`start_stage` gives no stage and an empty one is refused as a placeholder,
+and `RunConfig::arguments` gives the arguments of the settings back.
+`given_start_stage` is the check of an empty `start_stage` alone, for a caller
+that refuses the placeholder before it reads the settings.
 `RunConfig::of_roles` gives the settings of a run that names its roles alone.
 `RunConfig::to_json5` writes the record of the settings and
 `RunConfig::parse` reads it. `Run::new` checks the

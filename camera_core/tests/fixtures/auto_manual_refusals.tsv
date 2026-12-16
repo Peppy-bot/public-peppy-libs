@@ -1,0 +1,11 @@
+# The refusals of camera_core's AutoManualSetting::of_request and camera_core_py's setpoint_of_request,
+# which both suites hold byte for byte: on each line the mode of a request, its setpoint, an empty
+# field none, the name of the setpoint's field, and the message of the refusal, separated by tabs.
+auto	0	value	auto mode takes no `value`: leave it out
+auto	4600	temperature	auto mode takes no `temperature`: leave it out
+manual		value	manual mode requires `value`
+manual		temperature	manual mode requires `temperature`
+Auto		value	`mode` must be "auto" or "manual", got "Auto"
+MANUAL	120	value	`mode` must be "auto" or "manual", got "MANUAL"
+		value	`mode` must be "auto" or "manual", got ""
+dim	120	value	`mode` must be "auto" or "manual", got "dim"

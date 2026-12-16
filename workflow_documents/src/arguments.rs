@@ -4,7 +4,7 @@
 //! workflow (`roles`, `work_cell` and `watch`) is JSON5 text, since the
 //! message format of a contract has no type for an object with such keys,
 //! and a word of a closed set (`attendance`, `versions`, a severity) is a
-//! string. `start_stage` is the id of a stage, and an empty one gives no
+//! string. `start_stage` is the id of a stage, absent for the first
 //! stage.
 
 use documents_core::{Manifest, Revision};
@@ -45,7 +45,7 @@ pub struct RunArguments {
     /// `{ unit, observation }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<String>,
-    /// The id of the stage that the run starts at; empty for the first.
+    /// The id of the stage that the run starts at; absent for the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_stage: Option<String>,
 }
@@ -91,8 +91,8 @@ impl RunConfig {
     /// A role that `roles` leaves out takes `"auto"`, and a run whose caller
     /// leaves the argument out is attended, confirms nothing, has no monitor,
     /// no work cell value and no watch parameter, refuses a difference from
-    /// a lock, and starts at the first stage, as a run with an empty
-    /// `start_stage` does. Each refusal names its argument.
+    /// a lock, and starts at the first stage. An empty `start_stage` is a
+    /// placeholder, refused. Each refusal names its argument.
     pub fn of_arguments(
         workflow: &Workflow,
         arguments: &RunArguments,
@@ -123,10 +123,8 @@ impl RunConfig {
             &mut refusals,
         );
         let start_stage: Option<Name> = taken(
-            of_value(
-                "start_stage",
-                arguments.start_stage.as_ref().filter(|id| !id.is_empty()),
-            ),
+            given_start_stage(arguments.start_stage.as_deref())
+                .and_then(|id| of_value("start_stage", id.as_ref())),
             &mut refusals,
         );
         Refusals::or_ok(refusals, ())?;
@@ -209,6 +207,19 @@ impl TrialConfig {
             incidents: incident_arguments(&self.incidents),
         }
     }
+}
+
+/// The text of the argument `start_stage` of a run, none when its caller
+/// leaves it out. An empty text is a placeholder, refused with what to send.
+/// [`RunConfig::of_arguments`] reads the text as the id of a stage.
+pub fn given_start_stage(start_stage: Option<&str>) -> Result<Option<&str>, Refusal> {
+    if start_stage.is_some_and(str::is_empty) {
+        return Err(Refusal::new(
+            At::field("start_stage"),
+            "is empty: leave it out to start at the first stage",
+        ));
+    }
+    Ok(start_stage)
 }
 
 /// The value of the argument `field` from its JSON5 text, or the default of
@@ -341,6 +352,7 @@ mod tests {
             config,
             RunConfig::of_roles(&workflow, BTreeMap::new()).unwrap()
         );
+        assert_eq!(config.start_stage, None);
         assert_eq!(config.attendance, Attendance::Attended);
         assert_eq!(config.versions, VersionPolicy::Refuse);
         assert_eq!(
@@ -426,17 +438,27 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_start_stage_starts_the_run_at_the_first_stage() {
+    fn an_empty_start_stage_is_refused_as_a_placeholder() {
         let workflow = workflow();
         let arguments = RunArguments {
             start_stage: Some(String::new()),
             ..RunArguments::default()
         };
-        let config = RunConfig::of_arguments(&workflow, &arguments).unwrap();
-        assert_eq!(config.start_stage, None);
         assert_eq!(
-            config,
-            RunConfig::of_roles(&workflow, BTreeMap::new()).unwrap()
+            texts(RunConfig::of_arguments(&workflow, &arguments).unwrap_err()),
+            ["start_stage: is empty: leave it out to start at the first stage"]
+        );
+    }
+
+    // The text passes as it stands, also one that is no id, which the settings refuse.
+    #[test]
+    fn a_given_start_stage_is_any_text_but_the_empty_placeholder() {
+        for start_stage in [None, Some("home"), Some("Go Home")] {
+            assert_eq!(given_start_stage(start_stage), Ok(start_stage));
+        }
+        assert_eq!(
+            given_start_stage(Some("")).unwrap_err().to_string(),
+            "start_stage: is empty: leave it out to start at the first stage"
         );
     }
 

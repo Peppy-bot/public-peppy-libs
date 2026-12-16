@@ -1,0 +1,13 @@
+# The refusals of control_core's PositiveFinite::parse_optional_field and control_core_py's
+# require_positive_if_given, which both suites hold byte for byte: on each line the value of an
+# optional request field, its name, what leaving it out gives, and the message of the refusal,
+# separated by tabs.
+0	timeout_s	no bound	`timeout_s` must be above 0, got 0: leave it out for no bound
+-0	timeout_s	no bound	`timeout_s` must be above 0, got -0: leave it out for no bound
+-3	max_effort	the configured ceiling	`max_effort` must be above 0, got -3: leave it out for the configured ceiling
+-1.5	contact_gap_m	no contact check	`contact_gap_m` must be above 0, got -1.5: leave it out for no contact check
+-1e16	timeout_s	no bound	`timeout_s` must be above 0, got -10000000000000000: leave it out for no bound
+-1e-7	timeout_s	no bound	`timeout_s` must be above 0, got -0.0000001: leave it out for no bound
+NaN	timeout_s	no bound	`timeout_s` must be a finite number, got NaN: leave it out for no bound
+inf	timeout_s	no bound	`timeout_s` must be a finite number, got inf: leave it out for no bound
+-inf	timeout_s	no bound	`timeout_s` must be a finite number, got -inf: leave it out for no bound

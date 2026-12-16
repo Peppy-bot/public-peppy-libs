@@ -1,0 +1,10 @@
+[package]
+name = "camera_core_testing"
+version = "0.1.0"
+edition = "2024"
+description = "What the tests of the camera nodes share: a camera's device played in memory, which rounds what is written to it or gives no reading, for the nodes that write a control and read it back, and the assertions of the nodes' harness tests, each exposed control refused with `rejected` and one message, and each control of a simulated camera's relay forwarded to its twin on the response model under the camera's name with no robot, its answer relayed verbatim. A dev-dependency of camera_core and of the camera nodes."
+
+[workspace]
+
+[dependencies]
+camera_core = { path = "../camera_core" }

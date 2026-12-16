@@ -5,9 +5,11 @@
 //! geometry. Each node maps these onto its own generated contract members.
 //!
 //! - [`controls`]: why a control write gave no value, by the failure kind of
-//!   peppy, the value a control answers when it has none, and the auto/manual
-//!   mode of a control with a setpoint, with the `control_failure!` macro that
-//!   maps a failure onto a generated service's own kinds.
+//!   peppy, the value a control answers when it has none, the setting a
+//!   request asks of a control with an auto and a manual mode, and the write
+//!   of a control over a camera's device with the reading its setter answers,
+//!   with the `control_failure!` macro that maps a failure onto a generated
+//!   service's own kinds.
 //! - [`encoding`]: the color encodings a camera publishes and the depth one,
 //!   and a z16 depth frame read pixel by pixel.
 //! - [`v4l2`]: the V4L2 control ids and values the UVC cameras drive.
@@ -30,8 +32,11 @@
 //!   carries its alignment and names its frame.
 //! - [`laser_scan`]: the scans of a 2-D lidar as lidar_2d:v1 carries them,
 //!   each ray's hit placed where the sensor stood at the ray's time.
-//! - [`relay`]: the pieces of a simulated camera's relay: why a forwarded
-//!   call has no answer, and the bounds and messages of the relay.
+//! - [`relay`]: the pieces of a simulated camera's relay: the route its
+//!   calls take to the simulation's camera response model, why a call has no
+//!   answer, the bounds and messages of the relay, and the
+//!   `relayed_failure!` and `spawn_forwarding_control!` macros that map them
+//!   onto the generated members a relay names.
 //! - [`sensor_mounts`]: the sensor a node runs as, of a class that holds the
 //!   kinds it takes, the camera, the depth camera and the 2-D lidar classes
 //!   among them, read once at its start: the name it runs under in its copy and

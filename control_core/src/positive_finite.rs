@@ -32,6 +32,28 @@ impl PositiveFinite {
         Self::parse(value).map_err(|refusal| format!("{field} {refusal}"))
     }
 
+    /// The value of the `$optional` field `field` of a request off the wire:
+    /// none when the request leaves it out, which gives `when_absent`, such as
+    /// "no bound"; or the refusal, naming the field and its value and saying
+    /// to leave it out for `when_absent`.
+    pub fn parse_optional_field(
+        field: &str,
+        value: Option<f64>,
+        when_absent: &str,
+    ) -> Result<Option<Self>, String> {
+        value
+            .map(Self::parse)
+            .transpose()
+            .map_err(|NotPositiveFinite(value)| {
+                let rule = if value.is_finite() {
+                    "above 0"
+                } else {
+                    "a finite number"
+                };
+                format!("`{field}` must be {rule}, got {value}: leave it out for {when_absent}")
+            })
+    }
+
     pub fn get(self) -> f64 {
         self.0
     }
@@ -80,5 +102,33 @@ mod tests {
                 .map(PositiveFinite::get),
             Err("settle_position_tolerance_m must be a positive finite number, got 0".to_string())
         );
+    }
+
+    #[test]
+    fn an_optional_field_left_out_is_none_and_a_positive_one_is_held() {
+        let timeout =
+            |value| PositiveFinite::parse_optional_field("timeout_s", value, "no bound").unwrap();
+        assert_eq!(timeout(None), None);
+        assert_eq!(timeout(Some(2.5)).map(PositiveFinite::get), Some(2.5));
+    }
+
+    /// The refusals of an optional field, which control_core_py's suite holds too.
+    const REFUSALS: &str = include_str!("../tests/fixtures/optional_positive_refusals.tsv");
+
+    #[test]
+    fn an_optional_field_is_refused_in_the_words_of_the_table() {
+        let rows = REFUSALS.lines().filter(|line| !line.starts_with('#'));
+        for row in rows.clone() {
+            let [value, field, when_absent, message] = row.split('\t').collect::<Vec<_>>()[..]
+            else {
+                panic!("a row gives a value, a field, its absence and a message: {row}");
+            };
+            let value = value.parse().expect("a number");
+            assert_eq!(
+                PositiveFinite::parse_optional_field(field, Some(value), when_absent),
+                Err(message.to_string())
+            );
+        }
+        assert!(rows.count() > 0, "the table holds refusals");
     }
 }

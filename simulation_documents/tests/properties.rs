@@ -227,7 +227,7 @@ fn objects(tc: &TestCase) -> Object {
             Physics::None,
         ]))),
         mass: tc.draw(gs::optional(
-            gs::floats::<f64>().min_value(0.0).max_value(20.0),
+            gs::floats::<f64>().min_value(0.1).max_value(20.0),
         )),
         controls: tc.draw(controls()),
         raise: tc.draw(raises()),
@@ -980,7 +980,7 @@ fn judges_survive_their_text(tc: TestCase) {
 /// each time, with each value inside its sampler.
 #[hegel::test]
 fn a_seed_expands_a_pattern_into_one_world_inside_its_samplers(tc: TestCase) {
-    let low = tc.draw(gs::floats::<f64>().min_value(0.0).max_value(5.0));
+    let low = tc.draw(gs::floats::<f64>().min_value(0.1).max_value(5.0));
     let high = low + tc.draw(gs::floats::<f64>().min_value(0.0).max_value(5.0));
     let fewest = tc.draw(gs::integers::<u32>().min_value(0).max_value(4));
     let most = fewest + tc.draw(gs::integers::<u32>().min_value(0).max_value(4));

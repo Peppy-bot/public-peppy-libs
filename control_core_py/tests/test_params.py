@@ -1,8 +1,29 @@
 import math
+from pathlib import Path
 
 import pytest
 
-from control_core_py.params import require_non_empty, require_positive, require_rate
+from control_core_py.params import (
+    require_non_empty,
+    require_positive,
+    require_positive_if_given,
+    require_rate,
+)
+
+# The refusals control_core::positive_finite gives an optional field in the same words: its
+# value, its name, what leaving it out gives and the message on each line, tab-separated.
+REFUSALS = (
+    Path(__file__).resolve().parents[2]
+    / "control_core"
+    / "tests"
+    / "fixtures"
+    / "optional_positive_refusals.tsv"
+)
+
+
+def _shared_refusals() -> list[list[str]]:
+    lines = REFUSALS.read_text(encoding="utf-8").splitlines()
+    return [line.split("\t") for line in lines if not line.startswith("#")]
 
 
 def test_require_positive_returns_the_value():
@@ -20,6 +41,25 @@ def test_require_positive_coerces_int_typed_parameters_to_float():
 def test_require_positive_refuses_nonpositive_and_nonfinite(bad):
     with pytest.raises(ValueError, match="x must be positive and finite"):
         require_positive("x", bad)
+
+
+def test_require_positive_if_given_takes_a_field_left_out_as_none():
+    assert require_positive_if_given("timeout_s", None, "no bound") is None
+
+
+@pytest.mark.parametrize("given", [2.5, 10])
+def test_require_positive_if_given_returns_the_value_as_a_float(given):
+    result = require_positive_if_given("timeout_s", given, "no bound")
+    assert result == given and isinstance(result, float)
+
+
+@pytest.mark.parametrize(("value", "name", "when_absent", "message"), _shared_refusals())
+def test_require_positive_if_given_refuses_in_the_words_of_the_shared_table(
+    value, name, when_absent, message
+):
+    with pytest.raises(ValueError) as refused:
+        require_positive_if_given(name, float(value), when_absent)
+    assert str(refused.value) == message
 
 
 def test_require_rate_accepts_the_callers_ceiling():

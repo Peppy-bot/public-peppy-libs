@@ -231,7 +231,7 @@ def wxyz_of_xyzw(q: Sequence[float]) -> tuple[float, float, float, float]:
 # ---- the types and their parse ---------------------------------------------------------------
 
 
-def _display(value: float) -> str:
+def display(value: float) -> str:
     """`value` as Rust's `Display` prints an f64: the shortest digits that read back as it, in
     positional notation, with no fractional part when it has none; NaN, inf and -inf by name."""
     if math.isnan(value):
@@ -243,7 +243,7 @@ def _display(value: float) -> str:
 
 def _listed(values: Sequence[float]) -> str:
     """`values` as a refusal prints them: `[a, b, ...]`, each number as Rust's `Display` prints it."""
-    return "[" + ", ".join(_display(v) for v in values) + "]"
+    return "[" + ", ".join(display(v) for v in values) + "]"
 
 
 def _entries(field: str, values: Sequence[float], count: int, send: str) -> tuple[float, ...]:
@@ -256,7 +256,7 @@ def _entries(field: str, values: Sequence[float], count: int, send: str) -> tupl
 def _finite(what: str, names: Sequence[str], values: Sequence[float], give: str) -> None:
     if all(math.isfinite(v) for v in values):
         return
-    named = ", ".join(f"{n} {_display(v)}" for n, v in zip(names, values))
+    named = ", ".join(f"{n} {display(v)}" for n, v in zip(names, values))
     raise GeometryError(f"{what} must be finite: got {named}; give {give}")
 
 
@@ -309,7 +309,7 @@ class UnitQuaternion:
         if abs(squared_norm - 1.0) >= _QUATERNION_NORMALIZATION_TOLERANCE:
             raise GeometryError(
                 f"the orientation {_listed((x, y, z, w))} has a squared norm of "
-                f"{_display(squared_norm)}, {_display(_QUATERNION_NORMALIZATION_TOLERANCE)} or more "
+                f"{display(squared_norm)}, {display(_QUATERNION_NORMALIZATION_TOLERANCE)} or more "
                 "from 1: send a unit quaternion [x, y, z, w], such as [0, 0, 0, 1]"
             )
         return cls(normalized((x, y, z, w)))
@@ -372,13 +372,13 @@ class Pose:
         x, y, z = self.position.position
         if abs(z) > _PLANAR_TOLERANCE:
             raise GeometryError(
-                f"the position lies {_display(z)} m above the floor plane: send a position "
+                f"the position lies {display(z)} m above the floor plane: send a position "
                 "[x, y, 0] on the floor"
             )
         tilt = self.orientation.tilt()
         if tilt > _PLANAR_TOLERANCE:
             raise GeometryError(
-                f"the orientation {_listed(self.orientation.xyzw)} tilts {_display(tilt)} rad off the "
+                f"the orientation {_listed(self.orientation.xyzw)} tilts {display(tilt)} rad off the "
                 "vertical: send a turn about +z alone, [0, 0, sin(yaw/2), cos(yaw/2)]"
             )
         return PlanarPose(x, y, self.orientation.yaw())
@@ -440,7 +440,7 @@ def lookup_time(timestamp: float | None) -> float | None:
     if not held or Fraction(timestamp) * _NANOS_PER_SECOND >= _STAMP_NANOS_END:
         last = _STAMP_NANOS_END - 1
         raise GeometryError(
-            f"the timestamp {_display(timestamp)} s from 1970-01-01T00:00:00Z lies outside the "
+            f"the timestamp {display(timestamp)} s from 1970-01-01T00:00:00Z lies outside the "
             "times a stamp holds: send one from 0 s to "
             f"{last // _NANOS_PER_SECOND}.{last % _NANOS_PER_SECOND:09d} s after it"
         )

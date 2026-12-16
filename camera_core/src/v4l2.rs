@@ -16,9 +16,9 @@ pub const CID_EXPOSURE_ABSOLUTE: u32 = CID_CAMERA_CLASS_BASE + 2;
 
 /// `V4L2_EXPOSURE_AUTO` of `enum v4l2_exposure_auto_type`, a value of
 /// [`CID_EXPOSURE_AUTO`].
-pub const EXPOSURE_AUTO: i64 = 0;
+pub const EXPOSURE_AUTO: i32 = 0;
 /// `V4L2_EXPOSURE_MANUAL` of `enum v4l2_exposure_auto_type`.
-pub const EXPOSURE_MANUAL: i64 = 1;
+pub const EXPOSURE_MANUAL: i32 = 1;
 
 #[cfg(test)]
 mod tests {
