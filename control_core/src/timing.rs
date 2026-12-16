@@ -9,13 +9,13 @@ pub fn duration_at_least(floor_secs: f64, requested: Duration) -> Duration {
     requested.max(Duration::from_secs_f64(floor_secs))
 }
 
-/// The share of the wall clock a motion plays at over one tick: 0 holds it
-/// where it is, 1 plays it in step with the wall clock.
+/// The share of the time passed over one tick that a motion plays: 0 holds it
+/// where it is, 1 plays it in step with the clock the motion's `now` comes from.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 pub struct Pace(f64);
 
 impl Pace {
-    /// In step with the wall clock.
+    /// In step with the clock the motion's `now` comes from.
     pub const FULL: Self = Self(1.0);
 
     /// `fraction`, clamped into `[0, 1]`; a NaN, a share nothing decided,
@@ -36,10 +36,10 @@ impl Pace {
 /// the clock a joint trajectory plays on. Its player may advance its clock each tick
 /// ([`JointTrajectory::advance`](crate::path_timing::JointTrajectory::advance)):
 /// the motion then plays at the [`Pace`] the player sets, so a motion held
-/// back plays on from where it was held, and the wall clock never carries it
-/// past a point it did not reach. A clock no player advances plays on the
-/// wall clock: the fraction played counts from the motion's start, and
-/// [`MotionClock::is_complete`] holds only for a motion of no time.
+/// back plays on from where it was held, and the clock its `now` comes from never
+/// carries it past a point it did not reach. A clock no player advances plays on the
+/// clock its `now` comes from: the fraction played counts from the motion's start,
+/// and [`MotionClock::is_complete`] holds only for a motion of no time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotionClock {
     motion_start: Instant,
@@ -69,15 +69,15 @@ impl MotionClock {
         self.duration
     }
 
-    /// Wall-clock seconds since the motion started at `now`, none before it
-    /// starts.
+    /// Seconds since the motion started at `now`, on the clock its `now` comes
+    /// from, none before it starts.
     pub fn elapsed_secs(&self, now: Instant) -> f64 {
         now.duration_since(self.motion_start).as_secs_f64()
     }
 
     /// The fraction of the motion played at `now` if it plays on in step with
-    /// the wall clock from its last advance: what a player proposes for
-    /// `now`. At most 1, and 1 throughout a motion that lasts no time.
+    /// the clock its `now` comes from since its last advance: what a player
+    /// proposes for `now`. At most 1, and 1 throughout a motion that lasts no time.
     pub fn fraction(&self, now: Instant) -> f64 {
         if self.duration.is_zero() {
             return 1.0;
@@ -86,8 +86,8 @@ impl MotionClock {
         (proposed.as_secs_f64() / self.duration.as_secs_f64()).min(1.0)
     }
 
-    /// Play the motion on to `now` at `pace`: the wall time since the last
-    /// advance, scaled by the pace, joins the time played.
+    /// Play the motion on to `now` at `pace`: the time since the last advance on
+    /// the clock its `now` comes from, scaled by the pace, joins the time played.
     pub fn advance(&mut self, now: Instant, pace: Pace) {
         let step = now.duration_since(self.advanced_at).mul_f64(pace.get());
         self.played = (self.played + step).min(self.duration);
@@ -142,11 +142,11 @@ mod tests {
         assert!((fraction - (elapsed / duration.as_secs_f64()).min(1.0)).abs() <= 1e-12);
     }
 
-    // A clock played at full pace reads the fraction of its duration the wall
-    // clock has covered, and completes on the first tick at or past its
-    // duration; a clock of no time reads 1 and is complete at its start.
+    // A clock played at full pace reads the fraction of its duration its `now`
+    // has covered, and completes on the first tick at or past its duration; a
+    // clock of no time reads 1 and is complete at its start.
     #[hegel::test]
-    fn a_clock_at_full_pace_keeps_the_wall_clock(tc: TestCase) {
+    fn a_clock_at_full_pace_keeps_the_clock_of_its_now(tc: TestCase) {
         let duration_s: f64 = tc.draw(gs::floats().min_value(0.0).max_value(10.0));
         let ticks_s: Vec<f64> = tc.draw(
             gs::vecs(gs::floats().min_value(0.0).max_value(0.1))
@@ -174,11 +174,11 @@ mod tests {
     }
 
     // A clock held at pace 0 plays nothing, and one played at a pace plays
-    // that share of each tick's wall time: it completes on the first tick
+    // that share of each tick's time: it completes on the first tick
     // whose shares add up to its duration, and its proposal for the next tick
     // runs on from where it was held.
     #[hegel::test]
-    fn a_clock_plays_the_share_of_the_wall_clock_its_pace_sets(tc: TestCase) {
+    fn a_clock_plays_the_share_of_each_tick_its_pace_sets(tc: TestCase) {
         let duration_s: f64 = tc.draw(gs::floats().min_value(0.1).max_value(10.0));
         let pace: f64 = tc.draw(gs::floats().min_value(0.05).max_value(1.0));
         let tick_s: f64 = tc.draw(gs::floats().min_value(0.001).max_value(0.05));
@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(clock.fraction(now + tick), 1.0);
     }
 
-    // A pace is a share of the wall clock: clamped into [0, 1], and a NaN
+    // A pace is a share of a tick's time: clamped into [0, 1], and a NaN
     // holds.
     #[test]
     fn a_pace_is_clamped_into_a_share_and_nan_holds() {

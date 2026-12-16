@@ -1,5 +1,5 @@
-"""The shared stream plumbing: latching, pacing, the gated consume, and
-capture-time wire stamps."""
+"""The shared stream plumbing: latching, a loop's steps until the node stops,
+the gated consume, and capture-time wire stamps."""
 
 import asyncio
 import gc
@@ -135,24 +135,82 @@ async def test_failed_receives_are_logged_once_a_run_where_the_caller_logs(monke
     assert capsys.readouterr().out == ""
 
 
-async def test_ticks_pace_and_stop_on_cancel():
+class ReadySteps:
+    """Steps of a loop, each ready at once and numbered from 1."""
+
+    def __init__(self):
+        self.taken = 0
+
+    async def next_step(self):
+        await asyncio.sleep(0)
+        self.taken += 1
+        return self.taken
+
+
+async def test_steps_come_until_the_token_cancels_and_none_after_it():
     token = FakeToken()
-    seen = 0
-    start = time.monotonic()
-    async for _ in runtime.ticks(0.01, token):
-        seen += 1
-        if seen == 5:
+    loop_steps = ReadySteps()
+
+    async def run_loop():
+        seen = []
+        async for step in runtime.steps(loop_steps, token):
+            seen.append(step)
+            if step == 2:
+                token.cancel()
+        return seen
+
+    assert await asyncio.wait_for(run_loop(), 1.0) == [1, 2]
+    assert loop_steps.taken == 2
+
+
+async def test_no_step_comes_when_the_token_cancels_as_it_arrives():
+    token = FakeToken()
+
+    class StepsThatStopTheLoop:
+        async def next_step(self):
+            await asyncio.sleep(0)
             token.cancel()
-    # Five deadline-paced ticks take at least four full periods.
-    assert time.monotonic() - start >= 0.04
-    assert seen == 5
+            return 1
+
+    assert [step async for step in runtime.steps(StepsThatStopTheLoop(), token)] == []
 
 
-@pytest.mark.parametrize("period_s", [0.0, -0.01, float("nan")])
-async def test_ticks_reject_an_invalid_period(period_s):
-    with pytest.raises(ValueError):
-        async for _ in runtime.ticks(period_s, FakeToken()):
-            pass
+class StepsThatNeverCome:
+    """Steps of a loop whose next step never comes; `waiting` is set once a wait starts."""
+
+    def __init__(self):
+        self.waiting = asyncio.Event()
+
+    async def next_step(self):
+        self.waiting.set()
+        await asyncio.Event().wait()
+
+
+async def test_the_wait_for_a_step_ends_at_the_cancel():
+    token = FakeToken()
+    loop_steps = StepsThatNeverCome()
+    stepping = asyncio.ensure_future(anext(runtime.steps(loop_steps, token), None))
+    await loop_steps.waiting.wait()
+    token.cancel()
+    assert await asyncio.wait_for(stepping, 1.0) is None
+
+
+@pytest.mark.parametrize("token_cancels_first", [False, True])
+async def test_a_cancel_of_the_stepping_task_from_elsewhere_propagates(token_cancels_first):
+    token = FakeToken()
+    loop_steps = StepsThatNeverCome()
+    stepping = asyncio.ensure_future(anext(runtime.steps(loop_steps, token), None))
+    await loop_steps.waiting.wait()
+    if token_cancels_first:
+        # The token's cancel reaches the task in the next turn of the event loop, and this cancel
+        # in the turn after it, before the task runs again.
+        token.cancel()
+        await asyncio.sleep(0)
+        asyncio.get_running_loop().call_soon(stepping.cancel)
+    else:
+        stepping.cancel()
+    await asyncio.wait([stepping], timeout=1.0)
+    assert stepping.cancelled()
 
 
 async def test_next_message_prefers_cancellation_over_a_ready_message():

@@ -10,8 +10,8 @@ pub const LOG_WINDOW: Duration = Duration::from_secs(1);
 /// Admits at most one event per window, so a condition that persists at loop
 /// or producer rate stays visible without burying everything else.
 ///
-/// Unlike [`Pacer`](crate::pacer::Pacer) this never sleeps: it answers whether
-/// now is a moment to act and leaves the caller running at its own rate.
+/// It never sleeps: it answers whether now is a moment to act and leaves the caller
+/// running at its own rate.
 ///
 /// The first call always admits. A condition's onset is the report worth most
 /// and the one a fresh window would otherwise swallow.
@@ -23,16 +23,6 @@ pub struct Throttle {
 impl Throttle {
     pub fn new(period: Duration) -> Self {
         Self { period, last: None }
-    }
-
-    /// A throttle whose first window has already started at `start`, for a
-    /// caller that must wait one full window before its first report rather
-    /// than emitting one immediately.
-    pub fn started_at(period: Duration, start: Instant) -> Self {
-        Self {
-            period,
-            last: Some(start),
-        }
     }
 
     /// Whether to act at `now`; acting starts the next window.
@@ -79,14 +69,6 @@ mod tests {
         let t0 = Instant::now();
         assert!(throttle.admit_at(t0));
         assert!(!throttle.admit_at(t0 + Duration::from_millis(9)));
-        assert!(throttle.admit_at(t0 + Duration::from_millis(10)));
-    }
-
-    #[test]
-    fn a_started_throttle_waits_out_its_first_window() {
-        let t0 = Instant::now();
-        let mut throttle = Throttle::started_at(Duration::from_millis(10), t0);
-        assert!(!throttle.admit_at(t0), "the window began at construction");
         assert!(throttle.admit_at(t0 + Duration::from_millis(10)));
     }
 

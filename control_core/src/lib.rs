@@ -1,18 +1,18 @@
-//! Shared control-loop and runtime primitives: pacing, filtering, rate
-//! limiting, the timing of a motion, the health of a motor, a mobile base's
-//! footprint, its body velocity, its limiter and its wheel odometry, where a
-//! frame sits on the floor plane, the geometry types of the contracts, the
-//! setpoint stream, the single-flight move slot of a goal, the service,
-//! receive and ask loops, the fault that ends a node, the model a component is
-//! configured for, latched failure logging, a node's wall or simulation clock,
-//! a robot's tree of frames with the lookups that wait on that clock, waiting
-//! and locking from synchronous code, the reason a robot stop gives each move
-//! it ends, drive_link's window and follow_state, robot_leases' lease events,
-//! fleet changes and move refusals, the gate that holds a robot while the
-//! stack is halted, and the arms a request names, for robot nodes and the
-//! kinematics crates that plan their moves.
+//! Shared control-loop and runtime primitives: filtering, rate limiting, the
+//! timing of a motion, the health of a motor, a mobile base's footprint, its
+//! body velocity, its limiter and its wheel odometry, where a frame sits on
+//! the floor plane, the geometry types of the contracts, the setpoint stream,
+//! the steps of the loop that follows one, the single-flight move slot of a
+//! goal, the service, receive and ask loops, the fault that ends a node, the
+//! model a component is configured for, latched failure logging, a node's
+//! wall or simulation clock, a robot's tree of frames with the lookups that
+//! wait on that clock, waiting and locking from synchronous code, the reason
+//! a robot stop gives each move it ends, drive_link's window and
+//! follow_state, robot_leases' lease events, fleet changes and move refusals,
+//! the gate that holds a robot while the stack is halted, and the arms a
+//! request names, for robot nodes and the kinematics crates that plan their
+//! moves.
 //!
-//! - [`pacer`]: fixed-rate pacing for a control loop, with overrun accounting.
 //! - [`chase`]: the rate-limited chase that absorbs a setpoint's target jumps
 //!   ([`chase_step`](chase::chase_step)), and the chase along the line to a
 //!   target ([`chase_along`](chase::chase_along)).
@@ -29,10 +29,11 @@
 //!   acceleration limits, and the trajectory that plays a joint path.
 //! - [`timing`]: the clock a motion plays on and the duration a caller may ask
 //!   of it.
-//! - [`node_clock`]: the clock a node reads, the wall clock or a simulation
-//!   clock fed the ticks the node receives, the time now, a wait until a
-//!   deadline on it, whether it went back between two looks, the time it
-//!   passed that never goes back, and a time of it on the wire.
+//! - [`node_clock`](mod@node_clock): the clock a node reads, the wall clock
+//!   or a simulation clock fed the ticks of the instance's clock
+//!   ([`node_clock!`](crate::node_clock!)), the time now, a wait until a
+//!   deadline on it, a wait for a future that such a deadline bounds, whether
+//!   it went back between two looks, and a time of it on the wire.
 //! - [`robot_tree`]: a robot's tree of frames as a node holds it, its followers
 //!   that fill it from the messages of transforms, the lookups in it that wait
 //!   on the node's clock until the tree answers them
@@ -91,8 +92,10 @@
 //!   error the node exits with for it, and the task whose panic raises it.
 //! - [`component_model`]: the model of the robot a component is a part of, as
 //!   the robot's initializer names it on each readiness call.
-//! - [`setpoint_stream`]: the latest setpoint, published to a sink on a fixed
-//!   interval until cancelled, with one warning per failure burst.
+//! - [`setpoint_steps`]: the steps of a follower's control loop, one at each
+//!   setpoint as it arrives and one every period while the next is overdue.
+//! - [`setpoint_stream`]: the latest setpoint, published to a sink at each of
+//!   the caller's steps until cancelled, with one warning per failure burst.
 //! - [`throttle`]: admitting a repeating event at most once per window, and
 //!   the window of a node's throttled failure log.
 //! - [`report_once`]: marking a run of repeated failures, so only its first is
@@ -156,7 +159,6 @@ pub mod move_slot;
 pub mod node_clock;
 pub mod non_negative_finite;
 pub mod odometry;
-pub mod pacer;
 pub mod path_timing;
 pub mod planar_pose;
 pub mod positive_finite;
@@ -167,6 +169,7 @@ pub mod requested_arms;
 pub mod robot_leases;
 pub mod robot_tree;
 pub mod serving;
+pub mod setpoint_steps;
 pub mod setpoint_stream;
 pub mod stop_reason;
 pub mod stream_window;

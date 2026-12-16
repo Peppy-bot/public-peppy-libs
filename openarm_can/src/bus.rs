@@ -81,8 +81,8 @@ enum Decode {
     Discard,
 }
 
-/// One motor on the bus: its addressing, the last decoded state, and how
-/// many decode passes have completed since that state arrived (the cache
+/// One motor on the bus: its addressing, the last decoded state, when that
+/// state was decoded and how many decode passes have completed since (the cache
 /// otherwise presents a silent motor's last reading as current forever).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MotorSlot {
@@ -90,6 +90,7 @@ pub(crate) struct MotorSlot {
     send_id: u32,
     recv_id: u32,
     state: MotorState,
+    decoded_at: Option<Instant>,
     passes_since_state: u32,
 }
 
@@ -115,12 +116,18 @@ impl MotorSlot {
             send_id,
             recv_id,
             state: MotorState::default(),
+            decoded_at: None,
             passes_since_state: 0,
         })
     }
 
     pub fn state(&self) -> MotorState {
         self.state
+    }
+
+    /// When this motor's last state frame was decoded, `None` before the first.
+    pub fn decoded_at(&self) -> Option<Instant> {
+        self.decoded_at
     }
 
     /// Completed decode passes since this motor's last state frame. Saturates
@@ -556,6 +563,7 @@ fn decode_into_slots(slots: &mut [MotorSlot], extended: bool, id: u32, data: &[u
     }
     if let Some(state) = protocol::parse_state(slot.motor_type, data) {
         slot.state = state;
+        slot.decoded_at = Some(Instant::now());
         slot.passes_since_state = 0;
     }
 }
@@ -703,6 +711,20 @@ mod tests {
         // A frame that is filtered out (unknown id) is not proof of life.
         decode_into_slots(&mut slots, false, 0x19, &STATE);
         assert_eq!(slots[0].passes_since_state(), 1);
+    }
+
+    #[test]
+    fn a_state_frame_stamps_its_slot_and_a_pass_without_one_keeps_the_stamp() {
+        let mut slots = [gripper_slot()];
+        begin_decode_pass(&mut slots);
+        assert_eq!(slots[0].decoded_at(), None);
+        let before = Instant::now();
+        decode_into_slots(&mut slots, false, 0x18, &STATE);
+        let decoded_at = slots[0].decoded_at().expect("a state frame was decoded");
+        assert!((before..=Instant::now()).contains(&decoded_at));
+        begin_decode_pass(&mut slots);
+        decode_into_slots(&mut slots, false, 0x19, &STATE);
+        assert_eq!(slots[0].decoded_at(), Some(decoded_at));
     }
 
     #[test]

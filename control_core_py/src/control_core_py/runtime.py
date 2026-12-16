@@ -1,7 +1,7 @@
 """Asyncio plumbing shared by Python peppy nodes' stream tasks: logging,
-pacing, subscription receive, gated wire-input consumption, service serving,
-an await that the node's stop ends, asking another node until it answers, and
-wire timestamps."""
+subscription receive, a loop's steps until the node stops, gated wire-input
+consumption, service serving, an await that the node's stop ends, asking
+another node until it answers, and wire timestamps."""
 
 from __future__ import annotations
 
@@ -45,8 +45,7 @@ def log(message: str) -> None:
 
 class RateMeter:
     """Measured cadence of a loop, logged periodically so a launch shows
-    whether the loop actually runs at its configured rate (control_core's
-    Pacer keeps the same accounting for the Rust nodes). One line per report
+    whether the loop actually runs at its configured rate. One line per report
     window; silent between reports."""
 
     def __init__(self, label: str, target_hz: float, report_period_s: float = 10.0):
@@ -87,24 +86,6 @@ class Latch:
 
     def clear(self) -> None:
         self._tripped = False
-
-
-async def ticks(period_s: float, token: CancellationToken) -> AsyncIterator[None]:
-    """Yield once per period until the token cancels. Deadline-paced so the
-    cadence does not drift; a slipped tick resyncs instead of bursting."""
-    require_positive("period_s", period_s)
-    deadline = time.monotonic()
-    while not token.is_cancelled():
-        deadline += period_s
-        delay = deadline - time.monotonic()
-        if delay > 0.0:
-            await asyncio.sleep(delay)
-        else:
-            deadline = time.monotonic()
-            await asyncio.sleep(0)
-        if token.is_cancelled():
-            return
-        yield
 
 
 async def _next_message(subscription, token: CancellationToken) -> Any:
@@ -153,6 +134,17 @@ async def messages(
         if received is None:
             return
         yield received
+
+
+async def steps(loop_steps, token: CancellationToken) -> AsyncIterator[Any]:
+    """Each step of `loop_steps`, the steps of a loop from a clock's
+    `steps(period_s)`, until the token cancels: no step comes once it has
+    cancelled, and a wait for a step ends at the cancel."""
+    while True:
+        stepped, step = await unless_cancelled(loop_steps.next_step, token)
+        if not stepped:
+            return
+        yield step
 
 
 async def consume_gated(
@@ -224,22 +216,41 @@ async def serve(node_runner, service_module, handler, label: str) -> None:
 async def unless_cancelled(
     start: Callable[[], Awaitable[_Answer]], token: CancellationToken
 ) -> tuple[bool, _Answer | None]:
-    """Await what `start` gives unless the token cancels first: (True, its
-    result), or (False, None) on a cancel, which wins a tie. A token cancelled
-    already starts nothing. An error of the awaited work propagates."""
+    """Await what `start` gives in this task unless the token cancels first:
+    (True, its result), or (False, None) on a cancel, which wins a tie. A token
+    cancelled already starts nothing. The cancel ends the await by cancelling
+    this task and takes that cancel back, as `asyncio.timeout` does; a cancel
+    of this task from elsewhere propagates, as does an error of the awaited
+    work."""
     if token.is_cancelled():
         return False, None
-    cancelled = asyncio.ensure_future(token.cancelled())
-    work = asyncio.ensure_future(start())
+    task = asyncio.current_task()
+    awaiting = True
+    cancelled_here = False
+
+    def cancel_the_await(watch: asyncio.Future[None]) -> None:
+        nonlocal cancelled_here
+        if awaiting and not watch.cancelled():
+            cancelled_here = True
+            task.cancel()
+
+    watch = asyncio.ensure_future(token.cancelled())
+    watch.add_done_callback(cancel_the_await)
     try:
-        await asyncio.wait([cancelled, work], return_when=asyncio.FIRST_COMPLETED)
-        if cancelled.done() or not work.done():
-            return False, None
-        return True, work.result()
+        answer = await start()
+    except asyncio.CancelledError:
+        if not cancelled_here or task.uncancel() > 0:
+            raise
+        return False, None
     finally:
-        cancelled.cancel()
-        work.cancel()
-        await asyncio.gather(cancelled, work, return_exceptions=True)
+        awaiting = False
+        watch.cancel()
+    if cancelled_here:
+        # The awaited work took this cancel and answered.
+        task.uncancel()
+    if token.is_cancelled():
+        return False, None
+    return True, answer
 
 
 async def ask(
