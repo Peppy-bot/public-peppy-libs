@@ -628,10 +628,10 @@ impl TryFrom<ObjectFields> for Object {
     fn try_from(fields: ObjectFields) -> Result<Object, Error> {
         fields.asset.check_kind(AssetKind::Object)?;
         if let Some(mass) = fields.mass {
-            let at_least_zero = mass >= 0.0;
-            if !at_least_zero {
+            let above_zero = mass > 0.0;
+            if !above_zero {
                 return Err(Error::rule(format!(
-                    "the mass {mass} is not at least 0; write a mass of 0 kg or more, or leave it out for the mass of the catalogue"
+                    "the mass {mass} is not above 0; write a mass above 0 kg, or leave it out for the mass of the catalogue"
                 )));
             }
         }
@@ -1941,7 +1941,7 @@ pub(crate) mod tests {
             )
             .unwrap_err()
             .to_string(),
-            "the mass NaN is not at least 0; write a mass of 0 kg or more, or leave it out for the mass of the catalogue"
+            "the mass NaN is not above 0; write a mass above 0 kg, or leave it out for the mass of the catalogue"
         );
     }
 
@@ -2110,14 +2110,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_mass_of_0_is_taken() {
-        let object =
-            json5::from_str::<Object>("{ asset: 'object/box', pose: { at: 'corner_a' }, mass: 0 }")
-                .unwrap();
-        assert_eq!(object.mass, Some(0.0));
-    }
-
-    #[test]
     fn the_required_fields_are_the_root_key_the_manifest_the_catalogue_and_the_scene() {
         let fields = [
             ("manifest", r#"manifest: { name: "w", revision: 1 }"#),
@@ -2189,8 +2181,12 @@ pub(crate) mod tests {
                 "scene: the scale 0 is not above 0; write a scale above 0, or leave it out for 1",
             ),
             (
+                example_text().replace("mass: 1.6", "mass: 0"),
+                "objects.crate: the mass 0 is not above 0; write a mass above 0 kg, or leave it out for the mass of the catalogue",
+            ),
+            (
                 example_text().replace("mass: 1.6", "mass: -1"),
-                "objects.crate: the mass -1 is not at least 0; write a mass of 0 kg or more, or leave it out for the mass of the catalogue",
+                "objects.crate: the mass -1 is not above 0; write a mass above 0 kg, or leave it out for the mass of the catalogue",
             ),
             (
                 example_text().replace("crate:", "mantel_clock_01:"),
