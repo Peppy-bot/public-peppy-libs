@@ -26,8 +26,9 @@ def require_positive_if_given(name: str, value: float | None, when_absent: str) 
     if value is None:
         return None
     if not _is_positive_finite(value):
+        rule = "above 0" if math.isfinite(value) else "a finite number"
         shown = display(float(value))
-        raise ValueError(f"`{name}` must be above 0, got {shown}: leave it out for {when_absent}")
+        raise ValueError(f"`{name}` must be {rule}, got {shown}: leave it out for {when_absent}")
     return float(value)
 
 

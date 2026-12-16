@@ -45,7 +45,12 @@ impl PositiveFinite {
             .map(Self::parse)
             .transpose()
             .map_err(|NotPositiveFinite(value)| {
-                format!("`{field}` must be above 0, got {value}: leave it out for {when_absent}")
+                let rule = if value.is_finite() {
+                    "above 0"
+                } else {
+                    "a finite number"
+                };
+                format!("`{field}` must be {rule}, got {value}: leave it out for {when_absent}")
             })
     }
 

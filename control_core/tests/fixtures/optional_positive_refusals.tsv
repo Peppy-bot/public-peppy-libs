@@ -8,6 +8,6 @@
 -1.5	contact_gap_m	no contact check	`contact_gap_m` must be above 0, got -1.5: leave it out for no contact check
 -1e16	timeout_s	no bound	`timeout_s` must be above 0, got -10000000000000000: leave it out for no bound
 -1e-7	timeout_s	no bound	`timeout_s` must be above 0, got -0.0000001: leave it out for no bound
-NaN	timeout_s	no bound	`timeout_s` must be above 0, got NaN: leave it out for no bound
-inf	timeout_s	no bound	`timeout_s` must be above 0, got inf: leave it out for no bound
--inf	timeout_s	no bound	`timeout_s` must be above 0, got -inf: leave it out for no bound
+NaN	timeout_s	no bound	`timeout_s` must be a finite number, got NaN: leave it out for no bound
+inf	timeout_s	no bound	`timeout_s` must be a finite number, got inf: leave it out for no bound
+-inf	timeout_s	no bound	`timeout_s` must be a finite number, got -inf: leave it out for no bound
