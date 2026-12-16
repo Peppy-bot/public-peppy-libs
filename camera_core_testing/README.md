@@ -15,7 +15,7 @@ camera_core_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", 
 | `assert_refuses!` | asserts that each exposed control gives an error reply with `rejected` and one message, such as a relay whose control slot is vacant or a camera asked for a setpoint its mode does not take |
 | `assert_forwards!` | asserts that each exposed control goes to its twin on the response model once, under the camera's name with no robot, and the relay answers the reading of the model's answer |
 
-Each assertion takes the relay's generated members by their modules, and the harness, the
+Each assertion takes the node's generated members by their modules, and the harness, the
 mock of the response model, the timeout, the camera and the expected message
 from the test:
 
