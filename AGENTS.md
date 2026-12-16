@@ -2,6 +2,12 @@
 
 Rules that span all Peppy repositories (pull request sets, pull request titles, Plane work items, and action lockfiles) live in `peppy-superproject/AGENTS.md`. This file covers the rules a session also needs when starting directly in a checkout of this repository.
 
+## Code comments and workarounds
+
+- Avoid comments in code by default. Write a comment only for very specific, non-obvious scenarios that genuinely need documentation (such as invariants, ordering, concurrency, or security constraints).
+- Never implement a hacky or patchy workaround instead of a proper solution, because workarounds lead to bugs and poor performance over time.
+- Never leave a comment as a note explaining or justifying a workaround for the next developer or agent instead of fixing the root cause of an issue.
+
 ## OpenCodeReview findings
 
 - Every pull request in this repository gets an OpenCodeReview review. Findings are stored privately at `https://review.peppy.bot`, never on GitHub. Every session can read them using the `gh` login, with no extra token, browser, or manual step.
