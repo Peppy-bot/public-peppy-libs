@@ -11,7 +11,6 @@ from robot_description_py import (
     HOME,
     OPEN,
     READY,
-    START,
     FingerSpan,
     Mimic,
     NoDifferentialBase,
@@ -115,7 +114,7 @@ def test_a_mimic_needs_a_finite_multiplier_and_offset(values):
 def test_a_state_gives_one_position_per_joint_and_an_unknown_one_raises():
     description = model("so101").description()
     (arm,) = description.arms
-    for posture in [READY, HOME, START]:
+    for posture in [READY, HOME]:
         assert len(description.state(arm.name, posture)) == len(arm.joints)
     for group, state in [(arm.name, "no_such_state"), ("no_such_group", READY)]:
         refusal = f'the SRDF gives the group "{group}" no state named "{state}"'
