@@ -143,6 +143,11 @@ updater (`PointCloudOctomapUpdater::cloudMsgCallback`, moveit2 2.15.2):
 - In one scan each voxel takes one update: a cut-out voxel is free, else a hit voxel is
   a hit, else a crossed voxel is a miss.
 
+`VoxelMap::insert` returns whether any voxel received an update. A ray that only
+clears space counts, including when the voxels already hold the lowest log-odds.
+An empty scan, a scan of ignored readings and a scan whose rays miss the map
+each return `false`.
+
 An insert walks one ray for each voxel where a reading lies: the rays of the readings of
 one voxel end at its center, so they cross the same voxels. It finds these voxels in a
 set that hashes with FxHash, not with SipHash, the hasher of std: SipHash resists keys
@@ -182,21 +187,25 @@ lens, and for each scan:
 | MoveIt | `MeshFilter` |
 |---|---|
 | Each vertex moves along its normal by `padding_offset` plus `padding_scale` times the disparity resolution over the focal length times the baseline of its registered camera model (0.125 / (525 * 0.075)) times the vertex's depth squared (`mesh_filter/src/stereo_camera_model.cpp:51`, `:111`, `:122-124`; `mesh_filter_base.cpp:326-328`) | The same |
-| The triangles that face the camera are drawn with a depth test, nearest kept, between the near and the far clipping plane, the projection from fx, fy, cx, cy, a pixel sampled at its center (`mesh_filter_base.cpp:314-337`, `gl_renderer.cpp:112-127`) | Each covered pixel samples the triangle at its center, half a pixel past its index. The rules below keep close padding separate from surfaces that cast shadows. |
+| The triangles that face the camera are drawn with a depth test, nearest kept, between the near and the far clipping plane, the projection from fx, fy, cx, cy, a pixel sampled at its center (`mesh_filter_base.cpp:314-337`, `gl_renderer.cpp:112-127`) | On a rectified image each covered pixel samples the triangle half a pixel past its index. The rules below keep close padding separate from surfaces that cast shadows. |
 | A pixel whose center lies on an edge two triangles share is drawn by exactly one of them (OpenGL 2.1 specification, 3.5.1, p. 109) | The same: the image's edge functions are reckoned from each edge's endpoints in one order, so two triangles read opposite values on their shared edge, and one of them owns the centers on it; a clipping plane cuts a shared edge at the same point in both |
-| Each pixel of the depth image is labeled where it stands (`depth_image_octomap_updater.cpp:546-569`) | Each point at the pixel its lens takes it to, rounded, which is the pixel it was read from |
+| Each pixel of the depth image is labeled where it stands (`depth_image_octomap_updater.cpp:546-569`) | Each rectified point at its rounded pixel. Each distorted image uses the deprojected ray of each reading. |
 | Each pixel is labeled by the sensor's depth, clamped at the far plane by the depth texture (`mesh_filter_base.cpp:362-380`), against the drawn depth, a pixel with no mesh at the far plane: no deeper than near, near clip; in front of the drawn depth and before far, background; more than `shadow_threshold` behind it, shadow; at far, far clip; else, on a mesh, the mesh's label (`stereo_camera_model.cpp:144-182`) | Each point: near clip and shadow `Ignored`, background `Hit`, far clip and a mesh `CutOut` |
 | Background pixels are occupied cells; far-clip and model pixels model cells, set to the lowest log-odds with their rays clearing; the rest are dropped (`depth_image_octomap_updater.cpp:551-569`, `:613-615`; `lazy_free_space_updater.cpp:186-188`) | The map's insert of the labels (A scan) |
 
 A convex mesh that holds the camera shows it no face, each facing away, so it is not
 drawn. A mesh whose bounding sphere (`FilterMesh::bounding_sphere`), grown by the padding
 at the sphere's farthest depth from the lens's plane, lies wholly nearer than the clip of
-both drawings, wholly past the far plane, or wholly past a plane through the lens
-and an edge of the image reaches no pixel, padded or as it stands: `MeshFilter` passes it
-over before it places or pads a vertex of it.
+both drawings or wholly past the far plane reaches no pixel. On a rectified image the
+filter can also skip a sphere wholly beyond any side of the frustum.
 
-`MeshFilter` departs from MoveIt in five rules.
+`MeshFilter` departs from MoveIt in six rules.
 
+- For a distorted image, the filter samples the mesh at the deprojected rays of
+  the depth readings. Each ray and each triangle are projected into the same
+  ideal plane. Rays beyond the edges of the rectified image still count.
+  MoveIt's depth updater uses a rectified pinhole model
+  (`depth_image_octomap_updater.cpp:447-450`, `gl_renderer.cpp:112-127`).
 - A mirrored mesh, one whose URDF scale has a negative determinant, is drawn wound
   outward (`collision_geometry::filter_mesh`). geometric_shapes keeps the file's
   triangle order, so MoveIt draws such a mesh inside out, padded inward.

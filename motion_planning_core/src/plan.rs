@@ -179,10 +179,6 @@ const ON_SEGMENT_RAD: f64 = 1e-9;
 /// one rigid motion carries by some 1e-17 m.
 const ROUNDING_SLACK_M: f64 = 1e-9;
 
-/// The halvings that find where an arc of a rounded path starts and ends: a path some
-/// meters long to well under a nanometer.
-const BISECTIONS: usize = 48;
-
 /// What a plan keeps clear of: the map as it stood at `stamp`, and the objects of the
 /// planning scene.
 pub struct Scene<'a> {
@@ -697,16 +693,9 @@ pub(crate) fn check_path_until<const N: usize, const D: usize>(
     let on_run = first_failing_run(&checks, walked, ended)
         .map_err(|Ended| CheckFailure::TimeEnded)?
         .map(|(k, broken)| (k, 1, checks.fault(Place::Run(k), broken.distances)));
-    let each_its_own: Vec<usize> = (0..walked.len()).collect();
-    let on_corner = first_failing_probe(
-        &checks,
-        &RoundedPath::joint_path(&vectors(walked)),
-        &each_its_own,
-        walked,
-        ended,
-    )
-    .map_err(|Ended| CheckFailure::TimeEnded)?
-    .map(|(k, broken)| (k, 0, checks.fault(Place::Corner(k), broken.distances)));
+    let on_corner = first_failing_probe(&checks, &RoundedPath::joint_path(&vectors(walked)), ended)
+        .map_err(|Ended| CheckFailure::TimeEnded)?
+        .map(|(k, broken)| (k, 0, checks.fault(Place::Corner(k), broken.distances)));
     let first = [outside, short, on_run, on_corner]
         .into_iter()
         .flatten()
@@ -1928,15 +1917,15 @@ fn rounded_clear<const N: usize, const D: usize>(
             })
             .unzip();
         let path = RoundedPath::joint_path(&vectors(&waypoints));
-        let failing = first_failing_probe(checks, &path, &corner_of, planned, &|| is_set(stop))
+        let failing = first_failing_probe(checks, &path, &|| is_set(stop))
             .map_err(|Ended| PlanFailure::Stopped)?
-            .map(|(corner, _)| (corner, None));
+            .map(|(corner, _)| (corner_of[corner], None));
         let turning = if failing.is_some() || checks.orientations.is_empty() {
             None
         } else {
-            first_turning_arc(checks, &path, &corner_of, planned, &|| is_set(stop))
+            first_turning_arc(checks, &path, &|| is_set(stop))
                 .map_err(|Ended| PlanFailure::Stopped)?
-                .map(|(corner, turned)| (corner, Some(turned)))
+                .map(|(corner, turned)| (corner_of[corner], Some(turned)))
         };
         let Some((corner, turned)) = failing.or(turning) else {
             return Ok(waypoints);
@@ -2092,96 +2081,57 @@ fn first_turning_run<const N: usize, const D: usize>(
     Ok(None)
 }
 
-/// The waypoint of `planned` whose corner holds the first arc of `path` that does not keep
-/// its clearances as `PathChecks::advance_by_spare` walks it along the path, at the arc's
-/// lever (`Arms::lever_along`), and where the arc breaks. `ended` ends the walk before an
-/// arc.
+/// The first corner where the rounded path falls short of its clearances
+/// and where the walk of its arc breaks.
 fn first_failing_probe<const N: usize, const D: usize>(
     checks: &PathChecks<N, D>,
     path: &RoundedPath,
-    corner_of: &[usize],
-    planned: &[[f64; D]],
     ended: &dyn Fn() -> bool,
 ) -> Result<Option<(usize, Break)>, Ended> {
-    first_failing_arc(path, corner_of, planned, ended, &|from, to, share, at| {
+    first_failing_arc(path, ended, &|from, to, share, at| {
         let lever = checks.arms.lever_along(share);
-        checks
-            .advance_by_spare(from, to, lever, at, &mut |_| {})
-            .map_err(|broken| (broken.last_valid, broken))
+        checks.advance_by_spare(from, to, lever, at, &mut |_| {})
     })
 }
 
-/// The waypoint of `planned` whose corner holds the first arc of `path` along which a path
-/// orientation breaks, and where. `ended` ends the walk before an arc.
+/// The first corner where a path orientation breaks and the orientation there.
 fn first_turning_arc<const N: usize, const D: usize>(
     checks: &PathChecks<N, D>,
     path: &RoundedPath,
-    corner_of: &[usize],
-    planned: &[[f64; D]],
     ended: &dyn Fn() -> bool,
 ) -> Result<Option<(usize, Turned)>, Ended> {
-    first_failing_arc(path, corner_of, planned, ended, &|from, to, share, at| {
-        checks.orientations.walk(from, to, share, at)
+    first_failing_arc(path, ended, &|from, to, share, at| {
+        checks
+            .orientations
+            .walk(from, to, share, at)
+            .map_err(|(_, turned)| turned)
     })
 }
 
-/// A walk of an arc, as `first_failing_arc` says.
 type ArcWalk<'a, const D: usize, T> =
-    dyn Fn(f64, f64, &[f64; D], &dyn Fn(f64) -> [f64; D]) -> Result<(), (f64, T)> + 'a;
+    dyn Fn(f64, f64, &[f64; D], &dyn Fn(f64) -> [f64; D]) -> Result<(), T> + 'a;
 
-/// The waypoint of `planned` whose corner holds the first arc of `path` that `walk` fails,
-/// and what it finds. `walk` takes the positions the arc runs between, the largest share of
-/// the path's tangent each joint has on it, and the path's state at a position, and answers
-/// the position where the arc fails. `corner_of` names, for each waypoint of `path`, the
-/// waypoint of `planned` whose corner it rounds. A state on a segment of `planned` is not
-/// checked: the plan walks each run of its answer. `ended` ends the walk before an arc.
+/// Each arc runs to its tangent point on the outgoing leg. A crossing of another
+/// leg anywhere on that arc leaves its full extent to check.
 fn first_failing_arc<const D: usize, T>(
     path: &RoundedPath,
-    corner_of: &[usize],
-    planned: &[[f64; D]],
     ended: &dyn Fn() -> bool,
     walk: &ArcWalk<'_, D, T>,
 ) -> Result<Option<(usize, T)>, Ended> {
-    let length = path.length();
     let at = |s: f64| -> [f64; D] { path.at(s).as_slice().try_into().expect("a configuration") };
-    let walked = |s: f64| {
-        let q = at(s);
-        planned.windows(2).any(|w| on_segment(&q, &w[0], &w[1]))
-    };
-    for corner in 1..corner_of.len().saturating_sub(1) {
+    for (corner, from, to) in path.corner_arcs() {
         if ended() {
             return Err(Ended);
         }
-        // The arc at `corner` runs from where the path reaches the corner's waypoint to
-        // where it lies on a planned segment again, before the next waypoint.
-        let from = first_position(0.0, length, |s| path.waypoint_at(s) >= corner);
-        let next = first_position(from, length, |s| path.waypoint_at(s) > corner);
-        let to = first_position(from, next, walked);
         let share: [f64; D] = path
             .max_abs_tangent(from, to)
             .try_into()
             .expect("a share of the tangent per joint");
-        if let Err((position, found)) = walk(from, to, &share, &at) {
-            return Ok(Some((corner_of[path.waypoint_at(position)], found)));
+        if let Err(found) = walk(from, to, &share, &at) {
+            return Ok(Some((corner, found)));
         }
     }
     Ok(None)
-}
-
-/// The first position from `low` to `high` at which `holds` holds, to the rounding of
-/// bisection, for a `holds` that, once it holds, holds on to `high`; `high` when it holds
-/// nowhere before it.
-fn first_position(low: f64, high: f64, holds: impl Fn(f64) -> bool) -> f64 {
-    let (mut low, mut high) = (low, high);
-    for _ in 0..BISECTIONS {
-        let middle = (low + high) / 2.0;
-        if holds(middle) {
-            high = middle;
-        } else {
-            low = middle;
-        }
-    }
-    high
 }
 
 /// Whether `q` lies on the segment from `a` to `b`, to the rounding of the path's
@@ -2560,7 +2510,7 @@ pub(crate) mod tests {
         let answer = with_the_wrist_holding(&geometry, target, planned[0], |checks| {
             let far = Instant::now() + Duration::from_secs(3600);
             assert!(
-                first_turning_arc(checks, &rounded, &[0, 1, 2], &planned, &|| false)
+                first_turning_arc(checks, &rounded, &|| false)
                     .is_ok_and(|turning| turning.is_some()),
                 "the arc holds the orientation: nothing to repair"
             );
@@ -3185,6 +3135,34 @@ pub(crate) mod tests {
         assert_eq!(
             (repaired.clear_waypoints, repaired.fault),
             (answer.len() - 1, None)
+        );
+    }
+
+    #[test]
+    fn a_later_crossing_leaves_the_whole_rounded_corner_checked() {
+        let start = [0.0, -0.5];
+        let turn = [0.0, 0.0];
+        let stop = [0.7, 0.0];
+        let path = RoundedPath::joint_path(&vectors(&[start, turn, stop]));
+        // A right-angle blend begins one radius before the turn. The last run
+        // crosses it a quarter of the way from there to the stop. The voxel
+        // touches the gantry farther around the arc, at 60 degrees.
+        let radius =
+            control_core::path_timing::JOINT_PATH_CORNER_DEVIATION * (1.0 + 2.0_f64.sqrt());
+        let from = -start[1] - radius;
+        let x = path.at(from + (path.length() - from) / 4.0)[0];
+        let waypoints = [turn, stop, stop, [0.7, -0.5], [x, -0.5], [x, 0.5]];
+        let block = [[0.125, -0.045, 0.0]];
+        let check = gantry_check(start, &waypoints, &block, &|| false).expect("a path check");
+        assert!(
+            matches!(
+                check.fault,
+                Some(PathFault::Clearance {
+                    place: Place::Corner(1),
+                    ..
+                })
+            ),
+            "{check:?}"
         );
     }
 

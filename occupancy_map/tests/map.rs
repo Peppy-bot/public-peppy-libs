@@ -387,7 +387,6 @@ fn a_scan_reads_each_point_as_a_return_or_no_return_at_the_range(tc: TestCase) {
     }
 }
 
-/// The scan of `points` a sensor at `sensor` reads out to `max_range_m`.
 /// Inserts `scan` into `map` together with `clearing`, more points in the scan's sensor
 /// frame that clear and mark nothing, from the readings of both.
 fn insert_clearing(
@@ -405,6 +404,28 @@ fn insert_clearing(
     map.insert_clearing(scan.frame, scan.sensor.position(), &readings, &clearing)
 }
 
+#[test]
+fn a_scan_reports_whether_it_reaches_a_voxel_of_the_map() {
+    let frame = frame();
+    let mut map = map();
+    let mut observed = |sensor, points: &[[f32; 3]]| {
+        map.insert(&scan_of(&frame, sensor, points, RANGE_M), None)
+            .expect("a scan in the map's frame")
+    };
+    let outside = Transform::new([EDGE_M + 1.0; 3], Transform::IDENTITY.orientation())
+        .expect("a finite pose");
+    assert!(!observed(Transform::IDENTITY, &[]));
+    assert!(!observed(Transform::IDENTITY, &[[f32::NAN; 3]]));
+    assert!(!observed(outside, &[[0.0, 0.0, 0.5]]));
+    // A ray crossing the map still observes it once every miss has saturated.
+    for _ in 0..10 {
+        assert!(observed(Transform::IDENTITY, &[[0.0, 0.0, 4.0]]));
+    }
+    assert!(observed(Transform::IDENTITY, &[[0.0, 0.0, 0.5]]));
+    assert!(!observed(Transform::IDENTITY, &[]));
+}
+
+/// The scan of `points` a sensor at `sensor` reads out to `max_range_m`.
 fn scan_of<'a>(
     frame: &'a FrameName,
     sensor: Transform,
@@ -672,7 +693,7 @@ fn each_voxel_takes_the_strongest_update_of_a_scan_once(tc: TestCase) {
     if clears {
         insert_clearing(&mut map, &scan, &clearing)
     } else {
-        map.insert(&scan, Some(&cut))
+        map.insert(&scan, Some(&cut)).map(|_| ())
     }
     .expect("a scan in the map's frame");
 

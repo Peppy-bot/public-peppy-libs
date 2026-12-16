@@ -470,6 +470,21 @@ impl RoundedPath {
         )
     }
 
+    /// The waypoint index and the start and end distances along the path
+    /// of each rounded corner, in traversal order.
+    pub fn corner_arcs(&self) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
+        self.pieces
+            .iter()
+            .filter(|placed| matches!(placed.piece, Piece::Arc { .. }))
+            .map(|placed| {
+                (
+                    self.waypoints[placed.point],
+                    placed.start_at,
+                    placed.start_at + placed.piece.length(),
+                )
+            })
+    }
+
     /// The largest share of the path's unit tangent each component has
     /// anywhere on the pieces that the positions from `from` to `to` touch, 0
     /// for each where they touch none. A planner bounds how far a point moves

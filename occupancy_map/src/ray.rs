@@ -34,9 +34,9 @@ pub(crate) fn walk_ray(
     let norm_sq =
         direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2];
     let length = f64::from(norm_sq).sqrt() as f32;
-    // A squared norm that underflows leaves no direction to walk: the ray has
-    // run its length in its origin's voxel. OctoMap's walk has no exit here.
-    if length == 0.0 {
+    // A squared norm that underflows or overflows leaves no usable direction.
+    // Only the origin is certain to be on the ray before its endpoint.
+    if length == 0.0 || !length.is_finite() {
         return;
     }
     let direction = direction.map(|d| d / length);
@@ -163,6 +163,17 @@ mod tests {
     fn a_ray_of_a_length_that_rounds_to_zero_ends_at_its_origin() {
         let ray = crossed(size(), [-1e-30, -1e-30, 0.0], [1e-30, 1e-30, 0.0]);
         assert_eq!(ray, [Key([-1, -1, 0])]);
+    }
+
+    #[test]
+    fn a_ray_whose_squared_length_overflows_stops_after_its_origin() {
+        // Large voxels keep both finite endpoints inside the tree.
+        let size = VoxelSize::new(PositiveFinite::parse(1e19).unwrap());
+        let mut visited = None;
+        walk_ray(size, [0.0; 3], [3e19, 0.0, 0.0], |key| {
+            assert_eq!(visited.replace(key), None);
+        });
+        assert_eq!(visited, Some(Key([0; 3])));
     }
 
     // A ray with an end outside the tree crosses no voxel, as OctoMap's walk refuses

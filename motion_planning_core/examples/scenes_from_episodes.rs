@@ -17,14 +17,11 @@
 //!
 //! - The boxes: the occupied voxels of the map that the episode's depth frames build at the
 //!   planner's voxel size, bounds and range, adjacent voxels along x joined into one box.
-//!   The example takes the frames in the order of their stamps, each but one stamped within
-//!   the planner's frame interval after the last one it took and one stamped where the
-//!   limb_states do not reach, and inserts each with the robot cut out where the
-//!   limb_states put it at the frame's stamp: both arms, the fingers at the grippers'
-//!   openings and the body, by the mesh filter at the planner's settings and the clipping
-//!   planes of the camera's depth range. An episode holds the frames that the planner's
-//!   map took in between the recording's clear of the map and its plan request, so the map
-//!   holds the frames the planner planned on.
+//!   The example reads frames in stamp order. Only a frame that updates a voxel,
+//!   including one that only clears space, starts the planner's next frame interval.
+//!   Each frame needs limb_states at its stamp. The mesh filter uses those measurements
+//!   to cut out both arms, the fingers at the grippers' openings and the body, at the
+//!   planner's settings and the clipping planes of the camera's depth range.
 //! - The start: the measured start, each joint outside a limit of the scenario's arm by no
 //!   more than the planner's start tolerance moved onto it (`start_inside_limits`). The
 //!   arm planning kind refuses any start outside a limit, so an episode whose start lies
@@ -638,7 +635,7 @@ fn map_of_episode(planner: &Planner, robot: &Robot, episode: &Episode) -> (Voxel
         let points = camera
             .points(&bytes)
             .unwrap_or_else(|e| panic!("the samples {}: {e}", samples.display()));
-        insert_cut_out(
+        let observed = insert_cut_out(
             &mut map,
             &Scan {
                 frame: &root,
@@ -651,8 +648,10 @@ fn map_of_episode(planner: &Planner, robot: &Robot, episode: &Episode) -> (Voxel
             planner.mesh_filter(&episode.camera),
         )
         .expect("the map and every scan stand in the robot frame");
-        last_taken = Some(*at);
-        taken += 1;
+        if observed {
+            last_taken = Some(*at);
+            taken += 1;
+        }
     }
     (map, taken)
 }
@@ -672,7 +671,7 @@ fn scene_of(
         return Err(Dropped {
             reason: "no_depth_frame",
             detail: format!(
-                "none of its {} frames is stamped where its limb_states reach",
+                "none of its {} frames updates the map with joint measurements at its stamp",
                 episode.frames.len()
             ),
         });

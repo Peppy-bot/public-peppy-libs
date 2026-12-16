@@ -12,7 +12,7 @@
 //! from the padding's offset short of its least depth, 1 cm from the lens at the nearest,
 //! and refuse a least depth at or past the most; and the map inserts the labels.
 
-use camera_core::pinhole::{Intrinsics, Pinhole};
+use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
 use collision_geometry::shapes::Shape;
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
@@ -642,16 +642,18 @@ fn the_map_inserts_the_filter_s_labels() {
         )
         .expect("a valid map");
         let point = on_axis(depth).map(|c| c as f32);
-        map.insert(
-            &Scan {
-                frame: &frame,
-                sensor: Transform::IDENTITY,
-                points: &[point],
-                max_range_m: PositiveFinite::parse(3.0).expect("positive"),
-            },
-            Some(&filter),
-        )
-        .expect("the map's frame");
+        let observed = map
+            .insert(
+                &Scan {
+                    frame: &frame,
+                    sensor: Transform::IDENTITY,
+                    points: &[point],
+                    max_range_m: PositiveFinite::parse(3.0).expect("positive"),
+                },
+                Some(&filter),
+            )
+            .expect("the map's frame");
+        assert_eq!(observed, map.known().next().is_some());
         map
     };
     assert_eq!(inserted(0.8).occupied().count(), 1, "the hit");
@@ -678,4 +680,53 @@ fn scaled_padding_crossing_the_near_plane_keeps_the_background_visible() {
         ),
         [PointLabel::CutOut, PointLabel::Hit]
     );
+}
+
+// The box isolates the lens correction at the edge of a 640 x 360 image.
+// With zero padding the ray alone decides whether the box covers a reading.
+#[test]
+fn a_depth_ray_and_the_mesh_it_sees_use_the_same_projection() {
+    let frame = FrameName::parse("camera").unwrap();
+    let shape = Shape::cuboid([0.014, 0.014, 0.020]).unwrap();
+    let focal = 369.0547;
+    for (model, k, u) in [
+        ("plumb_bob", 0.2, 580.0),
+        ("inverse_plumb_bob", -0.2, 580.0),
+        // These measured rays cross the ideal image plane beyond its right edge.
+        ("plumb_bob", -0.2, 615.0),
+        ("inverse_plumb_bob", 0.2, 625.0),
+    ] {
+        let lens = Pinhole::parse(&Intrinsics {
+            width: 640,
+            height: 360,
+            fx: focal,
+            fy: focal,
+            cx: 319.5,
+            cy: 179.5,
+            distortion_model: model,
+            distortion: &[k, 0.0, 0.0, 0.0, 0.0],
+        })
+        .unwrap();
+        let point = |column, z| lens.deproject(column, 180.0, z, DepthModel::Z);
+        let [x, y, _] = point(u, 1.0);
+        let points = [point(u, 1.0), point(320.0, 1.0), point(u, 1.1)].map(|p| p.map(|v| v as f32));
+        let labels = |at: f64| {
+            let meshes = [DrawnMesh {
+                mesh: shape.filter_mesh(),
+                pose: Isometry3::translation(at, y, 1.005),
+            }];
+            MeshFilter::new(&frame, &lens, &meshes, settings_padded(0.0, 0.0))
+                .labels(&Transform::IDENTITY, &points)
+        };
+        assert_eq!(
+            labels(x),
+            [PointLabel::CutOut, PointLabel::Hit, PointLabel::Ignored],
+            "{model}, column {u}"
+        );
+        assert_eq!(
+            labels((u - 319.5) / focal),
+            [PointLabel::Hit; 3],
+            "{model}, column {u}"
+        );
+    }
 }

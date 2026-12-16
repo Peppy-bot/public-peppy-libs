@@ -187,14 +187,15 @@ fn chain_meshes<'a, const N: usize>(chain: &PosedChain<'a, N>) -> Vec<DrawnMesh<
 /// Inserts `scan`, the points of a depth frame in the camera's optical frame, into `map`
 /// with `robot` cut out by MoveIt's mesh filter at `settings`, drawn into the image of the
 /// depth stream of lens `lens`, the robot's URDF root at the origin of the scan's frame. A
-/// scan in another frame than the map's is refused.
+/// scan in another frame than the map's is refused. Returns whether at least one
+/// voxel received an update, including a ray that only clears space.
 pub fn insert_cut_out(
     map: &mut VoxelMap,
     scan: &Scan,
     lens: &Pinhole,
     robot: &RobotMeshes,
     settings: MeshFilterSettings,
-) -> Result<(), InsertError> {
+) -> Result<bool, InsertError> {
     let filter = MeshFilter::new(scan.frame, lens, &robot.meshes, settings);
     map.insert(scan, Some(&filter))
 }
