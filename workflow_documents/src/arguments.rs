@@ -216,7 +216,7 @@ pub fn given_start_stage(start_stage: Option<&str>) -> Result<Option<&str>, Refu
     if start_stage.is_some_and(str::is_empty) {
         return Err(Refusal::new(
             At::field("start_stage"),
-            "is empty, a placeholder; leave it out to start at the first stage",
+            "is empty: leave it out to start at the first stage",
         ));
     }
     Ok(start_stage)
@@ -446,7 +446,7 @@ mod tests {
         };
         assert_eq!(
             texts(RunConfig::of_arguments(&workflow, &arguments).unwrap_err()),
-            ["start_stage: is empty, a placeholder; leave it out to start at the first stage"]
+            ["start_stage: is empty: leave it out to start at the first stage"]
         );
     }
 
@@ -458,7 +458,7 @@ mod tests {
         }
         assert_eq!(
             given_start_stage(Some("")).unwrap_err().to_string(),
-            "start_stage: is empty, a placeholder; leave it out to start at the first stage"
+            "start_stage: is empty: leave it out to start at the first stage"
         );
     }
 
