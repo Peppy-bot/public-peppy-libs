@@ -12,7 +12,8 @@ const OVERDUE_AFTER_PERIODS: u32 = 2;
 
 /// The steps of a loop that commands its hardware to the newest setpoint of a
 /// stream, timed on the machine's clock. Each setpoint steps the loop as it
-/// arrives, so the hardware gets it once. With no setpoint for two periods,
+/// arrives, so the hardware gets it once. Of several that arrive during one
+/// step, the hardware gets the newest. With no setpoint for two periods,
 /// the loop steps every period until the next one arrives, so it goes on
 /// reading its hardware while nothing streams.
 #[derive(Debug)]
