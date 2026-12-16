@@ -233,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn every_arm_has_its_ready_home_and_start_postures_and_gripper_ends_at_joint_limits() {
+    fn every_arm_has_its_ready_and_home_postures_and_gripper_ends_at_joint_limits() {
         for bundled in models() {
             let description = bundled.description();
             for arm in description.arms() {
@@ -243,11 +243,7 @@ mod tests {
                     bundled.id(),
                     arm.name
                 );
-                for posture in [
-                    crate::states::READY,
-                    crate::states::HOME,
-                    crate::states::START,
-                ] {
+                for posture in [crate::states::READY, crate::states::HOME] {
                     let values = description
                         .state(&arm.name, posture)
                         .unwrap_or_else(|unknown| panic!("{}: {unknown}", bundled.id()));

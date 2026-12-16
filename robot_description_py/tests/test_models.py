@@ -1,6 +1,8 @@
 """The bundled models from Python: each by its id, its files, and the files
 written to disk for a reader that takes them from there."""
 
+import xml.etree.ElementTree as ET
+
 import pytest
 
 import robot_description_py
@@ -44,10 +46,13 @@ def test_written_files_are_the_models_files(tmp_path):
 
 
 def test_the_state_names_are_the_ones_the_srdf_gives():
-    assert (
-        robot_description_py.READY,
-        robot_description_py.HOME,
-        robot_description_py.START,
-        robot_description_py.PARK,
-    ) == ("ready", "home", "start", "park")
-    assert (robot_description_py.CLOSED, robot_description_py.OPEN) == ("closed", "open")
+    arm = (robot_description_py.READY, robot_description_py.HOME, robot_description_py.PARK)
+    gripper = (robot_description_py.CLOSED, robot_description_py.OPEN)
+    assert arm == ("ready", "home", "park")
+    assert gripper == ("closed", "open")
+    names = {
+        state.attrib["name"]
+        for bundled in models()
+        for state in ET.fromstring(bundled.srdf).findall("group_state")
+    }
+    assert names == {*arm, *gripper}
