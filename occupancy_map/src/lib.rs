@@ -21,10 +21,10 @@
 //!   ([`KnownColumn`]), and `clear_columns`, which clears every voxel of a
 //!   column, and the map `recentered` over other bounds, keeping the voxels
 //!   both hold.
-//! - [`MeshFilter`]: MoveIt's mesh filter, which draws the robot's meshes and
-//!   the collision objects' into a depth frame's image, each vertex moved out
-//!   by a padding, and labels each point of the frame against the depth drawn
-//!   at its pixel ([`MeshFilterSettings`], [`DrawnMesh`]).
+//! - [`MeshFilter`] draws the robot and collision objects with and without
+//!   padding. It labels each point using the nearest occluder and the
+//!   interval covered by close padding at its pixel
+//!   ([`MeshFilterSettings`], [`DrawnMesh`]).
 //! - [`depth_points`]: the points a z16 depth frame reads, from the rays of
 //!   its stream's pixels, which the caller makes one time from the stream's
 //!   pinhole model.

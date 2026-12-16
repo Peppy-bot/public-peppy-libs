@@ -8,19 +8,19 @@
 //! - Each mesh is drawn with and without padding. Only faces toward the camera are
 //!   visible (`mesh_filter_base.cpp:314-337`). Both drawings keep the portion closer
 //!   than the near plane at that plane. MoveIt clips it away (`gl_renderer.cpp:121`).
-//! - Padding close to the lens can project far outside the robot's outline. Each
-//!   pixel keeps its cutout interval separately so the padding filters nearby robot
-//!   returns while the rest of the drawing determines what lies in shadow.
-//! - Each point is labeled by its depth along the camera's axis against the depth drawn
-//!   at its pixel, a pixel with no mesh standing at the far plane, as the filter shader
-//!   labels a pixel (`stereo_camera_model.cpp:144-182`), a depth past the far plane read
-//!   at it as the depth texture clamps it (`mesh_filter_base.cpp:362-380`): no deeper
-//!   than the near plane, ignored; in front of the drawn depth and of the far plane, a
-//!   hit; deeper than the drawn depth by more than `shadow_threshold`, in its shadow and
-//!   ignored; else at the far plane or on a mesh, cut out. The map inserts a hit as an
-//!   occupied cell, a point cut out as a model cell, and ignores the rest, as the depth
-//!   image updater does (`depth_image_octomap_updater.cpp:551-569`,
-//!   `lazy_free_space_updater.cpp:186-188`).
+//! - A padded face below `near + min(padding_offset, shadow_threshold)` before
+//!   clamping covers a cutout interval from its clamped depth through one shadow
+//!   threshold behind it. Each pixel keeps the union of these intervals. Its nearest
+//!   other face, padded or unpadded, is the occluder, defaulting to the far plane.
+//! - The filter caps each point's depth along the camera axis at the far plane
+//!   (`mesh_filter_base.cpp:362-380`). As in MoveIt's shader
+//!   (`stereo_camera_model.cpp:144-182`), it ignores readings at or before the near
+//!   plane and those more than `shadow_threshold` behind the occluder. Of the rest,
+//!   it cuts out readings on or behind the occluder or in the close padding's
+//!   interval. All other readings are hits.
+//! - Within range, the map applies hit updates to voxels unless a cutout clears them
+//!   (`depth_image_octomap_updater.cpp:551-569`, `lazy_free_space_updater.cpp:186-188`).
+//!   Ignored readings leave the map unchanged.
 //!
 //! The image is the depth stream's, drawn as MoveIt's renderer draws it
 //! (`gl_renderer.cpp:112-127`): through the lens's focal lengths and center alone, each
@@ -383,10 +383,10 @@ impl<'a> MeshFilter<'a> {
         }
     }
 
-    /// The label of `point`, of the camera's optical frame, against `depths`, as the
-    /// filter shader labels its pixel: its depth past the far plane read at it, as the
-    /// depth texture clamps a sensor's depth, and a pixel with no mesh at the far plane, as
-    /// the depth buffer clears. The shader's far clip and model labels are both cut out.
+    /// Labels a point in the camera's optical frame. The pixel's occluder determines
+    /// whether the point lies in shadow. Close padding can cut out a point in front
+    /// of that occluder. A pixel with neither an occluder nor close padding gives a
+    /// hit between the clipping planes and a cutout at or beyond the far plane.
     fn label(&self, depths: &[Pixel], point: [f64; 3]) -> PointLabel {
         let MeshFilterSettings {
             near,
