@@ -255,6 +255,49 @@ fn a_point_behind_a_face_whose_padding_the_near_plane_cuts_is_cut_out() {
     );
 }
 
+#[test]
+fn near_padding_filters_close_returns_and_preserves_the_scene_beyond_it() {
+    let (lens, frame) = (lens(), FrameName::parse("camera").unwrap());
+    let mount = Shape::cuboid([0.06; 3]).unwrap();
+    let arm = Shape::cuboid([0.2; 3]).unwrap();
+    // Only the padding of the two mounts covers the center ray, at 55 and 95 mm.
+    // The arm behind them covers it at 515 mm padded and 550 mm unpadded.
+    let mut meshes = [
+        DrawnMesh {
+            mesh: mount.filter_mesh(),
+            pose: Isometry3::translation(0.06, 0.0, 0.12),
+        },
+        DrawnMesh {
+            mesh: mount.filter_mesh(),
+            pose: Isometry3::translation(-0.06, 0.0, 0.16),
+        },
+        DrawnMesh {
+            mesh: arm.filter_mesh(),
+            pose: Isometry3::translation(0.0, 0.0, 0.65),
+        },
+    ];
+    let settings = settings_of([0.04, 10.0], 0.1, 0.06, 0.0);
+    let points = [0.05, 0.07, 0.11, 0.17, 0.35, 0.55, 0.72].map(|z| [0.0, 0.0, z]);
+    let check = |meshes: &[DrawnMesh]| {
+        let filter = MeshFilter::new(&frame, &lens, meshes, settings);
+        assert_eq!(
+            filter.labels(&Transform::IDENTITY, &points),
+            [
+                PointLabel::Hit,
+                PointLabel::CutOut,
+                PointLabel::CutOut,
+                PointLabel::CutOut,
+                PointLabel::Hit,
+                PointLabel::CutOut,
+                PointLabel::Ignored
+            ]
+        );
+    };
+    check(&meshes);
+    meshes.reverse();
+    check(&meshes);
+}
+
 // For any box on the axis 1 cm or more from the lens, any padding, shadow threshold and
 // clipping planes, a point on the axis inside the box, past the near plane and short of
 // the far one, is never a hit: the part of the box nearer than the near plane stands on
@@ -620,4 +663,19 @@ fn the_map_inserts_the_filter_s_labels() {
     );
     assert!(cut.known().count() > 1, "the point cut out cleared nothing");
     assert_eq!(inserted(1.0).known().count(), 0, "the point ignored");
+}
+
+#[test]
+fn scaled_padding_crossing_the_near_plane_keeps_the_background_visible() {
+    let cube = Shape::cuboid([0.06; 3]).unwrap();
+    let pose = Isometry3::translation(0.034, 0.0, 0.331);
+    assert_eq!(
+        labels_of(
+            &cube,
+            pose,
+            settings_padded(0.0, 10.0),
+            &[on_axis(0.31), on_axis(0.55)]
+        ),
+        [PointLabel::CutOut, PointLabel::Hit]
+    );
 }

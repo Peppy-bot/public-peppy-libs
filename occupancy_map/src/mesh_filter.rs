@@ -5,13 +5,12 @@
 //! - Each vertex of each mesh moves along its normal by the padding: `padding_offset`,
 //!   plus `padding_scale` times 0.125 / (525 * 0.075) times the square of the vertex's
 //!   depth (`stereo_camera_model.cpp:51` and `:122-124`, `mesh_filter_base.cpp:326-328`).
-//! - The triangles that face the camera are drawn at each pixel they cover, between the
-//!   near and the far clipping plane, the nearest kept (`mesh_filter_base.cpp:314-337`):
-//!   a convex mesh that holds the camera shows it no face.
-//! - Each mesh is also drawn as it stands, unpadded, its part nearer than the near plane
-//!   on the plane, and each pixel keeps the nearer depth of the two drawings: a reading
-//!   behind a part of the robot nearer than the plane is the robot, whatever depth the
-//!   camera gives it. MoveIt clips that part away (`gl_renderer.cpp:121`).
+//! - Each mesh is drawn with and without padding. Only faces toward the camera are
+//!   visible (`mesh_filter_base.cpp:314-337`). Both drawings keep the portion closer
+//!   than the near plane at that plane. MoveIt clips it away (`gl_renderer.cpp:121`).
+//! - Padding close to the lens can project far outside the robot's outline. Each
+//!   pixel keeps its cutout interval separately so the padding filters nearby robot
+//!   returns while the rest of the drawing determines what lies in shadow.
 //! - Each point is labeled by its depth along the camera's axis against the depth drawn
 //!   at its pixel, a pixel with no mesh standing at the far plane, as the filter shader
 //!   labels a pixel (`stereo_camera_model.cpp:144-182`), a depth past the far plane read
@@ -30,7 +29,7 @@
 //! of them, as GL rasterizes polygons (OpenGL 2.1 specification, 3.5.1). A point's pixel is
 //! the one the lens takes it to ([`Pinhole::project`]), the depth image's pixel that the
 //! point was read from. A mesh whose bounding sphere, grown by the most padding a vertex
-//! in it takes, lies wholly nearer than the clips of both drawings, wholly past the far
+//! in it takes, lies wholly nearer than the clip of both drawings, wholly past the far
 //! plane, or wholly beside the image changes no pixel, and is passed over before its
 //! vertices are placed.
 
@@ -54,11 +53,9 @@ const STEREO_PADDING_PER_M2: f64 = 0.125 / (525.0 * 0.075);
 /// (`gl_renderer.cpp:112-127`).
 const PIXEL_CENTER: f64 = 0.5;
 
-/// The depth, as a fraction of the near plane's, at which the drawing of a mesh as it
-/// stands clips it: the projection of a corner grows without bound as the corner nears the
-/// lens's plane. The part of the mesh from that depth to the near plane is drawn on the
-/// near plane.
-const STANDING_CLIP_OF_NEAR: f64 = 0.01;
+/// Both drawings clip at this fraction of the near depth. A vertex at the lens plane
+/// has unbounded projection. Faces between the clip and the near plane stand on it.
+const CLIP_OF_NEAR: f64 = 0.01;
 
 /// The share of a mesh's extent, its bounding sphere's grown radius plus the distances of
 /// its center from the camera and from the origin of the mesh's own frame, by which
@@ -135,11 +132,9 @@ impl MeshFilterSettings {
     /// The settings of a depth stream that reports the depths from `least_depth` to
     /// `most_depth`, the minimum and the maximum distance before lack of visibility, as
     /// MoveIt's perception tutorial defines the clipping planes. The far plane is
-    /// `most_depth`. The near plane lies `padding_offset` short of `least_depth`, so the
-    /// robot padded where the camera first reads it is drawn whole, as MoveIt's practice
-    /// sets the near clipping plane shorter than the camera's minimum range, and lies
-    /// 1 cm from the lens at the nearest. Refused for a `least_depth`
-    /// at or past `most_depth`, and for a near plane at or past the far one.
+    /// `most_depth`. The near plane lies `padding_offset` short of `least_depth`, at least
+    /// 1 cm from the lens. Refused for a `least_depth` at or past `most_depth`, and for a
+    /// near plane at or past the far one.
     pub fn for_depth_range(
         least_depth: NonNegativeFinite,
         most_depth: PositiveFinite,
@@ -168,10 +163,44 @@ impl MeshFilterSettings {
         self.padding_scale * STEREO_PADDING_PER_M2 * depth * depth + self.padding_offset
     }
 
-    /// The depth at which the drawing of a mesh as it stands clips it.
-    fn standing_clip(&self) -> f64 {
-        self.near * STANDING_CLIP_OF_NEAR
+    /// The closest depth projected onto the image.
+    fn clip_depth(&self) -> f64 {
+        self.near * CLIP_OF_NEAR
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pixel {
+    occluder: f64,
+    first_padding: f64,
+    last_padding: f64,
+}
+
+impl Pixel {
+    const EMPTY: Self = Self {
+        occluder: f64::INFINITY,
+        first_padding: f64::INFINITY,
+        last_padding: f64::NEG_INFINITY,
+    };
+
+    fn record(&mut self, depth: f64, drawing: Drawing, settings: MeshFilterSettings) {
+        // Within one shadow threshold of the near plane the cutout intervals
+        // overlap, so their two extremes represent the exact union at this pixel.
+        let band = settings.padding_offset.min(settings.shadow_threshold);
+        let drawn = depth.max(settings.near);
+        if matches!(drawing, Drawing::Padded) && depth < settings.near + band {
+            self.first_padding = self.first_padding.min(drawn);
+            self.last_padding = self.last_padding.max(drawn);
+        } else {
+            self.occluder = self.occluder.min(drawn);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Drawing {
+    Unpadded,
+    Padded,
 }
 
 /// A mesh the filter draws, placed in the filter's frame.
@@ -207,12 +236,9 @@ impl<'a> MeshFilter<'a> {
         }
     }
 
-    /// The depth along the camera's axis of the nearest mesh drawn at each pixel, row by
-    /// row from the top left, infinite where none is: each mesh padded, between the
-    /// clipping planes, and as it stands, its part nearer than the near plane on the plane.
-    /// The camera stands at `sensor`, its optical frame in the filter's frame. A mesh out of
-    /// view ([`Self::out_of_view`]) is passed over before its vertices are placed.
-    fn draw(&self, sensor: &Transform) -> Vec<f64> {
+    /// The nearest occluder and span of close padding at each pixel, in row order, with the
+    /// camera's optical frame at `sensor` in the filter's frame.
+    fn draw(&self, sensor: &Transform) -> Vec<Pixel> {
         let to_camera = Isometry3::from(sensor).inverse();
         let in_view = self
             .meshes
@@ -225,9 +251,8 @@ impl<'a> MeshFilter<'a> {
     /// Whether the bounding sphere of `mesh`, placed in the camera's optical frame by
     /// `into_camera`, keeps both drawings of the mesh off every pixel: the sphere, grown by
     /// the most padding a vertex in it takes and by [`ROUNDING_SLACK`], lies wholly nearer
-    /// than the clip of the drawing as it stands, the nearer clip of the two, wholly past
-    /// the far plane, or wholly on the outer side of a plane through the lens and an edge of
-    /// the image.
+    /// than the clip of both drawings, wholly past the far plane, or wholly on the outer
+    /// side of a plane through the lens and an edge of the image.
     ///
     /// The bound: of a sphere of center `c` and radius `r`, a vertex lies within `r` of `c`,
     /// at a depth within `|c.z| + r` of 0. It moves along a normal of length 1 or 0 by the
@@ -253,21 +278,18 @@ impl<'a> MeshFilter<'a> {
         let beside_the_image = toward_the_image
             .iter()
             .any(|normal| normal.dot(&placed.coords) < -reach * normal.norm());
-        placed.z + reach < self.settings.standing_clip()
+        placed.z + reach < self.settings.clip_depth()
             || placed.z - reach > self.settings.far
             || beside_the_image
     }
 
-    /// The depth along the camera's axis of the nearest of `meshes` drawn at each pixel, as
-    /// [`Self::draw`] draws it, each mesh placed in the camera's optical frame by its
-    /// isometry.
+    /// Draws the meshes placed in the camera's optical frame.
     fn draw_meshes<'m>(
         &self,
         meshes: impl Iterator<Item = (&'m FilterMesh, Isometry3<f64>)>,
-    ) -> Vec<f64> {
+    ) -> Vec<Pixel> {
         let mut depths =
-            vec![f64::INFINITY; self.lens.width() as usize * self.lens.height() as usize];
-        let standing_clip = self.settings.standing_clip();
+            vec![Pixel::EMPTY; self.lens.width() as usize * self.lens.height() as usize];
         for (mesh, into_camera) in meshes {
             let standing: Vec<Point3<f64>> = mesh
                 .vertices()
@@ -286,34 +308,36 @@ impl<'a> MeshFilter<'a> {
                 .collect();
             for triangle in mesh.triangles() {
                 let corners_of = |at: &[Point3<f64>]| triangle.map(|vertex| at[vertex as usize]);
-                self.draw_triangle(&corners_of(&padded), self.settings.near, &mut depths);
-                self.draw_triangle(&corners_of(&standing), standing_clip, &mut depths);
+                self.draw_triangle(&corners_of(&padded), Drawing::Padded, &mut depths);
+                self.draw_triangle(&corners_of(&standing), Drawing::Unpadded, &mut depths);
             }
         }
         depths
     }
 
-    /// Keeps at each pixel of `depths` that the triangle `corners` covers, where it faces
-    /// the camera, the nearer of its depth there and the one held: the triangle clipped at
-    /// depth `clip_at` and at the far plane, the part nearer than the near plane on it.
-    fn draw_triangle(&self, corners: &[Point3<f64>; 3], clip_at: f64, depths: &mut [f64]) {
+    /// Clips a camera-facing triangle and draws its surviving polygon as a fan.
+    fn draw_triangle(&self, corners: &[Point3<f64>; 3], drawing: Drawing, depths: &mut [Pixel]) {
         let [a, b, c] = corners;
         let normal = (b - a).cross(&(c - a));
         if normal.dot(&a.coords) >= 0.0 {
             return;
         }
-        let clipped = clip(corners, clip_at, self.settings.far);
+        let clipped = clip(corners, self.settings.clip_depth(), self.settings.far);
         let clipped = clipped.corners();
         for k in 1..clipped.len().saturating_sub(1) {
             let fan = [clipped[0], clipped[k], clipped[k + 1]];
-            self.fill(&fan, &normal, depths);
+            self.fill(&fan, &normal, drawing, depths);
         }
     }
 
-    /// Keeps at each pixel of `depths` whose center the triangle `corners`, of plane
-    /// normal `normal` facing the camera, covers the nearer of its depth there, on the near
-    /// plane at the nearest, and the one held.
-    fn fill(&self, corners: &[Point3<f64>; 3], normal: &Vector3<f64>, depths: &mut [f64]) {
+    /// Records the depth along each covered pixel's center ray, clamped at the near plane.
+    fn fill(
+        &self,
+        corners: &[Point3<f64>; 3],
+        normal: &Vector3<f64>,
+        drawing: Drawing,
+        depths: &mut [Pixel],
+    ) {
         let lens = self.lens.intrinsics();
         let (width, height) = (i64::from(lens.width), i64::from(lens.height));
         let pixels = corners.map(|corner| {
@@ -353,9 +377,8 @@ impl<'a> MeshFilter<'a> {
                 if along >= 0.0 {
                     continue;
                 }
-                let depth = (toward / along).max(self.settings.near);
                 let index = (v * width + u) as usize;
-                depths[index] = depths[index].min(depth);
+                depths[index].record(toward / along, drawing, self.settings);
             }
         }
     }
@@ -364,7 +387,7 @@ impl<'a> MeshFilter<'a> {
     /// filter shader labels its pixel: its depth past the far plane read at it, as the
     /// depth texture clamps a sensor's depth, and a pixel with no mesh at the far plane, as
     /// the depth buffer clears. The shader's far clip and model labels are both cut out.
-    fn label(&self, depths: &[f64], point: [f64; 3]) -> PointLabel {
+    fn label(&self, depths: &[Pixel], point: [f64; 3]) -> PointLabel {
         let MeshFilterSettings {
             near,
             far,
@@ -375,18 +398,20 @@ impl<'a> MeshFilter<'a> {
             return PointLabel::Ignored;
         }
         let depth = point[2].min(far);
-        let drawn = self
+        let pixel = self
             .lens
             .project(point)
             .and_then(|(u, v)| self.index_of(u.round(), v.round()))
-            .map_or(f64::INFINITY, |index| depths[index]);
-        let behind = depth - drawn.min(far);
-        if behind < 0.0 && depth < far {
-            PointLabel::Hit
-        } else if behind > shadow_threshold {
+            .map_or(Pixel::EMPTY, |index| depths[index]);
+        let behind = depth - pixel.occluder.min(far);
+        if behind > shadow_threshold {
             PointLabel::Ignored
-        } else {
+        } else if behind >= 0.0
+            || (depth >= pixel.first_padding && depth - pixel.last_padding <= shadow_threshold)
+        {
             PointLabel::CutOut
+        } else {
+            PointLabel::Hit
         }
     }
 
@@ -850,9 +875,8 @@ mod tests {
     // padding at the sphere's farthest depth: the drawing passes it over before it places or
     // pads a vertex of it. By 1 cm less, it is in view. Past the far plane, at a padding
     // scale of 10, the padding at the sphere's center's depth falls 2.3 cm short of that
-    // bound. Unpadded, a box of 1 mm 1 mm from the lens, nearer than the clip of the drawing
-    // as it stands, is out of view, and one 10 cm out, which that drawing draws on the near
-    // plane, is in view.
+    // bound. Without padding a 1 mm box 1 mm from the lens falls outside the clip.
+    // At 10 cm both drawings put it on the near plane.
     #[test]
     fn a_mesh_behind_the_lens_beside_the_image_or_past_the_far_plane_is_out_of_view() {
         let (near, far, shadow, offset, scale) = (0.3, 5.0, 0.04, 0.02, 10.0);
@@ -897,7 +921,7 @@ mod tests {
         let (speck_side, speck_depth) = (0.001, 0.001);
         let speck = Shape::cuboid([speck_side; 3]).expect("a box");
         assert!(
-            speck_depth + speck_side / 2.0 * 3.0_f64.sqrt() < unpadded.standing_clip(),
+            speck_depth + speck_side / 2.0 * 3.0_f64.sqrt() < unpadded.clip_depth(),
             "the speck lies nearer than the clip"
         );
         assert!(is_out_of_view(&speck, on_axis(speck_depth), unpadded));
