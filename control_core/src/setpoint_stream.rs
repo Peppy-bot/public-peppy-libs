@@ -1,10 +1,7 @@
-//! A setpoint stream: the latest setpoint, published on a fixed interval
-//! until cancelled.
+//! A setpoint stream: the latest setpoint, published at each step of the
+//! caller's steps until cancelled.
 
 use std::future::Future;
-use std::time::Duration;
-
-use tokio::time::MissedTickBehavior;
 
 use crate::latched_log::LatchedLog;
 
@@ -17,34 +14,26 @@ pub trait SetpointSink {
     fn send(&self, message: Self::Message) -> impl Future<Output = Result<(), String>> + Send;
 }
 
-/// Publishes the setpoint `next_message` builds to `sink` every `period`
-/// until `cancelled` resolves. A tick whose `next_message` returns `None`
-/// publishes nothing. A failed build or send warns once per failure burst,
-/// naming the operation `"{label} command publish"`, and the next tick tries
-/// again.
-///
-/// # Panics
-///
-/// When `period` is zero, which `tokio::time::interval` refuses.
-pub async fn stream_setpoints<S: SetpointSink>(
+/// Publishes the setpoint `next_message` builds to `sink` at each step
+/// `next_step` gives until `cancelled` resolves: the caller's steps of its
+/// clock, `async move || steps.next_step().await`. A step whose
+/// `next_message` returns `None` publishes nothing. A failed build or send
+/// warns once per failure burst, naming the operation
+/// `"{label} command publish"`, and the next step tries again.
+pub async fn stream_setpoints<S: SetpointSink, Step>(
     sink: S,
-    period: Duration,
+    mut next_step: impl AsyncFnMut() -> Step,
     cancelled: impl Future<Output = ()>,
     label: String,
     mut next_message: impl FnMut() -> Option<Result<S::Message, String>>,
 ) {
-    // An interval holds the publish cadence at `period` whatever each tick's
-    // work costs. A missed tick delays the schedule, so a scheduling hiccup
-    // is followed by one publish and then the period again.
-    let mut ticker = tokio::time::interval(period);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let publish_warn = LatchedLog::warn(format!("{label} command publish"));
     let mut cancelled = std::pin::pin!(cancelled);
 
     loop {
         tokio::select! {
-            _ = &mut cancelled => return,
-            _ = ticker.tick() => {}
+            () = &mut cancelled => return,
+            _ = next_step() => {}
         }
 
         let Some(built) = next_message() else {
@@ -71,12 +60,11 @@ mod tests {
     use super::*;
     use crate::test_support::unit::Logged;
 
-    const PERIOD: Duration = Duration::from_millis(5);
-    /// Ticks to let run before judging what was published.
-    const TICKS: u32 = 20;
-    /// Only every third tick has something to stream, as a disengaged arm
+    /// The steps a stream takes before the test judges what was published.
+    const STEPS: usize = 21;
+    /// Only every third step has something to stream, as a disengaged arm
     /// does: the rest must skip.
-    const TICKS_PER_MESSAGE: usize = 3;
+    const STEPS_PER_MESSAGE: usize = 3;
 
     /// A sink that counts what reached it, and can refuse every send.
     struct Recorder {
@@ -96,6 +84,35 @@ mod tests {
         }
     }
 
+    /// Steps that come at once, `left` of them, and then none; `asked_past`
+    /// tells the test that the stream asked past them.
+    struct GivenSteps {
+        left: usize,
+        asked_past: Option<oneshot::Sender<()>>,
+    }
+
+    impl GivenSteps {
+        /// `count` steps, and the signal that the stream asked past them.
+        fn new(count: usize) -> (Self, oneshot::Receiver<()>) {
+            let (asked_past, all_taken) = oneshot::channel();
+            let steps = Self {
+                left: count,
+                asked_past: Some(asked_past),
+            };
+            (steps, all_taken)
+        }
+
+        async fn next_step(&mut self) {
+            if self.left == 0 {
+                if let Some(asked_past) = self.asked_past.take() {
+                    let _ = asked_past.send(());
+                }
+                std::future::pending::<()>().await;
+            }
+            self.left -= 1;
+        }
+    }
+
     /// The sender that cancels a stream, and the future the stream watches.
     fn cancellation() -> (oneshot::Sender<()>, impl Future<Output = ()>) {
         let (cancel, cancelled) = oneshot::channel();
@@ -104,84 +121,74 @@ mod tests {
         })
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_tick_with_nothing_to_stream_is_skipped_and_the_stream_lives_on() {
+    #[tokio::test]
+    async fn a_step_with_nothing_to_stream_is_skipped_and_the_stream_lives_on() {
         let sent = Arc::new(AtomicUsize::new(0));
         let asked = Arc::new(AtomicUsize::new(0));
+        let (mut steps, all_taken) = GivenSteps::new(STEPS);
         let (cancel, cancelled) = cancellation();
         let stream = {
             let (sent, asked) = (sent.clone(), asked.clone());
-            tokio::spawn(async move {
-                stream_setpoints(
-                    Recorder { sent, fails: false },
-                    PERIOD,
-                    cancelled,
-                    "test".to_string(),
-                    move || {
-                        let tick = asked.fetch_add(1, Ordering::SeqCst);
-                        (tick % TICKS_PER_MESSAGE == TICKS_PER_MESSAGE - 1).then_some(Ok(1u8))
-                    },
-                )
-                .await
-            })
+            tokio::spawn(stream_setpoints(
+                Recorder { sent, fails: false },
+                async move || steps.next_step().await,
+                cancelled,
+                "test".to_string(),
+                move || {
+                    let step = asked.fetch_add(1, Ordering::SeqCst);
+                    (step % STEPS_PER_MESSAGE == STEPS_PER_MESSAGE - 1).then_some(Ok(1u8))
+                },
+            ))
         };
 
-        tokio::time::sleep(PERIOD * TICKS).await;
-        let asked_count = asked.load(Ordering::SeqCst);
-        let sent_count = sent.load(Ordering::SeqCst);
-        assert!(
-            asked_count >= TICKS as usize,
-            "every tick asks for a message: {asked_count}"
+        all_taken.await.expect("the stream asks past its steps");
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            STEPS,
+            "each step asks for one message"
         );
         assert_eq!(
-            sent_count,
-            asked_count / TICKS_PER_MESSAGE,
-            "only the ticks with a message publish, and none repeats"
+            sent.load(Ordering::SeqCst),
+            STEPS / STEPS_PER_MESSAGE,
+            "only the steps with a message publish, and none repeats"
         );
         assert!(
             !stream.is_finished(),
-            "a skipped tick must not end the task"
+            "a skipped step must not end the task"
         );
 
         cancel.send(()).expect("the stream is still running");
-        tokio::time::timeout(PERIOD * TICKS, stream)
-            .await
-            .expect("cancellation ends the task")
-            .expect("task");
+        stream.await.expect("cancellation ends the task");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_failing_send_keeps_the_stream_running() {
         let (_logged, _guard) = Logged::capture();
         let sent = Arc::new(AtomicUsize::new(0));
+        let (mut steps, all_taken) = GivenSteps::new(STEPS);
         let (cancel, cancelled) = cancellation();
-        let stream = {
-            let sent = sent.clone();
-            tokio::spawn(async move {
-                stream_setpoints(
-                    Recorder { sent, fails: true },
-                    PERIOD,
-                    cancelled,
-                    "test".to_string(),
-                    || Some(Ok(1u8)),
-                )
-                .await
-            })
-        };
+        let stream = tokio::spawn(stream_setpoints(
+            Recorder {
+                sent: sent.clone(),
+                fails: true,
+            },
+            async move || steps.next_step().await,
+            cancelled,
+            "test".to_string(),
+            || Some(Ok(1u8)),
+        ));
 
-        tokio::time::sleep(PERIOD * TICKS).await;
-        assert!(
-            sent.load(Ordering::SeqCst) >= TICKS as usize,
-            "a failed publish is retried on the next tick"
+        all_taken.await.expect("the stream asks past its steps");
+        assert_eq!(
+            sent.load(Ordering::SeqCst),
+            STEPS,
+            "a failed publish is retried at the next step"
         );
         assert!(
             !stream.is_finished(),
             "a failing publisher must not end the task"
         );
         cancel.send(()).expect("the stream is still running");
-        tokio::time::timeout(PERIOD * TICKS, stream)
-            .await
-            .expect("cancellation ends the task")
-            .expect("task");
+        stream.await.expect("cancellation ends the task");
     }
 }

@@ -34,7 +34,7 @@ use tracing::warn;
 
 use crate::geometry::{GeometryError, Placed, Stamped, Twist};
 use crate::latched_log::LatchedLog;
-use crate::node_clock::{BackSteps, NodeClock};
+use crate::node_clock::{BackSteps, NodeClock, duration_ns};
 use crate::receiving;
 use crate::sync::{lock_ignoring_poison, wait_for};
 
@@ -362,9 +362,8 @@ impl RobotTree {
         look: impl Fn(&FrameTree) -> Result<A, LookupError>,
     ) -> Result<A, LookupError> {
         let mut taken = self.taken.subscribe();
-        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         let start_ns = self.clock.now_ns();
-        let deadline_ns = start_ns.saturating_add(timeout_ns);
+        let deadline_ns = start_ns.saturating_add(duration_ns(timeout));
         loop {
             taken.borrow_and_update();
             let failure = match self.on_the_clock(|tree| look(tree)) {

@@ -18,7 +18,7 @@ mod protocol;
 
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use control_core::time::ticks_within;
 
@@ -101,6 +101,8 @@ pub struct GripperState {
     pub status: MotorStatus,
     pub temp_mos_c: f64,
     pub temp_rotor_c: f64,
+    /// When this motor's last state frame was decoded, `None` before the first.
+    pub decoded_at: Option<Instant>,
     /// Receive passes since this motor's last decoded state frame.
     pub passes_since_state: u32,
 }
@@ -116,6 +118,9 @@ pub struct ArmState {
     pub statuses: [MotorStatus; ARM_DOF],
     pub temps_mos_c: JointVec,
     pub temps_rotor_c: JointVec,
+    /// Per joint, when that motor's last state frame was decoded, `None` before
+    /// the first.
+    pub decoded_at: [Option<Instant>; ARM_DOF],
     /// Per joint, completed `recv_all` passes since that motor's last state
     /// frame; the other fields are cached from that frame, so a growing
     /// count means they are stale, not current.
@@ -290,6 +295,7 @@ impl ArmCan {
             state.statuses[i] = motor.status;
             state.temps_mos_c[i] = motor.temp_mos_c;
             state.temps_rotor_c[i] = motor.temp_rotor_c;
+            state.decoded_at[i] = slot.decoded_at();
             state.passes_since_state[i] = slot.passes_since_state();
         }
         state
@@ -486,6 +492,7 @@ impl<M: Mode> GripperCan<M> {
             status: motor.status,
             temp_mos_c: motor.temp_mos_c,
             temp_rotor_c: motor.temp_rotor_c,
+            decoded_at: slot.decoded_at(),
             passes_since_state: slot.passes_since_state(),
         }
     }
