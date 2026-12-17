@@ -327,5 +327,36 @@ mod tests {
             record.to_json5().unwrap_err().to_string(),
             "objects.crate.mass: the number NaN is not finite; a document holds finite numbers only"
         );
+        let mut record = SetupRecord::built(&example());
+        record
+            .objects
+            .get_mut(&Name::parse("crate").unwrap())
+            .unwrap()
+            .fill = Some(crate::Fill {
+            fluid: "water".into(),
+            fraction: f64::NAN,
+        });
+        assert_eq!(
+            record.to_json5().unwrap_err().to_string(),
+            "objects.crate.fill.fraction: the number NaN is not finite; a document holds finite numbers only"
+        );
+    }
+
+    #[test]
+    fn a_setup_record_round_trips_object_fill() {
+        let mut world = example();
+        let crate_object = world
+            .objects
+            .get_mut(&Name::parse("crate").unwrap())
+            .unwrap();
+        crate_object.fill = Some(crate::Fill {
+            fluid: "coffee".into(),
+            fraction: 0.75,
+        });
+        let record = SetupRecord::built(&world);
+        let written = record.to_json5().unwrap();
+        assert!(written.contains("fluid: \"coffee\""), "{written}");
+        assert!(written.contains("fraction: 0.75"), "{written}");
+        assert_eq!(SetupRecord::parse(&written).unwrap(), record);
     }
 }

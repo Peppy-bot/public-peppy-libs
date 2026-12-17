@@ -35,7 +35,9 @@ body; without it, the simulation takes the side; `raise_m`, 0 or from 0.10 m
 to 0.80 m, stands it on a riser of that height), at a named pose of the
 scene, `{ at, offset }`, or at `{ position, yaw }`; `offset` and `raise_m`
 are optional. An object and a placed scene object take a `raise_m` too: the
-object stands on a riser of that height, at its pose. A placed scene object
+object stands on a riser of that height, at its pose. A spawned container object
+takes an optional `fill`, `{ fluid, fraction }`, where `fluid` names a fluid
+class and `fraction` is the share of its capacity, above 0 and at most 1. A placed scene object
 takes a `scale` when it has a size of its own: its uniform scale, a number
 above 0, where 1 is the size of its asset. Without a `scale`, it has the
 scale that the scene places it at. The riser of a stand

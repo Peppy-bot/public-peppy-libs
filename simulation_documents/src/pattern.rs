@@ -2468,4 +2468,66 @@ pub(crate) mod tests {
         let written = WorldPattern::parse(&pattern.to_json5().unwrap()).unwrap();
         assert_eq!(written, pattern);
     }
+
+    #[test]
+    fn a_pattern_draws_and_checks_object_fill_samplers() {
+        let text = r#"{
+            simulation_schema: "world/v1",
+            manifest: { name: "cafe", revision: 1 },
+            catalogue: "local",
+            scene: { asset: "scene/default" },
+            objects: {
+                mug: {
+                    asset: "object/ycb_mug",
+                    pose: { position: [0.3, 0.2, 0.8], yaw: 0 },
+                    fill: {
+                        fluid: { one_of: ["water", "coffee"] },
+                        fraction: { range: [0.25, 1.0] },
+                    },
+                },
+                beaker: {
+                    item_kind: "container",
+                    count: 2,
+                    pose: { position: [0.1, 0.2, 0.8], yaw: 0 },
+                    fill: { fluid: "milk", fraction: { one_of: [0.4, 0.8] } },
+                },
+            },
+        }"#;
+        let pattern = WorldPattern::parse(text).unwrap();
+        let assets = |kind: &str| {
+            assert_eq!(kind, "container");
+            vec![
+                AssetRef::parse("object/cup").unwrap(),
+                AssetRef::parse("object/ycb_mug").unwrap(),
+            ]
+        };
+        let expanded = pattern
+            .expansion(Seed(42), &assets)
+            .unwrap()
+            .world(&BTreeMap::new())
+            .unwrap();
+        let mug_fill = expanded.objects[&name("mug")].fill.as_ref().unwrap();
+        assert!(matches!(mug_fill.fluid.as_str(), "water" | "coffee"));
+        assert!((0.25..=1.0).contains(&mug_fill.fraction));
+        for suffix in ["beaker_1", "beaker_2"] {
+            let fill = expanded.objects[&name(suffix)].fill.as_ref().unwrap();
+            assert_eq!(fill.fluid, "milk");
+            assert!(fill.fraction == 0.4 || fill.fraction == 0.8);
+        }
+
+        let bad_fraction = text.replace("[0.25, 1.0]", "[0.0, 1.0]");
+        assert!(
+            WorldPattern::parse(&bad_fraction)
+                .unwrap_err()
+                .to_string()
+                .contains("is not above 0 and at most 1")
+        );
+        let over_one = text.replace("[0.25, 1.0]", "[0.25, 1.2]");
+        assert!(
+            WorldPattern::parse(&over_one)
+                .unwrap_err()
+                .to_string()
+                .contains("is not above 0 and at most 1")
+        );
+    }
 }

@@ -587,9 +587,53 @@ impl<'de> Deserialize<'de> for SceneObject {
     }
 }
 
+/// The initial liquid of a spawned container: the fluid class and the share
+/// of the container's capacity it holds, above 0 and at most 1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "FillFields", into = "FillFields")]
+pub struct Fill {
+    pub fluid: String,
+    pub fraction: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, expecting = "a fill, { fluid, fraction }")]
+struct FillFields {
+    fluid: String,
+    fraction: f64,
+}
+
+impl TryFrom<FillFields> for Fill {
+    type Error = Error;
+
+    fn try_from(fields: FillFields) -> Result<Fill, Error> {
+        let fluid = named(fields.fluid, "fluid", "a fluid class, such as `water`")?;
+        let in_range = fields.fraction > 0.0 && fields.fraction <= 1.0;
+        if !in_range {
+            return Err(Error::rule(format!(
+                "the fraction {} is not above 0 and at most 1; write the share of the container's capacity",
+                fields.fraction
+            )));
+        }
+        Ok(Fill {
+            fluid,
+            fraction: fields.fraction,
+        })
+    }
+}
+
+impl From<Fill> for FillFields {
+    fn from(fill: Fill) -> FillFields {
+        FillFields {
+            fluid: fill.fluid,
+            fraction: fill.fraction,
+        }
+    }
+}
+
 /// An object spawned into the world. An omitted `physics`, `mass` or control
-/// takes the value of the asset in the catalogue. A raised object stands on
-/// a riser, at its pose.
+/// takes the value of the asset in the catalogue. An omitted `fill` leaves a
+/// container empty. A raised object stands on a riser, at its pose.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ObjectFields", into = "ObjectFields")]
 pub struct Object {
@@ -599,13 +643,14 @@ pub struct Object {
     pub physics: Option<Physics>,
     pub mass: Option<f64>,
     pub controls: BTreeMap<String, f64>,
+    pub fill: Option<Fill>,
     pub raise: Raise,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(
     deny_unknown_fields,
-    expecting = "an object, { asset, pose, scale, physics, mass, controls, raise_m }"
+    expecting = "an object, { asset, pose, scale, physics, mass, controls, fill, raise_m }"
 )]
 struct ObjectFields {
     asset: AssetRef,
@@ -618,6 +663,8 @@ struct ObjectFields {
     mass: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     controls: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fill: Option<Fill>,
     #[serde(default, skip_serializing_if = "Raise::is_none")]
     raise_m: Raise,
 }
@@ -642,6 +689,7 @@ impl TryFrom<ObjectFields> for Object {
             physics: fields.physics,
             mass: fields.mass,
             controls: fields.controls,
+            fill: fields.fill,
             raise: fields.raise_m,
         })
     }
@@ -656,6 +704,7 @@ impl From<Object> for ObjectFields {
             physics: object.physics,
             mass: object.mass,
             controls: object.controls,
+            fill: object.fill,
             raise_m: object.raise,
         }
     }
@@ -2618,6 +2667,76 @@ pub(crate) mod tests {
                 error.starts_with("robots.alpha: stand"),
                 "{refused}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn an_object_writes_its_fill_and_checks_its_bounds() {
+        let with_fill = |fill: &str| {
+            World::parse(&example_text().replace(
+                "physics: \"dynamic\", mass: 1.6",
+                &format!("physics: \"dynamic\", mass: 1.6{fill}"),
+            ))
+            .map_err(|error| error.to_string())
+        };
+
+        let empty = with_fill("").unwrap();
+        assert_eq!(empty.objects[&name("crate")].fill, None);
+        assert!(!empty.to_json5().unwrap().contains("fill"));
+
+        for fraction in [0.5, 1.0, 1e-6] {
+            let filled = with_fill(&format!(", fill: {{ fluid: \"water\", fraction: {fraction} }}"))
+                .unwrap();
+            assert_eq!(
+                filled.objects[&name("crate")].fill,
+                Some(Fill {
+                    fluid: "water".into(),
+                    fraction,
+                })
+            );
+            let written = filled.to_json5().unwrap();
+            assert!(written.contains("fill: {"), "{written}");
+            assert_eq!(World::parse(&written).unwrap(), filled);
+        }
+
+        let same_as_empty = with_fill(", fill: { fluid: \"coffee\", fraction: 0.7 }").unwrap();
+        assert!(!same_as_empty.same_setup_as(&empty));
+
+        for (fill, expected) in [
+            (
+                ", fill: { fluid: \"water\", fraction: 0 }",
+                "objects.crate: fill: the fraction 0 is not above 0 and at most 1; write the share of the container's capacity",
+            ),
+            (
+                ", fill: { fluid: \"water\", fraction: -0.1 }",
+                "objects.crate: fill: the fraction -0.1 is not above 0 and at most 1; write the share of the container's capacity",
+            ),
+            (
+                ", fill: { fluid: \"water\", fraction: 1.01 }",
+                "objects.crate: fill: the fraction 1.01 is not above 0 and at most 1; write the share of the container's capacity",
+            ),
+            (
+                ", fill: { fluid: \"\", fraction: 0.5 }",
+                "objects.crate: fill: the fluid is blank; name a fluid class, such as `water`",
+            ),
+            (
+                ", fill: { fluid: \"   \", fraction: 0.5 }",
+                "objects.crate: fill: the fluid is blank; name a fluid class, such as `water`",
+            ),
+            (
+                ", fill: { fluid: \"water\", fraction: NaN }",
+                "objects.crate.fill.fraction: the number NaN is not finite; a document holds finite numbers only",
+            ),
+            (
+                ", fill: { fluid: \"water\", fraction: Infinity }",
+                "objects.crate.fill.fraction: the number is an infinity or beyond the range of a double; a document holds finite numbers only",
+            ),
+            (
+                ", fill: { fluid: \"water\", fraction: 0.5, extra: 1 }",
+                "objects.crate: fill.extra: unknown field `extra`, expected `fluid` or `fraction`",
+            ),
+        ] {
+            assert_eq!(with_fill(fill).unwrap_err(), expected, "{fill}");
         }
     }
 
