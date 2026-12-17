@@ -419,6 +419,24 @@ fn drop_columns(live: &LiveObstacles) -> BTreeSet<(u32, u32)> {
         .collect()
 }
 
+#[test]
+fn retries_keep_only_the_drop_and_an_explicit_clear_removes_it() {
+    let mut live = a_box_before_a_drop();
+    let edge = live.columns().cell_of([DROP_EDGE.edge_x, 0.0]).unwrap();
+    let (drops, obstacle): (BTreeSet<_>, BTreeSet<_>) = lethal_cells(&layer(&live))
+        .into_iter()
+        .partition(|&(x, _)| x >= edge.x());
+    assert!(!drops.is_empty());
+    assert!(rim(live.columns(), BOX).is_subset(&obstacle));
+
+    for _ in 0..2 {
+        live.clear_for_retry();
+        assert_eq!(lethal_cells(&layer(&live)), drops);
+    }
+    live.clear();
+    assert!(lethal_cells(&layer(&live)).is_empty());
+}
+
 // An overhead sensor sees a box in the band and, beyond an edge, a floor 0.2 m down, past a
 // step of 0.1 m. Projected onto a grid placed at a pose other than the map's, half a turn
 // about it and moved by whole cells, the live obstacles mark each cell that the pose carries

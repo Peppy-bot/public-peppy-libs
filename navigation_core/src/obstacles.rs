@@ -604,8 +604,14 @@ impl LiveObstacles {
     /// obstacle. Each source's newest points, which the stop reads beside the
     /// grid, stay until the source's next frame replaces them.
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.clear_for_retry();
         self.drops.clear();
+    }
+
+    /// Discard voxel observations for a navigation retry. A confirmed drop
+    /// stays marked even when the camera no longer sees it.
+    pub fn clear_for_retry(&mut self) {
+        self.map.clear();
     }
 
     /// What the stop reads of a base at `poses.base` in the frame of `grid`,

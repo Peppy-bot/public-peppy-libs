@@ -110,8 +110,11 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   padded footprint, as Nav2's collision monitor slows it in its approach mode, one point a
   contact, and the footprint's outline meets no lethal cell of the cost grid and no vertex
   lies off it, as Nav2's controller checks a pose (`footprintCostAtPose`); the first
-  contact of either check times the slowing. It stops the base while a source's readings
-  stop arriving, each such source it gives back (`Stop::reading_arrived`,
+  contact of either check times the slowing. The stop checks the scaled command again
+  because its steps sample different poses. On contact it checks half the scaled speed
+  and commands rest if that also reaches an obstacle. A missing or expired reading
+  stops the base. The caller
+  supplies the earlier of measurement and arrival to bound both ages (`Stop::reading_arrived`,
   `Stop::silent_sources`, `Stop::decide`), each reading the padded footprint and the
   sources of the `LiveObstacles` it is given. What it reads, `Occupied`, is what
   `LiveObstacles::occupied_seen_from` gives, the base and the map placed in the grid's
@@ -252,7 +255,8 @@ padded footprint, at the base's pose at the frame's time, takes one miss's log-o
 the obstacle layer writes `FREE_SPACE` under its footprint, the columns found as Nav2's
 `convexFillCells` finds the cells under a polygon, and none of them is a drop: the base
 stands on floor there. A voxel the base stood on reads free, and the next frame that sees
-an obstacle there marks it again, as the obstacle layer marks a cleared cell. `clear`
+an obstacle there marks it again, as the obstacle layer marks a cleared cell.
+`clear_for_retry` clears the voxels and keeps the drops for the next attempt. `clear`
 empties the map and forgets the drops, as base_navigation:v1's clear_grid empties the
 grid, and keeps each source's newest points, which the stop reads beside the grid, until
 the source's next frame replaces them, as Nav2's collision monitor reads its sources'

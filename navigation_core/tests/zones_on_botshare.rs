@@ -20,7 +20,7 @@ mod common;
 use std::num::NonZeroU32;
 
 use common::finite::{multiplier, non_negative, positive};
-use common::footprints::padded;
+use common::footprints::botshare;
 use common::poses::{moved, planar};
 use control_core::planar_pose::PlanarPose;
 use control_core::twist::PlanarTwist;
@@ -38,11 +38,6 @@ use navigation_core::planner::{PlannerParams, SearchParams, SmootherParams, plan
 use navigation_core::progress_checker::ProgressCheckerParams;
 use navigation_core::zones::{Zone, ZoneKind, ZonePolygon};
 
-/// botshare's footprint: the outline of its collision elements on the floor, its chassis
-/// box of 0.780 m by 0.580 m about base_link, over base_footprint (robot_description
-/// models/botshare_base/botshare_base.urdf:106-110), padded by footprint_padding_m.
-const FOOTPRINT: [[f64; 2]; 4] = [[-0.39, -0.29], [0.39, -0.29], [0.39, 0.29], [-0.39, 0.29]];
-const FOOTPRINT_PADDING_M: f64 = 0.01;
 /// botshare's forward speed (botshare_sim.json5 linear_limits max_velocity), the speed of a
 /// navigation that gives none.
 const MAX_SPEED_M_S: f64 = 0.2;
@@ -82,10 +77,6 @@ fn planner_params() -> PlannerParams {
     }
 }
 
-fn footprint() -> PaddedFootprint {
-    padded(&FOOTPRINT, FOOTPRINT_PADDING_M)
-}
-
 /// The navigator's inflation: Nav2's radius of 0.55 m and botshare's scaling factor of 10.
 fn inflation() -> Inflation {
     Inflation::parse(
@@ -93,7 +84,7 @@ fn inflation() -> Inflation {
             inflation_radius_m: non_negative(0.55),
             cost_scaling_factor: non_negative(10.0),
         },
-        &footprint(),
+        &botshare(),
     )
     .expect("the radius covers the footprint's inscribed radius")
 }
@@ -277,7 +268,7 @@ fn clearance_m(drive: &Drive, footprint: &PaddedFootprint, span: [f64; 2]) -> f6
 #[test]
 fn a_base_passes_a_keepout_zone_while_its_padded_footprint_keeps_off_it() {
     let zone = keepout("below", [1.0, -2.0], [3.0, 0.0]);
-    let footprint = footprint();
+    let footprint = botshare();
     let half_width = footprint
         .points()
         .iter()
@@ -360,7 +351,7 @@ fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
         &MaskFrame::Grid,
         [start.x(), start.y()],
     );
-    let path = plan(&grid, &footprint(), start, goal, &planner_params(), &|| {
+    let path = plan(&grid, &botshare(), start, goal, &planner_params(), &|| {
         false
     })
     .expect("a path around the zone");
@@ -389,7 +380,7 @@ fn a_planned_path_around_a_keepout_zone_hugs_it_and_its_follow_stops() {
         "no valid command ends the follow"
     );
     assert!(
-        !footprint().collides_at(&grid, last),
+        !botshare().collides_at(&grid, last),
         "the follow ends with the footprint clear of the zone: the arc check finds the zone \
          ahead"
     );
