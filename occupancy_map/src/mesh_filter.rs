@@ -22,16 +22,12 @@
 //!   (`depth_image_octomap_updater.cpp:551-569`, `lazy_free_space_updater.cpp:186-188`).
 //!   Ignored readings leave the map unchanged.
 //!
-//! The image is the depth stream's, drawn as MoveIt's renderer draws it
-//! (`gl_renderer.cpp:112-127`): through the lens's focal lengths and center alone, each
-//! pixel sampled at its center half a pixel past its index along each axis, where the
-//! frustum's edges put it, and a center on an edge two triangles share drawn by exactly one
-//! of them, as GL rasterizes polygons (OpenGL 2.1 specification, 3.5.1). A point's pixel is
-//! the one the lens takes it to ([`Pinhole::project`]), the depth image's pixel that the
-//! point was read from. A mesh whose bounding sphere, grown by the most padding a vertex
-//! in it takes, lies wholly nearer than the clip of both drawings, wholly past the far
-//! plane, or wholly beside the image changes no pixel, and is passed over before its
-//! vertices are placed.
+//! On a rectified image the renderer samples half a pixel past each index along
+//! each axis, as MoveIt's frustum places the centers (`gl_renderer.cpp:112-127`).
+//! With lens distortion, the deprojected points give the actual rays. The filter
+//! intersects those rays with the faces in the same pinhole plane, where the
+//! edges remain straight. Each shared edge belongs to one triangle (OpenGL 2.1
+//! specification, 3.5.1).
 
 use camera_core::pinhole::Pinhole;
 use collision_geometry::filter_mesh::FilterMesh;
@@ -197,6 +193,51 @@ impl Pixel {
     }
 }
 
+/// A measured ray in the ideal image plane and its position in the scan.
+#[derive(Clone, Copy)]
+struct Sample {
+    center: Point2<f64>,
+    index: usize,
+}
+
+struct Raster {
+    pixels: Vec<Pixel>,
+    /// Rectified images use a regular grid. A distorted image uses one pixel
+    /// per reading, grouped by ideal row and ordered by column for each row.
+    rows: Option<Vec<Vec<Sample>>>,
+}
+
+impl Raster {
+    fn new(lens: &Pinhole, points: &[[f32; 3]]) -> Self {
+        let lens = lens.intrinsics();
+        let height = lens.height as usize;
+        if lens.distortion.iter().all(|&k| k == 0.0) {
+            return Self {
+                pixels: vec![Pixel::EMPTY; lens.width as usize * height],
+                rows: None,
+            };
+        }
+        let mut rows = vec![Vec::new(); height];
+        for (index, point) in points.iter().enumerate() {
+            let [x, y, z] = point.map(f64::from);
+            if z <= 0.0 || !z.is_finite() || !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            let center = Point2::new(lens.fx * x / z + lens.cx, lens.fy * y / z + lens.cy);
+            // A peripheral ray can lie outside the rectified image. Only
+            // its row index is bounded. Its position stays exact.
+            rows[(center.y as usize).min(height - 1)].push(Sample { center, index });
+        }
+        for row in &mut rows {
+            row.sort_unstable_by(|a, b| a.center.x.total_cmp(&b.center.x));
+        }
+        Self {
+            pixels: vec![Pixel::EMPTY; points.len()],
+            rows: Some(rows),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Drawing {
     Unpadded,
@@ -236,35 +277,48 @@ impl<'a> MeshFilter<'a> {
         }
     }
 
-    /// The nearest occluder and span of close padding at each pixel, in row order, with the
-    /// camera's optical frame at `sensor` in the filter's frame.
-    fn draw(&self, sensor: &Transform) -> Vec<Pixel> {
+    /// The nearest occluder and span of close padding for each sample.
+    fn draw(&self, sensor: &Transform, points: &[[f32; 3]]) -> Raster {
         let to_camera = Isometry3::from(sensor).inverse();
+        let mut raster = Raster::new(self.lens, points);
+        let rectified = raster.rows.is_none();
         let in_view = self
             .meshes
             .iter()
             .map(|drawn| (drawn.mesh, to_camera * drawn.pose))
-            .filter(|(mesh, into_camera)| !self.out_of_view(mesh, into_camera));
-        self.draw_meshes(in_view)
+            .filter(|(mesh, into_camera)| !self.out_of_view(mesh, into_camera, rectified));
+        self.draw_meshes(in_view, &mut raster);
+        raster
     }
 
     /// Whether the bounding sphere of `mesh`, placed in the camera's optical frame by
     /// `into_camera`, keeps both drawings of the mesh off every pixel: the sphere, grown by
     /// the most padding a vertex in it takes and by [`ROUNDING_SLACK`], lies wholly nearer
-    /// than the clip of both drawings, wholly past the far plane, or wholly on the outer
-    /// side of a plane through the lens and an edge of the image.
+    /// than the clip of both drawings, wholly past the far plane, or for a rectified
+    /// image, wholly outside one of its side planes.
     ///
     /// The bound: of a sphere of center `c` and radius `r`, a vertex lies within `r` of `c`,
     /// at a depth within `|c.z| + r` of 0. It moves along a normal of length 1 or 0 by the
     /// padding at its depth, which grows with the depth's distance from 0, so the padded
     /// vertex lies within `r + padding(|c.z| + r)` of `c`. Each drawn part of a triangle,
     /// clipped or whole, lies within the triangle of its corners, and so within that sphere.
-    fn out_of_view(&self, mesh: &FilterMesh, into_camera: &Isometry3<f64>) -> bool {
+    fn out_of_view(
+        &self,
+        mesh: &FilterMesh,
+        into_camera: &Isometry3<f64>,
+        rectified: bool,
+    ) -> bool {
         let (center, radius) = mesh.bounding_sphere();
         let placed = into_camera * center;
         let grown = radius + self.settings.padding(placed.z.abs() + radius);
         let extent = grown + placed.coords.norm() + center.coords.norm();
         let reach = grown + ROUNDING_SLACK * extent;
+        if placed.z + reach < self.settings.clip_depth() || placed.z - reach > self.settings.far {
+            return true;
+        }
+        if !rectified {
+            return false;
+        }
         let lens = self.lens.intrinsics();
         let (width, height) = (f64::from(lens.width), f64::from(lens.height));
         // The normal of each plane through the lens and an edge of the image, toward the
@@ -275,21 +329,17 @@ impl<'a> MeshFilter<'a> {
             Vector3::new(0.0, lens.fy, lens.cy),
             Vector3::new(0.0, -lens.fy, height - lens.cy),
         ];
-        let beside_the_image = toward_the_image
+        toward_the_image
             .iter()
-            .any(|normal| normal.dot(&placed.coords) < -reach * normal.norm());
-        placed.z + reach < self.settings.clip_depth()
-            || placed.z - reach > self.settings.far
-            || beside_the_image
+            .any(|normal| normal.dot(&placed.coords) < -reach * normal.norm())
     }
 
     /// Draws the meshes placed in the camera's optical frame.
     fn draw_meshes<'m>(
         &self,
         meshes: impl Iterator<Item = (&'m FilterMesh, Isometry3<f64>)>,
-    ) -> Vec<Pixel> {
-        let mut depths =
-            vec![Pixel::EMPTY; self.lens.width() as usize * self.lens.height() as usize];
+        raster: &mut Raster,
+    ) {
         for (mesh, into_camera) in meshes {
             let standing: Vec<Point3<f64>> = mesh
                 .vertices()
@@ -308,15 +358,14 @@ impl<'a> MeshFilter<'a> {
                 .collect();
             for triangle in mesh.triangles() {
                 let corners_of = |at: &[Point3<f64>]| triangle.map(|vertex| at[vertex as usize]);
-                self.draw_triangle(&corners_of(&padded), Drawing::Padded, &mut depths);
-                self.draw_triangle(&corners_of(&standing), Drawing::Unpadded, &mut depths);
+                self.draw_triangle(&corners_of(&padded), Drawing::Padded, raster);
+                self.draw_triangle(&corners_of(&standing), Drawing::Unpadded, raster);
             }
         }
-        depths
     }
 
     /// Clips a camera-facing triangle and draws its surviving polygon as a fan.
-    fn draw_triangle(&self, corners: &[Point3<f64>; 3], drawing: Drawing, depths: &mut [Pixel]) {
+    fn draw_triangle(&self, corners: &[Point3<f64>; 3], drawing: Drawing, raster: &mut Raster) {
         let [a, b, c] = corners;
         let normal = (b - a).cross(&(c - a));
         if normal.dot(&a.coords) >= 0.0 {
@@ -326,7 +375,7 @@ impl<'a> MeshFilter<'a> {
         let clipped = clipped.corners();
         for k in 1..clipped.len().saturating_sub(1) {
             let fan = [clipped[0], clipped[k], clipped[k + 1]];
-            self.fill(&fan, &normal, drawing, depths);
+            self.fill(&fan, &normal, drawing, raster);
         }
     }
 
@@ -336,7 +385,7 @@ impl<'a> MeshFilter<'a> {
         corners: &[Point3<f64>; 3],
         normal: &Vector3<f64>,
         drawing: Drawing,
-        depths: &mut [Pixel],
+        raster: &mut Raster,
     ) {
         let lens = self.lens.intrinsics();
         let (width, height) = (i64::from(lens.width), i64::from(lens.height));
@@ -349,36 +398,48 @@ impl<'a> MeshFilter<'a> {
         let Some(projected) = Projected::new(pixels) else {
             return;
         };
-        // The pixels whose centers the triangle's bounds hold.
-        let span = |axis: usize, size: i64| {
-            let low = pixels.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
-            let high = pixels
-                .iter()
-                .map(|p| p[axis])
-                .fold(f64::NEG_INFINITY, f64::max);
+        let toward = normal.dot(&corners[0].coords);
+        let mut record = |Sample { center, index }: Sample| {
+            if !projected.covers(center) {
+                return;
+            }
+            let ray = Vector3::new(
+                (center.x - lens.cx) / lens.fx,
+                (center.y - lens.cy) / lens.fy,
+                1.0,
+            );
+            let along = normal.dot(&ray);
+            if along < 0.0 {
+                raster.pixels[index].record(toward / along, drawing, self.settings);
+            }
+        };
+        let bounds = |axis: usize| {
+            let [a, b, c] = pixels.map(|p| p[axis]);
+            (a.min(b).min(c), a.max(b).max(c))
+        };
+        let (left, right) = bounds(0);
+        let (top, bottom) = bounds(1);
+        if let Some(rows) = &raster.rows {
+            let row = |y: f64| (y as usize).min(rows.len() - 1);
+            for samples in &rows[row(top)..=row(bottom)] {
+                let first = samples.partition_point(|p| p.center.x < left);
+                for &sample in samples[first..].iter().take_while(|p| p.center.x <= right) {
+                    record(sample);
+                }
+            }
+            return;
+        }
+        let span = |low: f64, high: f64, size: i64| {
             let first = ((low - PIXEL_CENTER).ceil() as i64).max(0);
             let last = ((high - PIXEL_CENTER).floor() as i64).min(size - 1);
             first..=last
         };
-        let toward = normal.dot(&corners[0].coords);
-        for v in span(1, height) {
-            let center_v = v as f64 + PIXEL_CENTER;
-            for u in span(0, width) {
-                let center = Point2::new(u as f64 + PIXEL_CENTER, center_v);
-                if !projected.covers(center) {
-                    continue;
-                }
-                let ray = Vector3::new(
-                    (center.x - lens.cx) / lens.fx,
-                    (center.y - lens.cy) / lens.fy,
-                    1.0,
-                );
-                let along = normal.dot(&ray);
-                if along >= 0.0 {
-                    continue;
-                }
-                let index = (v * width + u) as usize;
-                depths[index].record(toward / along, drawing, self.settings);
+        for v in span(top, bottom, height) {
+            for u in span(left, right, width) {
+                record(Sample {
+                    center: Point2::new(u as f64 + PIXEL_CENTER, v as f64 + PIXEL_CENTER),
+                    index: (v * width + u) as usize,
+                });
             }
         }
     }
@@ -387,7 +448,7 @@ impl<'a> MeshFilter<'a> {
     /// whether the point lies in shadow. Close padding can cut out a point in front
     /// of that occluder. A pixel with neither an occluder nor close padding gives a
     /// hit between the clipping planes and a cutout at or beyond the far plane.
-    fn label(&self, depths: &[Pixel], point: [f64; 3]) -> PointLabel {
+    fn label(&self, raster: &Raster, index: usize, point: [f64; 3]) -> PointLabel {
         let MeshFilterSettings {
             near,
             far,
@@ -398,11 +459,14 @@ impl<'a> MeshFilter<'a> {
             return PointLabel::Ignored;
         }
         let depth = point[2].min(far);
-        let pixel = self
-            .lens
-            .project(point)
-            .and_then(|(u, v)| self.index_of(u.round(), v.round()))
-            .map_or(Pixel::EMPTY, |index| depths[index]);
+        let pixel = if raster.rows.is_some() {
+            raster.pixels[index]
+        } else {
+            self.lens
+                .project(point)
+                .and_then(|(u, v)| self.index_of(u.round(), v.round()))
+                .map_or(Pixel::EMPTY, |at| raster.pixels[at])
+        };
         let behind = depth - pixel.occluder.min(far);
         if behind > shadow_threshold {
             PointLabel::Ignored
@@ -430,10 +494,11 @@ impl ScanFilter for MeshFilter<'_> {
 
     /// Each point's label, against the meshes drawn once for the scan's sensor.
     fn labels(&self, sensor: &Transform, points: &[[f32; 3]]) -> Vec<PointLabel> {
-        let depths = self.draw(sensor);
+        let raster = self.draw(sensor, points);
         points
             .iter()
-            .map(|point| self.label(&depths, point.map(f64::from)))
+            .enumerate()
+            .map(|(index, point)| self.label(&raster, index, point.map(f64::from)))
             .collect()
     }
 }
@@ -815,14 +880,16 @@ mod tests {
         let (lens, frame) = (lens(), FrameName::parse("filter").expect("a frame"));
         let filter = MeshFilter::new(&frame, &lens, &meshes, settings);
         let to_camera = Isometry3::from(&sensor).inverse();
-        let every = filter.draw_meshes(
+        let mut every = Raster::new(&lens, &[]);
+        filter.draw_meshes(
             meshes
                 .iter()
                 .map(|drawn| (drawn.mesh, to_camera * drawn.pose)),
+            &mut every,
         );
-        let passed_over = filter.draw(&sensor);
-        let changed: Vec<usize> = (0..every.len())
-            .filter(|&pixel| every[pixel] != passed_over[pixel])
+        let passed_over = filter.draw(&sensor, &[]);
+        let changed: Vec<usize> = (0..every.pixels.len())
+            .filter(|&pixel| every.pixels[pixel] != passed_over.pixels[pixel])
             .collect();
         assert!(
             changed.is_empty(),
@@ -839,7 +906,8 @@ mod tests {
             .collect();
         let against_every: Vec<PointLabel> = points
             .iter()
-            .map(|point| filter.label(&every, point.map(f64::from)))
+            .enumerate()
+            .map(|(index, point)| filter.label(&every, index, point.map(f64::from)))
             .collect();
         assert_eq!(filter.labels(&sensor, &points), against_every);
     }
@@ -852,6 +920,7 @@ mod tests {
         filter.out_of_view(
             shape.filter_mesh(),
             &Isometry3::translation(at.x, at.y, at.z),
+            true,
         )
     }
 

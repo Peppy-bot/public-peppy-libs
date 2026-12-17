@@ -319,15 +319,19 @@ impl<'a> PlacedShape<'a> {
         let (Form::Mesh(mine), Form::Mesh(theirs)) = (&self.shape.form, &other.shape.form) else {
             unreachable!("a shape without a convex form is a mesh")
         };
-        // Each of my triangles against the other mesh: negative where one lies inside it.
+        let relative = other.pose.inverse() * self.pose;
         let surfaces = (0..mine.triangles.len())
             .map(|t| {
-                let triangle = mine.triangle(t).placed(&self.pose);
-                other.distance_to(&triangle, triangle.bounding_sphere())
+                let triangle = mine.triangle(t).placed(&relative);
+                theirs.surface_distance(&triangle, triangle.bounding_sphere())
             })
             .fold(f64::INFINITY, f64::min);
-        let one_of_theirs = other.pose * theirs.vertices[theirs.triangles[0][0] as usize];
-        if surfaces > 0.0 && mine.inside(&self.pose.inverse_transform_point(&one_of_theirs)) {
+        // When the surfaces are apart, one vertex tells which side of the other
+        // surface its entire connected component lies on.
+        if surfaces > 0.0
+            && (mine.has_component_inside(theirs, &relative)
+                || theirs.has_component_inside(mine, &relative.inverse()))
+        {
             return -surfaces;
         }
         surfaces
@@ -489,6 +493,8 @@ impl Support for Triangle {
 struct TriangleMesh {
     vertices: Vec<Point3<f64>>,
     triangles: Vec<[u32; 3]>,
+    /// One vertex per connected component of the surface.
+    component_vertices: Vec<u32>,
     /// The hierarchy's nodes, its root first.
     nodes: Vec<Node>,
     /// The center and the radius of a sphere that holds the vertices.
@@ -583,7 +589,7 @@ impl TriangleMesh {
                 });
             }
         }
-        refuse_open(&vertices, &triangles)?;
+        let component_vertices = closed_components(&vertices, &triangles)?;
         let used = Bounds::of(triangles.iter().flatten().map(|&v| &vertices[v as usize]));
         let center = nalgebra::center(&used.min, &used.max);
         let radius = triangles
@@ -594,6 +600,7 @@ impl TriangleMesh {
         let mut mesh = TriangleMesh {
             vertices,
             triangles,
+            component_vertices,
             nodes: Vec::new(),
             center,
             radius,
@@ -659,6 +666,14 @@ impl TriangleMesh {
     /// triangles; `sphere` holds the body. A body wholly inside the mesh answers its
     /// distance to the surface, negated.
     fn distance_to<C: Support>(&self, body: &C, sphere: (Point3<f64>, f64)) -> f64 {
+        let nearest = self.surface_distance(body, sphere);
+        if nearest > 0.0 && self.inside(&body.core_support(&Vector3::x())) {
+            return -nearest;
+        }
+        nearest
+    }
+
+    fn surface_distance<C: Support>(&self, body: &C, sphere: (Point3<f64>, f64)) -> f64 {
         let (center, radius) = sphere;
         let mut nearest = f64::INFINITY;
         let mut stack = vec![0];
@@ -676,10 +691,13 @@ impl TriangleMesh {
                 Node::Inner { left, right, .. } => stack.extend([*left, *right]),
             }
         }
-        if nearest > 0.0 && self.inside(&body.core_support(&Vector3::x())) {
-            return -nearest;
-        }
         nearest
+    }
+
+    fn has_component_inside(&self, other: &Self, relative: &Isometry3<f64>) -> bool {
+        self.component_vertices
+            .iter()
+            .any(|&v| other.inside(&(relative * self.vertices[v as usize])))
     }
 
     /// Whether `point`, in the mesh's frame, lies inside the mesh: most of the inside
@@ -737,27 +755,41 @@ fn crosses(origin: &Point3<f64>, dir: &Vector3<f64>, triangle: &Triangle) -> boo
     ac.dot(&q) / det > RAY_EPS
 }
 
-/// Refuses a mesh that is not closed: one with an edge that does not border exactly two
-/// of `triangles`, vertices at the same position joined, as a mesh read from STL repeats
-/// them per triangle, or one with no triangle of three distinct corners. A triangle with
-/// two corners at one position has no area and borders no edge.
-fn refuse_open(vertices: &[Point3<f64>], triangles: &[[u32; 3]]) -> Result<(), ShapeError> {
+/// The root of a component of joined vertices, shortening the path to the root.
+fn component_root(parents: &mut [usize], mut vertex: usize) -> usize {
+    while parents[vertex] != vertex {
+        parents[vertex] = parents[parents[vertex]];
+        vertex = parents[vertex];
+    }
+    vertex
+}
+
+/// One vertex per connected component of a closed mesh. Equal positions identify
+/// shared corners in an STL mesh. Each edge borders two triangles of three distinct
+/// corners, and the mesh contains at least one such triangle.
+fn closed_components(
+    vertices: &[Point3<f64>],
+    triangles: &[[u32; 3]],
+) -> Result<Vec<u32>, ShapeError> {
     let mut joined: HashMap<[u64; 3], usize> = HashMap::new();
+    let mut corners = Vec::new();
     let mut id = |v: u32| {
         let key = vertices[v as usize].coords.map(position_bits).into();
-        let next = joined.len();
-        *joined.entry(key).or_insert(next)
+        *joined.entry(key).or_insert_with(|| {
+            corners.push(v);
+            corners.len() - 1
+        })
     };
     // Each edge of each triangle of three distinct corners: its vertex indices as the
     // triangle names them, and its corners joined.
     let edges: Vec<([u32; 2], (usize, usize))> = triangles
         .iter()
-        .filter_map(|&corners| {
-            let ids = corners.map(&mut id);
-            let distinct = ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2];
-            distinct.then_some((corners, ids))
+        .filter(|corners| {
+            let [a, b, c] = corners.map(|v| vertices[v as usize]);
+            a != b && b != c && a != c
         })
-        .flat_map(|(corners, ids)| {
+        .flat_map(|&corners| {
+            let ids = corners.map(&mut id);
             [(0, 1), (1, 2), (2, 0)].map(|(x, y)| {
                 let joined = (ids[x].min(ids[y]), ids[x].max(ids[y]));
                 ([corners[x], corners[y]], joined)
@@ -771,14 +803,24 @@ fn refuse_open(vertices: &[Point3<f64>], triangles: &[[u32; 3]]) -> Result<(), S
     for (_, joined) in &edges {
         *borders.entry(*joined).or_insert(0) += 1;
     }
-    match edges.iter().find(|(_, joined)| borders[joined] != 2) {
-        Some(([from, to], joined)) => Err(ShapeError::OpenMesh {
+    if let Some(([from, to], joined)) = edges.iter().find(|(_, joined)| borders[joined] != 2) {
+        return Err(ShapeError::OpenMesh {
             from: *from,
             to: *to,
             triangles: borders[joined],
-        }),
-        None => Ok(()),
+        });
     }
+    let mut parents: Vec<_> = (0..corners.len()).collect();
+    for (a, b) in borders.into_keys() {
+        let left = component_root(&mut parents, a);
+        let right = component_root(&mut parents, b);
+        parents[left.max(right)] = left.min(right);
+    }
+    Ok(corners
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| (parents[i] == i).then_some(v))
+        .collect())
 }
 
 /// The bits by which a vertex's coordinate joins the vertices at its position: -0.0

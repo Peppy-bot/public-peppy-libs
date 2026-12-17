@@ -629,11 +629,14 @@ impl VoxelMap {
     /// A scan with nothing cut out still clears its far points to the range:
     /// MoveIt's point cloud updater marks them beyond range only while its
     /// shape mask holds a body.
+    ///
+    /// Returns whether any voxel received an update. A clearing ray counts,
+    /// even when every voxel it crosses is already at the lowest log-odds.
     pub fn insert(
         &mut self,
         scan: &Scan,
         filter: Option<&dyn ScanFilter>,
-    ) -> Result<(), InsertError> {
+    ) -> Result<bool, InsertError> {
         self.check_frame(scan.frame)?;
         if let Some(filter) = filter.filter(|filter| *filter.frame() != self.frame) {
             return Err(InsertError::FilterFrame {
@@ -662,8 +665,7 @@ impl VoxelMap {
                     PointLabel::CutOut => Some(reading.update(Some(ScanUpdate::CutOut))),
                     PointLabel::Hit => Some(reading.update(Some(ScanUpdate::Hit))),
                 });
-        self.insert_updates(scan.sensor.position(), updates);
-        Ok(())
+        Ok(self.insert_updates(scan.sensor.position(), updates))
     }
 
     /// Insert one scan as [`VoxelMap::insert`] inserts it with no filter,
@@ -714,7 +716,7 @@ impl VoxelMap {
         &mut self,
         origin: [f64; 3],
         rays: impl Iterator<Item = ([f64; 3], Option<ScanUpdate>)>,
-    ) {
+    ) -> bool {
         let grid = self.grid;
         let size = grid.size;
         let origin = origin.map(|c| c as f32);
@@ -760,8 +762,13 @@ impl VoxelMap {
             });
         }
         let model = self.model;
-        updates.drain(|index, update| self.update(index, update.log_odds(&model)));
+        let mut observed = false;
+        updates.drain(|index, update| {
+            observed = true;
+            self.update(index, update.log_odds(&model));
+        });
         self.updates = updates;
+        observed
     }
 }
 

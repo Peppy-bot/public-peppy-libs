@@ -38,8 +38,11 @@ fn box_corners(half: Vector3<f64>) -> Vec<Point3<f64>> {
 /// The box of `size` as a mesh of twelve triangles, each corner repeated per triangle
 /// as an STL file holds it.
 fn box_mesh(size: [f64; 3]) -> Shape {
+    boxes_mesh(size, &[0.0])
+}
+
+fn boxes_mesh(size: [f64; 3], centers_x: &[f64]) -> Shape {
     let box_ = box_corners(Vector3::from(size) / 2.0);
-    let corner = |i: usize| box_[i];
     // Two triangles per face, wound outward.
     let faces: [[usize; 4]; 6] = [
         [0, 2, 3, 1],
@@ -51,11 +54,14 @@ fn box_mesh(size: [f64; 3]) -> Shape {
     ];
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
-    for [a, b, c, d] in faces {
-        for corners in [[a, b, c], [a, c, d]] {
-            let base = vertices.len() as u32;
-            vertices.extend(corners.map(corner));
-            triangles.push([base, base + 1, base + 2]);
+    for &x in centers_x {
+        let corner = |i: usize| box_[i] + Vector3::x() * x;
+        for [a, b, c, d] in faces {
+            for corners in [[a, b, c], [a, c, d]] {
+                let base = vertices.len() as u32;
+                vertices.extend(corners.map(corner));
+                triangles.push([base, base + 1, base + 2]);
+            }
         }
     }
     Shape::mesh(vertices, triangles).expect("a box mesh")
@@ -200,6 +206,54 @@ fn a_box_mesh_inside_another_lies_at_a_negative_distance() {
             "a box mesh wholly inside another lies at {depth}"
         );
     }
+}
+
+#[test]
+fn either_mesh_detects_containment_of_any_connected_component() {
+    let outer = box_mesh(SIZE);
+    let centers = [0.0, 0.6, 1.2];
+    let inner = boxes_mesh([0.1, 0.1, 0.02], &centers);
+    let inner = PlacedShape::new(&inner, Isometry3::identity());
+    // A centered box clears the z faces by 4 cm. At x=0.12 the nearest
+    // faces are 3 cm apart along x. Halfway between boxes
+    // the outer mesh clears each neighbor by 5 cm along x.
+    for (x, expected) in centers
+        .map(|x| (x, -0.04))
+        .into_iter()
+        .chain([(0.12, -0.03), (0.3, 0.05)])
+    {
+        let outer = PlacedShape::new(&outer, Isometry3::translation(x, 0.0, 0.0));
+        for distance in [
+            outer.distance_to_shape(&inner),
+            inner.distance_to_shape(&outer),
+        ] {
+            assert!(
+                (distance - expected).abs() < TOLERANCE,
+                "x={x}, distance={distance}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_repeated_corner_inside_a_separate_mesh_leaves_the_boxes_apart() {
+    let outer = box_mesh(SIZE);
+    let ShapeKind::Mesh {
+        vertices,
+        triangles,
+    } = outer.kind()
+    else {
+        unreachable!("a box mesh")
+    };
+    let mut vertices = vertices.to_vec();
+    let mut triangles = triangles.to_vec();
+    triangles.push([vertices.len() as u32; 3]);
+    vertices.push(Point3::new(0.6, 0.0, 0.0));
+    let other = Shape::mesh(vertices, triangles).expect("a box mesh with a collapsed triangle");
+    let a = PlacedShape::new(&outer, Isometry3::translation(0.6, 0.0, 0.0));
+    let b = PlacedShape::new(&other, Isometry3::identity());
+    assert!(a.distance_to_shape(&b) > 0.0);
+    assert!(b.distance_to_shape(&a) > 0.0);
 }
 
 /// A box mesh holds the points the box holds, read from either side of its surface.
