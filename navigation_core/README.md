@@ -279,10 +279,13 @@ in that column at or above the step limit combined. The range of a ray with no r
 can establish a crossing.
 
 A measured return below the step limit through a confirmed crossing also votes for the
-column where it hits the wall or bottom. That column needs its own three votes and the
-same majority in this frame. The two counts stay separate. Only crossings can qualify
-hits. This lets a sensor mark a pit wall even when the floor above that wall hides it
-from a later view.
+column where it hits the wall or bottom. The same majority rule applies to these
+hits, counted separately from crossings. A column with a majority of at least three
+hits also supports its neighbor farther from the sensor. Three qualifying hits in
+that neighbor mark it even when shallow returns share the column. Only a column with
+its own majority can support another. The direction follows the larger horizontal
+offset from the sensor to the column center, x on a tie, with no extension at zero
+offset.
 
 Correlated depth errors can produce false drops. A confirmed drop stays occupied through
 automatic retries until the footprint clears the cell, the cell leaves the grid, the
