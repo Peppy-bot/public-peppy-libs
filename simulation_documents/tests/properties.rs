@@ -230,7 +230,16 @@ fn objects(tc: &TestCase) -> Object {
             gs::floats::<f64>().min_value(0.1).max_value(20.0),
         )),
         controls: tc.draw(controls()),
+        fill: tc.draw(gs::optional(fills())),
         raise: tc.draw(raises()),
+    }
+}
+
+#[hegel::composite]
+fn fills(tc: &TestCase) -> simulation_documents::Fill {
+    simulation_documents::Fill {
+        fluid: tc.draw(stack_texts()),
+        fraction: tc.draw(gs::floats::<f64>().min_value(0.01).max_value(1.0)),
     }
 }
 

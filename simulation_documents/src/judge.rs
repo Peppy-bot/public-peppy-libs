@@ -118,7 +118,7 @@ pub struct LandmarkOn {
     pub within_m: WithinM,
 }
 
-/// Each phase of the contents of the object rests on `on`.
+/// The surviving contents of the object rest in or on `on`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, expecting = "a contents_on, { object, on }")]
 pub struct ContentsOn {
