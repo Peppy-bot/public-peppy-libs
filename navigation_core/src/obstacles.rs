@@ -82,6 +82,12 @@
 //! and surface returns within half a voxel of floor height or higher. Lower
 //! returns on the same wall do not count against the hits.
 //!
+//! A wall can hide the bottom. Three upper-wall rays can mark an empty
+//! crossing if they outnumber short readings. Their hits must share a column
+//! with at least three floor-level or higher returns, with no lower surface
+//! within two columns toward the crossing. A shallow trench whose
+//! bottom is out of sight can give the same readings.
+//!
 //! From a confirmed drop the frame can trace an upper wall through edge-adjacent
 //! columns with no surface. Each needs at least three measured rays crossing the
 //! floor by more than half a voxel without passing the step limit, outnumbering
@@ -197,6 +203,9 @@ const COLUMN_SQUARE_INSET: f64 = f32::EPSILON as f64 * MAX_AXIS_CELLS as f64;
 /// through a column that no other ray reads mark none, measured as the module
 /// doc gives.
 const MIN_RAYS_PAST_THE_STEP: u32 = 3;
+
+/// Allow one unsampled cell between the wall and a visible landing.
+const LANDING_REACH: u32 = 2;
 
 /// The heights of a navigator's launch, in meters above the floor, and the
 /// side of the voxels they judge, by a launch's names.
@@ -520,7 +529,7 @@ impl LiveObstacles {
         self.newest_points.len()
     }
 
-    /// Whether a forward camera has lost sight of a strip of nearby floor or obstacle.
+    /// Whether a forward camera reports a gap that blocks forward motion.
     pub fn obscured(&self) -> bool {
         self.edges.iter().any(DepthEdge::obscured)
     }
@@ -775,10 +784,18 @@ impl LiveObstacles {
         // to collide.
         let mut votes = FxHashMap::default();
         let mut deep_returns = Vec::new();
+        let mut upper_returns = Vec::new();
         for (reading, &on_base) in scan.readings().zip(points_on_base) {
             let within_range = self.within_obstacle_range(origin, reading);
             if within_range {
-                self.vote_for_drops(&mut votes, &mut deep_returns, origin, reading, step_z);
+                self.vote_for_drops(
+                    &mut votes,
+                    &mut deep_returns,
+                    &mut upper_returns,
+                    origin,
+                    reading,
+                    step_z,
+                );
             }
             if self.footprint.outline_holds(on_base) {
                 clearing.push(reading);
@@ -805,6 +822,13 @@ impl LiveObstacles {
                 votes.entry(hit).or_default().below += 1;
             }
         }
+        for (crossing, hit) in upper_returns {
+            if votes[&hit].level >= MIN_RAYS_PAST_THE_STEP
+                && !self.has_landing(&votes, hit, crossing)
+            {
+                votes.get_mut(&crossing).unwrap().wall += 1;
+            }
+        }
         let drops = self.drop_columns(&votes);
         newest_points.extend(
             drops
@@ -816,11 +840,29 @@ impl LiveObstacles {
         self.retained.extend(drops);
     }
 
+    /// A lower surface beside the wall, on the side facing the opening.
+    fn has_landing(&self, votes: &FxHashMap<Cell, FloorVotes>, hit: Cell, crossing: Cell) -> bool {
+        let toward = |from: u32, to: u32| {
+            from.min(to).max(from.saturating_sub(LANDING_REACH))
+                ..=from.max(to).min(from + LANDING_REACH)
+        };
+        toward(hit.x(), crossing.x()).any(|x| {
+            toward(hit.y(), crossing.y())
+                .filter_map(|y| self.columns.cell(x, y))
+                .filter(|&cell| cell != hit)
+                .filter_map(|cell| votes.get(&cell))
+                .any(|vote| vote.surfaces > vote.level)
+        })
+    }
+
     fn drop_columns(&self, votes: &FxHashMap<Cell, FloorVotes>) -> BTreeSet<Cell> {
         let mut drops = BTreeSet::new();
         let mut frontier = Vec::new();
         for (&cell, evidence) in votes {
-            if evidence.confirm_hit() || evidence.confirm_crossing() {
+            if evidence.confirm_hit()
+                || evidence.confirm_crossing()
+                || (evidence.surfaces == 0 && evidence.majority(evidence.wall))
+            {
                 drops.insert(cell);
                 frontier.push(cell);
             }
@@ -871,13 +913,15 @@ impl LiveObstacles {
         &self,
         votes: &mut FxHashMap<Cell, FloorVotes>,
         deep_returns: &mut Vec<(Cell, Cell)>,
+        upper_returns: &mut Vec<(Cell, Cell)>,
         origin: [f64; 3],
         reading: Reading,
         step_z: f64,
     ) {
         let upper_wall = matches!(reading, Reading::Return([_, _, z])
             if z >= step_z && z < -0.5 * self.heights.voxel_m.get());
-        if let Some(cell) = surface_at(reading, step_z).and_then(|at| self.columns.cell_of(at)) {
+        let surface = surface_at(reading, step_z).and_then(|at| self.columns.cell_of(at));
+        if let Some(cell) = surface {
             let vote = votes.entry(cell).or_default();
             vote.surfaces += 1;
             vote.level += u32::from(!upper_wall);
@@ -887,6 +931,9 @@ impl LiveObstacles {
             && let Some(cell) = self.columns.cell_of(at)
         {
             votes.entry(cell).or_default().shallow += 1;
+            if let Some(hit) = surface {
+                upper_returns.push((cell, hit));
+            }
         }
         if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
             && let Some(cell) = self.columns.cell_of(crossing)
@@ -973,6 +1020,8 @@ fn read_through_floor(
 struct FloorVotes {
     /// Crossings with a measured hit between half a voxel down and the step limit.
     shallow: u32,
+    /// Upper crossings that end at a wall with no visible landing.
+    wall: u32,
     below: u32,
     past: u32,
     short: u32,
@@ -1286,6 +1335,17 @@ mod tests {
         assert!(live.retained.is_empty());
         look(&mut live, forward_with_limit(8, 0, 0, 0.1754));
         assert!(!live.retained.is_empty());
+    }
+
+    #[test]
+    fn a_partial_view_can_lose_a_near_obstacle_only_while_the_grid_holds_it() {
+        let mut live = one_occupied_voxel();
+        live.clear();
+        assert!(!look(&mut live, forward_image(8, 0, 0)));
+        live.clear_for_retry();
+        assert!(!look(&mut live, forward_image(0, 5, 0)));
+        live.retained.clear();
+        assert!(look(&mut live, forward_image(0, 5, 0)));
     }
 
     #[test]
@@ -2309,6 +2369,22 @@ mod tests {
         assert_eq!(marks(&points), [(12, 20), (22, 20)]);
     }
 
+    #[test]
+    fn an_upper_wall_can_hide_the_bottom_until_a_landing_is_visible() {
+        let marks =
+            |points: &[[f32; 3]]| lethal_columns(&seen_within(2.0, [-0.875, 0.025, 0.3], points));
+        let wall = [1., 0., -0.375];
+        let top = [1., 0., -0.3];
+        let mut points = vec![top, top, top, wall, wall];
+        assert!(marks(&points).is_empty());
+        points.push(wall);
+        assert_eq!(marks(&points), [(18, 20)]);
+        points.push([1.05, 0., -0.375]);
+        assert_eq!(marks(&points), [(18, 20)]);
+        points.push([0.9, 0., -0.375]);
+        assert!(marks(&points).is_empty());
+    }
+
     /// Count crossings and lower hits in separate passes over an ordered map.
     fn drops_by_ordered_votes(
         live: &LiveObstacles,
@@ -2317,6 +2393,7 @@ mod tests {
     ) -> BTreeSet<Cell> {
         let step_z = live.heights.step_plane_z();
         let mut votes: BTreeMap<Cell, FloorVotes> = BTreeMap::new();
+        let mut walls = Vec::new();
         let within_range = readings
             .iter()
             .filter(|&&reading| live.within_obstacle_range(origin, reading));
@@ -2336,6 +2413,9 @@ mod tests {
                 && let Some((at, FloorRead::Past)) = read_through_floor(origin, reading, 0.)
                 && let Some(cell) = live.columns.cell_of(at)
             {
+                if let Some(hit) = live.columns.cell_of([end[0], end[1]]) {
+                    walls.push((cell, hit));
+                }
                 votes.entry(cell).or_default().shallow += 1;
             }
             if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
@@ -2369,6 +2449,23 @@ mod tests {
             let evidence = votes.get(&bottom).copied().unwrap_or_default();
             if count >= 3 && count > evidence.short + evidence.level {
                 drops.insert(bottom);
+            }
+        }
+        for (cell, hit) in walls {
+            let between =
+                |v: u32, h: u32, c: u32| v.abs_diff(h) <= 2 && (h.min(c)..=h.max(c)).contains(&v);
+            let landing = votes.iter().any(|(&other, v)| {
+                other != hit
+                    && v.level < v.surfaces
+                    && between(other.x(), hit.x(), cell.x())
+                    && between(other.y(), hit.y(), cell.y())
+            });
+            if votes[&hit].level >= 3 && !landing {
+                let v = votes.get_mut(&cell).unwrap();
+                v.wall += 1;
+                if v.surfaces == 0 && v.wall >= 3 && v.wall > v.short {
+                    drops.insert(cell);
+                }
             }
         }
         let touches = |cell: Cell, drops: &BTreeSet<Cell>| {

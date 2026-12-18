@@ -99,12 +99,20 @@ impl DepthImage {
 /// One source's last measured surfaces along the lower edge of the image.
 #[derive(Clone, Debug, Default)]
 pub(super) struct DepthEdge {
-    surface: Vec<Option<f64>>,
+    columns: Vec<EdgeColumn>,
     obscured: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct EdgeColumn {
+    lateral: [Option<f64>; ROWS],
+    /// Position in the grid frame of the obstacle that covers this column.
+    retained: Option<[f64; 2]>,
+}
+
 impl DepthEdge {
-    /// A contiguous gap at least one voxel across in the latest image.
+    /// A gap at least one voxel across with no retained obstacle covering it,
+    /// or a blank image after a visible strip of that width.
     pub(super) fn obscured(&self) -> bool {
         self.obscured
     }
@@ -124,28 +132,33 @@ impl DepthEdge {
         let [ax, ay, _] = sensor.apply([0., 0., 1.]);
         self.obscured = false;
         if ax - x <= (ay - y).abs() || image.edge.is_empty() {
-            self.surface.clear();
+            self.columns.clear();
             return;
         }
-        if self.surface.len() != image.edge.len() {
-            self.surface = vec![None; image.edge.len()];
+        if self.columns.len() != image.width {
+            self.columns = vec![EdgeColumn::default(); image.width];
         }
         let edge = image.edge_readings(live.map.frame(), sensor, max_range_m);
         let voxel = live.heights.voxel_m.get();
         let mut first = None;
         let placement = base.placement();
         let mut group = Vec::new();
-        let keep = |live: &mut LiveObstacles, group: &mut Vec<[f64; 2]>| {
+        let keep = |live: &mut LiveObstacles,
+                    group: &mut Vec<(usize, [f64; 2])>,
+                    columns: &mut [EdgeColumn]| {
             if group.len() >= SUPPORT {
-                live.retained.extend(
-                    group
-                        .iter()
-                        .filter_map(|&p| live.columns.cell_of(placement.apply(p))),
-                );
+                for &(u, point) in group.iter() {
+                    let position = placement.apply(point);
+                    if let Some(cell) = live.columns.cell_of(position) {
+                        live.retained.insert(cell);
+                        columns[u].retained = Some(position);
+                    }
+                }
             }
             group.clear();
         };
         for u in 0..image.width {
+            let column = &mut self.columns[u];
             let (mut holes, mut hits) = (0, 0);
             let mut lateral = 0.;
             let mut nearest = f64::INFINITY;
@@ -153,20 +166,20 @@ impl DepthEdge {
             for v in (0..ROWS).rev() {
                 let i = v * image.width + u;
                 let Some(([x, y, h], margin)) = edge[i] else {
-                    if let Some(y) = self.surface[i] {
+                    if let Some(y) = column.lateral[v] {
                         holes += 1;
                         lateral = y;
                     }
                     continue;
                 };
                 let low = live.heights.is_obstacle(h) && h < z;
-                self.surface[i] = None;
+                column.lateral[v] = None;
                 if live.footprint.outline_holds([x, y])
                     || !live.within_obstacle_range(sensor.position(), Reading::Return([x, y, h]))
                 {
                     continue;
                 }
-                self.surface[i] =
+                column.lateral[v] =
                     (low || h.abs() < live.heights.min_obstacle_height_m).then_some(y);
                 if low && margin <= voxel {
                     hits += 1;
@@ -176,18 +189,29 @@ impl DepthEdge {
                     }
                 }
             }
-            if holes >= SUPPORT {
+            // A measured obstacle can pass inside the camera's near limit.
+            // The planner can still route around it while the grid holds it.
+            let covered = holes >= SUPPORT
+                && !image.points.is_empty()
+                && column
+                    .retained
+                    .and_then(|point| live.columns.cell_of(point))
+                    .is_some_and(|cell| live.retained.contains(&cell));
+            if !covered {
+                column.retained = None;
+            }
+            if holes >= SUPPORT && !covered {
                 let start = first.get_or_insert(lateral);
                 self.obscured |= (*start - lateral).abs() >= voxel;
             } else {
                 first = None;
             }
             if hits >= SUPPORT {
-                group.push(point);
+                group.push((u, point));
             } else {
-                keep(live, &mut group);
+                keep(live, &mut group, &mut self.columns);
             }
         }
-        keep(live, &mut group);
+        keep(live, &mut group, &mut self.columns);
     }
 }

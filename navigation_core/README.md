@@ -269,7 +269,9 @@ the camera's minimum depth mark the closest of those returns in each column. The
 must be below the camera, inside the obstacle height band and outside the base.
 `LiveObstacles::obscured` reports a gap when at least three rows in each of a run of
 columns lose sight of the floor or a low obstacle. The last observed lateral positions
-must span at least one voxel. A change in surface depth can affect that span. A cloud
+must span at least one voxel. A column whose near obstacle remains in the grid
+can lose sight of that obstacle while the rest of the image still supplies points.
+An entirely blank image gets no such exception. A cloud
 without pixel coordinates supplies no visibility evidence.
 
 A return inside the base's unpadded outline is the robot's own body, judged in the base's
@@ -291,6 +293,13 @@ can establish a crossing.
 A deep return through a confirmed crossing also votes for the wall or bottom where
 it lands. At least three hits must outnumber short rays and returns near or above the
 floor combined. Near the floor includes up to half a voxel below it.
+
+A wall can hide the bottom of a drop. A crossing with no surface can also mark a
+drop when at least three upper wall rays outnumber the short rays. Each must hit a
+column with at least three returns near or above floor height. A lower surface
+between half a voxel down and the step limit in another column within two cells of
+the hit along each axis toward the crossing rules out that vote. A shallow trench
+whose bottom is hidden can give the same readings.
 
 The same frame can trace the upper wall from a confirmed drop through columns that
 share an edge. Each column needs at least three rays crossing the floor and ending
