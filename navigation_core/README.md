@@ -256,8 +256,9 @@ the obstacle layer writes `FREE_SPACE` under its footprint, the columns found as
 `convexFillCells` finds the cells under a polygon, and none of them is a drop: the base
 stands on floor there. A voxel the base stood on reads free, and the next frame that sees
 an obstacle there marks it again, as the obstacle layer marks a cleared cell.
-`clear_for_retry` clears voxels and keeps drops and retained near obstacles for the next
-attempt. `clear` empties the map and forgets the retained cells and visibility history.
+During a retry the navigator keeps the grid. A new ray can clear an obstacle it
+passes through. An obstacle outside the new field of view remains marked.
+`clear` empties the map and forgets the retained cells and visibility history.
 It keeps each source's newest points, which the stop reads beside the grid, until
 the source's next frame replaces them, as Nav2's collision monitor reads its sources'
 newest points from their topics, which a clear of the cost map leaves as they are.

@@ -620,15 +620,9 @@ impl LiveObstacles {
     /// obstacle. Each source's newest points, which the stop reads beside the
     /// grid, stay until the source's next frame replaces them.
     pub fn clear(&mut self) {
-        self.clear_for_retry();
+        self.map.clear();
         self.retained.clear();
         self.edges.fill_with(DepthEdge::default);
-    }
-
-    /// Discard voxel observations for a navigation retry. Confirmed drops and low
-    /// obstacles at the camera limit stay marked outside the field of view.
-    pub fn clear_for_retry(&mut self) {
-        self.map.clear();
     }
 
     /// What the stop reads of a base at `poses.base` in the frame of `grid`,
@@ -1342,7 +1336,6 @@ mod tests {
         let mut live = one_occupied_voxel();
         live.clear();
         assert!(!look(&mut live, forward_image(8, 0, 0)));
-        live.clear_for_retry();
         assert!(!look(&mut live, forward_image(0, 5, 0)));
         live.retained.clear();
         assert!(look(&mut live, forward_image(0, 5, 0)));
@@ -1366,7 +1359,6 @@ mod tests {
         assert!(live.retained.is_empty());
         look(&mut live, forward_image(8, 0, 0));
         assert!(look(&mut live, forward_image(0, 8, 0)));
-        live.clear_for_retry();
         let mut shifted = bounds();
         shifted.min[0] += 0.25;
         shifted.max[0] += 0.25;

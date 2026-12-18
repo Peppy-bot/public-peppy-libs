@@ -420,7 +420,7 @@ fn drop_columns(live: &LiveObstacles) -> BTreeSet<(u32, u32)> {
 }
 
 #[test]
-fn retries_keep_only_the_drop_and_an_explicit_clear_removes_it() {
+fn an_explicit_clear_removes_both_a_drop_and_a_box() {
     let mut live = a_box_before_a_drop();
     let edge = live.columns().cell_of([DROP_EDGE.edge_x, 0.0]).unwrap();
     let (drops, obstacle): (BTreeSet<_>, BTreeSet<_>) = lethal_cells(&layer(&live))
@@ -429,10 +429,6 @@ fn retries_keep_only_the_drop_and_an_explicit_clear_removes_it() {
     assert!(!drops.is_empty());
     assert!(rim(live.columns(), BOX).is_subset(&obstacle));
 
-    for _ in 0..2 {
-        live.clear_for_retry();
-        assert_eq!(lethal_cells(&layer(&live)), drops);
-    }
     live.clear();
     assert!(lethal_cells(&layer(&live)).is_empty());
 }
