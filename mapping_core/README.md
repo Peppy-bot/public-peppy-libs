@@ -70,8 +70,13 @@ or messaging dependencies; the library takes 2-D scans and names no sensor.
   (`robot_model_type`) and resampled by KLD sampling between `min_particles` and
   `max_particles`, every random draw on the caller's `Drand48` stream, glibc's `drand48`,
   which a caller seeds once and hands to each search, as Nav2's AMCL node seeds its stream
-  once when it initializes its filter and its global localization seeds nothing. Each scan that
-  AMCL publishes a pose after answers the mean of the heaviest cluster of particles, its
+  once when it initializes its filter and its global localization seeds nothing. A scan
+  that gives every particle of positive weight the same likelihood leaves the search and
+  stream unchanged. That includes scans without a usable reading in the selected beams.
+  A search needs at least two particles and a positive hit weight (`z_hit`).
+  The filter requires a positive, finite `2 * sigma_hit²` and a finite upper bound on the
+  total laser weight from `z_hit`, `z_rand`, `laser_min_range` and `max_beams`.
+  Each pose that AMCL publishes gives the mean of the heaviest cluster of particles, its
   `MapPose` carrying the deviations of the whole filter's covariance as `amcl_pose` carries
   it; once they lie within the search limits, the search ends in the `Localization` that
   keeps the pose within its matching limits. The search runs AMCL with recovery rates of 0,

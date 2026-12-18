@@ -101,7 +101,7 @@ pub enum SearchStep {
 
 impl GlobalLocalization {
     /// `reinitialize_global_localization` in `map`: the particles spread over the free
-    /// cells of its grid by draws on `stream`. The next scan weighs them where they lie.
+    /// cells of its grid by draws on `stream`. The next usable scan weighs them where they lie.
     /// Nav2's AMCL node seeds its stream once, with its `random_seed`, when it initializes
     /// its filter (amcl_node.cpp:1499-1505), and its `globalLocalizationCallback` seeds
     /// nothing (:361-376), so its searches draw on one stream, as successive starts on one
@@ -123,6 +123,8 @@ impl GlobalLocalization {
 
     /// `laserReceived` of `scan`, its random draws on `stream`: the search goes on, or ends
     /// once the pose that AMCL publishes after it has deviations within the search limits.
+    /// A scan with identical likelihoods for every particle of positive weight leaves the
+    /// search and random stream unchanged and yields no pose.
     pub fn add(mut self, scan: &PlacedScan, stream: &mut Drand48) -> SearchStep {
         let Some(pose) = self.amcl.add(scan, stream) else {
             return SearchStep::Searching(self, None);
