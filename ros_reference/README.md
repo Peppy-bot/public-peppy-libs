@@ -595,11 +595,13 @@ them; `walls` holds each wall `[x0, y0, x1, y1]` (m); and `route` the base's tim
 ends; a gap in the walls is a doorway. Scan k is stamped k scan periods into the route, and
 its ray i is cast `i × time_increment_s` after the stamp from the base's pose on the route
 then, interpolated between the timed poses around it, the lidar above the base frame's
-origin facing the way
-the base faces: the distance to the nearest wall in single precision, or lidar_2d's marks,
-0 for a wall nearer than `min_range_m` and 10000 for none within `max_range_m`. The ground
-truth at a scan is the route's pose at its stamp. A scenario of a drive keeps the scans
-`[first, end)` of its `scans`.
+origin facing the way the base faces. Each ray gives the distance to the nearest wall
+in single precision or one of lidar_2d's marks,
+0 for a wall nearer than `min_range_m` and 10000 for none within `max_range_m`. The
+prepared scans keep these marks. The ROS `LaserScan` carries ranges above `range_max`
+as positive infinity for no return, as [REP 117](https://www.ros.org/reps/rep-0117.html)
+specifies. The ground truth at a scan is the route's pose at its stamp.
+A scenario of a drive keeps the scans `[first, end)` of its `scans`.
 
 ## Local-only kinds
 

@@ -1,9 +1,8 @@
 //! Parity with slam_toolbox 2.10.0 and Nav2 1.5.2's AMCL on the room dataset scenarios of
 //! the lidar drive, on the scans and the seeded odometries that the reference prepared,
-//! which both sides read. slam_toolbox reads each heading of the odometry through tf2's
-//! buffer, whose rounding this crate does not reproduce to the last bit, and a match whose
-//! candidates lie on the edges of cells can take the neighboring cell from a difference in
-//! the last bit, so each comparison is of the statistics of the ten seeds, scored by
+//! which both sides read. A match on a cell boundary can land in the neighboring cell
+//! when a transform rounds differently in its last bit. Each comparison uses the
+//! statistics of the ten seeds, scored by
 //! `ros_reference::metrics` as the committed statistics are: the mean of ours lies at most
 //! twice the standard error of the reference's ten values above their mean. On each side, a
 //! run of a seed localizes in the map that the same seed made, so the seeds sample the maps
@@ -341,14 +340,11 @@ fn compare(
     println!("| Seed | mapping_core | {reference} | Difference |");
     println!("|---|---|---|---|");
     for &(seed, ours, theirs) in rows {
-        println!(
-            "| {seed} | {ours:.3} | {theirs:.3} | {:+.3} |",
-            ours - theirs
-        );
+        println!("| {seed} | {ours} | {theirs} | {:+e} |", ours - theirs);
     }
     println!(
-        "| Mean ± standard error | {our_mean:.3} ± {our_error:.3} | {their_mean:.3} ± \
-         {their_error:.3} | {:+.3} |",
+        "| Mean ± standard error | {our_mean} ± {our_error} | {their_mean} ± \
+         {their_error} | {:+e} |",
         our_mean - their_mean
     );
     let (bound, side) = match holds {
@@ -356,7 +352,7 @@ fn compare(
         Holds::NoSmaller => (their_mean - 2.0 * their_error, "below"),
     };
     println!(
-        "our mean {our_mean:.4} against {reference}'s bound {bound:.4}, its mean and twice \
+        "our mean {our_mean} against {reference}'s bound {bound}, its mean and twice \
          its standard error {side}\n"
     );
     match holds {
@@ -1018,8 +1014,8 @@ fn localizes_within_amcls_errors(
     let (largest_position, largest_yaw) = amcl_largest_final_errors(searched);
     println!(
         "{name}: the search from {from} ended at scan {:?}, localized from scan \
-         {localized:?}, final errors {position:.3} m and {yaw:.3} rad against AMCL's largest \
-         {largest_position:.3} m and {largest_yaw:.3} rad",
+         {localized:?}, final errors {position} m and {yaw} rad against AMCL's largest \
+         {largest_position} m and {largest_yaw} rad",
         run.found_at
     );
     localized.is_some() && position <= largest_position && yaw <= largest_yaw

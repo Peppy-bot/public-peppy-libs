@@ -1,6 +1,7 @@
 #include "room_dataset_files.hpp"
 
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -145,6 +146,13 @@ sensor_msgs::msg::LaserScan::SharedPtr laser_scan_of(const ScanParameters& param
   message->range_min = parameters.range_min;
   message->range_max = parameters.range_max;
   message->ranges = scan.ranges;
+  // REP 117 gives a ray with no return as positive infinity. Karto includes finite
+  // endpoints in the scan matcher's visibility test even beyond range_max.
+  for (float& range : message->ranges) {
+    if (range > message->range_max) {
+      range = std::numeric_limits<float>::infinity();
+    }
+  }
   return message;
 }
 

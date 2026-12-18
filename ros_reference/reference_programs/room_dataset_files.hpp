@@ -101,7 +101,7 @@ inline constexpr const char* tf_authority = "room_dataset";
 geometry_msgs::msg::TransformStamped odometry_transform(std::int64_t stamp_ns,
                                                         const PlanarPose& pose);
 
-// The scan `scan` as pointcloud_to_laserscan published it.
+// The scan as a ROS LaserScan, with no return beyond the maximum range.
 sensor_msgs::msg::LaserScan::SharedPtr laser_scan_of(const ScanParameters& parameters,
                                                      const PreparedScan& scan);
 
