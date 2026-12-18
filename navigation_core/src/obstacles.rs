@@ -77,11 +77,16 @@
 //! short and the returns in that column at or above the step limit combined. The
 //! range of a ray with no return can establish a crossing.
 //!
-//! A measured return below the step limit through a confirmed crossing also votes
-//! for the wall or bottom where it lands. A majority of at least three hits marks
-//! that column and supports the next column away from the sensor. The neighbor
-//! needs three qualifying hits in the same frame. Only a column with its own
-//! majority can support a neighbor.
+//! A measured return through a confirmed crossing votes for the wall or bottom
+//! below the limit where it lands. At least three hits must outnumber short rays
+//! and surface returns within half a voxel of floor height or higher. Lower
+//! returns on the same wall do not count against the hits.
+//!
+//! From a confirmed drop the frame can trace an upper wall through edge-adjacent
+//! columns with no surface. Each needs at least three measured rays crossing the
+//! floor by more than half a voxel without passing the step limit, outnumbering
+//! short readings. An adjacent column with three lower hits but no majority
+//! marks the boundary without extending it.
 //!
 //! Correlated depth errors can produce false drops. A confirmed drop stays occupied
 //! through automatic retries until the footprint clears the cell, the cell leaves
@@ -800,23 +805,7 @@ impl LiveObstacles {
                 votes.entry(hit).or_default().below += 1;
             }
         }
-        let mut drops = BTreeSet::new();
-        for (&cell, evidence) in &votes {
-            let hit = evidence.confirm_hit();
-            if hit || evidence.confirm_crossing() {
-                drops.insert(cell);
-            }
-            // The far wall can return both shallow and deep readings in one
-            // column. Only a majority hit can support its next column.
-            if hit
-                && let Some(next) = self.beyond_hit(origin, cell)
-                && votes
-                    .get(&next)
-                    .is_some_and(|v| v.below >= MIN_RAYS_PAST_THE_STEP)
-            {
-                drops.insert(next);
-            }
-        }
+        let drops = self.drop_columns(&votes);
         newest_points.extend(
             drops
                 .iter()
@@ -827,20 +816,41 @@ impl LiveObstacles {
         self.retained.extend(drops);
     }
 
-    /// One cell farther from the sensor along the dominant horizontal axis.
-    fn beyond_hit(&self, origin: [f64; 3], cell: Cell) -> Option<Cell> {
-        let [x, y] = self.columns.center_of(cell);
-        let (dx, dy) = (x - origin[0], y - origin[1]);
-        if dx == 0.0 && dy == 0.0 {
-            return None;
+    fn drop_columns(&self, votes: &FxHashMap<Cell, FloorVotes>) -> BTreeSet<Cell> {
+        let mut drops = BTreeSet::new();
+        let mut frontier = Vec::new();
+        for (&cell, evidence) in votes {
+            if evidence.confirm_hit() || evidence.confirm_crossing() {
+                drops.insert(cell);
+                frontier.push(cell);
+            }
         }
-        if dx.abs() >= dy.abs() {
-            self.columns
-                .cell(cell.x().checked_add_signed(dx.signum() as i32)?, cell.y())
-        } else {
-            self.columns
-                .cell(cell.x(), cell.y().checked_add_signed(dy.signum() as i32)?)
+        while let Some(cell) = frontier.pop() {
+            for next in self.neighbors(cell) {
+                let Some(vote) = votes.get(&next) else {
+                    continue;
+                };
+                if vote.surfaces == 0 && vote.majority(vote.shallow) {
+                    if drops.insert(next) {
+                        frontier.push(next);
+                    }
+                } else if vote.below >= MIN_RAYS_PAST_THE_STEP {
+                    drops.insert(next);
+                }
+            }
         }
+        drops
+    }
+
+    fn neighbors(&self, cell: Cell) -> impl Iterator<Item = Cell> {
+        [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .filter_map(move |(dx, dy)| {
+                self.columns.cell(
+                    cell.x().checked_add_signed(dx)?,
+                    cell.y().checked_add_signed(dy)?,
+                )
+            })
     }
 
     /// Whether `reading` lies within the obstacle range of the sensor at
@@ -865,8 +875,18 @@ impl LiveObstacles {
         reading: Reading,
         step_z: f64,
     ) {
+        let upper_wall = matches!(reading, Reading::Return([_, _, z])
+            if z >= step_z && z < -0.5 * self.heights.voxel_m.get());
         if let Some(cell) = surface_at(reading, step_z).and_then(|at| self.columns.cell_of(at)) {
-            votes.entry(cell).or_default().surfaces += 1;
+            let vote = votes.entry(cell).or_default();
+            vote.surfaces += 1;
+            vote.level += u32::from(!upper_wall);
+        }
+        if upper_wall
+            && let Some((at, _)) = read_through_floor(origin, reading, 0.)
+            && let Some(cell) = self.columns.cell_of(at)
+        {
+            votes.entry(cell).or_default().shallow += 1;
         }
         if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
             && let Some(cell) = self.columns.cell_of(crossing)
@@ -951,10 +971,14 @@ fn read_through_floor(
 /// the step's plane, and how many hit below it through a confirmed crossing.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct FloorVotes {
+    /// Crossings with a measured hit between half a voxel down and the step limit.
+    shallow: u32,
     below: u32,
     past: u32,
     short: u32,
     surfaces: u32,
+    /// Surface returns at floor height or higher, allowing half a voxel.
+    level: u32,
 }
 
 impl FloorVotes {
@@ -973,7 +997,7 @@ impl FloorVotes {
     }
 
     fn confirm_hit(self) -> bool {
-        self.majority(self.below)
+        self.below >= MIN_RAYS_PAST_THE_STEP && self.below > self.short + self.level
     }
 
     fn majority(self, count: u32) -> bool {
@@ -1955,10 +1979,10 @@ mod tests {
     fn a_drop_needs_three_rays_past_outnumbering_those_short_and_standing() {
         let votes = |past: u32, short: u32, surfaces: u32| {
             FloorVotes {
-                below: 0,
                 past,
                 short,
                 surfaces,
+                ..Default::default()
             }
             .confirm_crossing()
         };
@@ -1971,10 +1995,9 @@ mod tests {
         assert_eq!(
             counted,
             FloorVotes {
-                below: 0,
                 past: 2,
                 short: 1,
-                surfaces: 0
+                ..Default::default()
             }
         );
     }
@@ -2252,15 +2275,38 @@ mod tests {
     }
 
     #[test]
-    fn wall_support_follows_the_longer_axis_and_stops_at_the_grid_edge() {
-        let live = seen_within(2.0, [0.0, 0.0, 0.3], &[]);
-        let cell = live.columns.cell(1, 1).unwrap();
-        let [x, y] = live.columns.center_of(cell);
-        let south = live.columns.cell(1, 0).unwrap();
-        let origin = [x + 0.1, y + 0.4, 0.3];
-        assert_eq!(live.beyond_hit(origin, cell), Some(south));
-        assert_eq!(live.beyond_hit(origin, south), None);
-        assert_eq!(live.beyond_hit([x, y, 0.3], cell), None);
+    fn upper_wall_returns_do_not_hide_a_measured_drop_in_the_same_column() {
+        let marks = |z| {
+            let mut points = vec![[1.0, 0.0, -0.625]; 3];
+            points.extend([[1.0, 0.0, z]; 3]);
+            lethal_columns(&seen_within(2.0, [-0.875, 0.025, 0.3], &points))
+        };
+        assert_eq!(marks(-0.375), [(12, 20), (22, 20)]);
+        assert_eq!(marks(-0.31), [(12, 20)]);
+    }
+
+    #[test]
+    fn a_wall_can_run_across_the_view() {
+        let mut points = vec![[1.0, 0.0, -0.625]; 3];
+        points.extend([[1.0, 0.05, -0.625]; 3]);
+        points.extend([[1.0, 0.05, -0.3]; 3]);
+        assert_eq!(
+            lethal_columns(&seen_within(2.0, [-0.875, 0.025, 0.3], &points)),
+            [(12, 20), (22, 20), (22, 21)]
+        );
+    }
+
+    #[test]
+    fn upper_wall_readings_need_an_unbroken_connection_to_a_drop() {
+        let marks =
+            |points: &[[f32; 3]]| lethal_columns(&seen_within(2.0, [-0.875, 0.025, 0.3], points));
+        let mut points = vec![[0.675, 0.0, -0.375]; 3];
+        points.extend([[0.7375, 0.0, -0.375]; 3]);
+        assert!(marks(&points).is_empty());
+        points.extend([[1.0, 0.0, -0.625]; 3]);
+        assert_eq!(marks(&points), [(12, 20), (13, 20), (14, 20), (22, 20)]);
+        points.push([0.54, 0.0, -0.3]);
+        assert_eq!(marks(&points), [(12, 20), (22, 20)]);
     }
 
     /// Count crossings and lower hits in separate passes over an ordered map.
@@ -2275,9 +2321,22 @@ mod tests {
             .iter()
             .filter(|&&reading| live.within_obstacle_range(origin, reading));
         for &reading in within_range {
-            if let Some(cell) = surface_at(reading, step_z).and_then(|at| live.columns.cell_of(at))
+            if let Reading::Return([x, y, z]) = reading
+                && z >= step_z
+                && let Some(cell) = live.columns.cell_of([x, y])
             {
-                votes.entry(cell).or_default().surfaces += 1;
+                let v = votes.entry(cell).or_default();
+                v.surfaces += 1;
+                if z >= -live.columns.resolution_m() / 2. {
+                    v.level += 1;
+                }
+            }
+            if let Reading::Return(end) = reading
+                && (step_z..-live.columns.resolution_m() / 2.).contains(&end[2])
+                && let Some((at, FloorRead::Past)) = read_through_floor(origin, reading, 0.)
+                && let Some(cell) = live.columns.cell_of(at)
+            {
+                votes.entry(cell).or_default().shallow += 1;
             }
             if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
                 && let Some(cell) = live.columns.cell_of(crossing)
@@ -2308,24 +2367,33 @@ mod tests {
         }
         for (&bottom, &count) in &hits {
             let evidence = votes.get(&bottom).copied().unwrap_or_default();
-            if count >= 3 && count > evidence.short + evidence.surfaces {
+            if count >= 3 && count > evidence.short + evidence.level {
                 drops.insert(bottom);
-                let mut at = live.columns.center_of(bottom);
-                if at == [origin[0], origin[1]] {
-                    continue;
-                }
-                let axis = usize::from((at[0] - origin[0]).abs() < (at[1] - origin[1]).abs());
-                at[axis] += live
-                    .columns
-                    .resolution_m()
-                    .copysign(at[axis] - origin[axis]);
-                if let Some(next) = live.columns.cell_of(at)
-                    && hits.get(&next).is_some_and(|&count| count >= 3)
-                {
-                    drops.insert(next);
-                }
             }
         }
+        let touches = |cell: Cell, drops: &BTreeSet<Cell>| {
+            drops
+                .iter()
+                .any(|d| cell.x().abs_diff(d.x()) + cell.y().abs_diff(d.y()) == 1)
+        };
+        loop {
+            let count = drops.len();
+            for (&cell, v) in &votes {
+                if v.surfaces == 0 && v.shallow >= 3 && v.shallow > v.short && touches(cell, &drops)
+                {
+                    drops.insert(cell);
+                }
+            }
+            if drops.len() == count {
+                break;
+            }
+        }
+        let edge: Vec<_> = hits
+            .into_iter()
+            .filter(|&(cell, count)| count >= 3 && touches(cell, &drops))
+            .map(|(cell, _)| cell)
+            .collect();
+        drops.extend(edge);
         drops
     }
 
