@@ -277,9 +277,10 @@ impl DistinctPhases {
 }
 
 /// Unsealed liquid from every source in `sources` merged into one connected
-/// pool in or on `on`, reaching setting fraction `min_set` with at least
-/// `min_source_mass_kg` from each source in that pool and at most `max_loss_kg`
-/// outside `on`.
+/// pool in or on `on`, with at least `min_source_mass_kg` from each source in
+/// that pool, each source's share and the whole pool reaching setting fraction
+/// `min_set`, and at most `max_loss_kg` of the sources' surviving liquid (of
+/// `phases` when given) outside that merged pool, on `on` or elsewhere.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "CookedPoolFields")]
 pub struct CookedPool {
