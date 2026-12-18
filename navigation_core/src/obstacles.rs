@@ -71,34 +71,21 @@
 //! sees an obstacle there marks it again, as the obstacle layer marks a
 //! cleared cell.
 //!
-//! A drop is a column whose floor lies more than `max_step_down_m` down, the
-//! step's plane, which each frame's rays find through the floor's plane, each
-//! ray whose reading lies within the obstacle range. Each such ray that points
-//! down from above the floor reads the floor's plane in the column where its
-//! line crosses it: past, when its reading lies below the step's plane (a
-//! return there, or no return with its range reaching there), and short, when
-//! it returns above the floor's plane, before the crossing. A column where at
-//! least three rays of one frame read past, more than the rays that read short
-//! and the returns of that frame within the obstacle range that stand in it at
-//! or above the step's plane together, is a drop until the footprint clears it:
-//! one or two wrong far readings through a column mark none, and wrong far
-//! readings among rays that see an obstacle before the floor, or through a
-//! column whose floor the frame sees, are outnumbered there. A ray over an edge
-//! crosses the floor's plane just past the edge, so a drop shows from the edge
-//! on before a sensor sees the lower floor, the cell that holds the edge too
-//! when more of the frame's rays read past the step through it than see its
-//! floor.
+//! The sensor marks a drop when rays pass through the floor plane and reach below
+//! `max_step_down_m`. Each frame counts the rays through each column. At least
+//! three deep rays must cross the column, outnumbering both the rays that fall
+//! short and the returns in that column at or above the step limit combined. The
+//! range of a ray with no return can establish a crossing.
 //!
-//! Wrong far readings fall at random, so three of one frame can fall in a
-//! column whose floor the frame sees little of and mark a drop there. Measured
-//! on rendered depth frames of a flat floor, from two camera mounts at two
-//! speeds, with 2% and with 4% of the readings nearer than 2 m reading a depth
-//! drawn uniformly from their own out to the camera's range, ten seeds each,
-//! 24,000 frames in all: the rule marks 52 false drop cells, and one of them
-//! lies in the base's path within the stop's horizon for 33 frames of one
-//! drive. On the same frames, a count of two marks 152, a count of one 3,839,
-//! and a count of three that need not outnumber the rays short and standing
-//! 516,867.
+//! A measured return below the step limit through a confirmed crossing also votes
+//! for the column where it hits the wall or bottom. That column needs its own three
+//! votes and the same majority in this frame. The two counts stay separate. Only
+//! crossings can qualify hits. This lets a sensor mark a pit wall even when the
+//! floor above that wall hides it from a later view.
+//!
+//! Correlated depth errors can produce false drops. A confirmed drop stays occupied
+//! through automatic retries until the footprint clears the cell, the cell leaves
+//! the grid, the operator clears the grid or the odometry restarts.
 //!
 //! [`LiveObstacles::project`] gives the obstacle layer over a grid, the voxel
 //! map placed in the grid's frame, and departs there from the obstacle layer,
@@ -766,10 +753,11 @@ impl LiveObstacles {
         // map hold: neighbor readings give neighbor columns, not keys selected
         // to collide.
         let mut votes = FxHashMap::default();
+        let mut deep_returns = Vec::new();
         for (reading, &on_base) in scan.readings().zip(points_on_base) {
             let within_range = self.within_obstacle_range(origin, reading);
             if within_range {
-                self.vote_for_drops(&mut votes, origin, reading, step_z);
+                self.vote_for_drops(&mut votes, &mut deep_returns, origin, reading, step_z);
             }
             if self.footprint.outline_holds(on_base) {
                 clearing.push(reading);
@@ -789,9 +777,16 @@ impl LiveObstacles {
         self.map
             .insert_clearing(&frame, origin, &marking, &clearing)
             .expect("readings in the map's own frame insert");
+        // Only rays through a confirmed opening can mark the lower surface.
+        // The crossing decision depends only on the first pass.
+        for (crossing, hit) in deep_returns {
+            if votes[&crossing].confirm_crossing() {
+                votes.entry(hit).or_default().below += 1;
+            }
+        }
         let drops: BTreeSet<Cell> = votes
             .into_iter()
-            .filter(|(_, votes)| votes.show_a_drop())
+            .filter(|(_, votes)| votes.confirm_crossing() || votes.confirm_hit())
             .map(|(cell, _)| cell)
             .collect();
         newest_points.extend(
@@ -821,6 +816,7 @@ impl LiveObstacles {
     fn vote_for_drops(
         &self,
         votes: &mut FxHashMap<Cell, FloorVotes>,
+        deep_returns: &mut Vec<(Cell, Cell)>,
         origin: [f64; 3],
         reading: Reading,
         step_z: f64,
@@ -832,6 +828,13 @@ impl LiveObstacles {
             && let Some(cell) = self.columns.cell_of(crossing)
         {
             votes.entry(cell).or_default().count(read);
+            if read == FloorRead::Past
+                && let Reading::Return([x, y, _]) = reading
+                && let Some(hit) = self.columns.cell_of([x, y])
+                && hit != cell
+            {
+                deep_returns.push((cell, hit));
+            }
         }
     }
 
@@ -902,9 +905,10 @@ fn read_through_floor(
 /// What the readings of one frame tell of one column: how many rays read past
 /// the step's plane through its floor's plane, how many aimed there returned
 /// short, above the floor's plane, and how many returns stand in it at or above
-/// the step's plane, on its floor or above it.
+/// the step's plane, and how many hit below it through a confirmed crossing.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct FloorVotes {
+    below: u32,
     past: u32,
     short: u32,
     surfaces: u32,
@@ -918,11 +922,19 @@ impl FloorVotes {
         }
     }
 
-    /// Whether the column is a drop: at least [`MIN_RAYS_PAST_THE_STEP`] rays
+    /// Whether rays confirm a crossing here: at least [`MIN_RAYS_PAST_THE_STEP`] rays
     /// read past the step's plane through it, more than returned short of it
     /// and stand in it together.
-    fn show_a_drop(self) -> bool {
-        self.past >= MIN_RAYS_PAST_THE_STEP && self.past > self.short + self.surfaces
+    fn confirm_crossing(self) -> bool {
+        self.majority(self.past)
+    }
+
+    fn confirm_hit(self) -> bool {
+        self.majority(self.below)
+    }
+
+    fn majority(self, count: u32) -> bool {
+        count >= MIN_RAYS_PAST_THE_STEP && count > self.short + self.surfaces
     }
 }
 
@@ -1724,11 +1736,12 @@ mod tests {
     fn a_drop_needs_three_rays_past_outnumbering_those_short_and_standing() {
         let votes = |past: u32, short: u32, surfaces: u32| {
             FloorVotes {
+                below: 0,
                 past,
                 short,
                 surfaces,
             }
-            .show_a_drop()
+            .confirm_crossing()
         };
         assert!(!votes(2, 0, 0) && !votes(3, 3, 0) && !votes(5, 0, 5) && !votes(4, 2, 2));
         assert!(votes(3, 0, 0) && votes(3, 2, 0) && votes(5, 2, 2) && votes(9, 0, 8));
@@ -1739,6 +1752,7 @@ mod tests {
         assert_eq!(
             counted,
             FloorVotes {
+                below: 0,
                 past: 2,
                 short: 1,
                 surfaces: 0
@@ -1954,7 +1968,7 @@ mod tests {
     // Rays vote for a drop only where their readings lie within the obstacle range by
     // their distance in the plane: three returns of a floor 0.325 m down, 1 m from a sensor
     // 0.3 m up in the plane and 1.18 m in 3-D, read past the step's plane where their line
-    // crosses the floor's plane, column (12, 20), and mark a drop there with a range of 1 m,
+    // crosses the floor's plane, column (12, 20), and at the hit, (22, 20),
     // and none with a range a nanometer shorter.
     #[test]
     fn rays_vote_for_a_drop_only_within_the_obstacle_range_in_the_plane() {
@@ -1962,12 +1976,26 @@ mod tests {
         let lower_floor = [[1.0, 0.0, -0.625]; 3];
         assert_eq!(
             lethal_columns(&seen_within(1.0, sensor, &lower_floor)),
-            vec![(12, 20)]
+            vec![(12, 20), (22, 20)]
         );
         assert_eq!(
             lethal_columns(&seen_within(1.0 - 1e-9, sensor, &lower_floor)),
             Vec::new()
         );
+    }
+
+    #[test]
+    fn lower_returns_need_a_confirmed_crossing_and_their_own_majority() {
+        let sensor = [-0.875, 0.025, 0.3];
+        let down = [1.0, 0.0, -0.625];
+        let across = [1.5, 0.0, -0.9375];
+        let floor = [1.0, 0.0, -0.3];
+        let lip = [0.48, 0.0, -0.3];
+        let marks = |points: &[[f32; 3]]| lethal_columns(&seen_within(2.0, sensor, points));
+        assert_eq!(marks(&[down, down, across]), [(12, 20)]);
+        assert_eq!(marks(&[down, down, down, floor, floor, floor]), [(12, 20)]);
+        assert!(marks(&[down, down, down, lip, lip, lip]).is_empty());
+        assert_eq!(marks(&[down, down, down]), [(12, 20), (22, 20)]);
     }
 
     /// The drops that `readings` of a sensor at `origin` show in `live`, their votes
@@ -1995,11 +2023,34 @@ mod tests {
                 votes.entry(cell).or_default().count(read);
             }
         }
-        votes
-            .into_iter()
-            .filter(|(_, votes)| votes.show_a_drop())
-            .map(|(cell, _)| cell)
-            .collect()
+        let mut drops: BTreeSet<_> = votes
+            .iter()
+            .filter(|(_, votes)| votes.confirm_crossing())
+            .map(|(&cell, _)| cell)
+            .collect();
+        let mut hits = BTreeMap::new();
+        for &reading in readings {
+            let Reading::Return([x, y, z]) = reading else {
+                continue;
+            };
+            if z >= step_z || !live.within_obstacle_range(origin, reading) {
+                continue;
+            }
+            if let Some((at, FloorRead::Past)) = read_through_floor(origin, reading, step_z)
+                && let Some(lip) = live.columns.cell_of(at)
+                && drops.contains(&lip)
+                && let Some(bottom) = live.columns.cell_of([x, y])
+            {
+                *hits.entry(bottom).or_insert(0u32) += 1;
+            }
+        }
+        for (bottom, count) in hits {
+            let evidence = votes.get(&bottom).copied().unwrap_or_default();
+            if count >= 3 && count > evidence.short + evidence.surfaces {
+                drops.insert(bottom);
+            }
+        }
+        drops
     }
 
     /// Each coordinate of `points` as its bits.

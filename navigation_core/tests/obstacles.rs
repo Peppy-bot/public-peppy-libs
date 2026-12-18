@@ -7,7 +7,7 @@
 //! none, recentered obstacles keep the drop and a clear leaves it out of the grid; a lone
 //! wrong far reading in each frame marks no cell, nor do a fiftieth of a forward camera's
 //! readings wrong and far before a box, spread evenly over each frame, and wrong far
-//! readings placed at random mark a cell only where three of one frame cross its floor; a
+//! readings placed at random need three crossings or three hits through confirmed crossings; a
 //! base that sees its own deck as it drives and turns marks no cell; the footprint's
 //! clearing leaves no occupied cell under it and every cell of a saved grid; a laser scan
 //! marks each hit where the sensor stood at its ray's time, a ray that met nothing marking
@@ -1096,41 +1096,41 @@ fn wrong_far_readings_among_a_forward_cameras_rays_mark_no_drop() {
     }
 }
 
-/// The columns of `geometry` that at least three of `crossings` lie within `rounding_m` of,
-/// each crossing counted once in a column.
-fn columns_crossed_by_three(
+/// A rounded point can land on either side of a cell boundary.
+fn possible_columns(
     geometry: GridGeometry,
-    crossings: &[[f64; 2]],
+    [x, y]: [f64; 2],
     rounding_m: f64,
 ) -> BTreeSet<(u32, u32)> {
-    let crossings_per_column = crossings
-        .iter()
-        .flat_map(|&[x, y]| {
-            [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]]
-                .into_iter()
-                .filter_map(|[sx, sy]| geometry.cell_of([x + sx * rounding_m, y + sy * rounding_m]))
-                .map(|cell| (cell.x(), cell.y()))
-                .collect::<BTreeSet<_>>()
-        })
+    [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]]
+        .into_iter()
+        .filter_map(|[sx, sy]| geometry.cell_of([x + sx * rounding_m, y + sy * rounding_m]))
+        .map(|cell| (cell.x(), cell.y()))
+        .collect()
+}
+
+fn columns_with_three(
+    geometry: GridGeometry,
+    points: impl Iterator<Item = [f64; 2]>,
+    rounding_m: f64,
+) -> BTreeSet<(u32, u32)> {
+    let counts = points
+        .flat_map(|point| possible_columns(geometry, point, rounding_m))
         .fold(BTreeMap::new(), |mut counts, column| {
             *counts.entry(column).or_insert(0_u32) += 1;
             counts
         });
-    crossings_per_column
+    counts
         .into_iter()
         .filter(|&(_, count)| count >= 3)
         .map(|(column, _)| column)
         .collect()
 }
 
-// The forward camera, the base at drawn places before a box in the band on a flat floor,
-// reads a drawn share of its rays wrong and far, each at a depth drawn from where its line
-// crosses the floor's plane out to the range, below the floor where the box hides it as
-// where it shows, the wrong rays placed at random: a cell off the box marks only in a
-// column where at least three wrong rays of one frame cross the floor's plane, so one or
-// two wrong far readings through a column mark none wherever they fall.
+// A drop on flat floor needs three wrong readings in one frame at the crossing
+// or three below-step hits in that column through qualified crossings of that frame.
 #[hegel::test(test_cases = 50)]
-fn drawn_wrong_far_readings_mark_a_drop_only_where_three_of_one_frame_cross(tc: TestCase) {
+fn drawn_wrong_far_readings_need_three_crossings_or_three_confirmed_hits(tc: TestCase) {
     // How far from a column a crossing of the floor's plane may lie and count as crossing
     // it, in meters: a reading just past the step at the range moves its crossing by up to
     // 0.3 x 5 / 0.4^2, 9.4 times its height's single-precision rounding there, 2.4e-7 m.
@@ -1148,7 +1148,7 @@ fn drawn_wrong_far_readings_mark_a_drop_only_where_three_of_one_frame_cross(tc: 
     let columns = live.columns();
     let box_cells = cells_under(columns, FLAT_DRIVE_BOX[0], FLAT_DRIVE_BOX[1]);
     let wrong_share = tc.draw(gs::floats().min_value(0.0).max_value(1.0));
-    let mut crossed_by_three = BTreeSet::new();
+    let mut possible_drops = BTreeSet::new();
     for frame in 0..tc.draw(gs::integers::<u32>().min_value(1).max_value(5)) {
         let base_x = tc.draw(gs::floats().min_value(-0.5).max_value(0.5));
         let camera = camera_at(base_x);
@@ -1174,7 +1174,6 @@ fn drawn_wrong_far_readings_mark_a_drop_only_where_three_of_one_frame_cross(tc: 
             })
             .collect();
         let points: Vec<[f64; 3]> = readings.iter().map(|&(point, _)| point).collect();
-        let crossings: Vec<[f64; 2]> = readings.iter().filter_map(|&(_, at)| at).collect();
         let sensor = sensor_at(camera, 0.0);
         live.insert_depth_frame(
             0,
@@ -1184,19 +1183,25 @@ fn drawn_wrong_far_readings_mark_a_drop_only_where_three_of_one_frame_cross(tc: 
             range(),
         )
         .expect("the live obstacles' one source");
-        crossed_by_three.extend(columns_crossed_by_three(
-            columns,
-            &crossings,
-            CROSSING_ROUNDING_M,
-        ));
+        let deep = readings.iter().filter_map(|&([x, y, z], crossing)| {
+            let crossing = crossing?;
+            (z < -heights().max_step_down_m() + CROSSING_ROUNDING_M).then_some(([x, y], crossing))
+        });
+        let crossings =
+            columns_with_three(columns, deep.clone().map(|(_, at)| at), CROSSING_ROUNDING_M);
+        let hits = deep.filter_map(|(hit, at)| {
+            let cells = possible_columns(columns, at, CROSSING_ROUNDING_M);
+            (!cells.is_disjoint(&crossings)).then_some(hit)
+        });
+        possible_drops.extend(columns_with_three(columns, hits, CROSSING_ROUNDING_M));
+        possible_drops.extend(crossings);
         let unexplained: Vec<_> = lethal_cells(&layer(&live))
             .into_iter()
-            .filter(|cell| !box_cells.contains(cell) && !crossed_by_three.contains(cell))
+            .filter(|cell| !box_cells.contains(cell) && !possible_drops.contains(cell))
             .collect();
         assert!(
             unexplained.is_empty(),
-            "frame {frame} marks {unexplained:?} off the box, where no three wrong rays of \
-             one frame cross the floor's plane"
+            "frame {frame} marks {unexplained:?} off the box without three matching readings"
         );
     }
 }

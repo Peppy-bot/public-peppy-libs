@@ -272,30 +272,21 @@ leaves its cell out; and with each hit placed at its ray's time, a body hit that
 measured late in the sweep of a moving base lies past the footprint at the sweep's first
 ray, where the clearing runs.
 
-A drop is a column whose floor lies more than `max_step_down_m` down, the step's plane,
-which each frame's rays find through the floor's plane, each ray whose reading lies within
-the obstacle range. Each such ray that points down from above the floor reads the floor's
-plane in the column where its line crosses it: past, when its reading lies below the
-step's plane (a return there, or no return with its range reaching there, as
-`occupancy_map`'s `Scan::readings` reads it), and short, when it returns above the floor's
-plane, before the crossing. A column where at least three rays of one frame read past,
-more than the rays that read short and the returns of that frame within the obstacle range
-that stand in it at or above the step's plane together, is a drop until the footprint
-clears it: one or two wrong far readings through a column mark none, and wrong far
-readings among rays that see an obstacle before the floor, or through a column whose floor
-the frame sees, are outnumbered there. A ray over an edge crosses the floor's plane just
-past the edge, so a drop shows from the edge on before a sensor sees the lower floor, the
-cell that holds the edge too when more of the frame's rays read past the step through it
-than see its floor.
+The sensor marks a drop when rays pass through the floor plane and reach below
+`max_step_down_m`. Each frame counts the rays through each column. At least three deep
+rays must cross the column, outnumbering both the rays that fall short and the returns
+in that column at or above the step limit combined. The range of a ray with no return
+can establish a crossing.
 
-Wrong far readings fall at random, so three of one frame can fall in a column whose floor
-the frame sees little of and mark a drop there. Measured on rendered depth frames of a
-flat floor, from two camera mounts at two speeds, with 2% and with 4% of the readings
-nearer than 2 m reading a depth drawn uniformly from their own out to the camera's range,
-ten seeds each, 24,000 frames in all: the rule marks 52 false drop cells, and one of them
-lies in the base's path within the stop's horizon for 33 frames of one drive. On the same
-frames, a count of two marks 152, a count of one 3,839, and a count of three that need not
-outnumber the rays short and standing 516,867.
+A measured return below the step limit through a confirmed crossing also votes for the
+column where it hits the wall or bottom. That column needs its own three votes and the
+same majority in this frame. The two counts stay separate. Only crossings can qualify
+hits. This lets a sensor mark a pit wall even when the floor above that wall hides it
+from a later view.
+
+Correlated depth errors can produce false drops. A confirmed drop stays occupied through
+automatic retries until the footprint clears the cell, the cell leaves the grid, the
+operator clears the grid or the odometry restarts.
 
 `project` gives the `ObstacleLayer` over a grid's geometry, the voxel map placed in the
 grid's frame at a `PlanarPose`, and departs there from Nav2's obstacle layer, which marks
