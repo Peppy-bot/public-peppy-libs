@@ -24,17 +24,17 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
-use common::finite::positive;
+use common::finite::{non_negative, positive};
 use common::footprints::padded;
 use control_core::planar_pose::PlanarPose;
 use control_core::twist::PlanarTwist;
 use frame_tree::{FrameName, Transform, UnitQuaternion};
 use navigation_core::grid::{FREE, GridGeometry, LETHAL};
 use navigation_core::obstacles::{
-    GridPoses, LiveObstacles, ObstacleHeights, ObstacleHeightsParams,
+    DepthImage, GridPoses, LiveObstacles, ObstacleHeights, ObstacleHeightsParams,
 };
 use navigation_core::stop::{Stop, StopDecision, StopParams};
-use occupancy_map::{Bounds, depth_points};
+use occupancy_map::Bounds;
 
 /// The runs the test times, for each frame size.
 const RUNS: usize = 9;
@@ -196,12 +196,15 @@ fn time_one_depth_frame_and_one_stop_decision() {
     for (width, height) in SIZES {
         let camera = camera(width, height);
         let frame = render(&camera, &on_base, &BOXES);
-        let points = depth_points(&frame, &PixelRays::of(&camera), DEPTH_UNIT, DepthModel::Z)
-            .expect("a frame of the camera's size");
+        let rays = PixelRays::of(&camera);
+        let (decoded, image) = median(|| {
+            DepthImage::read(&frame, &rays, DEPTH_UNIT, DepthModel::Z, non_negative(0.0))
+                .expect("a frame of the camera's size")
+        });
         let empty = live_obstacles();
         let (inserted, live) = median(|| {
             let mut live = empty.clone();
-            live.insert_depth_frame(0, &points, base, on_base, positive(5.0))
+            live.insert_depth_frame(0, &image, base, on_base, positive(5.0))
                 .expect("a source of the live obstacles");
             live
         });
@@ -225,10 +228,9 @@ fn time_one_depth_frame_and_one_stop_decision() {
         let (decided, decision) = median(|| stop.decide(&live, forward, &occupied, NOW_NS));
         assert_eq!(decision, StopDecision::Continue { velocity: forward });
         println!(
-            "{width}x{height} frame, {} points, {} of them the stop's: inserted in \
+            "{width}x{height} frame, {} stop points, decoded in {decoded:?}, inserted in \
              {inserted:?}, the stop's points read in {seen:?}, one decision in {decided:?}; \
              median of {RUNS}",
-            points.len(),
             occupied.points.len(),
         );
     }
@@ -271,9 +273,9 @@ fn time_one_projection_after_a_drive() {
     let poses = drive();
     for &base in &poses {
         let frame = render(&camera, &base.to_transform().compose(&on_base), &ROOM);
-        let points = depth_points(&frame, &rays, DEPTH_UNIT, DepthModel::Z)
+        let image = DepthImage::read(&frame, &rays, DEPTH_UNIT, DepthModel::Z, non_negative(0.0))
             .expect("a frame of the camera's size");
-        live.insert_depth_frame(0, &points, base, on_base, positive(5.0))
+        live.insert_depth_frame(0, &image, base, on_base, positive(5.0))
             .expect("a source of the live obstacles");
     }
     let columns = live.columns();

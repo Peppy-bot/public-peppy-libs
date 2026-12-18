@@ -165,10 +165,13 @@ use frame_tree::Transform;
 use occupancy_map::{Bounds, KnownColumn, MapError, Reading, Scan, VoxelMap};
 use rustc_hash::FxHashMap;
 
+mod depth_edge;
 use crate::footprint::PaddedFootprint;
 use crate::grid::{Cell, CostGrid, FREE, GridError, GridGeometry, LETHAL, MAX_AXIS_CELLS, UNKNOWN};
 use crate::raster::polygon_cells;
 use crate::stop::{Occupied, UnknownSource};
+use depth_edge::DepthEdge;
+pub use depth_edge::DepthImage;
 
 /// How far a height may lie from a whole number of voxels, in voxels: the
 /// rounding of a height of meters over the voxel's side.
@@ -422,7 +425,7 @@ pub struct GridPoses {
 
 /// The live obstacles of a mobile base: its voxel map, the heights that judge
 /// its voxels and its rays, its padded footprint, the grid of the map's
-/// columns, the columns of that grid that are drops, and the points each
+/// columns, its retained drops and near obstacles, and the points each
 /// source's newest frame saw.
 #[derive(Debug, Clone)]
 pub struct LiveObstacles {
@@ -430,7 +433,8 @@ pub struct LiveObstacles {
     heights: ObstacleHeights,
     footprint: PaddedFootprint,
     columns: GridGeometry,
-    drops: BTreeSet<Cell>,
+    retained: BTreeSet<Cell>,
+    edges: Vec<DepthEdge>,
     /// How far from its sensor's origin in the plane a return marks.
     obstacle_max_range_m: PositiveFinite,
     /// For each source, in order, the points its newest frame saw in the
@@ -462,7 +466,8 @@ impl LiveObstacles {
             map,
             heights,
             footprint: padded_footprint,
-            drops: BTreeSet::new(),
+            retained: BTreeSet::new(),
+            edges: vec![DepthEdge::default(); sources.get()],
             obstacle_max_range_m,
             newest_points: vec![Vec::new(); sources.get()],
         })
@@ -470,21 +475,21 @@ impl LiveObstacles {
 
     /// The live obstacles over `bounds`, in the map's frame: each voxel and
     /// each column the old bounds and the new hold keeps what the map knew of
-    /// it and whether it is a drop, and every other voxel is unknown and every
-    /// other column no drop, as a grid that moves with the base keeps the
-    /// obstacles around it. Each source's newest points stay as they are.
+    /// it, including any retained obstacle. New columns are unknown. Each
+    /// source keeps its newest points and the view of its lower edge.
     /// Bounds of more columns on an axis than a cost grid's axis holds, or
     /// whose columns reach past single precision's range, are refused.
     pub fn recentered(&self, bounds: Bounds) -> Result<Self, LiveObstaclesError> {
         let map = self.map.recentered(bounds)?;
         let columns = columns_of(&map)?;
-        let drops = self
-            .drops
+        let retained = self
+            .retained
             .iter()
             .filter_map(|&cell| columns.cell_of(self.columns.center_of(cell)))
             .collect();
         Ok(Self {
-            drops,
+            retained,
+            edges: self.edges.clone(),
             newest_points: self.newest_points.clone(),
             columns,
             map,
@@ -510,6 +515,11 @@ impl LiveObstacles {
         self.newest_points.len()
     }
 
+    /// Whether a forward camera has lost sight of a strip of nearby floor or obstacle.
+    pub fn obscured(&self) -> bool {
+        self.edges.iter().any(DepthEdge::obscured)
+    }
+
     /// Inserts the points of a depth frame of `source`, in the sensor's frame,
     /// the base at `base` in the map's frame and the sensor at `sensor_on_base`
     /// in the base's frame at the frame's time, a point farther than
@@ -518,17 +528,22 @@ impl LiveObstacles {
     /// point inside the unpadded outline where `sensor_on_base` places it, the
     /// robot's own body, clearing its ray and marking nothing; keeps the points
     /// the frame saw as the source's newest; then clears the columns under the
-    /// footprint at `base`. A source the live obstacles do not read is refused,
-    /// and nothing changes.
+    /// footprint at `base`. A forward camera's lower edge supplies the near
+    /// obstacles the grid retains and the visible surfaces that a missing
+    /// reading can obscure. An unknown source changes nothing.
     pub fn insert_depth_frame(
         &mut self,
         source: usize,
-        points: &[[f32; 3]],
+        image: &DepthImage,
         base: PlanarPose,
         sensor_on_base: Transform,
         max_range_m: PositiveFinite,
     ) -> Result<(), UnknownSource> {
         self.known_source(source)?;
+        let mut edge = std::mem::take(&mut self.edges[source]);
+        edge.observe(image, sensor_on_base, base, self, max_range_m);
+        self.edges[source] = edge;
+        let points = &image.points;
         let sensor = base.to_transform().compose(&sensor_on_base);
         let on_base: Vec<[f64; 2]> = points
             .iter()
@@ -586,17 +601,18 @@ impl LiveObstacles {
         Ok(())
     }
 
-    /// Empties the map and forgets the drops, as base_navigation:v1's
+    /// Empties the map and forgets the retained hazards, as base_navigation:v1's
     /// clear_grid empties the grid, so the map projects to a grid with no
     /// obstacle. Each source's newest points, which the stop reads beside the
     /// grid, stay until the source's next frame replaces them.
     pub fn clear(&mut self) {
         self.clear_for_retry();
-        self.drops.clear();
+        self.retained.clear();
+        self.edges.fill_with(DepthEdge::default);
     }
 
-    /// Discard voxel observations for a navigation retry. A confirmed drop
-    /// stays marked even when the camera no longer sees it.
+    /// Discard voxel observations for a navigation retry. Confirmed drops and low
+    /// obstacles at the camera limit stay marked outside the field of view.
     pub fn clear_for_retry(&mut self) {
         self.map.clear();
     }
@@ -643,7 +659,7 @@ impl LiveObstacles {
     ///
     /// It reads the map one time, column by column
     /// ([`VoxelMap::known_columns`]), places each known column's square and
-    /// each drop's, and marks the cells under it: a lethal cell stays lethal
+    /// each retained column, and marks the cells under them. A lethal cell stays lethal
     /// whatever other column's square overlaps it. On the grid of the map's
     /// columns at the identity, the grid the navigator's occupancy takes, a
     /// column's square overlaps the column's own cell alone, so it marks that
@@ -685,8 +701,8 @@ impl LiveObstacles {
                 .expect("a column of the map is a cell of the grid of its columns");
             mark(column, if occupied { LETHAL } else { FREE })?;
         }
-        for &drop in &self.drops {
-            mark(drop, LETHAL)?;
+        for &column in &self.retained {
+            mark(column, LETHAL)?;
         }
         Ok(ObstacleLayer { grid })
     }
@@ -808,7 +824,7 @@ impl LiveObstacles {
                 .filter(|&center| !self.footprint.outline_holds(base.apply_inverse(center))),
         );
         self.newest_points[source] = newest_points;
-        self.drops.extend(drops);
+        self.retained.extend(drops);
     }
 
     /// One cell farther from the sensor along the dominant horizontal axis.
@@ -866,14 +882,14 @@ impl LiveObstacles {
     }
 
     /// Clears every voxel of the columns under the footprint at `base`, and
-    /// unmarks every drop among them, the base standing on floor there; none
+    /// removes retained obstacles there, the base standing on floor there; none
     /// when a vertex lies off the map, as Nav2 then clears no cell.
     fn clear_footprint(&mut self, base: PlanarPose) {
         let Some(cells) = polygon_cells(&self.columns, &self.footprint.placed_at(base)) else {
             return;
         };
         for cell in &cells {
-            self.drops.remove(cell);
+            self.retained.remove(cell);
         }
         self.map
             .clear_columns(cells.into_iter().map(|cell| [cell.x(), cell.y()]));
@@ -1138,6 +1154,181 @@ mod tests {
         .unwrap()
     }
 
+    fn forward_image(near: usize, blank: usize, bad_rows: usize) -> DepthImage {
+        forward_with_limit(near, blank, bad_rows, 0.17)
+    }
+
+    fn forward_with_limit(near: usize, blank: usize, bad_rows: usize, minimum: f64) -> DepthImage {
+        use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
+        let rays = PixelRays::of(
+            &Pinhole::parse(&Intrinsics {
+                width: 8,
+                height: 8,
+                fx: 8.,
+                fy: 8.,
+                cx: 3.5,
+                cy: 3.5,
+                distortion_model: "none",
+                distortion: &[],
+            })
+            .unwrap(),
+        );
+        let mut pixels = Vec::new();
+        for row in 0..8 {
+            for col in 0..8 {
+                let sample: u16 = if row < 4 || col < blank || row >= 8 - bad_rows {
+                    0
+                } else if col < near {
+                    175
+                } else {
+                    (200.0 * 8.0 / (row as f64 - 3.5)).round() as u16
+                };
+                pixels.extend(sample.to_le_bytes());
+            }
+        }
+        DepthImage::read(
+            &pixels,
+            &rays,
+            0.001,
+            DepthModel::Z,
+            NonNegativeFinite::parse(minimum).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn front(x: f64) -> Transform {
+        Transform::new(
+            [x, 0., 0.2],
+            frame_tree::UnitQuaternion::parse([-0.5, 0.5, -0.5, 0.5]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn look(live: &mut LiveObstacles, image: DepthImage) -> bool {
+        live.insert_depth_frame(0, &image, PlanarPose::IDENTITY, front(0.1), past_the_map())
+            .unwrap();
+        live.obscured()
+    }
+
+    #[test]
+    fn a_missing_strip_requires_visible_support_and_clears_on_a_new_view() {
+        let mut live = LiveObstacles::new(
+            odom(),
+            bounds(),
+            heights(),
+            past_the_map(),
+            square(),
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        assert!(!look(&mut live, forward_image(0, 8, 0)));
+        assert!(!look(&mut live, forward_image(0, 0, 0)));
+        assert!(!look(&mut live, forward_image(0, 1, 0)));
+        assert!(!look(&mut live, forward_image(0, 0, 2)));
+        assert!(look(&mut live, forward_image(0, 5, 0)));
+        live.insert_depth_frame(
+            1,
+            &forward_image(0, 0, 0),
+            PlanarPose::IDENTITY,
+            front(0.1),
+            past_the_map(),
+        )
+        .unwrap();
+        assert!(live.obscured());
+        assert!(!look(&mut live, forward_image(0, 0, 0)));
+    }
+
+    #[test]
+    fn the_edge_respects_both_ranges_and_the_rounding_of_the_near_limit() {
+        let mut live = one_occupied_voxel();
+        live.clear();
+        live.obstacle_max_range_m = PositiveFinite::parse(0.15).unwrap();
+        look(&mut live, forward_image(8, 0, 0));
+        assert!(!look(&mut live, forward_image(0, 8, 0)));
+        assert!(live.retained.is_empty());
+        live.obstacle_max_range_m = past_the_map();
+        // Every 175 mm Z sample is farther than 175 mm along its ray.
+        live.insert_depth_frame(
+            0,
+            &forward_image(8, 0, 0),
+            PlanarPose::IDENTITY,
+            front(0.1),
+            PositiveFinite::parse(0.175).unwrap(),
+        )
+        .unwrap();
+        assert!(!look(&mut live, forward_image(0, 8, 0)));
+        assert!(live.retained.is_empty());
+        look(&mut live, forward_with_limit(8, 0, 0, 0.176));
+        assert!(live.retained.is_empty());
+        look(&mut live, forward_with_limit(8, 0, 0, 0.1754));
+        assert!(!live.retained.is_empty());
+    }
+
+    #[test]
+    fn a_supported_near_return_survives_a_blank_frame_before_the_next_step() {
+        let mut live = one_occupied_voxel();
+        let base = PlanarPose::IDENTITY;
+        live.clear();
+        live.insert_depth_frame(
+            0,
+            &forward_image(8, 0, 0),
+            base,
+            front(-0.175),
+            past_the_map(),
+        )
+        .unwrap();
+        look(&mut live, forward_image(2, 0, 0));
+        look(&mut live, forward_image(8, 0, 2));
+        assert!(live.retained.is_empty());
+        look(&mut live, forward_image(8, 0, 0));
+        assert!(look(&mut live, forward_image(0, 8, 0)));
+        live.clear_for_retry();
+        let mut shifted = bounds();
+        shifted.min[0] += 0.25;
+        shifted.max[0] += 0.25;
+        let mut live = live.recentered(shifted).unwrap();
+        assert!(live.obscured());
+        let column = live.columns.cell_of([0.275, 0.01]).unwrap();
+        assert!(lethal_columns(&live).contains(&(column.x(), column.y())));
+        live.clear();
+        assert!(lethal_columns(&live).is_empty());
+        assert!(!live.obscured());
+        assert!(!look(&mut live, forward_image(0, 8, 0)));
+    }
+
+    #[test]
+    fn a_near_streak_in_one_row_of_a_far_wall_has_no_support() {
+        use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
+        let rays = PixelRays::of(
+            &Pinhole::parse(&Intrinsics {
+                width: 80,
+                height: 60,
+                fx: 100.,
+                fy: 100.,
+                cx: 39.5,
+                cy: 29.5,
+                distortion_model: "none",
+                distortion: &[],
+            })
+            .unwrap(),
+        );
+        let mut live = one_occupied_voxel();
+        live.clear();
+        let mut samples = vec![300_u16; 80 * 60];
+        samples[59 * 80 + 37..59 * 80 + 43].fill(175);
+        let data: Vec<_> = samples.into_iter().flat_map(u16::to_le_bytes).collect();
+        let image = DepthImage::read(
+            &data,
+            &rays,
+            0.001,
+            DepthModel::Z,
+            NonNegativeFinite::parse(0.17).unwrap(),
+        )
+        .unwrap();
+        look(&mut live, image);
+        assert!(live.retained.is_empty());
+    }
+
     /// The live obstacles of one occupied voxel, in the band, over the
     /// column from (0, 0) to (0.05, 0.05), seen from straight above.
     fn one_occupied_voxel() -> LiveObstacles {
@@ -1154,7 +1345,7 @@ mod tests {
         let sensor_on_base = Transform::new([5.025, 0.025, 1.0], UnitQuaternion::IDENTITY).unwrap();
         live.insert_depth_frame(
             0,
-            &[[0.0, 0.0, -0.7]],
+            &vec![[0.0, 0.0, -0.7]].into(),
             away,
             sensor_on_base,
             PositiveFinite::parse(5.0).unwrap(),
@@ -1304,7 +1495,7 @@ mod tests {
     /// The obstacle layer of `live` over a grid of `geometry`, the map placed at
     /// `grid_from_map`, by the plainest reading of the module's rule: each known voxel
     /// read on its own, its column gathered into a set of the known columns and, for an
-    /// occupied voxel in the band, into a set of the marked columns with the drops; then
+    /// occupied voxel in the band, into a set of marked columns with the retained cells. Then
     /// each known column's cells free and each marked column's lethal, each column's square
     /// placed corner by corner through the pose, its cells collected
     /// ([`cells_overlapping_collected`]).
@@ -1314,7 +1505,7 @@ mod tests {
         geometry: GridGeometry,
     ) -> Result<CostGrid, PlacementNotFinite> {
         let mut known_columns = BTreeSet::new();
-        let mut marked_columns = live.drops.clone();
+        let mut marked_columns = live.retained.clone();
         for key in live.map.known() {
             let [x, y, z] = live.map.center(key);
             let column = live
@@ -1450,14 +1641,14 @@ mod tests {
             let points: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().max_value(120)))
                 .map(|_| spot.map(|at| (at + between(tc, -spread, spread)) as f32))
                 .collect();
-            live.insert_depth_frame(0, &points, base, sensor_on_base, past_the_map())
+            live.insert_depth_frame(0, &points.into(), base, sensor_on_base, past_the_map())
                 .unwrap();
         }
         let columns = live.columns();
         for _ in 0..tc.draw(gs::integers::<usize>().max_value(6)) {
             let x = tc.draw(gs::integers::<u32>().max_value(columns.size_x() - 1));
             let y = tc.draw(gs::integers::<u32>().max_value(columns.size_y() - 1));
-            live.drops.insert(columns.cell(x, y).unwrap());
+            live.retained.insert(columns.cell(x, y).unwrap());
         }
         live
     }
@@ -1549,7 +1740,7 @@ mod tests {
         let refused = live
             .insert_depth_frame(
                 1,
-                &[[0.0, 0.0, -0.7]],
+                &vec![[0.0, 0.0, -0.7]].into(),
                 away,
                 elsewhere,
                 PositiveFinite::parse(5.0).unwrap(),
@@ -1590,12 +1781,13 @@ mod tests {
         let sensor_on_base = Transform::new([5.01, 0.04, 1.0], UnitQuaternion::IDENTITY).unwrap();
         live.insert_depth_frame(
             0,
-            &[
+            &vec![
                 [0.0, 0.0, -0.925],
                 [0.0, 0.0, -0.9],
                 [0.0, 0.0, -0.5],
                 [0.0, 0.0, -0.475],
-            ],
+            ]
+            .into(),
             away,
             sensor_on_base,
             PositiveFinite::parse(5.0).unwrap(),
@@ -1959,8 +2151,14 @@ mod tests {
         let away = PlanarPose::new(-5.0, 0.0, 0.0).unwrap();
         let [x, y, z] = sensor;
         let sensor_on_base = Transform::new([x + 5.0, y, z], UnitQuaternion::IDENTITY).unwrap();
-        live.insert_depth_frame(0, points, away, sensor_on_base, past_the_map())
-            .unwrap();
+        live.insert_depth_frame(
+            0,
+            &points.to_vec().into(),
+            away,
+            sensor_on_base,
+            past_the_map(),
+        )
+        .unwrap();
         live
     }
 
@@ -2206,7 +2404,7 @@ mod tests {
                 .filter(|&center| !live.footprint.outline_holds(base.apply_inverse(center))),
         );
         live.insert(0, &points, &on_base, sensor, base, max_range_m);
-        assert_eq!(live.drops, drops);
+        assert_eq!(live.retained, drops);
         assert_eq!(bits(&live.newest_points[0]), bits(&newest_points));
     }
 }

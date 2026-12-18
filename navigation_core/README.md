@@ -230,7 +230,7 @@ them.
 from the floor, the `ObstacleHeights` that judge its voxels, the padded footprint, and the
 count of the sources that give its frames. Each insert names its frame's source and places
 the sensor by the base's pose on the floor at the frame's time and the sensor's pose on
-the base. `insert_depth_frame` inserts a depth frame's points, all at the frame's time,
+the base. `insert_depth_frame` takes a `DepthImage` at the frame's time,
 and `insert_laser_scan` a laser scan's hits, the base's poses at the scan's first and last
 rays given as a `camera_core::laser_scan::Sweep`, each hit placed where the sensor stood
 at its ray's time and traced from the sensor's origin at the first ray, as Nav2's
@@ -256,11 +256,21 @@ the obstacle layer writes `FREE_SPACE` under its footprint, the columns found as
 `convexFillCells` finds the cells under a polygon, and none of them is a drop: the base
 stands on floor there. A voxel the base stood on reads free, and the next frame that sees
 an obstacle there marks it again, as the obstacle layer marks a cleared cell.
-`clear_for_retry` clears the voxels and keeps the drops for the next attempt. `clear`
-empties the map and forgets the drops, as base_navigation:v1's clear_grid empties the
-grid, and keeps each source's newest points, which the stop reads beside the grid, until
+`clear_for_retry` clears voxels and keeps drops and retained near obstacles for the next
+attempt. `clear` empties the map and forgets the retained cells and visibility history.
+It keeps each source's newest points, which the stop reads beside the grid, until
 the source's next frame replaces them, as Nav2's collision monitor reads its sources'
 newest points from their topics, which a clear of the cost map leaves as they are.
+
+`DepthImage::read` keeps the bottom five rows of a depth image aligned with the cloud.
+A camera faces forward when its optical axis points more forward than sideways.
+Three adjacent columns with at least three low obstacle returns each within one voxel of
+the camera's minimum depth mark the closest of those returns in each column. The returns
+must be below the camera, inside the obstacle height band and outside the base.
+`LiveObstacles::obscured` reports a gap when at least three rows in each of a run of
+columns lose sight of the floor or a low obstacle. The last observed lateral positions
+must span at least one voxel. A change in surface depth can affect that span. A cloud
+without pixel coordinates supplies no visibility evidence.
 
 A return inside the base's unpadded outline is the robot's own body, judged in the base's
 frame at the return's own time, where the sensor's pose on the base places it: its ray

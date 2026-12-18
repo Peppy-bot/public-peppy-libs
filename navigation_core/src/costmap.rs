@@ -127,7 +127,7 @@ mod tests {
         let sensor_on_base = Transform::new([5.05, 0.05, 1.05], UnitQuaternion::IDENTITY).unwrap();
         live.insert_depth_frame(
             0,
-            &[[0.2, 0.0, -0.7]],
+            &vec![[0.2, 0.0, -0.7]].into(),
             away,
             sensor_on_base,
             PositiveFinite::parse(5.0).unwrap(),

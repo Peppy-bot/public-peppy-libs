@@ -230,7 +230,7 @@ fn a_table_above_the_band_marks_only_its_legs_and_the_floor_none(tc: TestCase) {
     let sensor = sensor_at(SENSOR, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         away(),
         on_base(away(), &sensor),
         range(),
@@ -329,7 +329,7 @@ fn a_step_down_deeper_than_the_limit_marks_where_the_rays_cross_the_floor_and_a_
     let sensor = sensor_at(sensor_position, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         away(),
         on_base(away(), &sensor),
         range(),
@@ -401,7 +401,7 @@ fn a_box_before_a_drop() -> LiveObstacles {
     let sensor = sensor_at(sensor_position, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         away(),
         on_base(away(), &sensor),
         range(),
@@ -582,7 +582,7 @@ fn a_turned_or_finer_grid_marks_every_cell_under_a_wall_and_knows_the_seen_floor
     let sensor = sensor_at(SENSOR, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         away(),
         on_base(away(), &sensor),
         range(),
@@ -785,7 +785,7 @@ fn drive_toward(
             let base = base_at(base_x);
             live.insert_depth_frame(
                 0,
-                &seen_from(&sensor, &points),
+                &seen_from(&sensor, &points).into(),
                 base,
                 on_base(base, &sensor),
                 range(),
@@ -867,7 +867,7 @@ fn a_cleared_footprint_holds_no_drop() {
     let base_x = DRIVE_EDGE_X + 0.4;
     let base = base_at(base_x);
     let sensor = sensor_at(camera_at(base_x), 0.0);
-    live.insert_depth_frame(0, &[], base, on_base(base, &sensor), range())
+    live.insert_depth_frame(0, &vec![].into(), base, on_base(base, &sensor), range())
         .expect("the live obstacles' one source");
     let lethal = lethal_cells(&layer(&live));
     let geometry = live.columns();
@@ -983,7 +983,7 @@ fn a_lone_wrong_far_reading_in_each_frame_marks_no_cell(tc: TestCase) {
         let base = base_at(base_x);
         live.insert_depth_frame(
             0,
-            &seen_from(&sensor, &points),
+            &seen_from(&sensor, &points).into(),
             base,
             on_base(base, &sensor),
             range(),
@@ -1081,7 +1081,7 @@ fn wrong_far_readings_among_a_forward_cameras_rays_mark_no_drop() {
         let sensor = sensor_at(camera, 0.0);
         live.insert_depth_frame(
             0,
-            &seen_from(&sensor, &points),
+            &seen_from(&sensor, &points).into(),
             base_at(base_x),
             on_base(base_at(base_x), &sensor),
             range(),
@@ -1177,7 +1177,7 @@ fn drawn_wrong_far_readings_need_three_crossings_or_three_confirmed_hits(tc: Tes
         let sensor = sensor_at(camera, 0.0);
         live.insert_depth_frame(
             0,
-            &seen_from(&sensor, &points),
+            &seen_from(&sensor, &points).into(),
             base_at(base_x),
             on_base(base_at(base_x), &sensor),
             range(),
@@ -1225,8 +1225,14 @@ fn a_cleared_obstacle_is_marked_again_by_the_next_frame() {
     )
     .expect("whole voxels");
     let insert = |live: &mut LiveObstacles, points: &[[f32; 3]], base: PlanarPose| {
-        live.insert_depth_frame(0, points, base, on_base(base, &sensor), range())
-            .expect("the live obstacles' one source")
+        live.insert_depth_frame(
+            0,
+            &points.to_vec().into(),
+            base,
+            on_base(base, &sensor),
+            range(),
+        )
+        .expect("the live obstacles' one source")
     };
     for _ in 0..10 {
         insert(&mut live, &frame, away());
@@ -1307,7 +1313,7 @@ fn a_base_that_sees_its_own_deck_as_it_drives_and_turns_marks_no_cell(tc: TestCa
             .collect();
         live.insert_depth_frame(
             0,
-            &seen_from(&sensor, &seen),
+            &seen_from(&sensor, &seen).into(),
             base,
             on_base(base, &sensor),
             range(),
@@ -1360,7 +1366,7 @@ fn the_footprint_clearing_leaves_no_occupied_cell_under_it_and_every_saved_cell(
     let sensor = sensor_at(SENSOR, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         base,
         on_base(base, &sensor),
         range(),
