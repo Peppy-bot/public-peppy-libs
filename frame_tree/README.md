@@ -122,6 +122,9 @@ at tf2's time, within 1e-9 m and 1e-9 rad of tf2's transform.
   names the one the walks meet first, the source walk's before the target walk's.
 - **A transform starts over.** tf2 has no counterpart: a new start of a child frame's
   transform from a publisher drops that publisher's stamps of the child frame.
+  `lookup_moving_at` looks up a direct moving transform at a measurement time and
+  checks the start of that same transform. A caller can use it when a timestamp
+  repeats across two starts of odometry.
 - **An unknown frame's error names every frame the tree holds**, sorted, so it says what
   to look up. tf2's says the frame does not exist (`src/buffer_core.cpp:148-153`).
 - **A stamp sent again replaces the held one.** tf2 keeps both samples of one stamp

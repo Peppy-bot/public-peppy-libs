@@ -37,7 +37,7 @@
 //! and the lookup of one frame in another.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::arithmetic::{self, Quaternion, Vector};
 use crate::cache::{HeldStamps, NoValue, Sample, TimeCache};
@@ -364,6 +364,32 @@ impl FrameTree {
         })
     }
 
+    /// The moving transform from `parent` to `child` at `stamp` in the run
+    /// named by `start_timestamp`. Only a direct moving edge with that start
+    /// connects the frames here. A static edge, another start or an indirect
+    /// chain gives [`LookupError::NoChain`].
+    pub fn lookup_moving_at(
+        &self,
+        parent: &FrameName,
+        child: &FrameName,
+        stamp: Stamp,
+        start_timestamp: SystemTime,
+    ) -> Result<Placement, LookupError> {
+        self.validated([parent, child])?;
+        let missing = || LookupError::NoChain {
+            target_frame: parent.clone(),
+            source_frame: child.clone(),
+        };
+        let Some(History::Moving(cache)) = self.history_of(child).transpose()? else {
+            return Err(missing());
+        };
+        if Start::from_time(start_timestamp) != Ok(cache.start()) {
+            return Err(missing());
+        }
+        let (actual, placement) = Self::moving_sample(cache, child, LookupTime::At(stamp))?;
+        (actual == parent).then_some(placement).ok_or_else(missing)
+    }
+
     /// The place of `source` at `source_time` in `target` at `target_time`, through `fixed`, a
     /// frame that holds still between the two times, as tf2's advanced `lookupTransform`
     /// gives it (buffer_core.cpp:750-781, 880-898): `source` in `fixed` at `source_time`, then
@@ -492,19 +518,10 @@ impl FrameTree {
         Some(match history {
             History::Static { parent, placement } => Ok((parent, *placement)),
             History::Moving(cache) => {
-                cache
-                    .sample(at)
-                    .map_err(|NoValue { requested, held }| Failure::NoValue {
-                        newest: Some(cache.newest().stamp),
-                        error: LookupError::Extrapolation {
-                            transform: TransformName {
-                                parent: cache.newest().parent.clone(),
-                                child: child.clone(),
-                            },
-                            requested: LookupTime::At(requested),
-                            held,
-                        },
-                    })
+                Self::moving_sample(cache, child, at).map_err(|error| Failure::NoValue {
+                    newest: Some(cache.newest().stamp),
+                    error,
+                })
             }
             History::Empty { parent } => Err(Failure::NoValue {
                 newest: None,
@@ -518,6 +535,23 @@ impl FrameTree {
                 },
             }),
         })
+    }
+
+    fn moving_sample<'a>(
+        cache: &'a TimeCache,
+        child: &FrameName,
+        at: LookupTime,
+    ) -> Result<(&'a FrameName, Placement), LookupError> {
+        cache
+            .sample(at)
+            .map_err(|NoValue { requested, held }| LookupError::Extrapolation {
+                transform: TransformName {
+                    parent: cache.newest().parent.clone(),
+                    child: child.clone(),
+                },
+                requested: LookupTime::At(requested),
+                held,
+            })
     }
 
     /// The newest of the transform of `child`. None for a frame without a transform, and for

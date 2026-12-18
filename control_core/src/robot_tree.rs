@@ -23,11 +23,11 @@ use std::fmt::Display;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use frame_tree::{
-    Found, FrameName, FrameTree, LookupError, LookupTime, MessageError, MovingMessage, Publisher,
-    Stamp, StaticMessage, TransformError, ZeroWindow,
+    Found, FrameName, FrameTree, LookupError, LookupTime, MessageError, MovingMessage, Placement,
+    Publisher, Stamp, StaticMessage, TransformError, ZeroWindow,
 };
 use tokio::sync::watch;
 use tracing::warn;
@@ -319,6 +319,23 @@ impl RobotTree {
     ) -> Result<Found, LookupError> {
         self.answered_within(timeout, |tree| tree.lookup(target, source, time))
             .await
+    }
+
+    /// Wait as [`Self::lookup_within`] does for the direct moving transform
+    /// of `child` in `parent` at `stamp` with the given start. Each attempt
+    /// checks the start and reads the placement under one tree lock.
+    pub async fn lookup_moving_within(
+        &self,
+        parent: &FrameName,
+        child: &FrameName,
+        stamp: Stamp,
+        start_timestamp: SystemTime,
+        timeout: Duration,
+    ) -> Result<Placement, LookupError> {
+        self.answered_within(timeout, |tree| {
+            tree.lookup_moving_at(parent, child, stamp, start_timestamp)
+        })
+        .await
     }
 
     /// The place of `source` at `source_time` in `target` at `target_time`, either time the
@@ -614,7 +631,7 @@ async fn follow<M, E: Display>(
 mod tests {
     use super::*;
 
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     use frame_tree::{TransformErrorReason, TransformRecord};
 
@@ -749,6 +766,23 @@ mod tests {
             Point::parse([0.0; 3]).expect("a point"),
         )
         .expect("a stamped point")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_moving_lookup_waits_for_the_requested_start_at_a_reused_stamp() {
+        let (tree, _ticks) = tree_at(20);
+        tree.take_moving(&backbone(), &arm_at(18, 0.5)).unwrap();
+        let reader = tree.clone();
+        let mut waiting = tokio::spawn(async move {
+            reader
+                .lookup_moving_within(&frame("base_link"), &frame("arm"), stamp(18), time(2), WAIT)
+                .await
+        });
+        assert!(still_waits(&mut waiting).await);
+        let mut new = arm_at(18, 0.9);
+        new.start_timestamp = time(2);
+        tree.take_moving(&backbone(), &new).unwrap();
+        assert_eq!(ended(waiting).await.unwrap().position(), [0.9, 0.0, 0.0]);
     }
 
     // A point is placed where its frame stood at its time, and at the newest stamp of the chain
