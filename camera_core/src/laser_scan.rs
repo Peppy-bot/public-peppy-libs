@@ -6,8 +6,8 @@
 //! first surface it met, or one of the contract's two marks: 0 for a ray the
 //! sensor could not measure or a surface nearer than `min_range_m`, and 10000
 //! for a ray that met nothing within `max_range_m`. A range at `max_range_m`
-//! is no return, as laser_geometry keeps only a range below its cutoff, the
-//! scan's `range_max` (laser_geometry.cpp:208).
+//! stays in [`LaserScan::placed_rays`]. [`LaserScan::placed_hits`] projects
+//! only ranges below that cutoff, as laser_geometry does (laser_geometry.cpp:208).
 //!
 //! A sensor that moves while it sweeps measures each ray from where it stood at
 //! that ray's time. [`LaserScan::placed_hits`] places each ray's hit by the
@@ -71,10 +71,10 @@ pub struct PlacedRay {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Range {
     /// The distance (m) to the first surface the ray met, from `min_range_m`
-    /// up to below `max_range_m`.
+    /// through `max_range_m`.
     Hit(f32),
-    /// The ray met nothing within `max_range_m`: a range at `max_range_m` or
-    /// above it, the mark 10000 among them.
+    /// The ray met nothing within `max_range_m`. Its range exceeds
+    /// `max_range_m`, as the mark 10000 does.
     NoReturn,
     /// The sensor could not measure the ray, or a surface stood nearer than
     /// `min_range_m`: the mark 0.
@@ -89,7 +89,7 @@ impl Range {
         if value == UNMEASURED_MARK_M {
             return Some(Range::Unmeasured);
         }
-        if value >= max_range_m {
+        if value > max_range_m {
             return value.is_finite().then_some(Range::NoReturn);
         }
         (value >= min_range_m).then_some(Range::Hit(value))
@@ -111,11 +111,14 @@ struct Ray {
 
 impl Ray {
     /// The point the ray hit, in the sensor frame where the sensor stood at the
-    /// ray's time; none for a mark.
-    fn hit(&self) -> Option<[f64; 3]> {
+    /// ray's time, for a measured range below `cutoff_m`.
+    fn hit_below(&self, cutoff_m: f32) -> Option<[f64; 3]> {
         let Range::Hit(range) = self.range else {
             return None;
         };
+        if range >= cutoff_m {
+            return None;
+        }
         let (sin, cos) = self.angle_rad.sin_cos();
         let range = f64::from(range);
         Some([range * cos, range * sin, 0.0])
@@ -300,14 +303,14 @@ impl LaserScan {
         (0..self.ranges.len()).map(|index| self.ray(index))
     }
 
-    /// Each ray's hit, the marks left out, in ray order: in the sensor's frame
+    /// Each hit below `max_range_m`, in ray order: in the sensor's frame
     /// at its ray's time, and placed in the frame of the sensor's poses
     /// `sensor` where the sensor stood at its ray's time; a ray at whose time
     /// the poses interpolate to no pose places none.
     pub fn placed_hits(&self, sensor: &Sweep<Transform>) -> Vec<PlacedHit> {
         self.rays()
             .filter_map(|ray| {
-                let in_sensor = ray.hit()?;
+                let in_sensor = ray.hit_below(self.max_range_m)?;
                 let placed = self.sensor_at(ray.index, sensor).ok()?.apply(in_sensor);
                 Some(PlacedHit { in_sensor, placed })
             })
@@ -428,9 +431,8 @@ mod tests {
         );
     }
 
-    // Ray i points along min_angle + i x increment at time_increment x i; 0 marks a ray
-    // not measured, and a range at max_range or above, the mark 10000 among them, a ray
-    // that met nothing; neither has a hit.
+    // Ray i points along min_angle + i x increment at time_increment x i.
+    // The maximum range is a measurement at the point cloud's cutoff.
     #[test]
     fn each_ray_points_along_its_angle_at_its_time() {
         let scan = scan(&[2.0, 10000.0, 0.0, 0.1, 10.0, 9.999, 25.0, 20000.0]);
@@ -446,20 +448,22 @@ mod tests {
                 Range::NoReturn,
                 Range::Unmeasured,
                 Range::Hit(0.1),
-                Range::NoReturn,
+                Range::Hit(10.0),
                 Range::Hit(9.999),
                 Range::NoReturn,
                 Range::NoReturn,
             ]
         );
-        let hit = rays[0].hit().expect("a hit");
+        let hit = rays[0].hit_below(scan.max_range_m).expect("a hit");
         assert!(close(
             hit,
             [2.0 * 0.5_f64.cos(), -2.0 * 0.5_f64.sin(), 0.0],
             1e-12
         ));
-        let marked = [1, 2, 4, 6, 7];
-        assert!(marked.iter().all(|&i| rays[i].hit().is_none()));
+        let sweep = sweep(Transform::IDENTITY, Transform::IDENTITY);
+        let placed = scan.placed_rays(&sweep).expect("all rays placed");
+        assert_eq!(placed[4].hit_m, Some(scan.max_range_m));
+        assert_eq!(scan.placed_hits(&sweep).len(), 3);
     }
 
     // A sensor whose nearest range is 0 reads 0 as the mark of a ray not measured, never as

@@ -11,7 +11,10 @@ or messaging dependencies; the library takes 2-D scans and names no sensor.
 - `PlacedScan` is a scan with each ray placed where the sensor stood at the ray's time,
   interpolated between the sensor's poses at the first and the last ray as laser_geometry
   interpolates them (`camera_core::laser_scan::LaserScan::placed_rays`), in the base's frame
-  at the scan's timestamp, with the base's odometry there.
+  at the scan's timestamp, with the base's odometry there. It retains measurements
+  at the maximum range. Karto includes them in the scan bounds when the range
+  threshold reaches the maximum. Neither a zero nor a range above the maximum
+  marks an occupied cell.
 - `Mapping` maps a room from scans and odometry as slam_toolbox 2.10.0 does in its
   synchronous mode, its map frame the odometry frame where mapping started: each scan that
   passes slam_toolbox's gate is matched against a running buffer of recent scans by karto's

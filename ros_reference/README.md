@@ -598,9 +598,10 @@ then, interpolated between the timed poses around it, the lidar above the base f
 origin facing the way the base faces. Each ray gives the distance to the nearest wall
 in single precision or one of lidar_2d's marks,
 0 for a wall nearer than `min_range_m` and 10000 for none within `max_range_m`. The
-prepared scans keep these marks. The ROS `LaserScan` carries ranges above `range_max`
-as positive infinity for no return, as [REP 117](https://www.ros.org/reps/rep-0117.html)
-specifies. The ground truth at a scan is the route's pose at its stamp.
+prepared scans keep these marks. The ROS `LaserScan` keeps the exact maximum,
+uses positive infinity for ranges above it and quiet NaN for zero. The zero mark
+covers unmeasured rays as well as objects too close to measure, so it carries no
+distance or reliable detection. See [REP 117](https://www.ros.org/reps/rep-0117.html). The ground truth at a scan is the route's pose at its stamp.
 A scenario of a drive keeps the scans `[first, end)` of its `scans`.
 
 ## Local-only kinds

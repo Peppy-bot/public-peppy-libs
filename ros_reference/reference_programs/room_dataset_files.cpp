@@ -146,10 +146,13 @@ sensor_msgs::msg::LaserScan::SharedPtr laser_scan_of(const ScanParameters& param
   message->range_min = parameters.range_min;
   message->range_max = parameters.range_max;
   message->ranges = scan.ranges;
-  // REP 117 gives a ray with no return as positive infinity. Karto includes finite
-  // endpoints in the scan matcher's visibility test even beyond range_max.
+  // REP 117 distinguishes an invalid reading from no return. lidar_2d's zero
+  // gives no distance and cannot identify a too-close return. A finite mark
+  // would give Karto a point in the scan matcher's visibility test.
   for (float& range : message->ranges) {
-    if (range > message->range_max) {
+    if (range == 0.0f) {
+      range = std::numeric_limits<float>::quiet_NaN();
+    } else if (range > message->range_max) {
       range = std::numeric_limits<float>::infinity();
     }
   }

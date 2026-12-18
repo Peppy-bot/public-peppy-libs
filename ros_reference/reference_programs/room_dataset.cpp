@@ -643,7 +643,7 @@ SourcePrepared lidar_drive(const nlohmann::json& source, Inputs& inputs) {
       const auto base = on_route(route, stamp_s + static_cast<double>(i) * time_increment);
       const double hit =
           distance_to_walls(walls, base, base.yaw + min_angle + static_cast<double>(i) * increment);
-      ranges.push_back(hit >= max_range   ? no_return_mark_m
+      ranges.push_back(hit > max_range    ? no_return_mark_m
                        : hit < min_range ? unmeasured_mark_m
                                          : static_cast<float>(hit));
     }

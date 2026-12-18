@@ -221,16 +221,14 @@ mod tests {
         }
     }
 
-    // lidar_2d's marks, 10000 for no return and 0 for a ray not measured, read as karto's
-    // reading beyond the laser's limits.
     #[test]
-    fn a_mark_reads_as_no_return() {
+    fn the_maximum_is_a_reading_and_marks_lie_outside_the_laser_limits() {
         let base = PlanarPose::IDENTITY;
-        let placed = PlacedScan::new(0, &scan(0.0, &[10000.0, 0.0]), &still(base), base)
-            .expect("finite poses");
+        let scan = scan(0.0, &[10.0, 10.0_f32.next_up(), 10000.0, 0.0]);
+        let placed = PlacedScan::new(0, &scan, &still(base), base).expect("finite poses");
+        assert_eq!(placed.beams[0].reading, 10.0);
         assert!(
-            placed
-                .beams
+            placed.beams[1..]
                 .iter()
                 .all(|beam| beam.reading == f64::INFINITY)
         );
