@@ -27,10 +27,12 @@ impl Serialize for Judge {
 }
 
 /// The keys that name a check, each the key of one variant of [`Check`].
-const CHECKS: [&str; 15] = [
+const CHECKS: [&str; 17] = [
     "count",
     "landmark_on",
     "contents_on",
+    "liquid_transfer",
+    "cooked_pool",
     "belt_line",
     "in_band",
     "spans_band",
@@ -82,6 +84,8 @@ pub enum Check {
     Count(Count),
     LandmarkOn(LandmarkOn),
     ContentsOn(ContentsOn),
+    LiquidTransfer(LiquidTransfer),
+    CookedPool(CookedPool),
     /// The belt modules, named in any order, form one line whose joints meet.
     BeltLine(BeltLine),
     /// Each object of the item kind is within `within_m` of the band between
@@ -124,6 +128,294 @@ pub struct LandmarkOn {
 pub struct ContentsOn {
     pub object: Name,
     pub on: Name,
+}
+
+/// How transferred liquid arrives at its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiquidArrival {
+    /// Held inside the destination's unbroken container cavity.
+    Contained,
+    /// Absorbed into the destination's soil sink.
+    Absorbed,
+}
+
+/// Liquid of class `fluid` transferred from `from` to `to`: `to` gained at
+/// least `min_delivered_kg` of `fluid` sourced from `from` at `arrival`, `from`
+/// lost at least `min_source_loss_kg` (or `min_delivered_kg` when omitted), and
+/// at most `max_loss_kg` of `from`'s initial `fluid` was lost outside `from`
+/// and `to`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "LiquidTransferFields")]
+pub struct LiquidTransfer {
+    pub from: Name,
+    pub to: Name,
+    pub fluid: String,
+    pub arrival: LiquidArrival,
+    pub min_delivered_kg: PositiveKg,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_source_loss_kg: Option<PositiveKg>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_loss_kg: Option<NonNegativeKg>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "a liquid_transfer, { from, to, fluid, arrival, min_delivered_kg, min_source_loss_kg, max_loss_kg }"
+)]
+struct LiquidTransferFields {
+    from: Name,
+    to: Name,
+    fluid: String,
+    arrival: LiquidArrival,
+    min_delivered_kg: PositiveKg,
+    min_source_loss_kg: Option<PositiveKg>,
+    max_loss_kg: Option<NonNegativeKg>,
+}
+
+impl TryFrom<LiquidTransferFields> for LiquidTransfer {
+    type Error = Error;
+
+    fn try_from(fields: LiquidTransferFields) -> Result<LiquidTransfer, Error> {
+        if fields.from == fields.to {
+            return Err(Error::rule(format!(
+                "from and to both name `{}`; name two distinct objects",
+                fields.from
+            )));
+        }
+        if fields.fluid.trim().is_empty() {
+            return Err(Error::rule("fluid is blank; name a fluid class"));
+        }
+        Ok(LiquidTransfer {
+            from: fields.from,
+            to: fields.to,
+            fluid: fields.fluid,
+            arrival: fields.arrival,
+            min_delivered_kg: fields.min_delivered_kg,
+            min_source_loss_kg: fields.min_source_loss_kg,
+            max_loss_kg: fields.max_loss_kg,
+        })
+    }
+}
+
+/// Distinct liquid sources that must merge into one pool, at least two, each
+/// named once.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Name>", into = "Vec<Name>")]
+pub struct DistinctSources(Vec<Name>);
+
+impl TryFrom<Vec<Name>> for DistinctSources {
+    type Error = Error;
+
+    fn try_from(sources: Vec<Name>) -> Result<DistinctSources, Error> {
+        if sources.len() < 2 {
+            return Err(Error::rule(
+                "cooked_pool names at least two sources; name every source that must merge",
+            ));
+        }
+        if let Some(twice) = first_named_twice(&sources, PartialEq::eq) {
+            return Err(Error::rule(format!(
+                "`{twice}` is named twice; name each source once"
+            )));
+        }
+        Ok(DistinctSources(sources))
+    }
+}
+
+impl From<DistinctSources> for Vec<Name> {
+    fn from(sources: DistinctSources) -> Vec<Name> {
+        sources.0
+    }
+}
+
+impl DistinctSources {
+    pub fn names(&self) -> &[Name] {
+        &self.0
+    }
+}
+
+/// Distinct non-blank phase names checked by a [`CookedPool`], at least one,
+/// each named once.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct DistinctPhases(Vec<String>);
+
+impl TryFrom<Vec<String>> for DistinctPhases {
+    type Error = Error;
+
+    fn try_from(phases: Vec<String>) -> Result<DistinctPhases, Error> {
+        if phases.is_empty() {
+            return Err(Error::rule(
+                "phases names at least one phase; name each phase or omit the field",
+            ));
+        }
+        if phases.iter().any(|phase| phase.trim().is_empty()) {
+            return Err(Error::rule(
+                "phases holds a blank phase; name a phase or omit the field",
+            ));
+        }
+        if let Some(twice) = first_named_twice(&phases, PartialEq::eq) {
+            return Err(Error::rule(format!(
+                "`{twice}` is named twice; name each phase once"
+            )));
+        }
+        Ok(DistinctPhases(phases))
+    }
+}
+
+impl From<DistinctPhases> for Vec<String> {
+    fn from(phases: DistinctPhases) -> Vec<String> {
+        phases.0
+    }
+}
+
+impl DistinctPhases {
+    pub fn names(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// Unsealed liquid from every source in `sources` merged into one connected
+/// pool in or on `on`, reaching setting fraction `min_set` with at least
+/// `min_source_mass_kg` from each source in that pool and at most `max_loss_kg`
+/// outside `on`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "CookedPoolFields")]
+pub struct CookedPool {
+    pub sources: DistinctSources,
+    pub on: Name,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phases: Option<DistinctPhases>,
+    pub min_source_mass_kg: PositiveKg,
+    pub min_set: PositiveFraction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_loss_kg: Option<NonNegativeKg>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "a cooked_pool, { sources, on, phases, min_source_mass_kg, min_set, max_loss_kg }"
+)]
+struct CookedPoolFields {
+    sources: DistinctSources,
+    on: Name,
+    phases: Option<DistinctPhases>,
+    min_source_mass_kg: PositiveKg,
+    min_set: PositiveFraction,
+    max_loss_kg: Option<NonNegativeKg>,
+}
+
+impl TryFrom<CookedPoolFields> for CookedPool {
+    type Error = Error;
+
+    fn try_from(fields: CookedPoolFields) -> Result<CookedPool, Error> {
+        if fields.sources.names().contains(&fields.on) {
+            return Err(Error::rule(format!(
+                "sources and on both name `{}`; name a distinct destination",
+                fields.on
+            )));
+        }
+        Ok(CookedPool {
+            sources: fields.sources,
+            on: fields.on,
+            phases: fields.phases,
+            min_source_mass_kg: fields.min_source_mass_kg,
+            min_set: fields.min_set,
+            max_loss_kg: fields.max_loss_kg,
+        })
+    }
+}
+
+/// A finite mass in kilograms, strictly above 0.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct PositiveKg(f64);
+
+impl TryFrom<f64> for PositiveKg {
+    type Error = Error;
+
+    fn try_from(kg: f64) -> Result<PositiveKg, Error> {
+        if !(kg.is_finite() && kg > 0.0) {
+            return Err(Error::rule(format!(
+                "{kg} is not a finite mass above 0; write a mass above 0 kg"
+            )));
+        }
+        Ok(PositiveKg(kg))
+    }
+}
+
+impl From<PositiveKg> for f64 {
+    fn from(mass: PositiveKg) -> f64 {
+        mass.0
+    }
+}
+
+impl PositiveKg {
+    pub fn kg(self) -> f64 {
+        self.0
+    }
+}
+
+/// A finite mass in kilograms, 0 or more.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct NonNegativeKg(f64);
+
+impl TryFrom<f64> for NonNegativeKg {
+    type Error = Error;
+
+    fn try_from(kg: f64) -> Result<NonNegativeKg, Error> {
+        if !(kg.is_finite() && kg >= 0.0) {
+            return Err(Error::rule(format!(
+                "{kg} is not a finite mass of 0 or more; write a mass of 0 kg or more"
+            )));
+        }
+        Ok(NonNegativeKg(kg))
+    }
+}
+
+impl From<NonNegativeKg> for f64 {
+    fn from(mass: NonNegativeKg) -> f64 {
+        mass.0
+    }
+}
+
+impl NonNegativeKg {
+    pub fn kg(self) -> f64 {
+        self.0
+    }
+}
+
+/// A finite fraction strictly above 0 and at most 1.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct PositiveFraction(f64);
+
+impl TryFrom<f64> for PositiveFraction {
+    type Error = Error;
+
+    fn try_from(fraction: f64) -> Result<PositiveFraction, Error> {
+        if !(fraction.is_finite() && fraction > 0.0 && fraction <= 1.0) {
+            return Err(Error::rule(format!(
+                "{fraction} is not above 0 and at most 1; write a fraction above 0 and at most 1"
+            )));
+        }
+        Ok(PositiveFraction(fraction))
+    }
+}
+
+impl From<PositiveFraction> for f64 {
+    fn from(fraction: PositiveFraction) -> f64 {
+        fraction.0
+    }
+}
+
+impl PositiveFraction {
+    pub fn fraction(self) -> f64 {
+        self.0
+    }
 }
 
 /// The object is within `within_m` of a world point.
@@ -635,13 +927,15 @@ mod tests {
 
     /// The refusal of a value that is not a judge, at the first judge of a
     /// list.
-    const JUDGE_FORM: &str = "[0]: a judge is `true` or an object with one key naming a check: `count`, `landmark_on`, `contents_on`, `belt_line`, `in_band`, `spans_band`, `near_point`, `broken`, `crushed`, `reachable`, `control`, `clear_ways`, `all`, `any`, `not`";
+    const JUDGE_FORM: &str = "[0]: a judge is `true` or an object with one key naming a check: `count`, `landmark_on`, `contents_on`, `liquid_transfer`, `cooked_pool`, `belt_line`, `in_band`, `spans_band`, `near_point`, `broken`, `crushed`, `reachable`, `control`, `clear_ways`, `all`, `any`, `not`";
 
     const JUDGES: &str = r#"[
   { count: { item_kind: "book", in: { object: "crate" }, at_least: 2 } },
   { count: { item_kind: "carton", in: { region: "box_stock" }, at_least: 2, at_most: 4, each_holding: { item_kind: "tape_roll", at_least: 1 } } },
   { landmark_on: { landmark: { object: "skillet", name: "base" }, on: { object: "cooker", name: "zone_front_left" }, within_m: 0.05 } },
   { contents_on: { object: "pan", on: "cooker" } },
+  { liquid_transfer: { from: "mug", to: "bowl", fluid: "water", arrival: "contained", min_delivered_kg: 0.04, max_loss_kg: 0.02 } },
+  { cooked_pool: { sources: ["egg_1", "egg_2"], on: "skillet", phases: ["thin_white", "thick_white"], min_source_mass_kg: 0.015, min_set: 0.5, max_loss_kg: 0.015 } },
   { belt_line: ["belt_1", "belt_2"] },
   { in_band: { item_kind: "belt_module", between: [[[0, 0, 0], [1, 0, 0]], [[0, 0.5, 0], [1, 0.5, 0]]], within_m: 0.1 } },
   { spans_band: { item_kind: "belt_module", between: [[[0, 0, 0], [1, 0, 0]], [[0, 0.5, 0], [1, 0.5, 0]]], within_m: 0.1 } },
@@ -659,7 +953,7 @@ mod tests {
     #[test]
     fn every_judge_of_the_table_parses_and_writes_back_to_the_same_list() {
         let judges = Judge::parse_list(JUDGES).unwrap();
-        assert_eq!(judges.len(), 16);
+        assert_eq!(judges.len(), 18);
         assert_eq!(
             judges[0],
             Check::Count(Count {
@@ -674,7 +968,36 @@ mod tests {
             .into()
         );
         assert_eq!(
-            judges[10],
+            judges[4],
+            Check::LiquidTransfer(LiquidTransfer {
+                from: name("mug"),
+                to: name("bowl"),
+                fluid: "water".into(),
+                arrival: LiquidArrival::Contained,
+                min_delivered_kg: PositiveKg::try_from(0.04).unwrap(),
+                min_source_loss_kg: None,
+                max_loss_kg: Some(NonNegativeKg::try_from(0.02).unwrap()),
+            })
+            .into()
+        );
+        assert_eq!(
+            judges[5],
+            Check::CookedPool(CookedPool {
+                sources: vec![name("egg_1"), name("egg_2")].try_into().unwrap(),
+                on: name("skillet"),
+                phases: Some(
+                    vec!["thin_white".into(), "thick_white".into()]
+                        .try_into()
+                        .unwrap()
+                ),
+                min_source_mass_kg: PositiveKg::try_from(0.015).unwrap(),
+                min_set: PositiveFraction::try_from(0.5).unwrap(),
+                max_loss_kg: Some(NonNegativeKg::try_from(0.015).unwrap()),
+            })
+            .into()
+        );
+        assert_eq!(
+            judges[12],
             Check::Reachable(Reachable {
                 robot: RobotName::parse("alpha").unwrap(),
                 target: Target::Landmark(Landmark {
@@ -685,17 +1008,17 @@ mod tests {
             .into()
         );
         assert_eq!(
-            judges[12],
+            judges[14],
             Check::ClearWays(ClearWays {
                 walkway_m: WithinM::try_from(0.8).unwrap()
             })
             .into()
         );
         assert_eq!(
-            judges[14],
+            judges[16],
             Check::Any(vec![Judge::True, Check::Broken(name("egg")).into()]).into()
         );
-        assert_eq!(judges[15], Judge::True);
+        assert_eq!(judges[17], Judge::True);
         let written = Judge::list_to_json5(&judges).unwrap();
         assert!(written.ends_with("  true,\n]"), "{written}");
         assert_eq!(Judge::parse_list(&written).unwrap(), judges);
@@ -709,6 +1032,14 @@ mod tests {
         let cases = [
             ("landmark_on", "a landmark_on, { landmark, on, within_m }"),
             ("contents_on", "a contents_on, { object, on }"),
+            (
+                "liquid_transfer",
+                "a liquid_transfer, { from, to, fluid, arrival, min_delivered_kg, min_source_loss_kg, max_loss_kg }",
+            ),
+            (
+                "cooked_pool",
+                "a cooked_pool, { sources, on, phases, min_source_mass_kg, min_set, max_loss_kg }",
+            ),
             ("near_point", "a near_point, { object, point, within_m }"),
             ("reachable", "a reachable, { robot, target }"),
             ("control", "a control, { object, id, at_least, at_most }"),
@@ -824,6 +1155,54 @@ mod tests {
                 r#"[{ reachable: { robot: "", target: { object: "crate" } } }]"#,
                 "[0]: reachable.robot: the robot name `` is not 1 to 63 letters, digits, `_` and `-`",
             ),
+            (
+                r#"[{ liquid_transfer: { from: "mug", to: "mug", fluid: "water", arrival: "contained", min_delivered_kg: 0.05 } }]"#,
+                "[0]: liquid_transfer: from and to both name `mug`; name two distinct objects",
+            ),
+            (
+                r#"[{ liquid_transfer: { from: "mug", to: "bowl", fluid: "  ", arrival: "contained", min_delivered_kg: 0.05 } }]"#,
+                "[0]: liquid_transfer: fluid is blank; name a fluid class",
+            ),
+            (
+                r#"[{ liquid_transfer: { from: "mug", to: "bowl", fluid: "water", arrival: "contained", min_delivered_kg: 0 } }]"#,
+                "[0]: liquid_transfer.min_delivered_kg: 0 is not a finite mass above 0; write a mass above 0 kg",
+            ),
+            (
+                r#"[{ liquid_transfer: { from: "mug", to: "bowl", fluid: "water", arrival: "contained", min_delivered_kg: 0.05, max_loss_kg: -0.01 } }]"#,
+                "[0]: liquid_transfer.max_loss_kg: -0.01 is not a finite mass of 0 or more; write a mass of 0 kg or more",
+            ),
+            (
+                r#"[{ cooked_pool: { sources: ["egg_1"], on: "skillet", min_source_mass_kg: 0.01, min_set: 0.5 } }]"#,
+                "[0]: cooked_pool.sources: cooked_pool names at least two sources; name every source that must merge",
+            ),
+            (
+                r#"[{ cooked_pool: { sources: ["egg_1", "egg_1"], on: "skillet", min_source_mass_kg: 0.01, min_set: 0.5 } }]"#,
+                "[0]: cooked_pool.sources: `egg_1` is named twice; name each source once",
+            ),
+            (
+                r#"[{ cooked_pool: { sources: ["egg_1", "skillet"], on: "skillet", min_source_mass_kg: 0.01, min_set: 0.5 } }]"#,
+                "[0]: cooked_pool: sources and on both name `skillet`; name a distinct destination",
+            ),
+            (
+                r#"[{ cooked_pool: { sources: ["egg_1", "egg_2"], on: "skillet", phases: [], min_source_mass_kg: 0.01, min_set: 0.5 } }]"#,
+                "[0]: cooked_pool.phases: phases names at least one phase; name each phase or omit the field",
+            ),
+            (
+                r#"[{ cooked_pool: { sources: ["egg_1", "egg_2"], on: "skillet", phases: [" "], min_source_mass_kg: 0.01, min_set: 0.5 } }]"#,
+                "[0]: cooked_pool.phases: phases holds a blank phase; name a phase or omit the field",
+            ),
+            (
+                r#"[{ cooked_pool: { sources: ["egg_1", "egg_2"], on: "skillet", phases: ["thin_white", "thin_white"], min_source_mass_kg: 0.01, min_set: 0.5 } }]"#,
+                "[0]: cooked_pool.phases: `thin_white` is named twice; name each phase once",
+            ),
+            (
+                r#"[{ cooked_pool: { sources: ["egg_1", "egg_2"], on: "skillet", min_source_mass_kg: 0.01, min_set: 0 } }]"#,
+                "[0]: cooked_pool.min_set: 0 is not above 0 and at most 1; write a fraction above 0 and at most 1",
+            ),
+            (
+                r#"[{ cooked_pool: { sources: ["egg_1", "egg_2"], on: "skillet", min_source_mass_kg: 0.01, min_set: 1.1 } }]"#,
+                "[0]: cooked_pool.min_set: 1.1 is not above 0 and at most 1; write a fraction above 0 and at most 1",
+            ),
         ];
         for (text, expected) in cases {
             assert_eq!(Judge::parse_list(text).unwrap_err().to_string(), expected);
@@ -845,6 +1224,8 @@ mod tests {
             r#"count: { item_kind: "book", in: { object: "crate" }, at_least: 2, typo: 1 }"#,
             r#"landmark_on: { landmark: { object: "a", name: "b" }, on: { object: "c", name: "d" }, within_m: 0.05, typo: 1 }"#,
             r#"contents_on: { object: "pan", on: "cooker", typo: 1 }"#,
+            r#"liquid_transfer: { from: "mug", to: "bowl", fluid: "water", arrival: "contained", min_delivered_kg: 0.05, typo: 1 }"#,
+            r#"cooked_pool: { sources: ["egg_1", "egg_2"], on: "skillet", min_source_mass_kg: 0.01, min_set: 0.5, typo: 1 }"#,
             r#"in_band: { item_kind: "b", between: [[[0, 0, 0], [1, 0, 0]], [[0, 1, 0], [1, 1, 0]]], within_m: 0.1, typo: 1 }"#,
             r#"spans_band: { item_kind: "b", between: [[[0, 0, 0], [1, 0, 0]], [[0, 1, 0], [1, 1, 0]]], within_m: 0.1, typo: 1 }"#,
             r#"near_point: { object: "cup", point: [0, 0, 0], within_m: 0.05, typo: 1 }"#,
@@ -916,6 +1297,8 @@ mod tests {
             Check::Count(_) => "count",
             Check::LandmarkOn(_) => "landmark_on",
             Check::ContentsOn(_) => "contents_on",
+            Check::LiquidTransfer(_) => "liquid_transfer",
+            Check::CookedPool(_) => "cooked_pool",
             Check::BeltLine(_) => "belt_line",
             Check::InBand(_) => "in_band",
             Check::SpansBand(_) => "spans_band",
@@ -965,6 +1348,23 @@ mod tests {
             Check::ContentsOn(ContentsOn {
                 object: name("pan"),
                 on: name("cooker"),
+            }),
+            Check::LiquidTransfer(LiquidTransfer {
+                from: name("mug"),
+                to: name("bowl"),
+                fluid: "water".into(),
+                arrival: LiquidArrival::Absorbed,
+                min_delivered_kg: PositiveKg::try_from(0.05).unwrap(),
+                min_source_loss_kg: Some(PositiveKg::try_from(0.05).unwrap()),
+                max_loss_kg: Some(NonNegativeKg::try_from(0.0).unwrap()),
+            }),
+            Check::CookedPool(CookedPool {
+                sources: vec![name("egg_1"), name("egg_2")].try_into().unwrap(),
+                on: name("skillet"),
+                phases: None,
+                min_source_mass_kg: PositiveKg::try_from(0.015).unwrap(),
+                min_set: PositiveFraction::try_from(0.5).unwrap(),
+                max_loss_kg: None,
             }),
             Check::BeltLine(vec![name("belt_1"), name("belt_2")].try_into().unwrap()),
             Check::InBand(band.clone()),
@@ -1024,5 +1424,21 @@ mod tests {
             at_most: Some(4),
         };
         assert!(bounds.hold(2) && bounds.hold(4) && !bounds.hold(1) && !bounds.hold(5));
+    }
+
+    #[test]
+    fn liquid_mass_and_fraction_newtypes_refuse_invalid_values() {
+        assert_eq!(PositiveKg::try_from(0.05).unwrap().kg(), 0.05);
+        for bad in [0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(PositiveKg::try_from(bad).is_err(), "{bad}");
+        }
+        assert_eq!(NonNegativeKg::try_from(0.0).unwrap().kg(), 0.0);
+        for bad in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(NonNegativeKg::try_from(bad).is_err(), "{bad}");
+        }
+        assert_eq!(PositiveFraction::try_from(1.0).unwrap().fraction(), 1.0);
+        for bad in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY] {
+            assert!(PositiveFraction::try_from(bad).is_err(), "{bad}");
+        }
     }
 }

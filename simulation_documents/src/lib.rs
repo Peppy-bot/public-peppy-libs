@@ -52,8 +52,10 @@ pub use furnish::{
 };
 pub use geometry::{Offset, Placement, Point, Pose, Raise, Region};
 pub use judge::{
-    Band, BeltLine, Bound, Bounds, Check, ClearWays, ContentsOn, Control, Count, Holding, Judge,
-    Landmark, LandmarkOn, NearPoint, Place, Reachable, Target, Verdict, Verdicts, WithinM,
+    Band, BeltLine, Bound, Bounds, Check, ClearWays, ContentsOn, Control, CookedPool, Count,
+    DistinctPhases, DistinctSources, Holding, Judge, Landmark, LandmarkOn, LiquidArrival,
+    LiquidTransfer, NearPoint, NonNegativeKg, Place, PositiveFraction, PositiveKg, Reachable,
+    Target, Verdict, Verdicts, WithinM,
 };
 pub use limbs::{JOINT_SLACK, Limbs, OPENING_SLACK, Opening};
 pub use names::{Name, RobotName};
