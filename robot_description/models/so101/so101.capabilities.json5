@@ -1,0 +1,4 @@
+{
+  locomotion: { kind: "fixed", mount: "table_clamped" },
+  manipulation: { rated_payload_kg_per_arm: 0.3, gripper_kind: "single_jaw" },
+}

@@ -72,6 +72,7 @@
 mod arms;
 mod base;
 mod bundled;
+mod capabilities;
 mod description;
 #[cfg(all(test, feature = "meshes"))]
 mod digest;
@@ -87,6 +88,10 @@ pub use arms::{ArmId, PerArm};
 pub use base::{DifferentialBase, NoDifferentialBase, NoOutline, Outline, Wheel};
 pub use bundled::{
     Model, OtherDescription, UnknownModel, model, models, models_with_arms, write_meshes,
+};
+pub use capabilities::{
+    ArmCapability, CapabilitiesError, GripperKind, LocomotionCapabilities, LocomotionKind,
+    MountKind, RobotCapabilities, SensorCapability, SensorKind, TerrainKind,
 };
 pub use description::{
     Arm, CameraFrame, DepthRange, DisabledPair, DisabledReason, Finger, FingerSpan, Gripper,

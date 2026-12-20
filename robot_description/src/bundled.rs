@@ -4,16 +4,17 @@
 
 use std::path::Path;
 
-use crate::RobotDescription;
+use crate::{RobotCapabilities, RobotDescription};
 
-/// One bundled robot model: its URDF, its SRDF and, behind the `meshes` feature, its
-/// collision meshes.
+/// One bundled robot model: its URDF, its SRDF, its capabilities declaration and,
+/// behind the `meshes` feature, its collision meshes.
 #[derive(Debug)]
 pub struct Model {
     id: &'static str,
     directory: &'static str,
     urdf: &'static str,
     srdf: &'static str,
+    capabilities: &'static str,
     digest: &'static str,
     #[cfg(feature = "meshes")]
     meshes: &'static [(&'static str, &'static [u8])],
@@ -73,8 +74,9 @@ impl Model {
     }
 
     /// The directory of `models/` the build bundled the model from, on the machine that
-    /// built this crate: `<id>.urdf`, `<id>.srdf` and the collision meshes under
-    /// `meshes/`, for a reader there that takes the files from disk.
+    /// built this crate: `<id>.urdf`, `<id>.srdf`, `<id>.capabilities.json5` and the
+    /// collision meshes under `meshes/`, for a reader there that takes the files from
+    /// disk.
     pub fn directory(&self) -> &'static Path {
         Path::new(self.directory)
     }
@@ -87,6 +89,11 @@ impl Model {
     /// The SRDF's text.
     pub fn srdf(&self) -> &'static str {
         self.srdf
+    }
+
+    /// The capabilities JSON5 file's text.
+    pub fn capabilities_json5(&self) -> &'static str {
+        self.capabilities
     }
 
     /// The SHA-256 digest, in lowercase hex, of the model's URDF, SRDF and collision
@@ -114,6 +121,15 @@ impl Model {
     pub fn description(&self) -> RobotDescription {
         RobotDescription::parse(self.urdf, self.srdf)
             .unwrap_or_else(|error| panic!("the bundled description of {}: {error}", self.id))
+    }
+
+    /// The model's physical capabilities, merged from `<id>.capabilities.json5` and its
+    /// URDF/SRDF description. Panics only if a bundled file is malformed or disagrees
+    /// with the description, which this crate's tests rule out.
+    pub fn capabilities(&self) -> RobotCapabilities {
+        self.description()
+            .capabilities(self.capabilities)
+            .unwrap_or_else(|error| panic!("the bundled capabilities of {}: {error}", self.id))
     }
 }
 
@@ -191,7 +207,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("the directory goes");
     }
 
-    // Each model's directory holds its URDF and its SRDF, the files the build bundled.
+    // Each model's directory holds its URDF, SRDF, and capabilities file, matching the build.
     #[test]
     fn each_models_directory_holds_its_files() {
         for bundled in models() {
@@ -202,6 +218,11 @@ mod tests {
             };
             assert_eq!(read("urdf"), bundled.urdf(), "{id}");
             assert_eq!(read("srdf"), bundled.srdf(), "{id}");
+            assert_eq!(
+                read("capabilities.json5"),
+                bundled.capabilities_json5(),
+                "{id}"
+            );
         }
     }
 
