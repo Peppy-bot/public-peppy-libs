@@ -1,0 +1,9 @@
+{
+  locomotion: {
+    kind: "wheeled_differential",
+    max_linear_speed_m_s: 0.2,
+    terrain: "flat_indoor",
+    climbs_stairs: false,
+    carrying_payload_kg: 30.0,
+  },
+}

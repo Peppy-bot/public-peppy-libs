@@ -10,8 +10,8 @@ carries.
 ## The models
 
 Each directory of `models/` is one model, named by its model id, and holds
-`<id>.urdf`, `<id>.srdf` and, where the URDF names collision meshes, those
-meshes under `meshes/`:
+`<id>.urdf`, `<id>.srdf`, `<id>.capabilities.json5` and, where the URDF names
+collision meshes, those meshes under `meshes/`:
 
 | Model id | Robot |
 |---|---|
@@ -126,9 +126,11 @@ the joints of every arm, the arm that holds the one nearest above the link, the
 first in the SRDF's order of two that hold it, and none for a link no arm's
 joint moves, such as one fixed to the root.
 [`Model::digest`] is the SHA-256 of a model's URDF, SRDF and meshes, which
-robot_identity answers beside the files, and [`Model::directory`] the directory
-of `models/` the build bundled the model from, for a reader on the building
-machine that takes the files from disk.
+robot_identity answers beside the files, [`Model::capabilities`] returns the
+model's physical capabilities ([`RobotCapabilities`]) merged from
+`<id>.capabilities.json5` and its URDF/SRDF description, and
+[`Model::directory`] is the directory of `models/` the build bundled the model
+from, for a reader on the building machine that takes the files from disk.
 
 The `meshes` feature embeds the collision meshes: [`Model::meshes`] gives them
 and [`Model::write_meshes_to`] writes them where a builder of the URDF's
@@ -157,10 +159,10 @@ name that is not one file's.
 
 ## Adding a robot
 
-1. Put its files in `models/<id>/`: `<id>.urdf`, `<id>.srdf` and the collision
-   meshes the URDF names, if any, under `meshes/`. A description holds its meshes by
-   file name, so two collision meshes of one file name from different paths
-   are refused.
+1. Put its files in `models/<id>/`: `<id>.urdf`, `<id>.srdf`,
+   `<id>.capabilities.json5` and the collision meshes the URDF names, if any,
+   under `meshes/`. A description holds its meshes by file name, so two
+   collision meshes of one file name from different paths are refused.
 2. The URDF is one tree: its links and its joints are each named once, each
    joint is revolute, continuous, prismatic or fixed and names two of its
    links, and the links hang from one root link, every other link on one
