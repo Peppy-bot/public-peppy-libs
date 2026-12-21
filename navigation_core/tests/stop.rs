@@ -226,7 +226,19 @@ fn the_stop_slows_so_no_step_of_the_slowed_projection_holds_a_contact(tc: TestCa
 
 #[test]
 fn the_slowed_turn_clears_the_point_at_every_step() {
-    let footprint = botshare();
+    let rectangle = padded(
+        &[[-0.39, -0.29], [0.39, -0.29], [0.39, 0.29], [-0.39, 0.29]],
+        0.01,
+    );
+    check_slowed_turn(rectangle, [0.401, -0.283]);
+}
+
+#[test]
+fn the_slowed_turn_clears_the_point_with_the_bundled_outline() {
+    check_slowed_turn(botshare(), [0.435, -0.281]);
+}
+
+fn check_slowed_turn(footprint: PaddedFootprint, near_front: [f64; 2]) {
     let live = live_obstacles(footprint.clone(), 1);
     let timeout_s = 2.0;
     let max_turn_rate = 0.5;
@@ -241,8 +253,16 @@ fn the_slowed_turn_clears_the_point_at_every_step() {
     let turn = PlanarTwist::new(0.2, 0.0, max_turn_rate).unwrap();
     // The first point is clear at half the scaled speed. The second is
     // reached on the first step of both reduced turns.
-    for (point, must_stop) in [([0.07, 0.32], false), ([0.401, -0.283], true)] {
+    for (point, must_stop) in [([0.07, 0.32], false), (near_front, true)] {
+        assert!(
+            !footprint.holds(point),
+            "{point:?} starts inside the footprint"
+        );
         let decision = stop.decide(&live, turn, &on_the_open_floor(&[point]), NOW_NS);
+        assert!(
+            matches!(decision, StopDecision::Slow { .. }),
+            "{decision:?}"
+        );
         assert_eq!(
             decision.velocity() == PlanarTwist::ZERO,
             must_stop,

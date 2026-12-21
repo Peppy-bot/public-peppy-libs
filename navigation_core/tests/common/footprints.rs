@@ -11,14 +11,11 @@ pub fn padded(points: &[[f64; 2]], padding_m: f64) -> PaddedFootprint {
     PaddedFootprint::new(&footprint, non_negative(padding_m)).expect("a padded footprint")
 }
 
-/// botshare's footprint: the outline of its collision elements on the floor, its chassis
-/// box of 0.780 m by 0.580 m about base_link, over base_footprint (robot_description
-/// models/botshare_base/botshare_base.urdf:106-110), padded by footprint_padding_m.
+/// The base's collision outline with the navigator's padding.
 pub fn botshare() -> PaddedFootprint {
-    padded(
-        &[[-0.39, -0.29], [0.39, -0.29], [0.39, 0.29], [-0.39, 0.29]],
-        0.01,
-    )
+    let base = ros_reference::Robot::of("robot_description/models/botshare_base");
+    let outline = base.description.outline().expect("the base outline");
+    padded(&outline.corners(), 0.01)
 }
 
 /// Whether `point` lies inside the convex polygon `polygon`, counterclockwise, by more
