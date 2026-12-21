@@ -330,6 +330,14 @@ depend on its planner's questions alone and the plan repeats: RRTConnect waits f
 first goal, and plans once it holds one, whatever the later samples find. PRM and PRM*
 plan once the sampling has ended.
 
+For a pose goal the sampler stops after 48 samples without an IK candidate.
+The first configuration tried on the last arm, or a rejection on any arm, restores
+the usual 1000 limit for that attempt, including its checks of the goals without
+path orientations; each attempt keeps its own bound, so the plan still repeats. Joint-only goals keep the usual limit throughout. An empty
+search is a sampling result and cannot prove that the goal is out of reach. Goal
+draws repeat across map stamps. Clearance still depends on the map, and OMPL's
+path search and CHOMP still mix the stamp into their seeds.
+
 Each arm of a plan has its own goal and sampler (`ArmGoal`), and a goal sample of several
 arms is MoveIt's sample of a group whose constraint sampler is the union of its arms'
 (`UnionConstraintSampler`, union_constraint_sampler.cpp): it draws every arm in turn
@@ -369,35 +377,38 @@ robot, of each clearance it falls short of and how far apart they stand.
 
 `IkGoalSampler` makes a sample. For a goal of joints it draws one configuration inside the
 joint limits, the targeted joints inside their targets, as MoveIt's `JointConstraintSampler`
-does. For a pose, as MoveIt's `IKConstraintSampler`, each attempt draws a pose of the goal's
-frame inside the goal and searches for it by MoveIt's KDL inverse kinematics, as
-[`chain_kinematics`](../chain_kinematics) holds it, at the search's budget of 9274 passes,
-so a seed gives the same goals on every machine: the first attempt from the working state,
-each later one from a configuration drawn inside the limits. The grasp point, and a link
-that the chain's every joint moves and that is fixed below the last joint's link, are the
-tip of MoveIt's solver or a link fixed to it, and the search solves for them as KDL does. A
-link the chain's later joints do not move, and a part a link carries such as a finger, which
-hangs on a joint of its own, depart from MoveIt, which has no inverse kinematics for them:
-MoveIt builds no IK sampler for a link that is neither the tip nor fixed to it
-(`IKConstraintSampler::loadIKSolver`, default_constraint_samplers.cpp:386-439), so its
-constraint sampler manager selects none (constraint_sampler_manager.cpp:395) and its goal
-sampler draws states uniformly and keeps those that meet the goal by chance
-(constrained_goal_sampler.cpp:71-72, :158-166). This sampler descends toward what the goal
-names, with KDL's position-only and approximate-solution options applied
-(kdl_kinematics_plugin.cpp:344-350, :389), and the goal's constraints decide.
+does. For a pose the first attempt starts at the working state and the later ones
+at configurations drawn inside the limits, as in MoveIt's `IKConstraintSampler`
+(moveit2 2.15.2 default_constraint_samplers.cpp:647-678). Each attempt gives
+[`IkSolver::search_goal_near`](../chain_kinematics) 1024 passes. When a descent
+stalls, the next draw changes both the configuration and the pose within the
+tolerances. A descent's best configuration may meet the goal even if the
+particular draw cannot be reached.
 
-A chain of fewer joints than a pose has freedoms, SO-101's five, reaches no pose drawn inside
-a goal exactly, so a frame MoveIt solves for takes other options. A goal of a position alone
-descends on the position alone, as MoveIt's KDL solver does under its `position_only_ik`
-option. A goal of a position and an orientation departs from MoveIt, whose sampler offers
-converged ends alone (`callIK` passes no options, default_constraint_samplers.cpp:687-689): a
-descent weighs the orientation's rows at 0.01, the search offers each end, and the goal's
-constraints decide. A goal of an orientation alone descends on the orientation alone, and the
-goal's constraints decide on each end. Of
-100 goals of SO-101's arm at 1 mm, held within 0.02 rad, or tilted 0.05 rad and held within
-0.1 rad, it meets 100 of each, where `position_only_ik` with converged ends meets 45 and 94,
-and the search of a longer chain 10 and 2. A Cartesian path takes the search of every chain,
-so it ends where a chain this short cannot keep the precision.
+The first such configuration can take a joint across most of its range,
+especially when the goal leaves an axis free. Each attempt uses its remaining
+passes to look for nearer configurations and tries the ends in order of
+increasing maximum joint change from the working state. It tests every original
+constraint before checking clearance and stops at the first acceptable end.
+A rejected end leaves the other ends and the later attempts available.
+
+The grasp point and links fixed to the tip aim at the whole drawn pose. With
+fewer than six joints the sampler aims at what the goal names and gives a pose's
+orientation rows weight 0.01. An inner link or a part a link carries also aims
+at what the goal names. MoveIt has no IK sampler for these frames
+(`IKConstraintSampler::loadIKSolver`, default_constraint_samplers.cpp:386-439).
+
+On 2177 reachable pose goals of a seven-joint arm, each of three seeds found
+a configuration in one sample. The former search with 9274 passes of KDL's
+loop per attempt needed more than one sample on 528 goals for at least one seed.
+Ordering the ends reduced the number of goals on which any seed moved a
+joint more than 1.5 rad from 1968 to 874. The median time to a configuration
+rose from 0.03 ms to 1.42 ms and the 99th percentile from 0.69 ms to 1.61 ms.
+On 128 goals with no solution, the limit took a median of 0.28 s for IK.
+Cartesian line moves retain KDL's search and convergence test. The ROS reference
+harness uses `IkGoalSampler::kdl` to reproduce the paths probed by MoveIt at
+that budget. The same pose and position scenes also run with the default sampler,
+checking the outcomes and the constraints at the new endpoints.
 
 On 200 drawn reachable poses of OpenArm v2's left arm, with the configurations of every
 other branch invalid, one goal sample from all joints at zero reaches each shoulder and
@@ -424,7 +435,7 @@ that passes its own check, and fails `NoPath` otherwise. The hybrid of several a
 and its checks, the check of the rounded path, and CHOMP's refinement of it (CHOMP), run to
 their end past the deadline.
 OMPL plans with the request's planner and iteration bound, seeded from the request's seed
-and the map's stamp, so the same request on the same map gives the same path when the plan
+and the map's stamp, so the same request on the same stamped map gives the same path when the plan
 ends before its deadline, for every planner but PRM and PRM*, with any number of attempts.
 OMPL's simplifier shortens the path.
 OMPL measures the joints' space as MoveIt measures a joint group, by the sum of the

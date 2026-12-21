@@ -15,7 +15,7 @@ use ros_reference::Robot;
 use ros_reference::arm_planning::{Ours, Scenes};
 use serde_json::json;
 
-use arm_scenes::{Planned, on_the_arms, plan_scene, probe_spacing, samplers};
+use arm_scenes::{Planned, kdl_samplers, on_the_arms, plan_scene, probe_spacing};
 
 /// The answers to every scene of `scenes`, by `arms`, the arms of `robot` its group holds.
 struct Answers<'a> {
@@ -34,7 +34,7 @@ impl OnShape for Answers<'_> {
             arms: planned,
         } = self;
         on_the_arms::<N, K, _>(planned, robot, |arms, standing| {
-            let samplers = samplers(arms);
+            let samplers = kdl_samplers(arms);
             let planned: Vec<Planned> = scenes
                 .scenes
                 .iter()
