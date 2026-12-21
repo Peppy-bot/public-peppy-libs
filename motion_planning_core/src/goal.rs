@@ -20,12 +20,12 @@ use nalgebra::{Isometry3, Point3, Quaternion, Translation3, Unit, UnitQuaternion
 const POSE_FREEDOMS: usize = 6;
 
 /// The passes of one of a sample's four attempts. On 2177 reachable pose goals
-/// of a seven-joint arm, three seeds each, 4096 passes per sample found all
-/// 6531 configurations in one sample. KDL's 9274 passes per attempt found 5653
-/// in one sample. Comparing the ends of the same 1024 passes reduced the 99th
-/// percentile of the largest joint change from 3.17 rad for the first acceptable
-/// end to 2.80 rad. The 99th percentile of time to a configuration rose from
-/// 0.69 ms to 1.61 ms.
+/// of a seven-joint arm, three seeds each, 4096 passes per sample find all
+/// 6531 configurations in one sample, and KDL's 9274 passes per attempt find
+/// 5653 of them in one sample. Over the same 1024 passes, the end nearest the
+/// seed has a 99th percentile largest joint change of 2.80 rad, against
+/// 3.17 rad for the first acceptable end. The 99th percentile time to a
+/// configuration is 1.61 ms, against 0.69 ms for KDL's search.
 const GOAL_SEARCH_PASSES: usize = 1024;
 
 /// A frame of the arm that a target names.

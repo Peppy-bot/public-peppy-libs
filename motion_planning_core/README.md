@@ -398,17 +398,17 @@ orientation rows weight 0.01. An inner link or a part a link carries also aims
 at what the goal names. MoveIt has no IK sampler for these frames
 (`IKConstraintSampler::loadIKSolver`, default_constraint_samplers.cpp:386-439).
 
-On 2177 reachable pose goals of a seven-joint arm, each of three seeds found
-a configuration in one sample. The former search with 9274 passes of KDL's
-loop per attempt needed more than one sample on 528 goals for at least one seed.
-Ordering the ends reduced the number of goals on which any seed moved a
-joint more than 1.5 rad from 1968 to 874. The median time to a configuration
-rose from 0.03 ms to 1.42 ms and the 99th percentile from 0.69 ms to 1.61 ms.
-On 128 goals with no solution, the limit took a median of 0.28 s for IK.
-Cartesian line moves retain KDL's search and convergence test. The ROS reference
-harness uses `IkGoalSampler::kdl` to reproduce the paths probed by MoveIt at
-that budget. The same pose and position scenes also run with the default sampler,
-checking the outcomes and the constraints at the new endpoints.
+On 2177 reachable pose goals of a seven-joint arm, each of three seeds finds
+a configuration in one sample, where KDL's search (`IkGoalSampler::kdl`, 9274
+passes of KDL's loop per attempt) needs more than one sample on 528 goals for at
+least one seed. Ordering the ends leaves 874 goals on which any seed moves a
+joint more than 1.5 rad, against 1968 without the ordering. The median time to a
+configuration is 1.42 ms and the 99th percentile 1.61 ms, against 0.03 ms and
+0.69 ms for KDL's search. On 128 goals with no solution, the limit takes a
+median of 0.28 s for IK. Cartesian line moves keep KDL's search and convergence
+test. The ROS reference harness uses `IkGoalSampler::kdl` to reproduce the paths
+probed by MoveIt at that budget. The same pose and position scenes also run with
+the default sampler, checking the outcomes and the constraints at its endpoints.
 
 On 200 drawn reachable poses of OpenArm v2's left arm, with the configurations of every
 other branch invalid, one goal sample from all joints at zero reaches each shoulder and
