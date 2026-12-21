@@ -69,6 +69,7 @@ robot_description holds the URDF of every description to the same tree rules
 | `Posed::{mass, com_root, inertia_root}` | per-segment rigid-body data |
 | `Posed::{gravity_torques, coriolis_torques}` | feedforward dynamics, revolute and prismatic joints alike, with everything each segment carries folded in |
 | `damped_pseudo_inverse` | `Jᵀ(J Jᵀ + λ²I)⁻¹`, defined everywhere including at singularities |
+| `IkSolver::search_goal` | draws poses in a goal region and offers configurations in order of increasing maximum joint change |
 | `IkSolver::search` | the inverse kinematics of a `ChainFrame`, as MoveIt's KDL plugin searches: descents from a seed, then from drawn configurations, until the caller accepts an end or the budget is spent |
 | `rate_step` | one damped resolved-rate step under a velocity budget and joint limits, holding a joint it would carry past a limit and solving the task again on the rest |
 | `rate_step_toward` | the step toward a pose, capped at an end-effector speed budget (`EeCaps`, `StepLimits`), within the joint limits |
@@ -112,6 +113,22 @@ the position, the orientation or both, `position_only_ik` generalized, and `Posi
 both with the orientation's rows weighed at 0.01, `orientation_vs_position`.
 `Ends::Approximate` offers the callback each descent's end, converged or not, as
 `return_approximate_solution` does.
+
+For a region of poses, `IkSolver::search_goal` draws a fresh target on every
+restart. It uses damped least squares, holding joints that clip at their limits and
+solving the remaining miss on the free joints. A descent that goes five passes
+without reducing its squared weighted error by one percent gives the remaining
+passes to other draws. With `Ends::Approximate` the caller can test the best
+point of a stalled descent against the original region. This search spends at
+most the requested number of passes, including the last descent.
+
+A fresh draw can reach the same goal with much less travel, particularly
+when the goal leaves an axis free. The search finishes its pass budget and
+offers the ends to the caller in order of the largest absolute joint change
+from the seed. Ties keep draw order. `IkSolver::search_goal_near` takes the
+working configuration separately so a restart from a different seed can
+still prefer the end nearest the working configuration. Both stop offering
+ends at the first one the caller accepts.
 
 ## Walking a line
 

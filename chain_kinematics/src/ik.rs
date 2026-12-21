@@ -34,10 +34,19 @@
 //! `position_only_ik`, which drops the orientation rows, and `orientation_vs_position`,
 //! which weighs them (kdl_kinematics_plugin.cpp:344-350, :442-443), and which ends a search
 //! offers ([`Ends`]) is `return_approximate_solution` (:389).
+//!
+//! [`IkSolver::search_goal`] departs from the plugin for a region of poses. A joint
+//! pinned at its limit can cost KDL all 500 steps on one draw. The goal search solves
+//! a damped step again on the free joints and restarts a stalled descent toward a
+//! fresh draw. The first end that meets the goal may take a joint across most of
+//! its range even when another draw leaves it close to the working state. The goal
+//! search spends the remaining passes of the attempt and offers the ends in order
+//! of increasing maximum joint change. Line moves keep [`IkSolver::search`] and
+//! its KDL descent.
 
 use nalgebra::{Isometry3, Matrix6, Point3, SMatrix, SVector, Vector3, Vector6};
 
-use crate::{Chain, Limit, Posed};
+use crate::{Chain, DEFAULT_DLS_LAMBDA, Draws, Limit, Posed, all_within};
 
 /// The error at which a descent converges, in meters and radians: KDL's `epsilon` default
 /// (kdl_kinematics_parameters.yaml:27-31), which also bounds a stuck step (:475-477).
@@ -79,6 +88,11 @@ pub const SEARCH_ITERATIONS: usize = 9274;
 /// held at 0.02 rad and 100 tilted 0.05 rad and held within 0.1 rad, and at 1 it meets 99
 /// and 87.
 const POSITION_FIRST_ORIENTATION_WEIGHT: f64 = 0.01;
+
+/// The orientation rows of the goal search, putting a turn of 0.05 rad on the
+/// scale of a translation of 5 mm. The goal tests its own tolerances on each end.
+const GOAL_ORIENTATION_WEIGHT: f64 = 0.1;
+const STALL_PASSES: usize = 5;
 
 /// Where a search draws its numbers: the configurations it restarts from and its steps off
 /// a singularity.
@@ -226,6 +240,156 @@ impl<'a, const N: usize> IkSolver<'a, N> {
                 return found;
             }
             from = draw_within(draws, &self.limits);
+        }
+    }
+
+    /// Search a region of poses from `seed`, preferring configurations near it.
+    /// See [`Self::search_goal_near`] for a search from a different starting point.
+    pub fn search_goal(
+        &self,
+        seed: [f64; N],
+        draws: &mut Draws,
+        target: &dyn Fn(&mut Draws) -> Isometry3<f64>,
+        accept: &dyn Fn(&[f64; N]) -> bool,
+        iterations: usize,
+    ) -> Option<[f64; N]> {
+        self.search_goal_near(seed, &seed, draws, target, accept, iterations)
+    }
+
+    /// Descend from `seed`, then from configurations drawn inside the joint limits,
+    /// drawing a fresh target each time. A pass visits one pose, up to `iterations`
+    /// over all descents. With [`Ends::Approximate`], include the best point of a
+    /// stalled descent in case it meets the goal even though the draw is beyond reach.
+    ///
+    /// Offer the ends to `accept` in order of the largest joint change from `working`,
+    /// stopping at the first it accepts. A fresh seed can explore another branch
+    /// without changing the configuration the arm will move from.
+    pub fn search_goal_near(
+        &self,
+        seed: [f64; N],
+        working: &[f64; N],
+        draws: &mut Draws,
+        target: &dyn Fn(&mut Draws) -> Isometry3<f64>,
+        accept: &dyn Fn(&[f64; N]) -> bool,
+        iterations: usize,
+    ) -> Option<[f64; N]> {
+        if !all_within(&self.limits, &seed) || !all_within(&self.limits, working) {
+            return None;
+        }
+        let mut ends = Vec::new();
+        let mut passes = 0;
+        while passes < iterations {
+            let target = target(draws);
+            let from = if passes == 0 {
+                seed
+            } else {
+                draws.within(&self.limits)
+            };
+            let Some(descent) = self.toward_goal(from, &target, iterations - passes) else {
+                break;
+            };
+            if descent.converged || self.ends == Ends::Approximate {
+                let distance = (SVector::from(descent.end) - SVector::from(*working)).amax();
+                ends.push((distance, descent.end));
+            }
+            passes += descent.passes;
+        }
+        ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ends.into_iter().map(|(_, end)| end).find(|q| accept(q))
+    }
+
+    /// A descent toward one draw. Five passes without a one percent drop in squared
+    /// error leave the remaining passes to other draws. Remember the best point even
+    /// across steps that raise the error.
+    fn toward_goal(
+        &self,
+        mut q: [f64; N],
+        target: &Isometry3<f64>,
+        remaining: usize,
+    ) -> Option<Descent<N>> {
+        let budget = remaining.min(MAX_SOLVER_ITERATIONS);
+        let weight = match self.aims {
+            Aims::PositionFirst => POSITION_FIRST_ORIENTATION_WEIGHT,
+            _ => GOAL_ORIENTATION_WEIGHT,
+        };
+        let mut best = q;
+        let mut least = f64::INFINITY;
+        let mut threshold = f64::INFINITY;
+        let mut improved = 0;
+        for passes in 1..=budget {
+            let posed = self.chain.at(&q);
+            let mut miss = self.miss(&posed, target);
+            if !miss.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            if miss
+                .fixed_rows::<3>(0)
+                .norm()
+                .max(miss.fixed_rows::<3>(3).norm())
+                <= EPSILON
+            {
+                return Some(Descent {
+                    end: q,
+                    converged: true,
+                    passes,
+                });
+            }
+            miss.fixed_rows_mut::<3>(3).scale_mut(weight);
+            let error = miss.norm_squared();
+            if error < least {
+                best = q;
+                least = error;
+            }
+            if error < threshold {
+                improved = passes;
+                threshold = error * 0.99;
+            }
+            if passes == budget || passes - improved >= STALL_PASSES {
+                return Some(Descent {
+                    end: best,
+                    converged: false,
+                    passes,
+                });
+            }
+            let mut jacobian = SMatrix::<f64, 6, N>::from_columns(&self.jacobian(&posed));
+            jacobian.fixed_rows_mut::<3>(3).scale_mut(weight);
+            q = self.goal_step(q, jacobian, miss)?;
+        }
+        None
+    }
+
+    /// A damped least-squares step, solving the six rows directly. Damping falls with
+    /// the miss near the target. Hold each joint the step clips at its limit and solve
+    /// the remaining miss on the free joints, as in [`crate::rate_step`]. Each repeat
+    /// removes at least one column from the solve.
+    fn goal_step(
+        &self,
+        mut q: [f64; N],
+        mut jacobian: SMatrix<f64, 6, N>,
+        mut miss: Vector6<f64>,
+    ) -> Option<[f64; N]> {
+        let damping_sq = (miss.norm_squared() * 0.04).clamp(1e-6, DEFAULT_DLS_LAMBDA.powi(2));
+        loop {
+            let gram = jacobian * jacobian.transpose() + Matrix6::identity() * damping_sq;
+            let step = jacobian.transpose() * gram.cholesky()?.solve(&miss);
+            let mut clipped = false;
+            let mut next = q;
+            for j in 0..N {
+                if !step[j].is_finite() {
+                    return None;
+                }
+                next[j] = q[j] + step[j];
+                if !self.limits[j].contains(next[j]) {
+                    clipped = true;
+                    let held = self.limits[j].clamp(next[j]);
+                    miss -= jacobian.column(j) * (held - q[j]);
+                    jacobian.column_mut(j).fill(0.0);
+                    q[j] = held;
+                }
+            }
+            if !clipped {
+                return Some(next);
+            }
         }
     }
 
@@ -570,6 +734,91 @@ mod tests {
             reached.rotation.angle_to(&target.rotation) <= EPSILON,
             "{reached:?}"
         );
+    }
+
+    #[test]
+    fn a_stalled_goal_descent_leaves_passes_for_another_draw() {
+        use std::cell::Cell;
+
+        let chain = left_arm();
+        let solver = solver_of(&chain);
+        let far = Isometry3::translation(1000.0, 0.0, 0.0);
+        let restart = Draws::new(7).within(&chain.limits());
+        let draws = Cell::new(0);
+        let target = |_: &mut Draws| match draws.replace(draws.get() + 1) {
+            0 => far,
+            1 => chain.root_ee_pose(&restart),
+            _ => panic!("the second draw is at the restart"),
+        };
+        let budget = STALL_PASSES + 1;
+        let search =
+            |passes| solver.search_goal(SEED, &mut Draws::new(7), &target, &|_| true, passes);
+        assert_eq!(search(budget), None);
+        assert_eq!(draws.replace(0), 1);
+        assert_eq!(search(budget + 1), Some(restart));
+        assert_eq!(draws.get(), 2);
+    }
+
+    #[test]
+    fn a_restart_near_the_working_state_is_offered_before_a_distant_seed() {
+        use std::cell::Cell;
+
+        let chain = left_arm();
+        let solver = solver_of(&chain);
+        let working = Draws::new(7).within(&chain.limits());
+        assert!((working[0] - SEED[0]).abs() > 1.5);
+        for reject_nearest in [false, true] {
+            let first = Cell::new(true);
+            let offered = Cell::new(0);
+            let found = solver.search_goal_near(
+                SEED,
+                &working,
+                &mut Draws::new(7),
+                &|_| {
+                    chain.root_ee_pose(if first.replace(false) {
+                        &SEED
+                    } else {
+                        &working
+                    })
+                },
+                &|q| match offered.replace(offered.get() + 1) {
+                    0 => {
+                        assert_eq!(q, &working);
+                        !reject_nearest
+                    }
+                    1 => {
+                        assert_eq!(q, &SEED);
+                        true
+                    }
+                    _ => panic!("only two passes"),
+                },
+                2,
+            );
+            assert_eq!(found, Some(if reject_nearest { SEED } else { working }));
+            assert_eq!(offered.get(), if reject_nearest { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn a_goal_search_offers_only_the_requested_ends_and_respects_a_rejection() {
+        let chain = left_arm();
+        let far = |_: &mut Draws| Isometry3::translation(1000.0, 0.0, 0.0);
+        let search = |ends, accepted| {
+            let solver = IkSolver::new(&chain, ChainFrame::EndEffector, Aims::Both, ends);
+            solver.search_goal(
+                SEED,
+                &mut Draws::new(7),
+                &far,
+                &|q| {
+                    assert!(all_within(&chain.limits(), q));
+                    accepted
+                },
+                1,
+            )
+        };
+        assert_eq!(search(Ends::Converged, true), None);
+        assert_eq!(search(Ends::Approximate, false), None);
+        assert_eq!(search(Ends::Approximate, true), Some(SEED));
     }
 
     // Each recorded descent of MoveIt's KDL plugin, from its seed toward its goal's pose,
