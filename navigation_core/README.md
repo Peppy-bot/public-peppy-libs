@@ -77,7 +77,8 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   joined as Nav2's planner server joins them. Each search reads the caller's cancel checker
   once every `terminal_checking_interval` iterations, the first among them, and fails with
   `PlanError::Cancelled` once it reads true, as Smac throws `PlannerCancelled`; the legs of
-  a plan through goals read one checker.
+  a plan through goals read one checker. The final approach also checks cancellation
+  at each sampled pose.
 - `path_handler` prunes a planner's path to the poses ahead of the base, as Nav2's
   controller server hands it to its controller (`GlobalPlan::prune`, the feasible path
   handler): the plan's frame placed in the cost grid's, the base read in the plan's frame
@@ -200,6 +201,16 @@ and ends the smoothing, and the iteration bound `max_iterations` ends it after o
 fewer. A converged smoothing runs again from its result `refinements` times. A path of 11
 poses or fewer is left as the search gives it.
 
+When the caller requests a final heading, `plan_through` checks the turn at the goal.
+It estimates the arrival direction over one padded footprint radius. If the turn
+is blocked and the grid covers the turning circle, the planner checks approaches
+behind the goal, starting on its heading line and working outward by half cells up
+to one radius on either side. It samples each straight segment and turn at intervals
+of at most half a cell of travel at the outer corner. A replacement keeps the goal
+and all earlier legs, clears the padded outline and stays within the highest center
+cost on the part it replaces. The search checks at most `max_iterations` candidate
+samples. If it finds no such approach, the controller still checks the original path.
+
 Before its search, the planner tests the start, then the goal, by the cost of its cell, as
 Smac 2D's collision checker tests a cell for a base taken as its inscribed circle: a cell
 at or above `INSCRIBED` is in collision, and an unknown cell is not while `allow_unknown`
@@ -268,6 +279,9 @@ A camera faces forward when its optical axis points more forward than sideways.
 Three adjacent columns with at least three low obstacle returns each within one voxel of
 the camera's minimum depth mark the closest of those returns in each column. The returns
 must be below the camera, inside the obstacle height band and outside the base.
+When a strip reaches either side of the image, the grid reserves the cell one voxel
+farther along the camera's horizontal axis, outside the base. The obstacle can
+extend beyond that margin.
 `LiveObstacles::obscured` reports a gap when at least three rows in each of a run of
 columns lose sight of the floor or a low obstacle. The last observed lateral positions
 must span at least one voxel. A column whose near obstacle remains in the grid

@@ -1342,6 +1342,27 @@ mod tests {
     }
 
     #[test]
+    fn a_near_strip_has_one_voxel_of_margin_only_at_a_cut_off_end() {
+        let mut live = one_occupied_voxel();
+        // At 175 mm depth the outermost pixel centers lie 77 mm to either side.
+        for (near, blank, left, right) in [
+            (8, 0, true, true),
+            (7, 0, true, false),
+            (8, 1, false, true),
+            (7, 1, false, false),
+        ] {
+            live.clear();
+            look(&mut live, forward_image(near, blank, 0));
+            let marked = |y| {
+                live.retained
+                    .contains(&live.columns.cell_of([0.275, y]).unwrap())
+            };
+            assert_eq!((marked(0.125), marked(-0.125)), (left, right));
+            assert!(!marked(0.175) && !marked(-0.175));
+        }
+    }
+
+    #[test]
     fn a_supported_near_return_survives_a_blank_frame_before_the_next_step() {
         let mut live = one_occupied_voxel();
         let base = PlanarPose::IDENTITY;

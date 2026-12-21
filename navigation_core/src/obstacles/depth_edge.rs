@@ -146,16 +146,31 @@ impl DepthEdge {
         let keep = |live: &mut LiveObstacles,
                     group: &mut Vec<(usize, [f64; 2])>,
                     columns: &mut [EdgeColumn]| {
-            if group.len() >= SUPPORT {
-                for &(u, point) in group.iter() {
-                    let position = placement.apply(point);
-                    if let Some(cell) = live.columns.cell_of(position) {
-                        live.retained.insert(cell);
-                        columns[u].retained = Some(position);
-                    }
+            if group.len() < SUPPORT {
+                group.clear();
+                return;
+            }
+            for (u, point) in group.drain(..) {
+                let position = placement.apply(point);
+                let Some(cell) = live.columns.cell_of(position) else {
+                    continue;
+                };
+                live.retained.insert(cell);
+                columns[u].retained = Some(position);
+                // A strip cut off by the image can continue past the last
+                // measured pixel. Reserve one voxel on the unseen side.
+                if u != 0 && u + 1 != image.width {
+                    continue;
+                }
+                let across = if u == 0 { -voxel } else { voxel };
+                let [sx, sy, _] = sensor.apply([across, 0., 0.]);
+                let beyond = [point[0] + (sx - x), point[1] + (sy - y)];
+                if !live.footprint.outline_holds(beyond)
+                    && let Some(next) = live.columns.cell_of(placement.apply(beyond))
+                {
+                    live.retained.insert(next);
                 }
             }
-            group.clear();
         };
         for u in 0..image.width {
             let column = &mut self.columns[u];
