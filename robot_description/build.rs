@@ -1,8 +1,8 @@
 //! Writes the table of the bundled models: each directory of `models/` is one model,
-//! named by its model id, holding `<id>.urdf`, `<id>.srdf` and, for a model whose URDF
-//! names collision meshes, those meshes under `meshes/`. The table embeds each model's
-//! files and carries the digest of them all, computed here so that a build without the
-//! `meshes` feature holds it too.
+//! named by its model id, holding `<id>.urdf`, `<id>.srdf`, `<id>.capabilities.json5`
+//! and, for a model whose URDF names collision meshes, those meshes under `meshes/`.
+//! The table embeds each model's files and carries the digest of its URDF, SRDF and
+//! meshes, computed here so that a build without the `meshes` feature holds it too.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -21,6 +21,7 @@ fn main() {
         let model_dir = models_dir.join(&id);
         let urdf = model_dir.join(format!("{id}.urdf"));
         let srdf = model_dir.join(format!("{id}.srdf"));
+        let capabilities = model_dir.join(format!("{id}.capabilities.json5"));
         let meshes_dir = model_dir.join("meshes");
         let mesh_names = if meshes_dir.is_dir() {
             sorted_names(&meshes_dir)
@@ -51,6 +52,12 @@ fn main() {
             table,
             "        srdf: include_str!({:?}),",
             srdf.display().to_string()
+        )
+        .unwrap();
+        writeln!(
+            table,
+            "        capabilities: include_str!({:?}),",
+            capabilities.display().to_string()
         )
         .unwrap();
         writeln!(table, "        digest: {digest:?},").unwrap();

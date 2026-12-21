@@ -17,12 +17,13 @@ use hegel::generators::{self as gs, Generator, PrintableGenerator};
 use serde::Serialize;
 use serde_json::{Value, json};
 use simulation_documents::{
-    AssetRef, Band, Bounds, Catalogue, Check, ClearWays, Cone, ContentsOn, Control, Count, Date,
-    Daylight, Digest, Error, Feature, Finish, Holding, Join, Judge, Landmark, LandmarkOn, Light,
-    Limbs, Location, Manifest, Material, Name, NearPoint, Object, Offset, Opening, Physics, Place,
-    Placement, PlacementKind, Point, Pose, Raise, Reachable, Region, Revision, Riser, Robot,
-    RobotName, ScaleRange, Scene, SceneObject, Seed, SetupRecord, Side, SitePath, StackRobot,
-    Stand, Target, TimeOfDay, Weather, WithinM, World, WorldDocument, WorldPattern,
+    AssetRef, Band, Bounds, Catalogue, Check, ClearWays, Cone, ContentsOn, Control, CookedPool,
+    Count, Date, Daylight, Digest, DistinctPhases, Error, Feature, Finish, Holding, Join, Judge,
+    Landmark, LandmarkOn, Light, Limbs, LiquidArrival, LiquidTransfer, Location, Manifest,
+    Material, Name, NearPoint, NonNegativeKg, Object, Offset, Opening, Physics, Place, Placement,
+    PlacementKind, Point, Pose, PositiveFraction, PositiveKg, Raise, Reachable, Region, Revision,
+    Riser, Robot, RobotName, ScaleRange, Scene, SceneObject, Seed, SetupRecord, Side, SitePath,
+    StackRobot, Stand, Target, TimeOfDay, Weather, WithinM, World, WorldDocument, WorldPattern,
 };
 
 /// The asset reference that `written` writes.
@@ -892,7 +893,7 @@ fn bands(tc: &TestCase) -> Band {
 
 #[hegel::composite]
 fn checks(tc: &TestCase) -> Check {
-    match tc.draw(gs::integers::<u8>().min_value(0).max_value(11)) {
+    match tc.draw(gs::integers::<u8>().min_value(0).max_value(13)) {
         0 => Check::Count(Count {
             item_kind: tc.draw(labels()),
             place: match tc.draw(targets()) {
@@ -947,6 +948,71 @@ fn checks(tc: &TestCase) -> Check {
                     at_least: bounds.at_least.map(f64::from),
                     at_most: bounds.at_most.map(f64::from),
                 },
+            })
+        }
+        11 => {
+            let pair: BTreeSet<Name> = tc.draw(gs::btree_sets(names()).min_size(2).max_size(2));
+            let mut iter = pair.into_iter();
+            let from = iter.next().unwrap();
+            let to = iter.next().unwrap();
+            let arrival = if tc.draw(gs::booleans()) {
+                LiquidArrival::Contained
+            } else {
+                LiquidArrival::Absorbed
+            };
+            Check::LiquidTransfer(LiquidTransfer {
+                from,
+                to,
+                fluid: tc.draw(stack_texts()),
+                arrival,
+                min_delivered_kg: PositiveKg::try_from(
+                    f64::from(tc.draw(gs::integers::<u16>().min_value(1).max_value(500))) / 1000.0,
+                )
+                .unwrap(),
+                min_source_loss_kg: tc.draw(gs::optional(
+                    gs::integers::<u16>()
+                        .min_value(1)
+                        .max_value(500)
+                        .map(|g| PositiveKg::try_from(f64::from(g) / 1000.0).unwrap()),
+                )),
+                max_loss_kg: tc.draw(gs::optional(
+                    gs::integers::<u16>()
+                        .min_value(0)
+                        .max_value(500)
+                        .map(|g| NonNegativeKg::try_from(f64::from(g) / 1000.0).unwrap()),
+                )),
+            })
+        }
+        12 => {
+            let all: BTreeSet<Name> = tc.draw(gs::btree_sets(names()).min_size(3).max_size(5));
+            let mut names_vec: Vec<Name> = all.into_iter().collect();
+            let on = names_vec.pop().unwrap();
+            let phases = tc.draw(gs::optional(
+                gs::btree_sets(stack_texts())
+                    .min_size(1)
+                    .max_size(3)
+                    .map(|set| {
+                        DistinctPhases::try_from(set.into_iter().collect::<Vec<_>>()).unwrap()
+                    }),
+            ));
+            Check::CookedPool(CookedPool {
+                sources: names_vec.try_into().unwrap(),
+                on,
+                phases,
+                min_source_mass_kg: PositiveKg::try_from(
+                    f64::from(tc.draw(gs::integers::<u16>().min_value(1).max_value(100))) / 1000.0,
+                )
+                .unwrap(),
+                min_set: PositiveFraction::try_from(
+                    f64::from(tc.draw(gs::integers::<u8>().min_value(1).max_value(100))) / 100.0,
+                )
+                .unwrap(),
+                max_loss_kg: tc.draw(gs::optional(
+                    gs::integers::<u16>()
+                        .min_value(0)
+                        .max_value(100)
+                        .map(|g| NonNegativeKg::try_from(f64::from(g) / 1000.0).unwrap()),
+                )),
             })
         }
         _ => Check::ClearWays(ClearWays {
