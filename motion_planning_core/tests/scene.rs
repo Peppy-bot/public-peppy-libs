@@ -5,8 +5,9 @@
 //! carries an object, where it stands, and an attach and a detach keep the pairs; a pair
 //! names an object; the snapshot is what was set, with the clearance and the voxel size
 //! it is given; adding, moving or attaching an object clears the map where it stands, a
-//! batch where it leaves the object; and an empty batch, or a pair of an object with no
-//! other name, changes nothing.
+//! batch where it leaves the object, and a batch that forgets what its objects vacate
+//! leaves unknown where they stood before it; and an empty batch, or a pair of an object
+//! with no other name, changes nothing.
 
 mod common;
 mod openarm_v2;
@@ -14,10 +15,10 @@ mod openarm_v2;
 use control_core::geometry::{Pose, pose_arrays};
 use motion_planning_core::{
     AttachRequest, OCCUPANCY_MAP, ObjectFields, ObjectRequest, PlanningScene, RobotLinks,
-    SceneError, ShapeFields, pose_from_parts,
+    SceneError, ShapeFields, Vacated, pose_from_parts,
 };
 use nalgebra::{Isometry3, Vector3};
-use occupancy_map::VoxelMap;
+use occupancy_map::{Voxel, VoxelMap};
 
 use common::{map, occupied_at};
 
@@ -128,7 +129,7 @@ fn empty_map() -> VoxelMap {
 fn scene_of(requests: &[ObjectRequest]) -> PlanningScene {
     let mut scene = PlanningScene::new(robot());
     scene
-        .apply_collision_objects(requests, &mut empty_map())
+        .apply_collision_objects(requests, &mut empty_map(), Vacated::Cleared)
         .expect("the requests apply");
     scene
 }
@@ -171,7 +172,7 @@ fn a_batch_applies_all_or_none() {
         move_to("missing", [0.0; 3]),
     ];
     assert_eq!(
-        scene.apply_collision_objects(&batch, &mut map),
+        scene.apply_collision_objects(&batch, &mut map, Vacated::Cleared),
         Err(SceneError::Batch {
             index: 2,
             id: "missing".to_string(),
@@ -184,7 +185,7 @@ fn a_batch_applies_all_or_none() {
         "a refused batch cleared the map"
     );
     scene
-        .apply_collision_objects(&batch[..2], &mut map)
+        .apply_collision_objects(&batch[..2], &mut map, Vacated::Cleared)
         .expect("the batch applies");
     let ids: Vec<String> = scene
         .snapshot(CLEARANCE_M, VOXEL_M)
@@ -223,6 +224,7 @@ fn add_replaces_and_remove_drops_the_pairs() {
                 move_to("cup", [0.7, 0.0, 0.3]),
             ],
             &mut map,
+            Vacated::Cleared,
         )
         .expect("a replacing add and a move apply");
     let snapshot = scene.snapshot(CLEARANCE_M, VOXEL_M);
@@ -239,7 +241,7 @@ fn add_replaces_and_remove_drops_the_pairs() {
         ]
     );
     scene
-        .apply_collision_objects(&[remove("block")], &mut map)
+        .apply_collision_objects(&[remove("block")], &mut map, Vacated::Cleared)
         .expect("a removal applies");
     assert_eq!(pairs(&scene), [pair("cup", "left_finger_a")]);
 }
@@ -252,7 +254,7 @@ fn an_id_must_name_an_object() {
     let mut scene = PlanningScene::new(robot());
     let refused = |scene: &mut PlanningScene, request: ObjectRequest| {
         let error = scene
-            .apply_collision_objects(&[request], &mut empty_map())
+            .apply_collision_objects(&[request], &mut empty_map(), Vacated::Cleared)
             .expect_err("a refusal");
         let SceneError::Batch { error, .. } = error else {
             panic!("{error:?} names no object of the batch");
@@ -292,7 +294,7 @@ fn an_id_must_name_an_object() {
 fn what_the_contract_does_not_describe_is_refused() {
     let refusal = |request: ObjectRequest| {
         PlanningScene::new(robot())
-            .apply_collision_objects(&[request], &mut empty_map())
+            .apply_collision_objects(&[request], &mut empty_map(), Vacated::Cleared)
             .expect_err("a refusal")
             .to_string()
     };
@@ -340,6 +342,7 @@ fn a_shape_pose_is_read_by_the_one_parse() {
             .apply_collision_objects(
                 &[add("block", [0.5, 0.0, 0.3], vec![shape])],
                 &mut empty_map(),
+                Vacated::Cleared,
             )
             .map(|()| scene)
     };
@@ -415,7 +418,7 @@ fn only_a_grasp_link_carries_an_object() {
         remove("block"),
     ] {
         let error = scene
-            .apply_collision_objects(&[request], &mut empty_map())
+            .apply_collision_objects(&[request], &mut empty_map(), Vacated::Cleared)
             .expect_err("a refusal");
         assert!(
             matches!(error, SceneError::Batch { error, .. } if Err(*error.clone()) == attached)
@@ -666,7 +669,11 @@ fn an_empty_call_changes_nothing() {
     let mut scene = PlanningScene::new(robot());
     let mut map = map_with(&[here, beside]);
     scene
-        .apply_collision_objects(&[add("block", here, vec![cube(0.06)])], &mut map)
+        .apply_collision_objects(
+            &[add("block", here, vec![cube(0.06)])],
+            &mut map,
+            Vacated::Cleared,
+        )
         .expect("added");
     scene
         .set_allowed_collision("block", &names(&["left_hand"]), true)
@@ -675,7 +682,7 @@ fn an_empty_call_changes_nothing() {
         |map: &VoxelMap| -> Vec<_> { map.known().map(|key| (key, map.voxel(key))).collect() };
     let (snapshot, before) = (scene.snapshot(CLEARANCE_M, VOXEL_M), voxels(&map));
     scene
-        .apply_collision_objects(&[], &mut map)
+        .apply_collision_objects(&[], &mut map, Vacated::Cleared)
         .expect("an empty batch applies");
     for allowed in [true, false] {
         scene
@@ -695,11 +702,15 @@ fn an_object_clears_the_map_where_it_is_placed() {
     let mut scene = PlanningScene::new(robot());
     let mut map = map_with(&[here, there]);
     scene
-        .apply_collision_objects(&[add("block", here, vec![cube(0.06)])], &mut map)
+        .apply_collision_objects(
+            &[add("block", here, vec![cube(0.06)])],
+            &mut map,
+            Vacated::Cleared,
+        )
         .expect("added");
     assert!(!occupied(&map, here) && occupied(&map, there));
     scene
-        .apply_collision_objects(&[move_to("block", there)], &mut map)
+        .apply_collision_objects(&[move_to("block", there)], &mut map, Vacated::Cleared)
         .expect("moved");
     assert!(!occupied(&map, there));
     occupied_at(&mut map, [0.0, 0.0, 0.9], &[there]);
@@ -726,7 +737,7 @@ fn an_object_clears_the_map_where_it_is_placed() {
         .apply_attached_collision_object(&detach("block"), hand_at_block, &mut marked)
         .expect("detached");
     scene
-        .apply_collision_objects(&[remove("block")], &mut marked)
+        .apply_collision_objects(&[remove("block")], &mut marked, Vacated::Cleared)
         .expect("removed");
     assert!(
         occupied(&marked, there),
@@ -746,6 +757,7 @@ fn a_batch_clears_the_map_where_it_leaves_its_objects() {
         .apply_collision_objects(
             &[add("passing", here, vec![cube(0.06)]), remove("passing")],
             &mut map,
+            Vacated::Cleared,
         )
         .expect("added and removed");
     assert!(
@@ -759,6 +771,7 @@ fn a_batch_clears_the_map_where_it_leaves_its_objects() {
                 move_to("block", there),
             ],
             &mut map,
+            Vacated::Cleared,
         )
         .expect("added and moved");
     assert!(
@@ -769,4 +782,48 @@ fn a_batch_clears_the_map_where_it_leaves_its_objects() {
         !occupied(&map, there),
         "an object left where the batch moved it to marked"
     );
+}
+
+// A batch that forgets what its objects vacate leaves unknown every voxel an object it
+// moves or removes cleared where it stood before the batch, and clears where it leaves
+// each object it adds or moves; an object new to the scene forgets nothing, and every
+// voxel no object touched keeps what it holds.
+#[test]
+fn a_forgetting_batch_leaves_unknown_where_its_objects_stood() {
+    let (here, there, beside) = ([0.51, 0.01, 0.31], [0.51, 0.31, 0.31], [0.51, -0.29, 0.31]);
+    let unknown = |map: &VoxelMap, point: [f64; 3]| {
+        map.voxel(map.key(point).expect("inside the map")) == Voxel::Unknown
+    };
+    let mut scene = PlanningScene::new(robot());
+    let mut map = map_with(&[here, there, beside]);
+    scene
+        .apply_collision_objects(
+            &[add("block", here, vec![cube(0.06)])],
+            &mut map,
+            Vacated::Forgotten,
+        )
+        .expect("added");
+    assert!(
+        !occupied(&map, here) && !unknown(&map, here),
+        "an added object left its place uncleared"
+    );
+    scene
+        .apply_collision_objects(&[move_to("block", there)], &mut map, Vacated::Forgotten)
+        .expect("moved");
+    assert!(
+        unknown(&map, here),
+        "the place a moved object left stayed known"
+    );
+    assert!(
+        !occupied(&map, there) && !unknown(&map, there),
+        "a moved object left its new place uncleared"
+    );
+    scene
+        .apply_collision_objects(&[remove("block")], &mut map, Vacated::Forgotten)
+        .expect("removed");
+    assert!(
+        unknown(&map, there),
+        "the place of a removed object stayed known"
+    );
+    assert!(occupied(&map, beside), "a voxel no object touched changed");
 }

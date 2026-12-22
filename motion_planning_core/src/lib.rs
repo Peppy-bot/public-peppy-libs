@@ -73,5 +73,5 @@ pub use pose::pose_from_parts;
 pub use scene::{
     AttachRequest, AttachedObjectFields, OCCUPANCY_MAP, ObjectFields, ObjectRequest, Objects,
     Obstacle, PlanObjects, PlanningScene, RobotLinks, RobotPart, SceneError, SceneSnapshot,
-    ShapeFields,
+    ShapeFields, Vacated,
 };

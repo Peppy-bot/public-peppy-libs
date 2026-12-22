@@ -31,7 +31,7 @@ use motion_planning_core::{
     IkGoalSampler, JointTarget, MAX_STEP_M, Moving, ObjectRequest, Objects, OrientationTarget,
     Overlap, PathCheck, PathFault, Place, PlacedGoal, PlanFailure, PlanObjects, PlanRequest,
     PlanningScene, PositionTarget, Reading, Reference, Refiner, RobotLinks, RobotPart, Scene,
-    ShapeFields, StartFault, Surroundings, check_path, plan_path, term_clearances,
+    ShapeFields, StartFault, Surroundings, Vacated, check_path, plan_path, term_clearances,
 };
 use nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
 use occupancy_map::{DistanceField, VoxelMap};
@@ -2156,7 +2156,7 @@ fn remove_object(id: &str) -> ObjectRequest {
 fn scene_with(map: &mut VoxelMap, requests: &[ObjectRequest]) -> PlanningScene {
     let mut scene = scene_of_grasp_links(&[grasp_link()]);
     scene
-        .apply_collision_objects(requests, map)
+        .apply_collision_objects(requests, map, Vacated::Cleared)
         .expect("the objects apply");
     scene
 }
@@ -2269,7 +2269,11 @@ fn a_box_is_avoided_until_it_is_removed() {
     assert_dense_clear_of(&arms, &near_the_box, &around);
     let mut emptied = with_box.clone();
     emptied
-        .apply_collision_objects(&[remove_object("box")], &mut voxels.clone())
+        .apply_collision_objects(
+            &[remove_object("box")],
+            &mut voxels.clone(),
+            Vacated::Cleared,
+        )
         .expect("removed");
     let empty = left_objects(&emptied);
     assert_eq!(
@@ -2666,7 +2670,11 @@ fn pairs_let_the_item_rest_on_the_table_and_the_fingers_close_on_it() {
     assert_eq!(check_holding(&allowed, &[]), passing(&[raised]));
 
     scene
-        .apply_collision_objects(&[remove_object("table")], &mut voxels.clone())
+        .apply_collision_objects(
+            &[remove_object("table")],
+            &mut voxels.clone(),
+            Vacated::Cleared,
+        )
         .expect("removed");
     let fingers = left_fingers();
     let between = check_holding(&scene, &fingers);
@@ -2703,7 +2711,7 @@ fn held_by_the_right_arm(
 ) -> PlanningScene {
     let mut scene = scene_of_grasp_links(&[grasp_link(), right_grasp_link()]);
     scene
-        .apply_collision_objects(requests, map)
+        .apply_collision_objects(requests, map, Vacated::Cleared)
         .expect("the objects apply");
     attached(&scene, id, right_grasp_link(), right_hand(), touch_links)
 }

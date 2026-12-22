@@ -195,7 +195,11 @@ exactly: against the box of each occupied voxel near it, the object's shape or t
 hull, by GJK. The screen never changes the exact verdict. A mesh is measured by its
 triangles, so a body passes through the open corner of an L-shaped mesh, and a body
 wholly inside a mesh, a closed solid, lies at a negative distance from it, in collision.
-A voxel no ray has reached holds nothing to collide with. A distance that is not a
+A voxel no ray has reached holds nothing to collide with, unless the caller counts it
+occupied in the plan's map (`occupancy_map::VoxelMap::occupy_unknown`). With the map as
+the camera saw it (`Objects::seen_as`), a body allowed to touch the map is exempt only
+from the voxels the camera saw occupied, and keeps the world clearance from those counted
+occupied because no ray has reached them. A distance that is not a
 number, from GJK or from the self model, counts as short of every clearance, and a self
 model that answers none is in contact.
 
@@ -714,7 +718,11 @@ refusals (`SceneError`), each `rejected` but a link whose pose is not known yet
 
 Adding, moving or attaching an object clears every voxel of the map it intersects where
 it then stands (`VoxelMap::clear_intersecting`); a batch clears where it leaves each
-object it adds or moves, and nothing for one it then removes. Each shape of an object
+object it adds or moves, and nothing for one it then removes. Where an object the scene
+held before a batch that names it stood, the batch leaves what its `Vacated` says:
+`Vacated::Cleared` keeps the voxels it cleared free until a scan marks them, and
+`Vacated::Forgotten` makes them unknown (`VoxelMap::forget_intersecting`), as no ray had
+reached them, before the batch clears where it leaves its objects. Each shape of an object
 attached to a grasp link rides the child link of the chain's last joint at the grasp
 point, the chain's end effector (`PlanningScene::riders`). A plan of one or more arms
 meets the scene as `PlanObjects` (`PlanningScene::for_arms`): the objects the arms' grasp

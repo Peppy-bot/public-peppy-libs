@@ -2220,7 +2220,7 @@ pub(crate) mod tests {
     use crate::goal::{
         Frame, IkGoalSampler, JointTarget, OrientationTarget, PositionTarget, Reference,
     };
-    use crate::scene::{ObjectRequest, PlanningScene, RobotLinks, ShapeFields};
+    use crate::scene::{ObjectRequest, PlanningScene, RobotLinks, ShapeFields, Vacated};
 
     // Waypoints inside a straight stretch go, the first and the last and each corner stay, and a
     // turn back on the same line stays: the path rests there.
@@ -3863,7 +3863,7 @@ pub(crate) mod tests {
             ["link_2".to_string()],
         ));
         scene
-            .apply_collision_objects(objects, &mut map)
+            .apply_collision_objects(objects, &mut map, Vacated::Cleared)
             .expect("the objects apply");
         let field = DistanceField::of(&map);
         let objects = scene.for_arms(&["link_2"], |link| panic!("{link} is no other arm's"));

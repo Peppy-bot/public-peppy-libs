@@ -25,7 +25,7 @@ use motion_planning_core::{
     Arm, ArmGoal, Arms, AttachRequest, Axis, Goal, Holder, IkGoalSampler, JointTarget, Moving,
     ObjectRequest, OrientationTarget, PathOrientation, PlanFailure, PlanRequest, PlanningScene,
     PositionTarget, Reference, Refiner, RobotLinks, RobotPart, Scene, SelfModel, ShapeFields,
-    StartFault, iteration_bound, plan_path, pose_from_parts,
+    StartFault, Vacated, iteration_bound, plan_path, pose_from_parts,
 };
 use nalgebra::Isometry3;
 use occupancy_map::{Bounds, DistanceField, Scan, VoxelMap};
@@ -523,7 +523,7 @@ fn planning_scene_of<const N: usize>(
         )
         .collect();
     planning
-        .apply_collision_objects(&requests, map)
+        .apply_collision_objects(&requests, map, Vacated::Cleared)
         .expect("the scene's objects apply");
     for (held, pose) in scene.attached.iter().zip(&poses) {
         planning

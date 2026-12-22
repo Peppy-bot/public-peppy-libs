@@ -709,7 +709,7 @@ mod tests {
     use super::*;
     use crate::plan::tests::{gantry, one_arm, two_links, world};
     use crate::scene::{
-        AttachRequest, ObjectRequest, Objects, PlanningScene, RobotLinks, ShapeFields,
+        AttachRequest, ObjectRequest, Objects, PlanningScene, RobotLinks, ShapeFields, Vacated,
     };
 
     // MoveIt's potential of a sphere: 0 at the clearance and beyond, half the squared
@@ -957,7 +957,11 @@ mod tests {
         };
         let (standing, held) = ([0.3, 0.0, 0.0], [-0.3, 0.0, 0.0]);
         planning
-            .apply_collision_objects(&[object("box", standing), object("cup", held)], &mut map)
+            .apply_collision_objects(
+                &[object("box", standing), object("cup", held)],
+                &mut map,
+                Vacated::Cleared,
+            )
             .expect("the objects apply");
         let hand = Isometry3::translation(held[0], held[1], held[2]);
         planning
