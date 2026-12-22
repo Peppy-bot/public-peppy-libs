@@ -414,9 +414,11 @@ impl PlanningScene {
     }
 
     /// Applies `requests` in order, all or none, each as its [`ObjectRequest`] says. Once
-    /// every request applies, each object an add or a move places clears from `map` every
-    /// voxel it intersects where the batch leaves it; an object a later request of the batch
-    /// removes clears nothing. Refused: an empty id, an id that names a link or the voxel
+    /// every request applies, each object the scene held before the batch that a request
+    /// of the batch names leaves in `map` what `vacated` says where it stood, and then each
+    /// object an add or a move places clears from `map` every voxel it intersects where the
+    /// batch leaves it; an object a later request of the batch removes clears nothing.
+    /// Refused: an empty id, an id that names a link or the voxel
     /// map, an unknown id for a move or a remove, an attached object, an add of no shape,
     /// and a shape that cannot be built, an open mesh and a sphere or a cylinder whose
     /// filter mesh has more than 2^20 vertices among them.
@@ -424,6 +426,7 @@ impl PlanningScene {
         &mut self,
         requests: &[ObjectRequest],
         map: &mut VoxelMap,
+        vacated: Vacated,
     ) -> Result<(), SceneError> {
         let mut next = self.clone();
         let mut placed: BTreeSet<&str> = BTreeSet::new();
@@ -434,6 +437,12 @@ impl PlanningScene {
                 error: Box::new(error),
             })?;
             placed.extend(at);
+        }
+        if vacated == Vacated::Forgotten {
+            let named: BTreeSet<&str> = requests.iter().map(ObjectRequest::id).collect();
+            for object in named.iter().filter_map(|id| self.objects.get(*id)) {
+                forget(map, &object.pose, &object.shapes);
+            }
         }
         *self = next;
         for object in placed.iter().filter_map(|id| self.objects.get(*id)) {
@@ -734,6 +743,16 @@ impl PlanningScene {
     }
 }
 
+/// What apply_collision_objects leaves in the map where an object it removes, moves or
+/// replaces stood before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vacated {
+    /// The voxels it cleared stay cleared, free until a scan marks them.
+    Cleared,
+    /// The voxels it cleared become unknown, as no ray had reached them.
+    Forgotten,
+}
+
 /// `shapes`, each placed by `pose` in the frame `pose` is in.
 fn placed<'s>(
     pose: &Isometry3<f64>,
@@ -749,6 +768,13 @@ fn placed<'s>(
 fn clear(map: &mut VoxelMap, pose: &Isometry3<f64>, shapes: &[ObjectShape]) {
     for shape in placed(pose, shapes) {
         map.clear_intersecting(&shape);
+    }
+}
+
+/// Forgets in `map` every voxel that `shapes`, placed by `pose`, intersect.
+fn forget(map: &mut VoxelMap, pose: &Isometry3<f64>, shapes: &[ObjectShape]) {
+    for shape in placed(pose, shapes) {
+        map.forget_intersecting(&shape);
     }
 }
 
@@ -791,6 +817,7 @@ impl<'a> PlanObjects<'a> {
             parts,
             carried: &self.carried,
             allowed: self.allowed,
+            seen: None,
         }
     }
 }
@@ -848,13 +875,16 @@ pub struct RobotPart<'a> {
 }
 
 /// What a plan keeps clear of besides the map: the obstacles, the parts of the robot it
-/// does not move, the objects the arms carry, and the pairs allowed to touch.
+/// does not move, the objects the arms carry, and the pairs allowed to touch; and the map
+/// as the camera saw it, where the plan's map also counts occupied voxels no ray has
+/// reached.
 #[derive(Clone, Copy)]
 pub struct Objects<'a> {
     pub(crate) obstacles: &'a [Obstacle<'a>],
     pub(crate) parts: &'a [RobotPart<'a>],
     carried: &'a [Carried<'a>],
     allowed: &'a AllowedPairs,
+    pub(crate) seen: Option<&'a VoxelMap>,
 }
 
 /// No pair allowed to touch.
@@ -868,6 +898,20 @@ impl Objects<'static> {
             parts: &[],
             carried: &[],
             allowed: &NO_PAIRS,
+            seen: None,
+        }
+    }
+}
+
+impl<'a> Objects<'a> {
+    /// The objects of a plan whose map counts occupied the voxels no ray has reached, but
+    /// where the robot shows them clear, with `seen`, the map as the camera saw it: a body
+    /// allowed to touch the map is exempt from the voxels the camera saw occupied, and keeps
+    /// clear of those counted occupied because no ray has reached them.
+    pub fn seen_as(self, seen: &'a VoxelMap) -> Self {
+        Self {
+            seen: Some(seen),
+            ..self
         }
     }
 }

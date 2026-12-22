@@ -4,7 +4,8 @@
 //! and a plan of every chain of the robot, both of OpenArm v2's arms or SO-101's arm,
 //! checking the pairs of the robot's own links that this crate's self model checks in
 //! both. The committed scenarios plan at a clearance of 0: this crate
-//! still plans the paths each of them carries; MoveIt's collision check finds every probe
+//! reproduces the recorded paths with KDL and checks the default sampler on the same
+//! pose and position scenes, including each planned path's final constraints. MoveIt's collision check finds every probe
 //! of each of them free; this crate refuses each start that MoveIt refuses outside a joint
 //! limit or in collision; and each holds a scene of each outcome the README names. The
 //! robot around a scenario's arm, either arm, holds the other arm at its zero
@@ -36,8 +37,8 @@ use ros_reference::arm_planning::{MOVEIT_SUCCESS, Termination};
 use statrs::distribution::{ContinuousCDF, StudentsT};
 
 use arm_scenes::{
-    MIN_SCENES, bodies_of, boxes_of, geometry, map_of, on_the_arms, plan_scene, probe_spacing,
-    samplers, state,
+    MIN_SCENES, bodies_of, boxes_of, geometry, kdl_samplers, map_of, on_the_arms, plan_scene,
+    probe_spacing, samplers, state,
 };
 #[cfg(target_arch = "x86_64")]
 use arm_scenes::{Standing, joint_goal, least_self_clearance_along};
@@ -361,6 +362,7 @@ impl OnShape for CarriesItsPaths<'_> {
     fn on_shape<const N: usize, const D: usize, const K: usize>(self) {
         let case = self.0;
         on_the_arms::<N, K, _>(&case.arms, &case.robot, |arms, standing| {
+            let recorded = kdl_samplers(arms);
             let samplers = samplers(arms);
             assert_eq!(
                 case.probe_spacing,
@@ -376,12 +378,22 @@ impl OnShape for CarriesItsPaths<'_> {
             );
             for (k, c) in case.cases.iter().enumerate() {
                 assert_eq!(
-                    plan_scene::<N, D, K, _>(arms, standing, &samplers, &case.scenes, &c.scene)
+                    plan_scene::<N, D, K, _>(arms, standing, &recorded, &case.scenes, &c.scene)
                         .ours,
                     c.scene.ours,
                     "{} scene {k}",
                     case.name
                 );
+                if !matches!(c.scene.goal, SceneGoal::Joints(_)) {
+                    let planned =
+                        plan_scene::<N, D, K, _>(arms, standing, &samplers, &case.scenes, &c.scene);
+                    assert_eq!(
+                        failure(&planned.ours),
+                        failure(&c.scene.ours),
+                        "{} scene {k} with the default sampler",
+                        case.name
+                    );
+                }
             }
         });
     }

@@ -25,7 +25,7 @@ use motion_planning_core::{
     Arm, ArmGoal, Arms, AttachRequest, Axis, Goal, Holder, IkGoalSampler, JointTarget, Moving,
     ObjectRequest, OrientationTarget, PathOrientation, PlanFailure, PlanRequest, PlanningScene,
     PositionTarget, Reference, Refiner, RobotLinks, RobotPart, Scene, SelfModel, ShapeFields,
-    StartFault, iteration_bound, plan_path, pose_from_parts,
+    StartFault, Vacated, iteration_bound, plan_path, pose_from_parts,
 };
 use nalgebra::Isometry3;
 use occupancy_map::{Bounds, DistanceField, Scan, VoxelMap};
@@ -96,7 +96,13 @@ pub fn on_the_arms<const N: usize, const K: usize, R>(
     with(&arms, &mut standing)
 }
 
-/// Each arm's goal sampler, of the arms `arms`.
+/// The samplers of the paths probed by the ROS harness, at its KDL budget.
+pub fn kdl_samplers<const N: usize>(arms: &[Arm<N>]) -> Vec<IkGoalSampler<N>> {
+    arms.iter()
+        .map(|arm| IkGoalSampler::kdl(arm.geometry().chain().clone()))
+        .collect()
+}
+
 pub fn samplers<const N: usize>(arms: &[Arm<N>]) -> Vec<IkGoalSampler<N>> {
     arms.iter()
         .map(|arm| IkGoalSampler::new(arm.geometry().chain().clone()))
@@ -517,7 +523,7 @@ fn planning_scene_of<const N: usize>(
         )
         .collect();
     planning
-        .apply_collision_objects(&requests, map)
+        .apply_collision_objects(&requests, map, Vacated::Cleared)
         .expect("the scene's objects apply");
     for (held, pose) in scene.attached.iter().zip(&poses) {
         planning
@@ -967,6 +973,33 @@ fn plan_group<const N: usize, const D: usize, const K: usize, O>(
             },
         );
         let at_the_deadline = Instant::now() >= deadline;
+        #[cfg(test)]
+        if let Ok(waypoints) = &answer {
+            use chain_kinematics::ChainFrame;
+            use motion_planning_core::{CheckRequest, check_path};
+
+            let checked = check_path(
+                group,
+                met,
+                &CheckRequest {
+                    start,
+                    start_tolerance: [0.0; D],
+                    waypoints: &waypoints[1..],
+                    min_clearance_m: scenes.min_clearance,
+                    deadline: Instant::now() + Duration::from_secs_f64(scenes.time_limit),
+                },
+            )
+            .expect("check the rounded path");
+            assert_eq!(checked.fault, None);
+            let end = waypoints.last().expect("a path ends at a goal");
+            for (k, goal) in goals.iter().enumerate() {
+                let placed = goal.placed_for(k, |arm, frame| {
+                    let chain = arms[arm].geometry().chain();
+                    ChainFrame::from(frame).pose_at(&chain.at(&Arms::<N, D>::slice(end, arm)))
+                });
+                assert!(placed.met(arms[k].geometry().chain(), &Arms::<N, D>::slice(end, k)));
+            }
+        }
         let failure = |name: &str| Ours::Failure {
             failure: name.to_string(),
         };

@@ -141,7 +141,8 @@ fn configuration_at(
 }
 
 /// A configuration of `geometry`'s arm whose grasp point stands at `position` with
-/// `orientation`, where inverse kinematics finds one.
+/// `orientation`, where inverse kinematics finds one. Use KDL for the starting
+/// states so the branch and the initial tilt stay fixed as goal sampling changes.
 fn found_at(
     geometry: &ChainGeometry<JOINTS>,
     position: [f64; 3],
@@ -151,7 +152,7 @@ fn found_at(
         position,
         &target(Frame::GraspPoint, orientation, AT_POSE_RAD, None),
     );
-    IkGoalSampler::new(geometry.chain().clone()).sample_from(
+    IkGoalSampler::kdl(geometry.chain().clone()).sample_from(
         &placed(&goal),
         &[0.0; JOINTS],
         IK_ATTEMPTS,

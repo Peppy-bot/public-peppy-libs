@@ -21,8 +21,8 @@
 //!   MoveIt holds a constraint in a link of the robot; [`sample_goals`] samples
 //!   configurations meeting a plan's [`ArmGoal`]s as MoveIt's goal sampler does, one goal
 //!   sample at a time by each arm's [`GoalSampler`] from the plan's [`Draws`](chain_kinematics::Draws),
-//!   [`IkGoalSampler`] by `chain_kinematics`' inverse kinematics, MoveIt's KDL, for any
-//!   chain.
+//!   [`IkGoalSampler`] by the restarting goal search of
+//!   [`chain_kinematics::IkSolver::search_goal`] for any chain.
 //! - [`plan_path`]: plans a [`PlanRequest`] on a [`Scene`], each arm to its [`ArmGoal`],
 //!   holding each [`PathOrientation`] at every state, refines the planner's path with
 //!   MoveIt's CHOMP when the request's [`Refiner`] says so, and checks the rounded path the
@@ -73,5 +73,5 @@ pub use pose::pose_from_parts;
 pub use scene::{
     AttachRequest, AttachedObjectFields, OCCUPANCY_MAP, ObjectFields, ObjectRequest, Objects,
     Obstacle, PlanObjects, PlanningScene, RobotLinks, RobotPart, SceneError, SceneSnapshot,
-    ShapeFields,
+    ShapeFields, Vacated,
 };

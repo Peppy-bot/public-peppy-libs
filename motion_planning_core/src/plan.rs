@@ -113,7 +113,7 @@
 //! end at the check's deadline.
 
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -185,7 +185,8 @@ pub struct Scene<'a> {
     pub map: &'a VoxelMap,
     pub field: &'a DistanceField,
     /// The stamp of the last frame the map took in, in nanoseconds. It joins the
-    /// request's seed, so the same request on the same map gives the same path.
+    /// request's seed for OMPL's path search and CHOMP. The goal draws use the
+    /// request's seed alone, so another frame of the same map repeats the IK search.
     pub stamp: u64,
     pub objects: Objects<'a>,
 }
@@ -1035,8 +1036,10 @@ fn plan_to_sampled_goals<const N: usize, const D: usize>(
             .find(|k| !recording[*k].found.load(Ordering::Relaxed))
             .filter(|_| several)
             .map_or(String::new(), |k| format!(" of {}", arms.arms()[k].name()));
+        // No attempt tried a candidate: each ended at its first bound.
+        let samples = SampleLimit::new(&goals).attempts();
         return Err(PlanFailure::Unreachable(format!(
-            "inverse kinematics found no configuration{of} that meets the goal in {MAX_GOAL_SAMPLING_ATTEMPTS} goal samples or by the deadline{more_time}"
+            "inverse kinematics found no configuration{of} that meets the goal in {samples} goal samples or by the deadline{more_time}"
         )));
     };
     let tried = if several {
@@ -1083,6 +1086,9 @@ impl<const N: usize, const D: usize> SampledGoals for PlanGoals<'_, N, D> {
     fn sampling(&self, attempt: u32) -> Box<dyn GoalSampling + '_> {
         let seed = self.seed + u64::from(attempt) * self.goals.len() as u64;
         Box::new(AttemptSampling {
+            // Each attempt keeps its own bound, so that its samples depend on
+            // its own draws alone and the plan repeats.
+            limit: SampleLimit::new(self.goals),
             sampling: Sampling::new(
                 self.goals,
                 self.arms,
@@ -1111,6 +1117,7 @@ impl<const N: usize, const D: usize> SampledGoals for PlanGoals<'_, N, D> {
 
 /// The goal sampling of one attempt of a plan.
 struct AttemptSampling<'p, const N: usize, const D: usize> {
+    limit: SampleLimit,
     sampling: Sampling<'p, N, D>,
     found_a_goal: &'p AtomicBool,
     /// The sampling of the goals alone, and whether a sample of an attempt has found a state.
@@ -1126,7 +1133,7 @@ impl<const N: usize, const D: usize> AttemptSampling<'_, N, D> {
         if self.found_a_goal.load(Ordering::Relaxed) || found.load(Ordering::Relaxed) {
             return;
         }
-        if matches!(alone.sample(), Sampled::Goal(_)) {
+        if matches!(alone.sample(&self.limit), Sampled::Goal(_)) {
             found.store(true, Ordering::Relaxed);
         }
     }
@@ -1134,7 +1141,7 @@ impl<const N: usize, const D: usize> AttemptSampling<'_, N, D> {
 
 impl<const N: usize, const D: usize> GoalSampling for AttemptSampling<'_, N, D> {
     fn sample(&mut self, goal: &mut [f64]) -> Result<GoalSample, CheckError> {
-        Ok(match self.sampling.sample() {
+        Ok(match self.sampling.sample(&self.limit) {
             Sampled::Goal(found) => {
                 self.found_a_goal.store(true, Ordering::Relaxed);
                 goal.copy_from_slice(&found);
@@ -1184,6 +1191,39 @@ const MAX_STATE_SAMPLING_ATTEMPTS: usize = 4;
 /// bounds the goal samples in a row that find no goal, as `Sampling` says.
 const MAX_GOAL_SAMPLING_ATTEMPTS: usize = 1000;
 
+/// The most samples of a pose goal before any configuration reaches the validity
+/// check of the last arm or fails an earlier check. On 2177 reachable goals of a
+/// seven-joint arm, each of three seeds found a configuration in one sample. Of
+/// 175 harder goals known to have a solution, 93 succeeded on all three seeds in
+/// one sample, 147 in 24 and 151 in 48. On 128 goals with no solution, 48 samples
+/// took a median of 0.28 s. An empty search cannot prove infeasibility.
+const MAX_EMPTY_IK_SAMPLES: usize = 48;
+
+/// An attempt's evidence that IK found a candidate, including its sampling of the
+/// goals alone when the plan holds orientations. Each attempt keeps its own, so its
+/// samples depend on its own draws alone. A rejection can happen inside a sample
+/// that returns no configuration at all.
+struct SampleLimit(AtomicUsize);
+
+impl SampleLimit {
+    fn new<const N: usize>(goals: &[ArmGoal<'_, N>]) -> Self {
+        let limit = if goals.iter().any(|arm| !arm.goal.names_joints()) {
+            MAX_EMPTY_IK_SAMPLES
+        } else {
+            MAX_GOAL_SAMPLING_ATTEMPTS
+        };
+        Self(AtomicUsize::new(limit))
+    }
+
+    fn attempts(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn candidate(&self) {
+        self.0.store(MAX_GOAL_SAMPLING_ATTEMPTS, Ordering::Relaxed);
+    }
+}
+
 /// What one goal sample of a `Sampling` found.
 enum Sampled<const D: usize> {
     /// A goal, farther than the double's epsilon from each goal before it.
@@ -1210,7 +1250,8 @@ enum Sampled<const D: usize> {
 /// found so far: OMPL counts each goal its sampling function returns
 /// (GoalLazySamples.cpp:114-116), and MoveIt's function samples from that count up to
 /// `MAX_GOAL_SAMPLING_ATTEMPTS` until a sample finds a goal, and ends the sampling when
-/// none does (constrained_goal_sampler.cpp:98-114, :169).
+/// none does (constrained_goal_sampler.cpp:98-114, :169). A pose search departs from
+/// that bound while it has yet to find a candidate (`SampleLimit`).
 struct Sampling<'s, const N: usize, const D: usize> {
     goals: &'s [ArmGoal<'s, N>],
     /// The places of the arms in the order a goal sample draws them (`sampling_order`).
@@ -1269,9 +1310,9 @@ impl<'s, const N: usize, const D: usize> Sampling<'s, N, D> {
         }
     }
 
-    fn sample(&mut self) -> Sampled<D> {
+    fn sample(&mut self, limit: &SampleLimit) -> Sampled<D> {
         if self.kept.len() >= self.goal_samples.get()
-            || self.failing >= MAX_GOAL_SAMPLING_ATTEMPTS.saturating_sub(self.found_so_far)
+            || self.failing >= limit.attempts().saturating_sub(self.found_so_far)
             || (self.ended)()
         {
             return Sampled::Ended;
@@ -1283,6 +1324,7 @@ impl<'s, const N: usize, const D: usize> Sampling<'s, N, D> {
             &self.working,
             &mut self.draws,
             self.valid,
+            limit,
         ) else {
             self.failing += 1;
             return Sampled::Missed;
@@ -1327,7 +1369,8 @@ pub fn sample_goals<const N: usize, const D: usize>(
     valid: &(dyn Fn(&[f64; D], Moving) -> bool + Sync),
 ) -> Vec<[f64; D]> {
     let mut sampling = Sampling::new(goals, arms, start, goal_samples, seed, ended, valid);
-    while !matches!(sampling.sample(), Sampled::Ended) {}
+    let limit = SampleLimit::new(goals);
+    while !matches!(sampling.sample(&limit), Sampled::Ended) {}
     sampling.kept
 }
 
@@ -1389,6 +1432,7 @@ fn sample_group<const N: usize, const D: usize>(
     working: &[f64; D],
     draws: &mut [Draws],
     valid: &dyn Fn(&[f64; D], Moving) -> bool,
+    limit: &SampleLimit,
 ) -> Option<[f64; D]> {
     let mut state = *working;
     for (turn, &k) in order.iter().enumerate() {
@@ -1406,7 +1450,13 @@ fn sample_group<const N: usize, const D: usize>(
             &Arms::<N, D>::slice(&state, k),
             MAX_STATE_SAMPLING_ATTEMPTS,
             &mut draws[k],
-            &|q| valid(&placed(q), moving),
+            &|q| {
+                let clear = valid(&placed(q), moving);
+                if !clear || turn + 1 == order.len() {
+                    limit.candidate();
+                }
+                clear
+            },
         )?;
         state = placed(&found);
     }
@@ -2167,8 +2217,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::arm::{Arm, Body, SelfModel};
     use crate::clearance::Contact;
-    use crate::goal::{Frame, JointTarget, OrientationTarget, PositionTarget, Reference};
-    use crate::scene::{ObjectRequest, PlanningScene, RobotLinks, ShapeFields};
+    use crate::goal::{
+        Frame, IkGoalSampler, JointTarget, OrientationTarget, PositionTarget, Reference,
+    };
+    use crate::scene::{ObjectRequest, PlanningScene, RobotLinks, ShapeFields, Vacated};
 
     // Waypoints inside a straight stretch go, the first and the last and each corner stay, and a
     // turn back on the same line stays: the path rests there.
@@ -3185,6 +3237,138 @@ pub(crate) mod tests {
         .expect("a valid goal")
     }
 
+    fn gantry_position(x: f64) -> Goal {
+        Goal::new(
+            2,
+            vec![],
+            vec![PositionTarget {
+                reference: Reference::Robot,
+                frame: Frame::GraspPoint,
+                position: Vector3::new(x, 0.0, 0.0),
+                tolerance_m: PositiveFinite::parse(0.005).unwrap(),
+            }],
+            vec![],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_out_of_reach_pose_ends_at_the_empty_ik_bound_before_the_deadline() {
+        let course = Course::gantry_past_the_block();
+        let sampler = IkGoalSampler::new(course.geometry.chain().clone());
+        let goal = gantry_position(2.0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let failure = plan_path(
+            &one_arm(&course.geometry, None),
+            &course.scene(),
+            &course.request(&goal, &sampler, None, deadline),
+        );
+        assert_eq!(
+            failure,
+            Err(PlanFailure::Unreachable(format!(
+                "inverse kinematics found no configuration that meets the goal in {MAX_EMPTY_IK_SAMPLES} goal samples or by the deadline"
+            )))
+        );
+        const { assert!(MAX_EMPTY_IK_SAMPLES < MAX_GOAL_SAMPLING_ATTEMPTS) };
+    }
+
+    #[test]
+    fn a_candidate_in_one_attempt_leaves_the_other_at_the_empty_ik_bound() {
+        struct OneCandidate(AtomicBool);
+
+        impl GoalSampler<2> for OneCandidate {
+            fn sample_from(
+                &self,
+                _: &PlacedGoal,
+                working: &[f64; 2],
+                _: usize,
+                _: &mut Draws,
+                valid: &dyn Fn(&[f64; 2]) -> bool,
+            ) -> Option<[f64; 2]> {
+                (self.0.swap(false, Ordering::Relaxed) && valid(working)).then_some(*working)
+            }
+        }
+
+        let geometry = gantry();
+        let plan = PlanGoals {
+            goals: &[ArmGoal {
+                goal: &gantry_position(0.0),
+                sampler: &OneCandidate(AtomicBool::new(true)),
+            }],
+            arms: &one_arm(&geometry, None),
+            start: [0.0; 2],
+            goal_samples: NonZeroUsize::MIN,
+            seed: 0,
+            ended: &|| false,
+            valid: &|_, _| true,
+            found_a_goal: &AtomicBool::new(false),
+            goals_alone: None,
+        };
+        let mut first = plan.sampling(0);
+        let mut empty = plan.sampling(1);
+        let mut goal = [0.0; 2];
+        assert_eq!(first.sample(&mut goal).unwrap(), GoalSample::Found);
+        for _ in 0..MAX_EMPTY_IK_SAMPLES {
+            assert_eq!(empty.sample(&mut goal).unwrap(), GoalSample::Missed);
+        }
+        assert_eq!(empty.sample(&mut goal).unwrap(), GoalSample::Ended);
+    }
+
+    #[test]
+    fn a_new_stamp_repeats_the_first_pose_goal() {
+        let course = Course::new(gantry(), &[], [0.0; 2], [0.4, 0.0]);
+        let sampler = IkGoalSampler::new(course.geometry.chain().clone());
+        let goal = gantry_position(course.end[0]);
+        let placed = goal.placed_for(0, |_, _| unreachable!());
+        let request = course.request(
+            &goal,
+            &sampler,
+            None,
+            Instant::now() + Duration::from_secs(60),
+        );
+        let first = |stamp| {
+            let arms = one_arm(&course.geometry, None);
+            let scene = Scene {
+                stamp,
+                ..course.scene()
+            };
+            let path = plan_path(&arms, &scene, &request).expect("a reachable pose");
+            let end = *path.last().unwrap();
+            assert!(placed.met(course.geometry.chain(), &end));
+            end
+        };
+        let expected = sampler
+            .sample_from(
+                &placed,
+                &course.start,
+                MAX_STATE_SAMPLING_ATTEMPTS,
+                &mut Draws::new(u64::from(request.seed)),
+                &|_| true,
+            )
+            .unwrap();
+        assert_eq!(first(1), expected);
+        assert_eq!(first(2), expected);
+    }
+
+    #[test]
+    fn collision_rejections_keep_the_full_pose_sampling_budget() {
+        let course = Course::new(gantry(), &[[0.4, 0.0, 0.0]], [0.0; 2], [0.4, 0.0]);
+        let goal = gantry_position(course.end[0]);
+        let sampler = At(course.end);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let failure = plan_path(
+            &one_arm(&course.geometry, None),
+            &course.scene(),
+            &course.request(&goal, &sampler, None, deadline),
+        );
+        let Err(PlanFailure::Unreachable(message)) = failure else {
+            panic!("a blocked goal: {failure:?}");
+        };
+        assert!(message.starts_with(&format!(
+            "the goal sampling rejected {MAX_GOAL_SAMPLING_ATTEMPTS} configurations that meet the goal"
+        )), "{message}");
+    }
+
     /// A course of a chain of two joints, `geometry`, from `start` to `end` among the voxels
     /// of `block`, in a map of 1 cm voxels 1.2 m across.
     struct Course {
@@ -3250,7 +3434,7 @@ pub(crate) mod tests {
         fn request<'a>(
             &self,
             goal: &'a Goal,
-            sampler: &'a At<2>,
+            sampler: &'a dyn GoalSampler<2>,
             refiner: Option<Refiner>,
             deadline: Instant,
         ) -> PlanRequest<'a, 2, 2> {
@@ -3679,7 +3863,7 @@ pub(crate) mod tests {
             ["link_2".to_string()],
         ));
         scene
-            .apply_collision_objects(objects, &mut map)
+            .apply_collision_objects(objects, &mut map, Vacated::Cleared)
             .expect("the objects apply");
         let field = DistanceField::of(&map);
         let objects = scene.for_arms(&["link_2"], |link| panic!("{link} is no other arm's"));

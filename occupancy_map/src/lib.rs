@@ -16,7 +16,10 @@
 //!   the occupied voxels inside a box, `clear`, `clear_intersecting`,
 //!   which clears the voxels a collision object's shape intersects or
 //!   comes within [`TOUCH_M`] of, `occupy_intersecting`, which marks the
-//!   same voxels occupied, the map seen from above as [`Columns`], with
+//!   same voxels occupied, `forget_intersecting`, which makes them unknown,
+//!   `occupy_unknown`, which marks occupied the
+//!   voxels no ray has reached that a caller takes, the map seen from
+//!   above as [`Columns`], with
 //!   `known_columns`, each column a ray has reached a voxel of
 //!   ([`KnownColumn`]), and `clear_columns`, which clears every voxel of a
 //!   column, and the map `recentered` over other bounds, keeping the voxels

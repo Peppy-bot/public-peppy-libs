@@ -20,7 +20,7 @@ use control_core::positive_finite::PositiveFinite;
 use frame_tree::Transform;
 use motion_planning_core::{
     Arms, AttachRequest, DepthCamera, JointHistory, ObjectRequest, PlanningScene, RobotLinks,
-    RobotMeshes, ShapeFields, insert_cut_out,
+    RobotMeshes, ShapeFields, Vacated, insert_cut_out,
 };
 use nalgebra::{Isometry3, Matrix3, Point3, Rotation3, Translation3, UnitQuaternion, Vector3};
 use occupancy_map::{Bounds, MeshFilterSettings, Scan, VoxelMap};
@@ -390,6 +390,7 @@ fn a_depth_point_inside_an_object_or_a_held_one_marks_nothing() {
                 add_box("block", held_at(&now), [0.04; 3]),
             ],
             &mut map,
+            Vacated::Cleared,
         )
         .expect("the objects apply");
     scene

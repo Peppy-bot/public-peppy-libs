@@ -534,24 +534,58 @@ impl VoxelMap {
         self.update_intersecting(shape, self.model.filled);
     }
 
+    /// Forgets every voxel of the map that `shape` touches, the voxels `clear_intersecting`
+    /// clears: each becomes unknown, as no ray had reached it, so a collision object taken
+    /// away leaves behind none of the free space its cut-out made.
+    pub fn forget_intersecting(&mut self, shape: &PlacedShape) {
+        for key in self.intersecting(shape) {
+            let index = self
+                .grid
+                .index(key)
+                .expect("a key between two of the grid's voxels");
+            self.log_odds[index] = f32::NAN;
+        }
+    }
+
+    /// Marks occupied each voxel no ray has reached that `occupies` takes, given its key, x
+    /// slowest and z fastest: each takes the highest log-odds, as `occupy_intersecting`
+    /// marks a voxel, so a distance field of the map holds it. Every voxel a ray has
+    /// reached keeps what it holds. Returns how many voxels it marked.
+    pub fn occupy_unknown(&mut self, mut occupies: impl FnMut(Key) -> bool) -> usize {
+        let filled = self.model.updated(None, self.model.filled);
+        let grid = self.grid;
+        let mut marked = 0;
+        for (index, value) in self.log_odds.iter_mut().enumerate() {
+            if value.is_nan() && occupies(grid.key_of(index)) {
+                *value = filled;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
     /// Updates by `update` every voxel of the map that `shape` touches, as `touches` finds
     /// them.
     fn update_intersecting(&mut self, shape: &PlacedShape, update: f32) {
+        for key in self.intersecting(shape) {
+            let index = self
+                .grid
+                .index(key)
+                .expect("a key between two of the grid's voxels");
+            self.update(index, update);
+        }
+    }
+
+    /// The voxels `shape` touches, as `touches` finds them, or `mesh_intersecting` for a mesh.
+    fn intersecting(&self, shape: &PlacedShape) -> Vec<Key> {
         let (min, max) = reach(shape.bounds());
-        let intersected: Vec<Key> = match shape.mesh() {
+        match shape.mesh() {
             Some(mesh) => self.mesh_intersecting(shape, &mesh, min, max),
             None => self
                 .grid
                 .keys_between(min, max)
                 .filter(|key| self.touches(shape, *key))
                 .collect(),
-        };
-        for key in intersected {
-            let index = self
-                .grid
-                .index(key)
-                .expect("a key between two of the grid's voxels");
-            self.update(index, update);
         }
     }
 
@@ -1068,6 +1102,93 @@ mod tests {
         };
         assert!(!voxels(&original).is_empty());
         assert_eq!(voxels(&clone), voxels(&original));
+    }
+
+    // The voxels no ray has reached that the caller takes turn occupied at the highest
+    // log-odds, in the order of the grid; a voxel a ray has reached keeps what it holds,
+    // and the caller is asked of none of them.
+    #[test]
+    fn unknown_voxels_the_caller_takes_turn_occupied() {
+        let frame = FrameName::parse("world").expect("a frame");
+        let mut map = map();
+        let sensor = Transform::new([0.0; 3], UnitQuaternion::IDENTITY).expect("a pose");
+        map.insert(
+            &Scan {
+                frame: &frame,
+                sensor,
+                points: &[[0.42, 0.0, 0.0]],
+                max_range_m: PositiveFinite::parse(1.0).expect("positive"),
+            },
+            None,
+        )
+        .expect("the map's frame");
+        let seen: BTreeMap<Key, Voxel> = map.known().map(|key| (key, map.voxel(key))).collect();
+        let mut asked = Vec::new();
+        let marked = map.occupy_unknown(|key| {
+            asked.push(key);
+            key.0[2] < 0
+        });
+        assert_eq!(asked.len(), map.grid.len() - seen.len());
+        assert!(asked.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(asked.iter().all(|key| !seen.contains_key(key)));
+        let below = asked.iter().filter(|key| key.0[2] < 0).count();
+        assert_eq!(marked, below);
+        assert_eq!(map.occupied().count(), below + 1);
+        for key in &asked {
+            let expected = if key.0[2] < 0 {
+                Voxel::Occupied(map.model.updated(None, map.model.filled))
+            } else {
+                Voxel::Unknown
+            };
+            assert_eq!(map.voxel(*key), expected);
+        }
+        for (key, voxel) in seen {
+            assert_eq!(map.voxel(key), voxel);
+        }
+    }
+
+    // A shape forgets the voxels it clears, those seen free on a ray through it among them:
+    // each becomes unknown, and every other voxel keeps what it holds.
+    #[test]
+    fn a_shape_forgets_the_voxels_it_clears() {
+        use collision_geometry::shapes::Shape;
+        use nalgebra::Isometry3;
+        let frame = FrameName::parse("world").expect("a frame");
+        let mut map = map();
+        let sensor = Transform::new([0.0; 3], UnitQuaternion::IDENTITY).expect("a pose");
+        map.insert(
+            &Scan {
+                frame: &frame,
+                sensor,
+                points: &[[0.62, 0.0, 0.0]],
+                max_range_m: PositiveFinite::parse(1.0).expect("positive"),
+            },
+            None,
+        )
+        .expect("the map's frame");
+        let cube = Shape::cuboid([0.1; 3]).expect("a box");
+        let placed = PlacedShape::new(&cube, Isometry3::translation(0.3, 0.0, 0.0));
+        let touched: BTreeSet<Key> = map
+            .grid
+            .keys_between([-1.0; 3], [1.0; 3])
+            .filter(|key| map.touches(&placed, *key))
+            .collect();
+        assert!(touched.iter().any(|key| map.voxel(*key) != Voxel::Unknown));
+        let mut forgotten = map.clone();
+        forgotten.clear_intersecting(&placed);
+        assert!(
+            touched
+                .iter()
+                .all(|key| forgotten.voxel(*key) != Voxel::Unknown)
+        );
+        forgotten.forget_intersecting(&placed);
+        for key in map.grid.keys_between([-1.0; 3], [1.0; 3]) {
+            if touched.contains(&key) {
+                assert_eq!(forgotten.voxel(key), Voxel::Unknown, "{key:?}");
+            } else {
+                assert_eq!(forgotten.voxel(key), map.voxel(key), "{key:?}");
+            }
+        }
     }
 
     // The grid index and the key of a voxel run both ways.

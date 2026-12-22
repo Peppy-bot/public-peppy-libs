@@ -34,7 +34,7 @@ use collision_geometry::shapes::{PlacedShape, ShapeKind};
 use motion_planning_core::{
     Arm, Arms, AttachRequest, AttachedObjectFields, CheckRequest, Contact, ObjectFields, Objects,
     PathCheck, PathFault, Place, PlanningScene, Reading, RobotLinks, RobotPart, Scene,
-    SceneSnapshot, ShapeFields, Surroundings, TERMS, check_path, pose_from_parts,
+    SceneSnapshot, ShapeFields, Surroundings, TERMS, Vacated, check_path, pose_from_parts,
 };
 use nalgebra::{Isometry3, Point3};
 use occupancy_map::{DistanceField, VoxelMap};
@@ -275,6 +275,7 @@ fn scene_after(
             Operation::Objects { objects } => scene.apply_collision_objects(
                 &objects.iter().map(object_request).collect::<Vec<_>>(),
                 &mut voxels,
+                Vacated::Cleared,
             ),
             Operation::Allow { .. } if !taking.allows => Ok(()),
             Operation::Allow {

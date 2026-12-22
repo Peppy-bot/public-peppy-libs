@@ -22,7 +22,9 @@
 //!
 //! A pair allowed to touch keeps none; nor does an object an arm carries from its grasp
 //! link and its touch links, or an obstacle an arm the plan does not move holds from that
-//! arm's grasp link and its touch links.
+//! arm's grasp link and its touch links. A body allowed to touch the map still keeps the
+//! world clearance from the voxels the map counts occupied that no ray has reached, when
+//! the objects hold the map as the camera saw it (`Objects::seen_as`).
 //!
 //! A body's bounding sphere screens first: against the map's distance field, and against
 //! an obstacle's shape, a robot piece or another arm's object by the distance between
@@ -33,7 +35,7 @@
 use collision_geometry::gjk::Placed;
 use collision_geometry::shapes::PlacedShape;
 use nalgebra::{Point3, Vector3};
-use occupancy_map::{DistanceField, Key, VoxelMap};
+use occupancy_map::{DistanceField, Key, Voxel, VoxelMap};
 
 use crate::arm::{ArmSet, Body, Moving};
 use crate::arms::{Arms, GroupBody};
@@ -106,6 +108,25 @@ impl std::fmt::Display for Reading {
             Contact::Map { body } => write!(f, "{body} {distance:.4} m from the map"),
             Contact::Object { body, object } => write!(f, "{body} {distance:.4} m from {object}"),
             Contact::Own { a, b } => write!(f, "{a} {distance:.4} m from {b}"),
+        }
+    }
+}
+
+/// The occupied voxels of the map a body keeps clear of.
+#[derive(Clone, Copy)]
+enum Kept<'a> {
+    /// Every one.
+    Every,
+    /// Those no ray of the map as the camera saw it, the map given, has reached: what a
+    /// body allowed to touch the map keeps clear of.
+    Unseen(&'a VoxelMap),
+}
+
+impl Kept<'_> {
+    fn holds(self, key: Key) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Unseen(seen) => seen.voxel(key) == Voxel::Unknown,
         }
     }
 }
@@ -197,7 +218,7 @@ impl<'a> Surroundings<'a> {
         }
         let bodies = arms.bodies(q);
         self.on_the_map(&bodies, moving)
-            .all(|body| self.body_clear(&body.body))
+            .all(|(body, kept)| self.body_clear(&body.body, kept))
             && all_keep(&self.world_pairs(&bodies, moving), self.clearances[WORLD])
             && all_keep(&self.own_pairs(&bodies, moving), self.clearances[OWN])
             && all_keep(&self.held_pairs(&bodies, moving), self.clearances[HELD])
@@ -256,7 +277,7 @@ impl<'a> Surroundings<'a> {
         let bodies = arms.bodies(q);
         let on_the_map = self
             .on_the_map(&bodies, moving)
-            .map(|body| self.map_reading(body));
+            .map(|(body, kept)| self.map_reading(body, kept));
         let read = |pairs: Vec<Pair>, term: usize| -> Vec<Reading> {
             pairs
                 .iter()
@@ -274,13 +295,13 @@ impl<'a> Surroundings<'a> {
 
     /// A body's distance from the map, as a contact names the pair, read against the world
     /// clearance: exact where it lies within it, and a lower bound at or above it elsewhere.
-    fn map_reading(&self, body: &GroupBody) -> Reading {
+    fn map_reading(&self, body: &GroupBody, kept: Kept) -> Reading {
         Reading {
             pair: map_pair(body),
             distance: self
                 .screened(&body.body)
                 .map_or(f64::NEG_INFINITY, |screen| {
-                    self.body_distance_below(&body.body, screen, f64::INFINITY)
+                    self.body_distance_below(&body.body, screen, f64::INFINITY, kept)
                 }),
         }
     }
@@ -306,7 +327,7 @@ impl<'a> Surroundings<'a> {
             .collect::<Vec<_>>();
         nearest(
             self.on_the_map(&bodies, Moving::All)
-                .map(|body| self.map_reading(body))
+                .map(|(body, kept)| self.map_reading(body, kept))
                 .chain(objects),
         )
     }
@@ -377,7 +398,7 @@ impl<'a> Surroundings<'a> {
                 .or_else(|| {
                     deepest(
                         self.on_the_map(&bodies, Moving::All)
-                            .map(|body| self.map_contact_reading(body)),
+                            .map(|(body, kept)| self.map_contact_reading(body, kept)),
                     )
                 })
                 .or_else(|| deepest_of(self.world_pairs(&bodies, Moving::All)))
@@ -386,27 +407,35 @@ impl<'a> Surroundings<'a> {
     }
 
     /// A body's distance from the map, as a contact names the pair: the distance to the
-    /// nearest box of the occupied voxels its bounding sphere grown by the world clearance
-    /// can reach, and infinite where it reaches none.
-    fn map_contact_reading(&self, body: &GroupBody) -> Reading {
+    /// nearest box of the occupied voxels `kept` holds that its bounding sphere grown by the
+    /// world clearance can reach, and infinite where it reaches none.
+    fn map_contact_reading(&self, body: &GroupBody, kept: Kept) -> Reading {
         Reading {
             pair: map_pair(body),
             distance: self
-                .near_voxels(&body.body)
+                .near_voxels(&body.body, kept)
                 .map(|key| self.voxel_distance(&body.body, key))
                 .fold(f64::INFINITY, f64::min),
         }
     }
 
     /// The bodies of `bodies` that keep a clearance from the map and whose pair with it
-    /// `moving` judges: each but an object allowed to touch it.
+    /// `moving` judges, each with the occupied voxels it keeps clear of: every body, each
+    /// from every voxel, but one allowed to touch the map, which keeps clear of the voxels
+    /// no ray has reached where the objects hold the map as seen, and of none elsewhere.
     fn on_the_map<'b>(
-        &self,
+        &'b self,
         bodies: &'b [GroupBody<'b>],
         moving: Moving,
-    ) -> impl Iterator<Item = &'b GroupBody<'b>> {
-        bodies.iter().filter(move |body| {
-            moving.judges(body.arm, body.arm) && !self.objects.exempt(body.name, OCCUPANCY_MAP)
+    ) -> impl Iterator<Item = (&'b GroupBody<'b>, Kept<'b>)> {
+        bodies.iter().filter_map(move |body| {
+            if !moving.judges(body.arm, body.arm) {
+                return None;
+            }
+            if !self.objects.exempt(body.name, OCCUPANCY_MAP) {
+                return Some((body, Kept::Every));
+            }
+            self.objects.seen.map(|seen| (body, Kept::Unseen(seen)))
         })
     }
 
@@ -511,9 +540,9 @@ impl<'a> Surroundings<'a> {
     /// clearance and a lower bound at or above it elsewhere, measured nearest screen
     /// first as `distances` says.
     fn map_distance(&self, bodies: &[GroupBody], moving: Moving) -> f64 {
-        let mut screens: Vec<(Option<f64>, &Body)> = self
+        let mut screens: Vec<(Option<f64>, &Body, Kept)> = self
             .on_the_map(bodies, moving)
-            .map(|body| (self.screened(&body.body), &body.body))
+            .map(|(body, kept)| (self.screened(&body.body), &body.body, kept))
             .collect();
         screens.sort_by(|a, b| {
             let nearest = |screen: Option<f64>| screen.unwrap_or(f64::NEG_INFINITY);
@@ -521,20 +550,22 @@ impl<'a> Surroundings<'a> {
         });
         screens
             .iter()
-            .fold(f64::INFINITY, |least, (screen, body)| match *screen {
+            .fold(f64::INFINITY, |least, (screen, body, kept)| match *screen {
                 None => f64::NEG_INFINITY,
                 Some(screen) if screen - SPHERE_BOUND_MARGIN_M >= least => least,
-                Some(screen) => self.body_distance_below(body, screen, least),
+                Some(screen) => self.body_distance_below(body, screen, least, *kept),
             })
     }
 
-    /// Whether `body` keeps the world clearance from every occupied voxel. The field
-    /// reads the distance between voxel centers, within half a voxel's diagonal of the
+    /// Whether `body` keeps the world clearance from every occupied voxel `kept` holds. The
+    /// field reads the distance between voxel centers, within half a voxel's diagonal of the
     /// sphere center's own distance to the nearest occupied center, which lies within
-    /// another half diagonal of the nearest occupied box.
-    fn body_clear(&self, body: &Body) -> bool {
-        self.screened(body)
-            .is_some_and(|screened| screened >= self.clearances[WORLD] || self.exactly_clear(body))
+    /// another half diagonal of the nearest occupied box: a bound below the distance to
+    /// the voxels of any `kept`.
+    fn body_clear(&self, body: &Body, kept: Kept) -> bool {
+        self.screened(body).is_some_and(|screened| {
+            screened >= self.clearances[WORLD] || self.exactly_clear(body, kept)
+        })
     }
 
     /// The distance from `body` to the map that its bounding sphere screens: the field's
@@ -547,25 +578,25 @@ impl<'a> Surroundings<'a> {
         Some(distance - self.half_diagonal() * 2.0 - radius)
     }
 
-    /// Whether `body` keeps the world clearance from the box of every occupied voxel that
-    /// its bounding sphere grown by the clearance can reach.
-    fn exactly_clear(&self, body: &Body) -> bool {
-        self.near_voxels(body)
+    /// Whether `body` keeps the world clearance from the box of every occupied voxel
+    /// `kept` holds that its bounding sphere grown by the clearance can reach.
+    fn exactly_clear(&self, body: &Body, kept: Kept) -> bool {
+        self.near_voxels(body, kept)
             .all(|key| self.voxel_distance(body, key) >= self.clearances[WORLD])
     }
 
     /// The least of `least` and a lower bound on the distance from `body`, whose sphere
-    /// screens `screen`, to the map: the screen where that keeps the world clearance,
-    /// else the exact distance to the nearest voxel box within the clearance, or the
-    /// clearance when none lies within it. A voxel whose bounding sphere lies past the
-    /// least distance found by `SPHERE_BOUND_MARGIN_M` is not measured.
-    fn body_distance_below(&self, body: &Body, screen: f64, least: f64) -> f64 {
+    /// screens `screen`, to the occupied voxels `kept` holds: the screen where that keeps
+    /// the world clearance, else the exact distance to the nearest voxel box within the
+    /// clearance, or the clearance when none lies within it. A voxel whose bounding sphere
+    /// lies past the least distance found by `SPHERE_BOUND_MARGIN_M` is not measured.
+    fn body_distance_below(&self, body: &Body, screen: f64, least: f64, kept: Kept) -> f64 {
         if screen >= self.clearances[WORLD] {
             return least.min(screen);
         }
         let (center, radius) = body.bounding_sphere();
         let slack = radius + self.half_diagonal() + SPHERE_BOUND_MARGIN_M;
-        self.near_voxels(body)
+        self.near_voxels(body, kept)
             .fold(least.min(self.clearances[WORLD]), |nearest, key| {
                 let bound = (Point3::from(self.map.center(key)) - center).norm() - slack;
                 if bound >= nearest {
@@ -583,14 +614,16 @@ impl<'a> Surroundings<'a> {
         short_if_nan(body.distance_to_convex(&voxel, voxel.bounding_sphere()))
     }
 
-    /// The occupied voxels whose boxes may lie within the world clearance of `body`:
-    /// those within its bounding sphere grown by the clearance.
-    fn near_voxels(&self, body: &Body) -> impl Iterator<Item = Key> + use<> {
+    /// The occupied voxels `kept` holds whose boxes may lie within the world clearance of
+    /// `body`: those within its bounding sphere grown by the clearance.
+    fn near_voxels<'k>(&self, body: &Body, kept: Kept<'k>) -> impl Iterator<Item = Key> + use<'k> {
         let (center, radius) = body.bounding_sphere();
         let reach = radius + self.clearances[WORLD] + self.half_diagonal();
         let min = (center.coords - Vector3::repeat(reach)).into();
         let max = (center.coords + Vector3::repeat(reach)).into();
-        self.map.occupied_in(min, max).into_iter()
+        let mut near = self.map.occupied_in(min, max);
+        near.retain(|key| kept.holds(*key));
+        near.into_iter()
     }
 
     fn half_diagonal(&self) -> f64 {
@@ -802,7 +835,7 @@ mod tests {
     use crate::arm::{Arm, SelfModel};
     use crate::plan::tests::box_at;
     use crate::scene::{
-        AttachRequest, ObjectRequest, PlanningScene, RobotLinks, RobotPart, ShapeFields,
+        AttachRequest, ObjectRequest, PlanningScene, RobotLinks, RobotPart, ShapeFields, Vacated,
     };
 
     /// An arm of one revolute joint whose link is a 10 cm box.
@@ -1143,7 +1176,7 @@ mod tests {
                 least.min(clearance).min(own)
             };
             assert_eq!(
-                surroundings.body_distance_below(piece, screen, least),
+                surroundings.body_distance_below(piece, screen, least, Kept::Every),
                 expected,
                 "{link} after a least distance of {least}"
             );
@@ -1312,7 +1345,7 @@ mod tests {
         let names = ["link_1", "link_2"].map(String::from);
         let mut scene = PlanningScene::new(RobotLinks::new(names.clone(), ["link_2".to_string()]));
         scene
-            .apply_collision_objects(&requests, &mut map)
+            .apply_collision_objects(&requests, &mut map, Vacated::Cleared)
             .expect("the drawn objects apply");
         scene
             .apply_attached_collision_object(
@@ -1476,7 +1509,7 @@ mod tests {
             ["link_2", "b_link_2"].map(String::from),
         ));
         scene
-            .apply_collision_objects(&requests, &mut map)
+            .apply_collision_objects(&requests, &mut map, Vacated::Cleared)
             .expect("the drawn objects apply");
         for (id, link) in [("first", "link_2"), ("second", "b_link_2")] {
             scene
@@ -1641,6 +1674,7 @@ mod tests {
                     box_at("shelf", [0.08, 0.0, 0.0], 0.1),
                 ],
                 &mut map,
+                Vacated::Cleared,
             )
             .expect("the objects apply");
         let field = DistanceField::of(&map);
@@ -1714,7 +1748,11 @@ mod tests {
             ["link_2".to_string()],
         ));
         scene
-            .apply_collision_objects(&[box_at("item", [0.3, 0.0, 0.04], 0.04)], &mut map)
+            .apply_collision_objects(
+                &[box_at("item", [0.3, 0.0, 0.04], 0.04)],
+                &mut map,
+                Vacated::Cleared,
+            )
             .expect("the item applies");
         scene
             .apply_attached_collision_object(
@@ -1754,5 +1792,82 @@ mod tests {
             b: "the torso".to_string(),
         };
         assert!(overlaps(&contact, &torso, 0.003), "{contact:?}");
+    }
+
+    // `BOXES_AND_A_BALL` at 0 carries an item, a 4 cm cube from 28 to 32 cm along x and 8
+    // to 12 cm up, allowed to touch the map, clear of both links. The camera saw the
+    // voxel from 28 to 30 cm along x and 10 to 12 cm up occupied, inside the item; no ray
+    // reached the voxel from 30 to 32 cm and 8 to 10 cm up, also inside it. The item is
+    // exempt from the voxel seen occupied, and from the unseen voxel too unless the
+    // objects hold the map as seen: then, counted occupied, it touches the item 2 cm deep.
+    #[test]
+    fn a_body_allowed_to_touch_the_map_keeps_clear_of_the_voxels_no_ray_reached() {
+        let geometry = geometry::<2>(BOXES_AND_A_BALL, "link_2");
+        let q = [0.0; 2];
+        let (mut scratch, _) = world(0.02, &[]);
+        let mut scene = PlanningScene::new(RobotLinks::new(
+            ["link_1", "link_2"].map(String::from),
+            ["link_2".to_string()],
+        ));
+        scene
+            .apply_collision_objects(
+                &[box_at("item", [0.3, 0.0, 0.1], 0.04)],
+                &mut scratch,
+                Vacated::Cleared,
+            )
+            .expect("the item applies");
+        scene
+            .apply_attached_collision_object(
+                &AttachRequest::Attach {
+                    object_id: "item".to_string(),
+                    link_name: "link_2".to_string(),
+                    touch_links: Vec::new(),
+                },
+                |_| Some(geometry.chain().root_ee_pose(&q)),
+                &mut scratch,
+            )
+            .expect("the item attaches to the tip");
+        scene
+            .set_allowed_collision("item", &[OCCUPANCY_MAP.to_string()], true)
+            .expect("the item may touch the map");
+        let objects = scene.for_arms(&["link_2"], |link| panic!("{link} is no other arm's"));
+        let riders = scene.riders("link_2", &geometry);
+        let arms = Arms::<2, 2>::new(
+            vec![
+                Arm::new("arm", &geometry)
+                    .riding(&riders)
+                    .expect("the item rides the tip"),
+            ],
+            None,
+        );
+        let (seen, _) = world(0.02, &[[0.29, 0.01, 0.11]]);
+        let unseen = seen.key([0.31, -0.01, 0.09]).expect("a voxel of the map");
+        assert_eq!(seen.voxel(unseen), Voxel::Unknown);
+        let mut counted = seen.clone();
+        assert_eq!(counted.occupy_unknown(|key| key == unseen), 1);
+        let item = Contact::Map {
+            body: "item".to_string(),
+        };
+        for (map, seen_as, touches) in [
+            (&seen, false, false),
+            (&seen, true, false),
+            (&counted, false, false),
+            (&counted, true, true),
+        ] {
+            let field = DistanceField::of(map);
+            let objects = match seen_as {
+                true => objects.objects(&[]).seen_as(&seen),
+                false => objects.objects(&[]),
+            };
+            let surroundings = Surroundings::new(map, &field, [0.0; TERMS]).with_objects(objects);
+            let contact = surroundings.contact(&arms, &q);
+            let case = format!("counted {}, seen as {seen_as}", std::ptr::eq(map, &counted));
+            if touches {
+                assert!(overlaps(&contact, &item, 0.02), "{case}: {contact:?}");
+            } else {
+                assert_eq!(contact, None, "{case}");
+            }
+            assert_eq!(surroundings.clear(&arms, &q), !touches, "{case}");
+        }
     }
 }
