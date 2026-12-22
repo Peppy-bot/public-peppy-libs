@@ -46,7 +46,7 @@
 //! publishes the mean of the heaviest cluster as its pose, with the covariance of the whole
 //! filter, after the first scan of a start, after each scan whose update resampled the
 //! filter, and after every scan until it first publishes one (`laserReceived`,
-//! `publishAmclPose`).
+//! `publishAmclPose`). Only scans that distinguish particles enter this sequence.
 
 use super::drand48::Drand48;
 use super::likelihood_field::LikelihoodField;
@@ -109,6 +109,7 @@ impl Amcl {
         self.filter
             .init_model(stream, |generator| map.uniform_pose(generator));
         self.odometry_at_update = None;
+        self.resample_count = 0;
     }
 
     /// `laserReceived` of `scan`, its random draws on `stream`: the mean of the heaviest
@@ -120,10 +121,7 @@ impl Amcl {
         let pose = Pose2::new(odometry.x, odometry.y, odometry_yaw(odometry.yaw));
         let first_of_start = self.odometry_at_update.is_none();
         let resampled = match self.odometry_at_update {
-            None => {
-                self.resample_count = 0;
-                self.update_filter(scan, pose, stream)
-            }
+            None => self.update_filter(scan, pose, None, stream)?,
             Some(last) => {
                 let delta = Pose2::new(
                     pose.x - last.x,
@@ -134,9 +132,7 @@ impl Amcl {
                     || delta.y.abs() > self.update_min_d
                     || delta.yaw.abs() > self.update_min_a;
                 if moved {
-                    self.motion
-                        .odometry_update(self.filter.samples_mut(), stream, pose, delta);
-                    self.update_filter(scan, pose, stream)
+                    self.update_filter(scan, pose, Some(delta), stream)?
                 } else {
                     false
                 }
@@ -149,20 +145,30 @@ impl Amcl {
         self.published_pose()
     }
 
-    /// `updateFilter` of `scan`, with the odometry at `pose`, and the resampling of every
-    /// `resample_interval`-th update on `stream`: whether it resampled.
-    fn update_filter(&mut self, scan: &PlacedScan, pose: Pose2, stream: &mut Drand48) -> bool {
+    /// Whether this update resampled, or none if the measurement supplied no evidence.
+    fn update_filter(
+        &mut self,
+        scan: &PlacedScan,
+        pose: Pose2,
+        delta: Option<Pose2>,
+        stream: &mut Drand48,
+    ) -> Option<bool> {
         let data = self.laser.laser_data(scan);
-        let (laser, map) = (&self.laser, &self.map);
-        self.filter
-            .update_sensor(|samples| laser.weigh(map, &data, samples));
+        let mut next = stream.clone();
+        self.filter.update_sensor(|samples| {
+            if let Some(delta) = delta {
+                self.motion.odometry_update(samples, &mut next, pose, delta);
+            }
+            self.laser.weigh(&self.map, &data, samples)
+        })?;
+        *stream = next;
         self.odometry_at_update = Some(pose);
         self.resample_count += 1;
         let resamples = self.resample_count.is_multiple_of(self.resample_interval);
         if resamples {
             self.filter.update_resample(stream);
         }
-        resamples
+        Some(resamples)
     }
 
     /// `getMaxWeightHyp` and `publishAmclPose`: the mean of the heaviest cluster, published
@@ -280,6 +286,49 @@ mod tests {
             );
             assert_ne!(amcl.filter, first.filter, "moved by ({x}, {y}, {yaw})");
         }
+    }
+
+    #[test]
+    fn equal_likelihoods_leave_the_search_ready_for_a_useful_scan() {
+        let mut stream = Drand48::seeded(0);
+        let mut search = started(
+            AmclParameters {
+                resample_interval: 2,
+                ..nav2_parameters()
+            },
+            &mut stream,
+        );
+        for x in [0.0, 0.5] {
+            let valid = moved(x, 0.0, 0.0);
+            let mut missing = valid.clone();
+            for beam in &mut missing.beams {
+                beam.reading = f64::INFINITY;
+            }
+            // Only a beam outside the selected sample returns a measurement.
+            missing.beams[1] = valid.beams[1];
+            let before = (search.clone(), stream.clone());
+            assert_eq!(search.add(&missing, &mut stream), None);
+            assert_eq!(search, before.0);
+            assert_eq!(stream, before.1);
+            assert!(search.add(&valid, &mut stream).is_some());
+        }
+    }
+
+    #[test]
+    fn a_constant_likelihood_with_in_range_readings_supplies_no_evidence() {
+        let mut stream = Drand48::seeded(0);
+        let mut search = started(nav2_parameters(), &mut stream);
+        let valid = moved(0.0, 0.0, 0.0);
+        let mut outside = valid.clone();
+        // The room spans 10 m diagonally and the sensor reaches 12 m.
+        for beam in &mut outside.beams {
+            beam.reading = 11.0;
+        }
+        let before = (search.clone(), stream.clone());
+        assert_eq!(search.add(&outside, &mut stream), None);
+        assert_eq!(search, before.0);
+        assert_eq!(stream, before.1);
+        assert!(search.add(&valid, &mut stream).is_some());
     }
 
     #[test]

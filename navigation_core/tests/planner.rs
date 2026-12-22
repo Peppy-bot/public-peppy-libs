@@ -959,3 +959,95 @@ fn a_plan_through_goals_passes_each_in_order_in_steps_of_cells(tc: TestCase) {
         );
     }
 }
+
+// The goal is clear at the requested heading, but a turn from the diagonal
+// approach swings the front corner across the wall.
+#[test]
+fn the_last_leg_turns_before_a_wall_and_keeps_the_earlier_goals() {
+    let cell = PositiveFinite::parse(0.05).unwrap();
+    let geometry = GridGeometry::new(101, 101, cell, [-0.75, -3.25]).unwrap();
+    let costs = geometry
+        .cells()
+        .map(|c| {
+            if geometry.center_of(c)[1] < -1.85 {
+                LETHAL
+            } else {
+                FREE
+            }
+        })
+        .collect();
+    let grid = CostGrid::from_costs(geometry, costs).unwrap();
+    let footprint = padded(
+        &[[0.43, 0.30], [-0.41, 0.30], [-0.41, -0.30], [0.43, -0.30]],
+        0.0,
+    );
+    let start = planar(1.75, -0.75, -1.0);
+    let goal = planar(2.175, -1.425, 0.0);
+    let blocked = |p| footprint.collides_at(&grid, p);
+    assert!(!blocked(goal));
+    let params = through_params();
+    let raw = plan(&grid, &footprint, start, goal, &params, &not_cancelled).unwrap();
+    assert!(navigation_core::planner::goal_turn_blocked(
+        &raw, &footprint, cell, blocked
+    ));
+    assert!(!navigation_core::planner::goal_turn_blocked(
+        &[goal],
+        &footprint,
+        cell,
+        blocked
+    ));
+    let asked = Counter::new(false);
+    let result = plan_through(&grid, &footprint, start, &goals(&[goal]), &params, &|| {
+        asked.replace(true)
+    });
+    assert!(matches!(
+        result,
+        Err(LegError {
+            leg: 0,
+            error: PlanError::Cancelled
+        })
+    ));
+    // A turn behind the start would cross cells that the search avoided.
+    for cost in [252, UNKNOWN, LETHAL] {
+        let costs = geometry
+            .cells()
+            .map(|c| {
+                if geometry.center_of(c)[0] < start.x() {
+                    cost
+                } else {
+                    grid.cost(c)
+                }
+            })
+            .collect();
+        let adverse = CostGrid::from_costs(geometry, costs).unwrap();
+        let path = plan_through(
+            &adverse,
+            &footprint,
+            start,
+            &goals(&[goal]),
+            &params,
+            &not_cancelled,
+        )
+        .unwrap();
+        assert_eq!(path, raw);
+    }
+    let first = planar(1.75, -0.25, -1.0);
+    let path = plan_through(
+        &grid,
+        &footprint,
+        first,
+        &goals(&[start, goal]),
+        &params,
+        &not_cancelled,
+    )
+    .unwrap();
+    let join = path.iter().position(|&p| p == start).unwrap();
+    assert_eq!(path.last(), Some(&goal));
+    let approach = path[join + 1..].windows(2);
+    for pair in approach {
+        let (a, b) = (pair[0], pair[1]);
+        let yaw = (b.y() - a.y()).atan2(b.x() - a.x());
+        assert!(!blocked(planar(a.x(), a.y(), yaw)), "{pair:?}");
+        assert!(!blocked(planar(b.x(), b.y(), yaw)), "{pair:?}");
+    }
+}

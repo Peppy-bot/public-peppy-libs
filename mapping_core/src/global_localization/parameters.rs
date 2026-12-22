@@ -43,7 +43,7 @@ pub struct AmclParameters {
     /// How many beams of a scan weigh a particle, from 2.
     pub max_beams: u32,
     /// The particles that global localization spreads, and the most that resampling
-    /// keeps, from 1.
+    /// keeps, from 2.
     pub max_particles: u32,
     /// The fewest particles that resampling keeps, at most `max_particles`.
     pub min_particles: u32,
@@ -60,9 +60,9 @@ pub struct AmclParameters {
     /// How far the odometry turns (rad) or moves (m), 0 or more, before the filter updates.
     pub update_min_a: f64,
     pub update_min_d: f64,
-    /// The weights, each 0 or more, of a hit and of a random reading in a beam's
-    /// likelihood.
+    /// The weight of a hit in a beam's likelihood, above 0.
     pub z_hit: f64,
+    /// The weight of a random reading, 0 or more.
     pub z_rand: f64,
 }
 
@@ -77,8 +77,8 @@ pub enum AmclParameterError {
     Negative { name: &'static str, value: f64 },
     #[error("max_beams is {0}, and the likelihood field weighs a particle by 2 beams or more")]
     TooFewBeams(u32),
-    #[error("max_particles is 0, and global localization spreads 1 particle or more")]
-    NoParticles,
+    #[error("max_particles is {0}, and global localization needs at least 2 particles to compare")]
+    TooFewParticles(u32),
     #[error(
         "min_particles is {min}, above max_particles {max}: give a min_particles of \
          max_particles or fewer"
@@ -105,6 +105,12 @@ impl AmclSettings {
     /// `parameters` as AMCL's parts take them, refused naming the first parameter AMCL does
     /// not take.
     pub fn parse(parameters: AmclParameters) -> Result<Self, AmclParameterError> {
+        let z_hit_denom = 2.0 * parameters.sigma_hit * parameters.sigma_hit;
+        // A weighted return exceeds the lower range limit and is a positive f32.
+        // AMCL floors its stride, so it selects fewer than twice max_beams rays.
+        let shortest = (parameters.laser_min_range as f32).max(f32::from_bits(1));
+        let peak = parameters.z_hit + parameters.z_rand * (1.0 / f64::from(shortest));
+        let max_gain = peak.powi(3) * (2.0 * f64::from(parameters.max_beams));
         let reals = [
             ("alpha1", parameters.alpha1),
             ("alpha2", parameters.alpha2),
@@ -120,10 +126,12 @@ impl AmclSettings {
             ("pf_err", parameters.pf_err),
             ("pf_z", parameters.pf_z),
             ("sigma_hit", parameters.sigma_hit),
+            ("2 * sigma_hit squared", z_hit_denom),
             ("update_min_a", parameters.update_min_a),
             ("update_min_d", parameters.update_min_d),
             ("z_hit", parameters.z_hit),
             ("z_rand", parameters.z_rand),
+            ("maximum laser weight from z_hit and z_rand", max_gain),
         ];
         if let Some((name, value)) = reals.into_iter().find(|(_, value)| !value.is_finite()) {
             return Err(AmclParameterError::NotFinite { name, value });
@@ -135,6 +143,8 @@ impl AmclSettings {
             ),
             ("pf_err", parameters.pf_err),
             ("sigma_hit", parameters.sigma_hit),
+            ("z_hit", parameters.z_hit),
+            ("2 * sigma_hit squared", z_hit_denom),
         ];
         if let Some((name, value)) = positive.into_iter().find(|(_, value)| *value <= 0.0) {
             return Err(AmclParameterError::NotPositive { name, value });
@@ -147,7 +157,6 @@ impl AmclSettings {
             ("alpha5", parameters.alpha5),
             ("update_min_a", parameters.update_min_a),
             ("update_min_d", parameters.update_min_d),
-            ("z_hit", parameters.z_hit),
             ("z_rand", parameters.z_rand),
         ];
         if let Some((name, value)) = at_least_zero.into_iter().find(|(_, value)| *value < 0.0) {
@@ -156,8 +165,10 @@ impl AmclSettings {
         if parameters.max_beams < 2 {
             return Err(AmclParameterError::TooFewBeams(parameters.max_beams));
         }
-        if parameters.max_particles == 0 {
-            return Err(AmclParameterError::NoParticles);
+        if parameters.max_particles < 2 {
+            return Err(AmclParameterError::TooFewParticles(
+                parameters.max_particles,
+            ));
         }
         if parameters.min_particles > parameters.max_particles {
             return Err(AmclParameterError::MinAboveMax {
@@ -188,7 +199,7 @@ impl AmclSettings {
             laser: LikelihoodField {
                 z_hit: parameters.z_hit,
                 z_rand: parameters.z_rand,
-                sigma_hit: parameters.sigma_hit,
+                z_hit_denom,
                 max_beams: parameters.max_beams as usize,
                 laser_min_range: parameters.laser_min_range,
                 laser_max_range: parameters.laser_max_range,
@@ -238,6 +249,31 @@ pub(crate) mod tests {
     #[test]
     fn nav2s_parameters_are_accepted() {
         assert_eq!(refusal(nav2_parameters()), None);
+    }
+
+    #[test]
+    fn finite_parameters_must_give_representable_laser_weights() {
+        let defaults = nav2_parameters();
+        for parameters in [
+            AmclParameters {
+                z_hit: 1e110,
+                ..defaults
+            },
+            AmclParameters {
+                z_rand: 1e110,
+                ..defaults
+            },
+            AmclParameters {
+                sigma_hit: 1e200,
+                ..defaults
+            },
+            AmclParameters {
+                sigma_hit: 1e-200,
+                ..defaults
+            },
+        ] {
+            assert!(refusal(parameters).is_some(), "{parameters:?}");
+        }
     }
 
     #[test]
@@ -312,13 +348,52 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn no_particles_are_refused() {
-        let parameters = AmclParameters {
-            max_particles: 0,
-            min_particles: 0,
-            ..nav2_parameters()
-        };
-        assert_eq!(refusal(parameters), Some(AmclParameterError::NoParticles));
+    fn global_localization_needs_two_particles_to_compare() {
+        for max_particles in [0, 1] {
+            let parameters = AmclParameters {
+                max_particles,
+                min_particles: 0,
+                ..nav2_parameters()
+            };
+            assert_eq!(
+                refusal(parameters),
+                Some(AmclParameterError::TooFewParticles(max_particles))
+            );
+        }
+        assert_eq!(
+            refusal(AmclParameters {
+                max_particles: 2,
+                min_particles: 1,
+                ..nav2_parameters()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn the_hit_weight_must_be_positive_even_when_the_random_weight_is_zero() {
+        for z_rand in [0.0, 1.0] {
+            let parameters = AmclParameters {
+                z_hit: 0.0,
+                z_rand,
+                ..nav2_parameters()
+            };
+            assert_eq!(
+                refusal(parameters),
+                Some(AmclParameterError::NotPositive {
+                    name: "z_hit",
+                    value: 0.0
+                })
+            );
+        }
+        assert_eq!(
+            refusal(AmclParameters {
+                z_hit: 1.0,
+                z_rand: 0.0,
+                ..nav2_parameters()
+            }),
+            None
+        );
     }
 
     #[test]

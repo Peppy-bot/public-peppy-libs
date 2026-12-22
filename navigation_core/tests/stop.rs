@@ -32,7 +32,7 @@ use std::sync::LazyLock;
 
 use camera_core::laser_scan::{LaserScan, Sweep};
 use common::finite::positive;
-use common::footprints::padded;
+use common::footprints::{botshare, padded};
 use common::layers::{layer, lethal_cells};
 use common::poses::{moved, on_base, planar};
 use control_core::planar_pose::PlanarPose;
@@ -224,6 +224,61 @@ fn the_stop_slows_so_no_step_of_the_slowed_projection_holds_a_contact(tc: TestCa
     assert_eq!((velocity.linear_y(), velocity.angular_z()), (0.0, 0.0));
 }
 
+#[test]
+fn the_slowed_turn_clears_the_point_at_every_step() {
+    let rectangle = padded(
+        &[[-0.39, -0.29], [0.39, -0.29], [0.39, 0.29], [-0.39, 0.29]],
+        0.01,
+    );
+    check_slowed_turn(rectangle, [0.401, -0.283]);
+}
+
+#[test]
+fn the_slowed_turn_clears_the_point_with_the_bundled_outline() {
+    check_slowed_turn(botshare(), [0.435, -0.281]);
+}
+
+fn check_slowed_turn(footprint: PaddedFootprint, near_front: [f64; 2]) {
+    let live = live_obstacles(footprint.clone(), 1);
+    let timeout_s = 2.0;
+    let max_turn_rate = 0.5;
+    let horizon_s = timeout_s + max_turn_rate / 3.0;
+    let mut stop = Stop::parse(StopParams {
+        time_before_collision_s: positive(horizon_s),
+        source_timeout_s: positive(timeout_s),
+        simulation_time_step_s: positive(STEP),
+    })
+    .unwrap();
+    stop.reading_arrived(&live, 0, NOW_NS).unwrap();
+    let turn = PlanarTwist::new(0.2, 0.0, max_turn_rate).unwrap();
+    // The first point is clear at half the scaled speed. The second is
+    // reached on the first step of both reduced turns.
+    for (point, must_stop) in [([0.07, 0.32], false), (near_front, true)] {
+        assert!(
+            !footprint.holds(point),
+            "{point:?} starts inside the footprint"
+        );
+        let decision = stop.decide(&live, turn, &on_the_open_floor(&[point]), NOW_NS);
+        assert!(
+            matches!(decision, StopDecision::Slow { .. }),
+            "{decision:?}"
+        );
+        assert_eq!(
+            decision.velocity() == PlanarTwist::ZERO,
+            must_stop,
+            "{decision:?}"
+        );
+        let mut pose = PlanarPose::IDENTITY;
+        for step in 1..=(horizon_s / STEP).floor() as usize {
+            pose = moved(pose, decision.velocity().axes(), STEP);
+            assert!(
+                !footprint.holds(pose.apply_inverse(point)),
+                "{decision:?} reaches {point:?} at step {step}"
+            );
+        }
+    }
+}
+
 // One point the footprint reaches is a contact: no point may lie inside the padded footprint
 // at any step of the projection.
 #[test]
@@ -315,8 +370,14 @@ fn ledge() -> LiveObstacles {
         })
         .collect();
     let away = planar(-10.0, 0.0, 0.0);
-    live.insert_depth_frame(0, &points, away, on_base(away, &sensor), positive(5.0))
-        .expect("the live obstacles' one source");
+    live.insert_depth_frame(
+        0,
+        &points.into(),
+        away,
+        on_base(away, &sensor),
+        positive(5.0),
+    )
+    .expect("the live obstacles' one source");
     live
 }
 
@@ -473,7 +534,7 @@ fn drive_from(
         .map(|frame| {
             let now = frame * FRAME_NS;
             let points = frame_of(&scene(base), base, &mount);
-            live.insert_depth_frame(0, &points, base, mount, positive(5.0))
+            live.insert_depth_frame(0, &points.into(), base, mount, positive(5.0))
                 .expect("the live obstacles' one source");
             stop.reading_arrived(&live, 0, now)
                 .expect("the live obstacles' one source");
@@ -583,7 +644,7 @@ fn a_drop_column_under_the_base_gives_no_point() {
     let mut live = live_obstacles(padded_footprint(), 1);
     live.insert_depth_frame(
         0,
-        &frame_of(&floor, base, &mount),
+        &frame_of(&floor, base, &mount).into(),
         base,
         mount,
         positive(5.0),
@@ -635,7 +696,7 @@ fn turn_beside(wall: &[[f64; 3]], rate: f64, frames: i64) -> Vec<(PlanarPose, Pl
     let mount = sensor_on_base(0.8);
     live.insert_depth_frame(
         0,
-        &frame_of(wall, origin, &mount),
+        &frame_of(wall, origin, &mount).into(),
         origin,
         mount,
         positive(5.0),
@@ -715,7 +776,7 @@ fn a_point_inside_the_projected_footprint_slows_the_base() {
         .collect();
     live.insert_depth_frame(
         0,
-        &frame_of(&post, base, &mount),
+        &frame_of(&post, base, &mount).into(),
         base,
         mount,
         positive(5.0),
@@ -831,7 +892,7 @@ fn insert_by_the_post(live: &mut LiveObstacles, source: usize, points: &[[f64; 3
     let mount = sensor_on_base(0.8);
     live.insert_depth_frame(
         source,
-        &frame_of(points, base, &mount),
+        &frame_of(points, base, &mount).into(),
         base,
         mount,
         positive(5.0),

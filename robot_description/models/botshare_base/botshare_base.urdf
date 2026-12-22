@@ -14,6 +14,10 @@
 
   What it changes in upstream's expansion:
   - the robot's name, botshare_base;
+  - the chassis box spans the fixed equipment in plan, from the rear ToF
+    sensor to the E-stop and across the chassis. Its horizontal limits are
+    those of the visual meshes rounded outward to the millimeter. The
+    vertical limits keep the chassis clear of the casters;
   - upstream's comments and <gazebo> elements are left out;
   - camera_link and camera_optical_frame are left out: the legacy IMX708
     camera, which the 2.0 base does not carry;
@@ -104,9 +108,9 @@
       <material name="equipment_dark" />
     </visual>
     <collision>
-      <origin rpy="0 0 0" xyz="0 0 0.077" />
+      <origin rpy="0 0 0" xyz="0.012 0 0.077" />
       <geometry>
-        <box size="0.780 0.580 0.240" />
+        <box size="0.824 0.582 0.240" />
       </geometry>
     </collision>
   </link>

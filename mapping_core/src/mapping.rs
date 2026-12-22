@@ -103,7 +103,9 @@ use crate::placed_scan::PlacedScan;
 use crate::saved_map::RoomMap;
 use crate::scan_matcher::{MatchParameters, MatcherError, MatcherSizes};
 use control_core::planar_pose::PlanarPose;
-use frame_tree::arithmetic::{quaternion_of_yaw, yaw_of_quaternion};
+use frame_tree::arithmetic::{
+    kdl, quaternion_of, quaternion_of_yaw, rotation_of, yaw_of_quaternion,
+};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -399,6 +401,16 @@ pub(crate) fn tf2_yaw(yaw: f64) -> f64 {
     yaw_of_quaternion(quaternion_of_yaw(yaw))
 }
 
+/// slam_toolbox reads the transform into the odometry frame through KDL, then
+/// applies the identity reprocessing transform in tf2. Both matrix round trips
+/// affect which cell a match at a grid boundary visits.
+fn scan_yaw(yaw: f64) -> f64 {
+    let lookup = kdl::rotation(quaternion_of_yaw(yaw));
+    let heading = yaw_of_quaternion(kdl::quaternion_of_turn_about_z(lookup));
+    let pose = rotation_of(quaternion_of_yaw(heading));
+    yaw_of_quaternion(quaternion_of(&pose))
+}
+
 /// A room mapped from a sequence of scans: the laser and karto's mapper, made of the
 /// first scan, and the gate that each scan passes first. The map frame is the odometry
 /// frame where mapping started, as karto keeps the odometric pose of its first scan
@@ -452,7 +464,7 @@ impl Mapping {
         if !self.gate.passes(scan.stamp_ns, odometry) {
             return Ok(None);
         }
-        let pose = Pose2::new(odometry.x, odometry.y, tf2_yaw(odometry.yaw));
+        let pose = Pose2::new(odometry.x, odometry.y, scan_yaw(odometry.yaw));
         let localized = LocalizedScan::new(
             mapper.laser(),
             scan.beams.clone(),

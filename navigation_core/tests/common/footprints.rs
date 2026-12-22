@@ -11,6 +11,13 @@ pub fn padded(points: &[[f64; 2]], padding_m: f64) -> PaddedFootprint {
     PaddedFootprint::new(&footprint, non_negative(padding_m)).expect("a padded footprint")
 }
 
+/// The base's collision outline with the navigator's padding.
+pub fn botshare() -> PaddedFootprint {
+    let base = ros_reference::Robot::of("robot_description/models/botshare_base");
+    let outline = base.description.outline().expect("the base outline");
+    padded(&outline.corners(), 0.01)
+}
+
 /// Whether `point` lies inside the convex polygon `polygon`, counterclockwise, by more
 /// than `margin` from each edge's line; a `margin` below 0 reaches that far past them.
 pub fn inside_by(polygon: &[[f64; 2]], point: [f64; 2], margin: f64) -> bool {

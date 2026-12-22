@@ -77,7 +77,8 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   joined as Nav2's planner server joins them. Each search reads the caller's cancel checker
   once every `terminal_checking_interval` iterations, the first among them, and fails with
   `PlanError::Cancelled` once it reads true, as Smac throws `PlannerCancelled`; the legs of
-  a plan through goals read one checker.
+  a plan through goals read one checker. The final approach also checks cancellation
+  at each sampled pose.
 - `path_handler` prunes a planner's path to the poses ahead of the base, as Nav2's
   controller server hands it to its controller (`GlobalPlan::prune`, the feasible path
   handler): the plan's frame placed in the cost grid's, the base read in the plan's frame
@@ -110,8 +111,11 @@ Nav2 1.5.2. No ROS, hardware or messaging dependencies.
   padded footprint, as Nav2's collision monitor slows it in its approach mode, one point a
   contact, and the footprint's outline meets no lethal cell of the cost grid and no vertex
   lies off it, as Nav2's controller checks a pose (`footprintCostAtPose`); the first
-  contact of either check times the slowing. It stops the base while a source's readings
-  stop arriving, each such source it gives back (`Stop::reading_arrived`,
+  contact of either check times the slowing. The stop checks the scaled command again
+  because its steps sample different poses. On contact it checks half the scaled speed
+  and commands rest if that also reaches an obstacle. A missing or expired reading
+  stops the base. The caller
+  supplies the earlier of measurement and arrival to bound both ages (`Stop::reading_arrived`,
   `Stop::silent_sources`, `Stop::decide`), each reading the padded footprint and the
   sources of the `LiveObstacles` it is given. What it reads, `Occupied`, is what
   `LiveObstacles::occupied_seen_from` gives, the base and the map placed in the grid's
@@ -197,6 +201,16 @@ and ends the smoothing, and the iteration bound `max_iterations` ends it after o
 fewer. A converged smoothing runs again from its result `refinements` times. A path of 11
 poses or fewer is left as the search gives it.
 
+When the caller requests a final heading, `plan_through` checks the turn at the goal.
+It estimates the arrival direction over one padded footprint radius. If the turn
+is blocked and the grid covers the turning circle, the planner checks approaches
+behind the goal, starting on its heading line and working outward by half cells up
+to one radius on either side. It samples each straight segment and turn at intervals
+of at most half a cell of travel at the outer corner. A replacement keeps the goal
+and all earlier legs, clears the padded outline and stays within the highest center
+cost on the part it replaces. The search checks at most `max_iterations` candidate
+samples. If it finds no such approach, the controller still checks the original path.
+
 Before its search, the planner tests the start, then the goal, by the cost of its cell, as
 Smac 2D's collision checker tests a cell for a base taken as its inscribed circle: a cell
 at or above `INSCRIBED` is in collision, and an unknown cell is not while `allow_unknown`
@@ -227,7 +241,7 @@ them.
 from the floor, the `ObstacleHeights` that judge its voxels, the padded footprint, and the
 count of the sources that give its frames. Each insert names its frame's source and places
 the sensor by the base's pose on the floor at the frame's time and the sensor's pose on
-the base. `insert_depth_frame` inserts a depth frame's points, all at the frame's time,
+the base. `insert_depth_frame` takes a `DepthImage` at the frame's time,
 and `insert_laser_scan` a laser scan's hits, the base's poses at the scan's first and last
 rays given as a `camera_core::laser_scan::Sweep`, each hit placed where the sensor stood
 at its ray's time and traced from the sensor's origin at the first ray, as Nav2's
@@ -252,11 +266,28 @@ padded footprint, at the base's pose at the frame's time, takes one miss's log-o
 the obstacle layer writes `FREE_SPACE` under its footprint, the columns found as Nav2's
 `convexFillCells` finds the cells under a polygon, and none of them is a drop: the base
 stands on floor there. A voxel the base stood on reads free, and the next frame that sees
-an obstacle there marks it again, as the obstacle layer marks a cleared cell. `clear`
-empties the map and forgets the drops, as base_navigation:v1's clear_grid empties the
-grid, and keeps each source's newest points, which the stop reads beside the grid, until
+an obstacle there marks it again, as the obstacle layer marks a cleared cell.
+During a retry the navigator keeps the grid. A new ray can clear an obstacle it
+passes through. An obstacle outside the new field of view remains marked.
+`clear` empties the map and forgets the retained cells and visibility history.
+It keeps each source's newest points, which the stop reads beside the grid, until
 the source's next frame replaces them, as Nav2's collision monitor reads its sources'
 newest points from their topics, which a clear of the cost map leaves as they are.
+
+`DepthImage::read` keeps the bottom five rows of a depth image aligned with the cloud.
+A camera faces forward when its optical axis points more forward than sideways.
+Three adjacent columns with at least three low obstacle returns each within one voxel of
+the camera's minimum depth mark the closest of those returns in each column. The returns
+must be below the camera, inside the obstacle height band and outside the base.
+When a strip reaches either side of the image, the grid reserves the cell one voxel
+farther along the camera's horizontal axis, outside the base. The obstacle can
+extend beyond that margin.
+`LiveObstacles::obscured` reports a gap when at least three rows in each of a run of
+columns lose sight of the floor or a low obstacle. The last observed lateral positions
+must span at least one voxel. A column whose near obstacle remains in the grid
+can lose sight of that obstacle while the rest of the image still supplies points.
+An entirely blank image gets no such exception. A cloud
+without pixel coordinates supplies no visibility evidence.
 
 A return inside the base's unpadded outline is the robot's own body, judged in the base's
 frame at the return's own time, where the sensor's pose on the base places it: its ray
@@ -268,30 +299,33 @@ leaves its cell out; and with each hit placed at its ray's time, a body hit that
 measured late in the sweep of a moving base lies past the footprint at the sweep's first
 ray, where the clearing runs.
 
-A drop is a column whose floor lies more than `max_step_down_m` down, the step's plane,
-which each frame's rays find through the floor's plane, each ray whose reading lies within
-the obstacle range. Each such ray that points down from above the floor reads the floor's
-plane in the column where its line crosses it: past, when its reading lies below the
-step's plane (a return there, or no return with its range reaching there, as
-`occupancy_map`'s `Scan::readings` reads it), and short, when it returns above the floor's
-plane, before the crossing. A column where at least three rays of one frame read past,
-more than the rays that read short and the returns of that frame within the obstacle range
-that stand in it at or above the step's plane together, is a drop until the footprint
-clears it: one or two wrong far readings through a column mark none, and wrong far
-readings among rays that see an obstacle before the floor, or through a column whose floor
-the frame sees, are outnumbered there. A ray over an edge crosses the floor's plane just
-past the edge, so a drop shows from the edge on before a sensor sees the lower floor, the
-cell that holds the edge too when more of the frame's rays read past the step through it
-than see its floor.
+The sensor marks a drop when rays pass through the floor plane and reach below
+`max_step_down_m`. Each frame counts the rays through each column. At least three deep
+rays must cross the column, outnumbering both the rays that fall short and the returns
+in that column at or above the step limit combined. The range of a ray with no return
+can establish a crossing.
 
-Wrong far readings fall at random, so three of one frame can fall in a column whose floor
-the frame sees little of and mark a drop there. Measured on rendered depth frames of a
-flat floor, from two camera mounts at two speeds, with 2% and with 4% of the readings
-nearer than 2 m reading a depth drawn uniformly from their own out to the camera's range,
-ten seeds each, 24,000 frames in all: the rule marks 52 false drop cells, and one of them
-lies in the base's path within the stop's horizon for 33 frames of one drive. On the same
-frames, a count of two marks 152, a count of one 3,839, and a count of three that need not
-outnumber the rays short and standing 516,867.
+A deep return through a confirmed crossing also votes for the wall or bottom where
+it lands. At least three hits must outnumber short rays and returns near or above the
+floor combined. Near the floor includes up to half a voxel below it.
+
+A wall can hide the bottom of a drop. A crossing with no surface can also mark a
+drop when at least three upper wall rays outnumber the short rays. Each must hit a
+column with at least three returns near or above floor height. A lower surface
+between half a voxel down and the step limit in another column within two cells of
+the hit along each axis toward the crossing rules out that vote. A shallow trench
+whose bottom is hidden can give the same readings.
+
+The same frame can trace the upper wall from a confirmed drop through columns that
+share an edge. Each column needs at least three rays crossing the floor and ending
+more than half a voxel below it but no deeper than the step limit. These rays must
+outnumber short rays, and the column must contain no return at or above the step
+limit. A neighboring column with three deep hits but no majority marks the boundary
+without extending it.
+
+Correlated depth errors can produce false drops. A confirmed drop stays occupied through
+automatic retries until the footprint clears the cell, the cell leaves the grid, the
+operator clears the grid or the odometry restarts.
 
 `project` gives the `ObstacleLayer` over a grid's geometry, the voxel map placed in the
 grid's frame at a `PlanarPose`, and departs there from Nav2's obstacle layer, which marks

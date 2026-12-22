@@ -43,49 +43,19 @@
 //! obstacle layer clears the cells under the padded footprint at each frame's
 //! base pose, so what stood there is the newest points' alone.
 //!
-//! A source is what feeds the grid, as Nav2's collision monitor reads its
-//! sources, sources 0 to one fewer than the count of the live obstacles each
-//! call of the stop names, the indexes they name a frame's source by. The
-//! stop reads its polygon, the padded footprint, and its count of sources
-//! from those live obstacles at each call, and holds neither. It keeps the
-//! arrival of each source's newest reading, which [`Stop::reading_arrived`]
-//! gives it, and [`Stop::silent_sources`] gives back, in the order of the
-//! sources, each source with no reading, or whose newest reading arrived more
-//! than `source_timeout_s` before now.
+//! Each source of the live obstacles supplies a reading time on the
+//! caller's clock through [`Stop::reading_arrived`]. Nav2's `sourceValid`
+//! (src/source.cpp:185-186) ages the reading from its header timestamp
+//! (src/pointcloud.cpp:117, src/scan.cpp:83). A caller that supplies the
+//! earlier of that timestamp and reception bounds both ages.
 //!
-//! The stop's clock is the caller's, and the stop keeps the time of its
-//! previous decision. A decision whose now lies before that time comes from a
-//! clock that went back: from it on, every source reads silent
-//! ([`StopCause::NoReading`]) until its next reading arrives, so no reading
-//! given before that decision counts on the new clock. A reading that arrived
-//! after a decision's now counts from that decision: its age there, now less
-//! its arrival, lies below 0, within the timeout, and the decision gives it
-//! that now as its arrival, so the reading holds for at most the source
-//! timeout from the first decision that reads it. A caller that stamps each
-//! frame as it arrives and decides at the slot of its period gives frames that
-//! arrived after the slot's start, and they read live. [`Stop::decide`]
-//! applies the rule to what the stop keeps: it forgets every reading at a
-//! clock gone back, gives each arrival after its now that now, and keeps its
-//! now as the previous decision's time; [`Stop::silent_sources`] answers by
-//! the same rule and changes nothing. The limiter finds a clock that went back
-//! by the same rule, a tick before its last call, and gives a setpoint whose
-//! time lies after a tick's time that tick's time (`control_core::limiter`);
-//! where the limiter then holds its setpoint for its timeout from that tick,
-//! the stop reads every source silent until its next reading.
-//!
-//! The stop departs from the monitor's `sourceValid` (src/source.cpp:185-186)
-//! twice. The monitor ages a source's newest data from its stamp
-//! (`sourceValid(data_->header.stamp, curr_time)`, src/pointcloud.cpp:117,
-//! src/scan.cpp:83), where the stop ages a reading from its arrival on the
-//! caller's clock, as base_navigation:v1 judges a sensor silent when no frame
-//! of it has arrived within the timeout: a source that delivers old frames on
-//! time stays live here. And the monitor holds a stamp after now valid until
-//! the clock passes the stamp plus `source_timeout`, so a source whose
-//! readings stopped before the clock went back reads live while the clock
-//! catches up to them; here a reading that arrived after a decision's now
-//! holds for at most the source timeout from the first decision that reads
-//! it, after a step back the stop finds and after one it does not: one before
-//! its first decision, or shorter than the time since its previous decision.
+//! [`Stop::silent_sources`] lists sources with missing or expired readings
+//! in source order. A decision before the previous decision clears every
+//! reading. A reading timed after a decision counts from that decision,
+//! so it lasts at most the source timeout from its first use. A caller
+//! that decides at the start of a period can thus use a frame that arrived
+//! within that period. [`Stop::decide`] records these clock adjustments.
+//! [`Stop::silent_sources`] applies the same rules without changing state.
 //!
 //! [`Stop::decide`] takes the live obstacles, the velocity the controller
 //! commands, what [`Occupied`] holds, and the time now, on the caller's clock.
@@ -101,13 +71,12 @@
 //! to rest. The first contact of either check times the slowing: the slower of
 //! the velocities the two checks allow apart, as the monitor keeps the slowest
 //! velocity its approach polygons allow (collision_monitor_node.cpp:498-523,
-//! 628). Within `time_before_collision_s`, the scaled velocity covers the
-//! projection up to the step before the contact, so at no step of the
-//! projection the scaled velocity covers does a point lie inside the padded
-//! footprint or the footprint meet the grid. The footprint between two steps
-//! is not checked, as the monitor checks it at its steps alone. The
-//! footprint's vertices stay in double precision, where the monitor parses a
-//! polygon's points into single precision
+//! 628). Scaling changes which poses the projection samples. The stop
+//! checks the scaled command at each step within the horizon. If it still
+//! meets a point or the grid, the stop checks half that speed and commands
+//! rest if this also gives contact. The footprint between
+//! steps is unchecked. Its vertices stay in double precision, where the
+//! monitor parses a polygon's points into single precision
 //! (include/nav2_collision_monitor/polygon_utils.hpp:56). Times are integer
 //! nanoseconds, as ROS compares them.
 //!
@@ -127,7 +96,7 @@ use control_core::positive_finite::PositiveFinite;
 use control_core::time::{elapsed_ns, nanoseconds, seconds};
 use control_core::twist::PlanarTwist;
 
-use crate::footprint::{PaddedFootprint, is_point_inside_polygon};
+use crate::footprint::PaddedFootprint;
 use crate::grid::CostGrid;
 use crate::obstacles::LiveObstacles;
 
@@ -140,8 +109,7 @@ pub struct StopParams {
     /// The time of one step of the projection, in seconds
     /// (`simulation_time_step`).
     pub simulation_time_step_s: PositiveFinite,
-    /// How long ago, in seconds, the newest reading of each source may have
-    /// arrived (`source_timeout`).
+    /// Maximum age in seconds of each source's newest reading (`source_timeout`).
     pub source_timeout_s: PositiveFinite,
 }
 
@@ -201,9 +169,9 @@ pub enum StopDecision {
     Continue { velocity: PlanarTwist },
     /// The first step of the projection that is a contact lies at
     /// `collision_time_s`, as `getCollisionTime` times it,
-    /// 0 where the base stands: the velocity scaled by `collision_time_s /
-    /// time_before_collision_s`, to rest for a contact where the base stands
-    /// (the monitor's approach).
+    /// 0 where the base stands. The scale is the contact time's share of
+    /// the horizon with a rounding margin. If the scaled projection
+    /// meets an obstacle, try half that speed, then rest.
     Slow {
         velocity: PlanarTwist,
         collision_time_s: f64,
@@ -221,8 +189,7 @@ pub enum StopCause {
     /// now: none since the stop was made, or none since a decision found the
     /// clock gone back.
     NoReading { source: usize },
-    /// The source's newest reading arrived longer ago than the source
-    /// timeout.
+    /// The source's newest reading exceeds the source timeout.
     StaleSource { source: usize, age_s: f64 },
 }
 
@@ -236,13 +203,12 @@ impl StopDecision {
     }
 }
 
-/// The stop, the arrival of each source's newest reading, and the time of its
-/// previous decision.
+/// The stop, its newest readings' times and the previous decision's time.
 #[derive(Debug, PartialEq)]
 pub struct Stop {
     params: StopParams,
     source_timeout_ns: i64,
-    /// The arrival of each source's newest reading, by the source's index, at
+    /// The time of each source's newest reading, by the source's index, at
     /// most the now of each decision since [`Stop::reading_arrived`] gave it;
     /// none for a source with no reading on the clock as it runs now.
     newest_readings_ns: BTreeMap<usize, i64>,
@@ -276,17 +242,17 @@ impl Stop {
         })
     }
 
-    /// A reading of `source`, one of the sources of `live`, arrived at
-    /// `arrived_ns` on the caller's clock: the source's newest reading from
-    /// now on. A source `live` does not read is refused, and nothing changes.
+    /// Record the newest reading of `source` in `live`. To require both a
+    /// recent measurement and recent arrival, give the earlier time on
+    /// the caller's clock. An unknown source leaves the stop unchanged.
     pub fn reading_arrived(
         &mut self,
         live: &LiveObstacles,
         source: usize,
-        arrived_ns: i64,
+        reading_ns: i64,
     ) -> Result<(), UnknownSource> {
         live.known_source(source)?;
-        self.newest_readings_ns.insert(source, arrived_ns);
+        self.newest_readings_ns.insert(source, reading_ns);
         Ok(())
     }
 
@@ -296,7 +262,7 @@ impl Stop {
     /// `live`: the cause of the first of [`Stop::silent_sources`] first, then
     /// the projection, each pose checked against the points and the grid. A
     /// decision before the previous one forgets every reading, and each
-    /// arrival after `now_ns` takes `now_ns` as its time.
+    /// reading timed after `now_ns` takes `now_ns` as its time.
     pub fn decide(
         &mut self,
         live: &LiveObstacles,
@@ -308,8 +274,8 @@ impl Stop {
         if self.clock_went_back(now_ns) {
             self.newest_readings_ns.clear();
         }
-        for arrived_ns in self.newest_readings_ns.values_mut() {
-            *arrived_ns = (*arrived_ns).min(now_ns);
+        for reading_ns in self.newest_readings_ns.values_mut() {
+            *reading_ns = (*reading_ns).min(now_ns);
         }
         self.previous_decision_ns = Some(now_ns);
         if let Some(cause) = silent {
@@ -323,34 +289,46 @@ impl Stop {
         else {
             return StopDecision::Continue { velocity };
         };
-        let change_ratio = collision_time_s / self.params.time_before_collision_s.get();
-        let safe = velocity
-            .map_axes(|_, value| value * change_ratio)
-            .expect("a velocity times a contact's share of the horizon, 0 to 1, is finite");
-        if squared_magnitude(safe) < squared_magnitude(velocity) {
-            return StopDecision::Slow {
-                velocity: safe,
-                collision_time_s,
-            };
+        let horizon_s = self.params.time_before_collision_s.get();
+        if collision_time_s == horizon_s || velocity == PlanarTwist::ZERO {
+            return StopDecision::Continue { velocity };
         }
-        StopDecision::Continue { velocity }
+        let steps = (horizon_s / self.params.simulation_time_step_s.get())
+            .next_up()
+            .floor();
+        // Leave one rounding unit per addition at the last clear pose.
+        let ratio = collision_time_s / horizon_s / (1.0 + steps * f64::EPSILON);
+        // A scaled turn samples different poses. Try half that speed when
+        // it still meets an obstacle, bounding the work to two more sweeps.
+        let safe = [ratio, ratio / 2.0].into_iter().find_map(|scale| {
+            let candidate = velocity
+                .map_axes(|_, value| value * scale)
+                .expect("a velocity times a share of the horizon is finite");
+            let blocked = candidate != PlanarTwist::ZERO
+                && self
+                    .projection(candidate)
+                    .skip(1)
+                    .take(steps as usize)
+                    .any(|pose| in_contact(footprint, occupied, pose));
+            (!blocked).then_some(candidate)
+        });
+        StopDecision::Slow {
+            velocity: safe.unwrap_or(PlanarTwist::ZERO),
+            collision_time_s,
+        }
     }
 
-    /// `sourceValid` of each source of `live` at `now_ns` on the caller's
-    /// clock, by the module's rule: each source with no reading, as every
-    /// source has at a now before the previous decision's, or whose newest
-    /// reading arrived more than the source timeout before `now_ns`, in the
-    /// order of the sources; none while every source's newest reading arrived
-    /// within the source timeout before `now_ns`, or after it.
+    /// Sources without a current reading at `now_ns`, in source order.
+    /// A clock that went back makes every source silent.
     pub fn silent_sources(&self, live: &LiveObstacles, now_ns: i64) -> Vec<StopCause> {
         let went_back = self.clock_went_back(now_ns);
         (0..live.sources())
             .filter_map(|source| {
                 let newest = self.newest_readings_ns.get(&source).filter(|_| !went_back);
-                let Some(&arrived_ns) = newest else {
+                let Some(&reading_ns) = newest else {
                     return Some(StopCause::NoReading { source });
                 };
-                let age_ns = elapsed_ns(arrived_ns, now_ns);
+                let age_ns = elapsed_ns(reading_ns, now_ns);
                 (age_ns > self.source_timeout_ns).then_some(StopCause::StaleSource {
                     source,
                     age_s: seconds(age_ns),
@@ -383,8 +361,7 @@ impl Stop {
 /// the footprint there ([`holds_a_point`]), or the footprint there meeting
 /// `occupied`'s grid ([`meets_the_grid`]).
 fn in_contact(footprint: &PaddedFootprint, occupied: &Occupied, pose: ProjectedPose) -> bool {
-    holds_a_point(footprint.points(), &occupied.points, pose)
-        || meets_the_grid(footprint, occupied, pose)
+    holds_a_point(footprint, &occupied.points, pose) || meets_the_grid(footprint, occupied, pose)
 }
 
 /// `footprintCostAtPose` at `pose` of the projection, placed in the grid's
@@ -402,15 +379,20 @@ fn meets_the_grid(footprint: &PaddedFootprint, occupied: &Occupied, pose: Projec
 }
 
 /// `getPointsInside` after `transformPoints`: whether a point of `points` lies
-/// inside `polygon`, the footprint, at `pose`.
-fn holds_a_point(polygon: &[[f64; 2]], points: &[[f64; 2]], pose: ProjectedPose) -> bool {
-    let (sin_theta, cos_theta) = (pose.theta.sin(), pose.theta.cos());
+/// inside the footprint at `pose`. Its circumscribed radius bounds both
+/// coordinates at every heading.
+fn holds_a_point(footprint: &PaddedFootprint, points: &[[f64; 2]], pose: ProjectedPose) -> bool {
+    let radius = footprint.circumscribed_radius_m();
+    let (sin_theta, cos_theta) = pose.theta.sin_cos();
     points.iter().any(|point| {
         let mul_x = point[0] - pose.x;
         let mul_y = point[1] - pose.y;
+        if mul_x.abs() > radius || mul_y.abs() > radius {
+            return false;
+        }
         let x = mul_x * cos_theta + mul_y * sin_theta;
         let y = -mul_x * sin_theta + mul_y * cos_theta;
-        is_point_inside_polygon(x, y, polygon)
+        footprint.holds([x, y])
     })
 }
 
@@ -479,13 +461,6 @@ impl Projection {
 /// below the horizon, whose last bit is even, and rounds back to it.
 fn least_advancing_step(horizon_s: f64) -> f64 {
     ((horizon_s.next_up() - horizon_s) / 2.0).next_up()
-}
-
-/// The squared magnitude by which the collision monitor orders velocities
-/// (`Velocity::operator<`), a turn rate counting as a speed.
-fn squared_magnitude(velocity: PlanarTwist) -> f64 {
-    let [x, y, tw] = velocity.axes();
-    x * x + y * y + tw * tw
 }
 
 #[cfg(test)]

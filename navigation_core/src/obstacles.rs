@@ -71,34 +71,32 @@
 //! sees an obstacle there marks it again, as the obstacle layer marks a
 //! cleared cell.
 //!
-//! A drop is a column whose floor lies more than `max_step_down_m` down, the
-//! step's plane, which each frame's rays find through the floor's plane, each
-//! ray whose reading lies within the obstacle range. Each such ray that points
-//! down from above the floor reads the floor's plane in the column where its
-//! line crosses it: past, when its reading lies below the step's plane (a
-//! return there, or no return with its range reaching there), and short, when
-//! it returns above the floor's plane, before the crossing. A column where at
-//! least three rays of one frame read past, more than the rays that read short
-//! and the returns of that frame within the obstacle range that stand in it at
-//! or above the step's plane together, is a drop until the footprint clears it:
-//! one or two wrong far readings through a column mark none, and wrong far
-//! readings among rays that see an obstacle before the floor, or through a
-//! column whose floor the frame sees, are outnumbered there. A ray over an edge
-//! crosses the floor's plane just past the edge, so a drop shows from the edge
-//! on before a sensor sees the lower floor, the cell that holds the edge too
-//! when more of the frame's rays read past the step through it than see its
-//! floor.
+//! The sensor marks a drop when rays pass through the floor plane and reach below
+//! `max_step_down_m`. Each frame counts the rays through each column. At least
+//! three deep rays must cross the column, outnumbering both the rays that fall
+//! short and the returns in that column at or above the step limit combined. The
+//! range of a ray with no return can establish a crossing.
 //!
-//! Wrong far readings fall at random, so three of one frame can fall in a
-//! column whose floor the frame sees little of and mark a drop there. Measured
-//! on rendered depth frames of a flat floor, from two camera mounts at two
-//! speeds, with 2% and with 4% of the readings nearer than 2 m reading a depth
-//! drawn uniformly from their own out to the camera's range, ten seeds each,
-//! 24,000 frames in all: the rule marks 52 false drop cells, and one of them
-//! lies in the base's path within the stop's horizon for 33 frames of one
-//! drive. On the same frames, a count of two marks 152, a count of one 3,839,
-//! and a count of three that need not outnumber the rays short and standing
-//! 516,867.
+//! A measured return through a confirmed crossing votes for the wall or bottom
+//! below the limit where it lands. At least three hits must outnumber short rays
+//! and surface returns within half a voxel of floor height or higher. Lower
+//! returns on the same wall do not count against the hits.
+//!
+//! A wall can hide the bottom. Three upper-wall rays can mark an empty
+//! crossing if they outnumber short readings. Their hits must share a column
+//! with at least three floor-level or higher returns, with no lower surface
+//! within two columns toward the crossing. A shallow trench whose
+//! bottom is out of sight can give the same readings.
+//!
+//! From a confirmed drop the frame can trace an upper wall through edge-adjacent
+//! columns with no surface. Each needs at least three measured rays crossing the
+//! floor by more than half a voxel without passing the step limit, outnumbering
+//! short readings. An adjacent column with three lower hits but no majority
+//! marks the boundary without extending it.
+//!
+//! Correlated depth errors can produce false drops. A confirmed drop stays occupied
+//! through automatic retries until the footprint clears the cell, the cell leaves
+//! the grid, the operator clears the grid or the odometry restarts.
 //!
 //! [`LiveObstacles::project`] gives the obstacle layer over a grid, the voxel
 //! map placed in the grid's frame, and departs there from the obstacle layer,
@@ -178,10 +176,13 @@ use frame_tree::Transform;
 use occupancy_map::{Bounds, KnownColumn, MapError, Reading, Scan, VoxelMap};
 use rustc_hash::FxHashMap;
 
+mod depth_edge;
 use crate::footprint::PaddedFootprint;
 use crate::grid::{Cell, CostGrid, FREE, GridError, GridGeometry, LETHAL, MAX_AXIS_CELLS, UNKNOWN};
 use crate::raster::polygon_cells;
 use crate::stop::{Occupied, UnknownSource};
+use depth_edge::DepthEdge;
+pub use depth_edge::DepthImage;
 
 /// How far a height may lie from a whole number of voxels, in voxels: the
 /// rounding of a height of meters over the voxel's side.
@@ -202,6 +203,9 @@ const COLUMN_SQUARE_INSET: f64 = f32::EPSILON as f64 * MAX_AXIS_CELLS as f64;
 /// through a column that no other ray reads mark none, measured as the module
 /// doc gives.
 const MIN_RAYS_PAST_THE_STEP: u32 = 3;
+
+/// Allow one unsampled cell between the wall and a visible landing.
+const LANDING_REACH: u32 = 2;
 
 /// The heights of a navigator's launch, in meters above the floor, and the
 /// side of the voxels they judge, by a launch's names.
@@ -435,7 +439,7 @@ pub struct GridPoses {
 
 /// The live obstacles of a mobile base: its voxel map, the heights that judge
 /// its voxels and its rays, its padded footprint, the grid of the map's
-/// columns, the columns of that grid that are drops, and the points each
+/// columns, its retained drops and near obstacles, and the points each
 /// source's newest frame saw.
 #[derive(Debug, Clone)]
 pub struct LiveObstacles {
@@ -443,7 +447,8 @@ pub struct LiveObstacles {
     heights: ObstacleHeights,
     footprint: PaddedFootprint,
     columns: GridGeometry,
-    drops: BTreeSet<Cell>,
+    retained: BTreeSet<Cell>,
+    edges: Vec<DepthEdge>,
     /// How far from its sensor's origin in the plane a return marks.
     obstacle_max_range_m: PositiveFinite,
     /// For each source, in order, the points its newest frame saw in the
@@ -475,7 +480,8 @@ impl LiveObstacles {
             map,
             heights,
             footprint: padded_footprint,
-            drops: BTreeSet::new(),
+            retained: BTreeSet::new(),
+            edges: vec![DepthEdge::default(); sources.get()],
             obstacle_max_range_m,
             newest_points: vec![Vec::new(); sources.get()],
         })
@@ -483,21 +489,21 @@ impl LiveObstacles {
 
     /// The live obstacles over `bounds`, in the map's frame: each voxel and
     /// each column the old bounds and the new hold keeps what the map knew of
-    /// it and whether it is a drop, and every other voxel is unknown and every
-    /// other column no drop, as a grid that moves with the base keeps the
-    /// obstacles around it. Each source's newest points stay as they are.
+    /// it, including any retained obstacle. New columns are unknown. Each
+    /// source keeps its newest points and the view of its lower edge.
     /// Bounds of more columns on an axis than a cost grid's axis holds, or
     /// whose columns reach past single precision's range, are refused.
     pub fn recentered(&self, bounds: Bounds) -> Result<Self, LiveObstaclesError> {
         let map = self.map.recentered(bounds)?;
         let columns = columns_of(&map)?;
-        let drops = self
-            .drops
+        let retained = self
+            .retained
             .iter()
             .filter_map(|&cell| columns.cell_of(self.columns.center_of(cell)))
             .collect();
         Ok(Self {
-            drops,
+            retained,
+            edges: self.edges.clone(),
             newest_points: self.newest_points.clone(),
             columns,
             map,
@@ -523,6 +529,11 @@ impl LiveObstacles {
         self.newest_points.len()
     }
 
+    /// Whether a forward camera reports a gap that blocks forward motion.
+    pub fn obscured(&self) -> bool {
+        self.edges.iter().any(DepthEdge::obscured)
+    }
+
     /// Inserts the points of a depth frame of `source`, in the sensor's frame,
     /// the base at `base` in the map's frame and the sensor at `sensor_on_base`
     /// in the base's frame at the frame's time, a point farther than
@@ -531,17 +542,22 @@ impl LiveObstacles {
     /// point inside the unpadded outline where `sensor_on_base` places it, the
     /// robot's own body, clearing its ray and marking nothing; keeps the points
     /// the frame saw as the source's newest; then clears the columns under the
-    /// footprint at `base`. A source the live obstacles do not read is refused,
-    /// and nothing changes.
+    /// footprint at `base`. A forward camera's lower edge supplies the near
+    /// obstacles the grid retains and the visible surfaces that a missing
+    /// reading can obscure. An unknown source changes nothing.
     pub fn insert_depth_frame(
         &mut self,
         source: usize,
-        points: &[[f32; 3]],
+        image: &DepthImage,
         base: PlanarPose,
         sensor_on_base: Transform,
         max_range_m: PositiveFinite,
     ) -> Result<(), UnknownSource> {
         self.known_source(source)?;
+        let mut edge = std::mem::take(&mut self.edges[source]);
+        edge.observe(image, sensor_on_base, base, self, max_range_m);
+        self.edges[source] = edge;
+        let points = &image.points;
         let sensor = base.to_transform().compose(&sensor_on_base);
         let on_base: Vec<[f64; 2]> = points
             .iter()
@@ -599,13 +615,14 @@ impl LiveObstacles {
         Ok(())
     }
 
-    /// Empties the map and forgets the drops, as base_navigation:v1's
+    /// Empties the map and forgets the retained hazards, as base_navigation:v1's
     /// clear_grid empties the grid, so the map projects to a grid with no
     /// obstacle. Each source's newest points, which the stop reads beside the
     /// grid, stay until the source's next frame replaces them.
     pub fn clear(&mut self) {
         self.map.clear();
-        self.drops.clear();
+        self.retained.clear();
+        self.edges.fill_with(DepthEdge::default);
     }
 
     /// What the stop reads of a base at `poses.base` in the frame of `grid`,
@@ -650,7 +667,7 @@ impl LiveObstacles {
     ///
     /// It reads the map one time, column by column
     /// ([`VoxelMap::known_columns`]), places each known column's square and
-    /// each drop's, and marks the cells under it: a lethal cell stays lethal
+    /// each retained column, and marks the cells under them. A lethal cell stays lethal
     /// whatever other column's square overlaps it. On the grid of the map's
     /// columns at the identity, the grid the navigator's occupancy takes, a
     /// column's square overlaps the column's own cell alone, so it marks that
@@ -692,8 +709,8 @@ impl LiveObstacles {
                 .expect("a column of the map is a cell of the grid of its columns");
             mark(column, if occupied { LETHAL } else { FREE })?;
         }
-        for &drop in &self.drops {
-            mark(drop, LETHAL)?;
+        for &column in &self.retained {
+            mark(column, LETHAL)?;
         }
         Ok(ObstacleLayer { grid })
     }
@@ -760,10 +777,19 @@ impl LiveObstacles {
         // map hold: neighbor readings give neighbor columns, not keys selected
         // to collide.
         let mut votes = FxHashMap::default();
+        let mut deep_returns = Vec::new();
+        let mut upper_returns = Vec::new();
         for (reading, &on_base) in scan.readings().zip(points_on_base) {
             let within_range = self.within_obstacle_range(origin, reading);
             if within_range {
-                self.vote_for_drops(&mut votes, origin, reading, step_z);
+                self.vote_for_drops(
+                    &mut votes,
+                    &mut deep_returns,
+                    &mut upper_returns,
+                    origin,
+                    reading,
+                    step_z,
+                );
             }
             if self.footprint.outline_holds(on_base) {
                 clearing.push(reading);
@@ -783,11 +809,21 @@ impl LiveObstacles {
         self.map
             .insert_clearing(&frame, origin, &marking, &clearing)
             .expect("readings in the map's own frame insert");
-        let drops: BTreeSet<Cell> = votes
-            .into_iter()
-            .filter(|(_, votes)| votes.show_a_drop())
-            .map(|(cell, _)| cell)
-            .collect();
+        // Only rays through a confirmed opening can mark the lower surface.
+        // The crossing decision depends only on the first pass.
+        for (crossing, hit) in deep_returns {
+            if votes[&crossing].confirm_crossing() {
+                votes.entry(hit).or_default().below += 1;
+            }
+        }
+        for (crossing, hit) in upper_returns {
+            if votes[&hit].level >= MIN_RAYS_PAST_THE_STEP
+                && !self.has_landing(&votes, hit, crossing)
+            {
+                votes.get_mut(&crossing).unwrap().wall += 1;
+            }
+        }
+        let drops = self.drop_columns(&votes);
         newest_points.extend(
             drops
                 .iter()
@@ -795,7 +831,62 @@ impl LiveObstacles {
                 .filter(|&center| !self.footprint.outline_holds(base.apply_inverse(center))),
         );
         self.newest_points[source] = newest_points;
-        self.drops.extend(drops);
+        self.retained.extend(drops);
+    }
+
+    /// A lower surface beside the wall, on the side facing the opening.
+    fn has_landing(&self, votes: &FxHashMap<Cell, FloorVotes>, hit: Cell, crossing: Cell) -> bool {
+        let toward = |from: u32, to: u32| {
+            from.min(to).max(from.saturating_sub(LANDING_REACH))
+                ..=from.max(to).min(from + LANDING_REACH)
+        };
+        toward(hit.x(), crossing.x()).any(|x| {
+            toward(hit.y(), crossing.y())
+                .filter_map(|y| self.columns.cell(x, y))
+                .filter(|&cell| cell != hit)
+                .filter_map(|cell| votes.get(&cell))
+                .any(|vote| vote.surfaces > vote.level)
+        })
+    }
+
+    fn drop_columns(&self, votes: &FxHashMap<Cell, FloorVotes>) -> BTreeSet<Cell> {
+        let mut drops = BTreeSet::new();
+        let mut frontier = Vec::new();
+        for (&cell, evidence) in votes {
+            if evidence.confirm_hit()
+                || evidence.confirm_crossing()
+                || (evidence.surfaces == 0 && evidence.majority(evidence.wall))
+            {
+                drops.insert(cell);
+                frontier.push(cell);
+            }
+        }
+        while let Some(cell) = frontier.pop() {
+            for next in self.neighbors(cell) {
+                let Some(vote) = votes.get(&next) else {
+                    continue;
+                };
+                if vote.surfaces == 0 && vote.majority(vote.shallow) {
+                    if drops.insert(next) {
+                        frontier.push(next);
+                    }
+                } else if vote.below >= MIN_RAYS_PAST_THE_STEP {
+                    drops.insert(next);
+                }
+            }
+        }
+        drops
+    }
+
+    fn neighbors(&self, cell: Cell) -> impl Iterator<Item = Cell> {
+        [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .filter_map(move |(dx, dy)| {
+                self.columns.cell(
+                    cell.x().checked_add_signed(dx)?,
+                    cell.y().checked_add_signed(dy)?,
+                )
+            })
     }
 
     /// Whether `reading` lies within the obstacle range of the sensor at
@@ -815,29 +906,51 @@ impl LiveObstacles {
     fn vote_for_drops(
         &self,
         votes: &mut FxHashMap<Cell, FloorVotes>,
+        deep_returns: &mut Vec<(Cell, Cell)>,
+        upper_returns: &mut Vec<(Cell, Cell)>,
         origin: [f64; 3],
         reading: Reading,
         step_z: f64,
     ) {
-        if let Some(cell) = surface_at(reading, step_z).and_then(|at| self.columns.cell_of(at)) {
-            votes.entry(cell).or_default().surfaces += 1;
+        let upper_wall = matches!(reading, Reading::Return([_, _, z])
+            if z >= step_z && z < -0.5 * self.heights.voxel_m.get());
+        let surface = surface_at(reading, step_z).and_then(|at| self.columns.cell_of(at));
+        if let Some(cell) = surface {
+            let vote = votes.entry(cell).or_default();
+            vote.surfaces += 1;
+            vote.level += u32::from(!upper_wall);
+        }
+        if upper_wall
+            && let Some((at, _)) = read_through_floor(origin, reading, 0.)
+            && let Some(cell) = self.columns.cell_of(at)
+        {
+            votes.entry(cell).or_default().shallow += 1;
+            if let Some(hit) = surface {
+                upper_returns.push((cell, hit));
+            }
         }
         if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
             && let Some(cell) = self.columns.cell_of(crossing)
         {
             votes.entry(cell).or_default().count(read);
+            if read == FloorRead::Past
+                && let Reading::Return([x, y, _]) = reading
+                && let Some(hit) = self.columns.cell_of([x, y])
+            {
+                deep_returns.push((cell, hit));
+            }
         }
     }
 
     /// Clears every voxel of the columns under the footprint at `base`, and
-    /// unmarks every drop among them, the base standing on floor there; none
+    /// removes retained obstacles there, the base standing on floor there; none
     /// when a vertex lies off the map, as Nav2 then clears no cell.
     fn clear_footprint(&mut self, base: PlanarPose) {
         let Some(cells) = polygon_cells(&self.columns, &self.footprint.placed_at(base)) else {
             return;
         };
         for cell in &cells {
-            self.drops.remove(cell);
+            self.retained.remove(cell);
         }
         self.map
             .clear_columns(cells.into_iter().map(|cell| [cell.x(), cell.y()]));
@@ -896,12 +1009,19 @@ fn read_through_floor(
 /// What the readings of one frame tell of one column: how many rays read past
 /// the step's plane through its floor's plane, how many aimed there returned
 /// short, above the floor's plane, and how many returns stand in it at or above
-/// the step's plane, on its floor or above it.
+/// the step's plane, and how many hit below it through a confirmed crossing.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct FloorVotes {
+    /// Crossings with a measured hit between half a voxel down and the step limit.
+    shallow: u32,
+    /// Upper crossings that end at a wall with no visible landing.
+    wall: u32,
+    below: u32,
     past: u32,
     short: u32,
     surfaces: u32,
+    /// Surface returns at floor height or higher, allowing half a voxel.
+    level: u32,
 }
 
 impl FloorVotes {
@@ -912,11 +1032,19 @@ impl FloorVotes {
         }
     }
 
-    /// Whether the column is a drop: at least [`MIN_RAYS_PAST_THE_STEP`] rays
+    /// Whether rays confirm a crossing here: at least [`MIN_RAYS_PAST_THE_STEP`] rays
     /// read past the step's plane through it, more than returned short of it
     /// and stand in it together.
-    fn show_a_drop(self) -> bool {
-        self.past >= MIN_RAYS_PAST_THE_STEP && self.past > self.short + self.surfaces
+    fn confirm_crossing(self) -> bool {
+        self.majority(self.past)
+    }
+
+    fn confirm_hit(self) -> bool {
+        self.below >= MIN_RAYS_PAST_THE_STEP && self.below > self.short + self.level
+    }
+
+    fn majority(self, count: u32) -> bool {
+        count >= MIN_RAYS_PAST_THE_STEP && count > self.short + self.surfaces
     }
 }
 
@@ -1093,6 +1221,211 @@ mod tests {
         .unwrap()
     }
 
+    fn forward_image(near: usize, blank: usize, bad_rows: usize) -> DepthImage {
+        forward_with_limit(near, blank, bad_rows, 0.17)
+    }
+
+    fn forward_with_limit(near: usize, blank: usize, bad_rows: usize, minimum: f64) -> DepthImage {
+        use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
+        let rays = PixelRays::of(
+            &Pinhole::parse(&Intrinsics {
+                width: 8,
+                height: 8,
+                fx: 8.,
+                fy: 8.,
+                cx: 3.5,
+                cy: 3.5,
+                distortion_model: "none",
+                distortion: &[],
+            })
+            .unwrap(),
+        );
+        let mut pixels = Vec::new();
+        for row in 0..8 {
+            for col in 0..8 {
+                let sample: u16 = if row < 4 || col < blank || row >= 8 - bad_rows {
+                    0
+                } else if col < near {
+                    175
+                } else {
+                    (200.0 * 8.0 / (row as f64 - 3.5)).round() as u16
+                };
+                pixels.extend(sample.to_le_bytes());
+            }
+        }
+        DepthImage::read(
+            &pixels,
+            &rays,
+            0.001,
+            DepthModel::Z,
+            NonNegativeFinite::parse(minimum).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn front(x: f64) -> Transform {
+        Transform::new(
+            [x, 0., 0.2],
+            frame_tree::UnitQuaternion::parse([-0.5, 0.5, -0.5, 0.5]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn look(live: &mut LiveObstacles, image: DepthImage) -> bool {
+        live.insert_depth_frame(0, &image, PlanarPose::IDENTITY, front(0.1), past_the_map())
+            .unwrap();
+        live.obscured()
+    }
+
+    #[test]
+    fn a_missing_strip_requires_visible_support_and_clears_on_a_new_view() {
+        let mut live = LiveObstacles::new(
+            odom(),
+            bounds(),
+            heights(),
+            past_the_map(),
+            square(),
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        assert!(!look(&mut live, forward_image(0, 8, 0)));
+        assert!(!look(&mut live, forward_image(0, 0, 0)));
+        assert!(!look(&mut live, forward_image(0, 1, 0)));
+        assert!(!look(&mut live, forward_image(0, 0, 2)));
+        assert!(look(&mut live, forward_image(0, 5, 0)));
+        live.insert_depth_frame(
+            1,
+            &forward_image(0, 0, 0),
+            PlanarPose::IDENTITY,
+            front(0.1),
+            past_the_map(),
+        )
+        .unwrap();
+        assert!(live.obscured());
+        assert!(!look(&mut live, forward_image(0, 0, 0)));
+    }
+
+    #[test]
+    fn the_edge_respects_both_ranges_and_the_rounding_of_the_near_limit() {
+        let mut live = one_occupied_voxel();
+        live.clear();
+        live.obstacle_max_range_m = PositiveFinite::parse(0.15).unwrap();
+        look(&mut live, forward_image(8, 0, 0));
+        assert!(!look(&mut live, forward_image(0, 8, 0)));
+        assert!(live.retained.is_empty());
+        live.obstacle_max_range_m = past_the_map();
+        // Every 175 mm Z sample is farther than 175 mm along its ray.
+        live.insert_depth_frame(
+            0,
+            &forward_image(8, 0, 0),
+            PlanarPose::IDENTITY,
+            front(0.1),
+            PositiveFinite::parse(0.175).unwrap(),
+        )
+        .unwrap();
+        assert!(!look(&mut live, forward_image(0, 8, 0)));
+        assert!(live.retained.is_empty());
+        look(&mut live, forward_with_limit(8, 0, 0, 0.176));
+        assert!(live.retained.is_empty());
+        look(&mut live, forward_with_limit(8, 0, 0, 0.1754));
+        assert!(!live.retained.is_empty());
+    }
+
+    #[test]
+    fn a_partial_view_can_lose_a_near_obstacle_only_while_the_grid_holds_it() {
+        let mut live = one_occupied_voxel();
+        live.clear();
+        assert!(!look(&mut live, forward_image(8, 0, 0)));
+        assert!(!look(&mut live, forward_image(0, 5, 0)));
+        live.retained.clear();
+        assert!(look(&mut live, forward_image(0, 5, 0)));
+    }
+
+    #[test]
+    fn a_near_strip_has_one_voxel_of_margin_only_at_a_cut_off_end() {
+        let mut live = one_occupied_voxel();
+        // At 175 mm depth the outermost pixel centers lie 77 mm to either side.
+        for (near, blank, left, right) in [
+            (8, 0, true, true),
+            (7, 0, true, false),
+            (8, 1, false, true),
+            (7, 1, false, false),
+        ] {
+            live.clear();
+            look(&mut live, forward_image(near, blank, 0));
+            let marked = |y| {
+                live.retained
+                    .contains(&live.columns.cell_of([0.275, y]).unwrap())
+            };
+            assert_eq!((marked(0.125), marked(-0.125)), (left, right));
+            assert!(!marked(0.175) && !marked(-0.175));
+        }
+    }
+
+    #[test]
+    fn a_supported_near_return_survives_a_blank_frame_before_the_next_step() {
+        let mut live = one_occupied_voxel();
+        let base = PlanarPose::IDENTITY;
+        live.clear();
+        live.insert_depth_frame(
+            0,
+            &forward_image(8, 0, 0),
+            base,
+            front(-0.175),
+            past_the_map(),
+        )
+        .unwrap();
+        look(&mut live, forward_image(2, 0, 0));
+        look(&mut live, forward_image(8, 0, 2));
+        assert!(live.retained.is_empty());
+        look(&mut live, forward_image(8, 0, 0));
+        assert!(look(&mut live, forward_image(0, 8, 0)));
+        let mut shifted = bounds();
+        shifted.min[0] += 0.25;
+        shifted.max[0] += 0.25;
+        let mut live = live.recentered(shifted).unwrap();
+        assert!(live.obscured());
+        let column = live.columns.cell_of([0.275, 0.01]).unwrap();
+        assert!(lethal_columns(&live).contains(&(column.x(), column.y())));
+        live.clear();
+        assert!(lethal_columns(&live).is_empty());
+        assert!(!live.obscured());
+        assert!(!look(&mut live, forward_image(0, 8, 0)));
+    }
+
+    #[test]
+    fn a_near_streak_in_one_row_of_a_far_wall_has_no_support() {
+        use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole, PixelRays};
+        let rays = PixelRays::of(
+            &Pinhole::parse(&Intrinsics {
+                width: 80,
+                height: 60,
+                fx: 100.,
+                fy: 100.,
+                cx: 39.5,
+                cy: 29.5,
+                distortion_model: "none",
+                distortion: &[],
+            })
+            .unwrap(),
+        );
+        let mut live = one_occupied_voxel();
+        live.clear();
+        let mut samples = vec![300_u16; 80 * 60];
+        samples[59 * 80 + 37..59 * 80 + 43].fill(175);
+        let data: Vec<_> = samples.into_iter().flat_map(u16::to_le_bytes).collect();
+        let image = DepthImage::read(
+            &data,
+            &rays,
+            0.001,
+            DepthModel::Z,
+            NonNegativeFinite::parse(0.17).unwrap(),
+        )
+        .unwrap();
+        look(&mut live, image);
+        assert!(live.retained.is_empty());
+    }
+
     /// The live obstacles of one occupied voxel, in the band, over the
     /// column from (0, 0) to (0.05, 0.05), seen from straight above.
     fn one_occupied_voxel() -> LiveObstacles {
@@ -1109,7 +1442,7 @@ mod tests {
         let sensor_on_base = Transform::new([5.025, 0.025, 1.0], UnitQuaternion::IDENTITY).unwrap();
         live.insert_depth_frame(
             0,
-            &[[0.0, 0.0, -0.7]],
+            &vec![[0.0, 0.0, -0.7]].into(),
             away,
             sensor_on_base,
             PositiveFinite::parse(5.0).unwrap(),
@@ -1259,7 +1592,7 @@ mod tests {
     /// The obstacle layer of `live` over a grid of `geometry`, the map placed at
     /// `grid_from_map`, by the plainest reading of the module's rule: each known voxel
     /// read on its own, its column gathered into a set of the known columns and, for an
-    /// occupied voxel in the band, into a set of the marked columns with the drops; then
+    /// occupied voxel in the band, into a set of marked columns with the retained cells. Then
     /// each known column's cells free and each marked column's lethal, each column's square
     /// placed corner by corner through the pose, its cells collected
     /// ([`cells_overlapping_collected`]).
@@ -1269,7 +1602,7 @@ mod tests {
         geometry: GridGeometry,
     ) -> Result<CostGrid, PlacementNotFinite> {
         let mut known_columns = BTreeSet::new();
-        let mut marked_columns = live.drops.clone();
+        let mut marked_columns = live.retained.clone();
         for key in live.map.known() {
             let [x, y, z] = live.map.center(key);
             let column = live
@@ -1405,14 +1738,14 @@ mod tests {
             let points: Vec<[f32; 3]> = (0..tc.draw(gs::integers::<usize>().max_value(120)))
                 .map(|_| spot.map(|at| (at + between(tc, -spread, spread)) as f32))
                 .collect();
-            live.insert_depth_frame(0, &points, base, sensor_on_base, past_the_map())
+            live.insert_depth_frame(0, &points.into(), base, sensor_on_base, past_the_map())
                 .unwrap();
         }
         let columns = live.columns();
         for _ in 0..tc.draw(gs::integers::<usize>().max_value(6)) {
             let x = tc.draw(gs::integers::<u32>().max_value(columns.size_x() - 1));
             let y = tc.draw(gs::integers::<u32>().max_value(columns.size_y() - 1));
-            live.drops.insert(columns.cell(x, y).unwrap());
+            live.retained.insert(columns.cell(x, y).unwrap());
         }
         live
     }
@@ -1504,7 +1837,7 @@ mod tests {
         let refused = live
             .insert_depth_frame(
                 1,
-                &[[0.0, 0.0, -0.7]],
+                &vec![[0.0, 0.0, -0.7]].into(),
                 away,
                 elsewhere,
                 PositiveFinite::parse(5.0).unwrap(),
@@ -1545,12 +1878,13 @@ mod tests {
         let sensor_on_base = Transform::new([5.01, 0.04, 1.0], UnitQuaternion::IDENTITY).unwrap();
         live.insert_depth_frame(
             0,
-            &[
+            &vec![
                 [0.0, 0.0, -0.925],
                 [0.0, 0.0, -0.9],
                 [0.0, 0.0, -0.5],
                 [0.0, 0.0, -0.475],
-            ],
+            ]
+            .into(),
             away,
             sensor_on_base,
             PositiveFinite::parse(5.0).unwrap(),
@@ -1721,8 +2055,9 @@ mod tests {
                 past,
                 short,
                 surfaces,
+                ..Default::default()
             }
-            .show_a_drop()
+            .confirm_crossing()
         };
         assert!(!votes(2, 0, 0) && !votes(3, 3, 0) && !votes(5, 0, 5) && !votes(4, 2, 2));
         assert!(votes(3, 0, 0) && votes(3, 2, 0) && votes(5, 2, 2) && votes(9, 0, 8));
@@ -1735,7 +2070,7 @@ mod tests {
             FloorVotes {
                 past: 2,
                 short: 1,
-                surfaces: 0
+                ..Default::default()
             }
         );
     }
@@ -1912,8 +2247,14 @@ mod tests {
         let away = PlanarPose::new(-5.0, 0.0, 0.0).unwrap();
         let [x, y, z] = sensor;
         let sensor_on_base = Transform::new([x + 5.0, y, z], UnitQuaternion::IDENTITY).unwrap();
-        live.insert_depth_frame(0, points, away, sensor_on_base, past_the_map())
-            .unwrap();
+        live.insert_depth_frame(
+            0,
+            &points.to_vec().into(),
+            away,
+            sensor_on_base,
+            past_the_map(),
+        )
+        .unwrap();
         live
     }
 
@@ -1948,7 +2289,7 @@ mod tests {
     // Rays vote for a drop only where their readings lie within the obstacle range by
     // their distance in the plane: three returns of a floor 0.325 m down, 1 m from a sensor
     // 0.3 m up in the plane and 1.18 m in 3-D, read past the step's plane where their line
-    // crosses the floor's plane, column (12, 20), and mark a drop there with a range of 1 m,
+    // crosses the floor's plane, column (12, 20), and at the hit, (22, 20),
     // and none with a range a nanometer shorter.
     #[test]
     fn rays_vote_for_a_drop_only_within_the_obstacle_range_in_the_plane() {
@@ -1956,7 +2297,7 @@ mod tests {
         let lower_floor = [[1.0, 0.0, -0.625]; 3];
         assert_eq!(
             lethal_columns(&seen_within(1.0, sensor, &lower_floor)),
-            vec![(12, 20)]
+            vec![(12, 20), (22, 20)]
         );
         assert_eq!(
             lethal_columns(&seen_within(1.0 - 1e-9, sensor, &lower_floor)),
@@ -1964,10 +2305,100 @@ mod tests {
         );
     }
 
-    /// The drops that `readings` of a sensor at `origin` show in `live`, their votes
-    /// counted in an ordered map: the columns through whose floor at least three readings
-    /// within the obstacle range read past the step's plane, more than read short of it and
-    /// stand in it.
+    #[test]
+    fn isolated_lower_returns_need_a_confirmed_crossing_and_their_own_majority() {
+        let sensor = [-0.875, 0.025, 0.3];
+        let down = [1.0, 0.0, -0.625];
+        let across = [1.5, 0.0, -0.9375];
+        let floor = [1.0, 0.0, -0.3];
+        let lip = [0.48, 0.0, -0.3];
+        let marks = |points: &[[f32; 3]]| lethal_columns(&seen_within(2.0, sensor, points));
+        assert_eq!(marks(&[down, down, across]), [(12, 20)]);
+        assert_eq!(marks(&[down, down, down, floor, floor, floor]), [(12, 20)]);
+        assert!(marks(&[down, down, down, lip, lip, lip]).is_empty());
+        assert_eq!(marks(&[down, down, down]), [(12, 20), (22, 20)]);
+    }
+
+    #[test]
+    fn a_measured_wall_needs_three_hits_beside_a_confirmed_lower_surface() {
+        let sensor = [-0.875, 0.025, 0.3];
+        let marks = |count| {
+            // All low rays cross the floor at the same point.
+            let mut points = vec![[1.0, 0.0, -0.625]; 3];
+            points.extend([[1.05, 0.0, -0.3]; 3]);
+            points.extend([[1.10, 0.0, -0.3]; 3]);
+            points.extend([[1.10, 0.0, -0.6875]; 3]);
+            points.extend(std::iter::repeat_n([1.05, 0.0, -0.65625], count));
+            lethal_columns(&seen_within(2.0, sensor, &points))
+        };
+        assert_eq!(marks(2), [(12, 20), (22, 20)]);
+        assert_eq!(marks(3), [(12, 20), (22, 20), (23, 20)]);
+    }
+
+    #[test]
+    fn a_hit_in_the_crossing_column_can_support_a_wall() {
+        let sensor = [-0.875, 0.025, 0.8];
+        let mut points = vec![[0.11, 0.0, -1.0]; 3];
+        points.extend([[0.15, 0.0, -0.8]; 3]);
+        points.extend([[0.15, 0.0, -1.25]; 3]);
+        assert_eq!(
+            lethal_columns(&seen_within(2.0, sensor, &points)),
+            [(4, 20), (5, 20)]
+        );
+    }
+
+    #[test]
+    fn upper_wall_returns_do_not_hide_a_measured_drop_in_the_same_column() {
+        let marks = |z| {
+            let mut points = vec![[1.0, 0.0, -0.625]; 3];
+            points.extend([[1.0, 0.0, z]; 3]);
+            lethal_columns(&seen_within(2.0, [-0.875, 0.025, 0.3], &points))
+        };
+        assert_eq!(marks(-0.375), [(12, 20), (22, 20)]);
+        assert_eq!(marks(-0.31), [(12, 20)]);
+    }
+
+    #[test]
+    fn a_wall_can_run_across_the_view() {
+        let mut points = vec![[1.0, 0.0, -0.625]; 3];
+        points.extend([[1.0, 0.05, -0.625]; 3]);
+        points.extend([[1.0, 0.05, -0.3]; 3]);
+        assert_eq!(
+            lethal_columns(&seen_within(2.0, [-0.875, 0.025, 0.3], &points)),
+            [(12, 20), (22, 20), (22, 21)]
+        );
+    }
+
+    #[test]
+    fn upper_wall_readings_need_an_unbroken_connection_to_a_drop() {
+        let marks =
+            |points: &[[f32; 3]]| lethal_columns(&seen_within(2.0, [-0.875, 0.025, 0.3], points));
+        let mut points = vec![[0.675, 0.0, -0.375]; 3];
+        points.extend([[0.7375, 0.0, -0.375]; 3]);
+        assert!(marks(&points).is_empty());
+        points.extend([[1.0, 0.0, -0.625]; 3]);
+        assert_eq!(marks(&points), [(12, 20), (13, 20), (14, 20), (22, 20)]);
+        points.push([0.54, 0.0, -0.3]);
+        assert_eq!(marks(&points), [(12, 20), (22, 20)]);
+    }
+
+    #[test]
+    fn an_upper_wall_can_hide_the_bottom_until_a_landing_is_visible() {
+        let marks =
+            |points: &[[f32; 3]]| lethal_columns(&seen_within(2.0, [-0.875, 0.025, 0.3], points));
+        let wall = [1., 0., -0.375];
+        let top = [1., 0., -0.3];
+        let mut points = vec![top, top, top, wall, wall];
+        assert!(marks(&points).is_empty());
+        points.push(wall);
+        assert_eq!(marks(&points), [(18, 20)]);
+        points.push([1.05, 0., -0.375]);
+        assert_eq!(marks(&points), [(18, 20)]);
+        points.push([0.9, 0., -0.375]);
+        assert!(marks(&points).is_empty());
+    }
+
+    /// Count crossings and lower hits in separate passes over an ordered map.
     fn drops_by_ordered_votes(
         live: &LiveObstacles,
         origin: [f64; 3],
@@ -1975,13 +2406,30 @@ mod tests {
     ) -> BTreeSet<Cell> {
         let step_z = live.heights.step_plane_z();
         let mut votes: BTreeMap<Cell, FloorVotes> = BTreeMap::new();
+        let mut walls = Vec::new();
         let within_range = readings
             .iter()
             .filter(|&&reading| live.within_obstacle_range(origin, reading));
         for &reading in within_range {
-            if let Some(cell) = surface_at(reading, step_z).and_then(|at| live.columns.cell_of(at))
+            if let Reading::Return([x, y, z]) = reading
+                && z >= step_z
+                && let Some(cell) = live.columns.cell_of([x, y])
             {
-                votes.entry(cell).or_default().surfaces += 1;
+                let v = votes.entry(cell).or_default();
+                v.surfaces += 1;
+                if z >= -live.columns.resolution_m() / 2. {
+                    v.level += 1;
+                }
+            }
+            if let Reading::Return(end) = reading
+                && (step_z..-live.columns.resolution_m() / 2.).contains(&end[2])
+                && let Some((at, FloorRead::Past)) = read_through_floor(origin, reading, 0.)
+                && let Some(cell) = live.columns.cell_of(at)
+            {
+                if let Some(hit) = live.columns.cell_of([end[0], end[1]]) {
+                    walls.push((cell, hit));
+                }
+                votes.entry(cell).or_default().shallow += 1;
             }
             if let Some((crossing, read)) = read_through_floor(origin, reading, step_z)
                 && let Some(cell) = live.columns.cell_of(crossing)
@@ -1989,11 +2437,74 @@ mod tests {
                 votes.entry(cell).or_default().count(read);
             }
         }
-        votes
+        let mut drops: BTreeSet<_> = votes
+            .iter()
+            .filter(|(_, votes)| votes.confirm_crossing())
+            .map(|(&cell, _)| cell)
+            .collect();
+        let mut hits = BTreeMap::new();
+        for &reading in readings {
+            let Reading::Return([x, y, z]) = reading else {
+                continue;
+            };
+            if z >= step_z || !live.within_obstacle_range(origin, reading) {
+                continue;
+            }
+            if let Some((at, FloorRead::Past)) = read_through_floor(origin, reading, step_z)
+                && let Some(lip) = live.columns.cell_of(at)
+                && drops.contains(&lip)
+                && let Some(bottom) = live.columns.cell_of([x, y])
+            {
+                *hits.entry(bottom).or_insert(0u32) += 1;
+            }
+        }
+        for (&bottom, &count) in &hits {
+            let evidence = votes.get(&bottom).copied().unwrap_or_default();
+            if count >= 3 && count > evidence.short + evidence.level {
+                drops.insert(bottom);
+            }
+        }
+        for (cell, hit) in walls {
+            let between =
+                |v: u32, h: u32, c: u32| v.abs_diff(h) <= 2 && (h.min(c)..=h.max(c)).contains(&v);
+            let landing = votes.iter().any(|(&other, v)| {
+                other != hit
+                    && v.level < v.surfaces
+                    && between(other.x(), hit.x(), cell.x())
+                    && between(other.y(), hit.y(), cell.y())
+            });
+            if votes[&hit].level >= 3 && !landing {
+                let v = votes.get_mut(&cell).unwrap();
+                v.wall += 1;
+                if v.surfaces == 0 && v.wall >= 3 && v.wall > v.short {
+                    drops.insert(cell);
+                }
+            }
+        }
+        let touches = |cell: Cell, drops: &BTreeSet<Cell>| {
+            drops
+                .iter()
+                .any(|d| cell.x().abs_diff(d.x()) + cell.y().abs_diff(d.y()) == 1)
+        };
+        loop {
+            let count = drops.len();
+            for (&cell, v) in &votes {
+                if v.surfaces == 0 && v.shallow >= 3 && v.shallow > v.short && touches(cell, &drops)
+                {
+                    drops.insert(cell);
+                }
+            }
+            if drops.len() == count {
+                break;
+            }
+        }
+        let edge: Vec<_> = hits
             .into_iter()
-            .filter(|(_, votes)| votes.show_a_drop())
+            .filter(|&(cell, count)| count >= 3 && touches(cell, &drops))
             .map(|(cell, _)| cell)
-            .collect()
+            .collect();
+        drops.extend(edge);
+        drops
     }
 
     /// Each coordinate of `points` as its bits.
@@ -2071,7 +2582,7 @@ mod tests {
                 .filter(|&center| !live.footprint.outline_holds(base.apply_inverse(center))),
         );
         live.insert(0, &points, &on_base, sensor, base, max_range_m);
-        assert_eq!(live.drops, drops);
+        assert_eq!(live.retained, drops);
         assert_eq!(bits(&live.newest_points[0]), bits(&newest_points));
     }
 }

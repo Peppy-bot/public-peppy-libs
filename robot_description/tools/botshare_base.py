@@ -81,6 +81,10 @@ URDF_HEADER = f"""<!--
 
   What it changes in upstream's expansion:
   - the robot's name, {MODEL};
+  - the chassis box spans the fixed equipment in plan, from the rear ToF
+    sensor to the E-stop and across the chassis. Its horizontal limits are
+    those of the visual meshes rounded outward to the millimeter. The
+    vertical limits keep the chassis clear of the casters;
   - upstream's comments and <gazebo> elements are left out;
   - camera_link and camera_optical_frame are left out: the legacy IMX708
     camera, which the 2.0 base does not carry;
@@ -189,6 +193,9 @@ def sensor_ranges(package: Path) -> tuple[Range, Range]:
 def adapted(root: ET.Element, depth: Range, scan: Range) -> ET.Element:
     """Upstream's URDF with the changes URDF_HEADER lists."""
     root.set("name", MODEL)
+    chassis = one(root, "link", "base_link").find("collision")
+    chassis.find("origin").set("xyz", "0.012 0 0.077")
+    chassis.find("geometry/box").set("size", "0.824 0.582 0.240")
     for gazebo in root.findall("gazebo"):
         root.remove(gazebo)
     for link in LEGACY_CAMERA["links"]:

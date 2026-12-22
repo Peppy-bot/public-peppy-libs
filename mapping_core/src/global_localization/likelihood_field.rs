@@ -103,7 +103,7 @@ use std::f64::consts::PI;
 pub(crate) struct LikelihoodField {
     pub z_hit: f64,
     pub z_rand: f64,
-    pub sigma_hit: f64,
+    pub z_hit_denom: f64,
     /// 2 or more.
     pub max_beams: usize,
     pub laser_min_range: f64,
@@ -178,12 +178,14 @@ impl LikelihoodField {
     }
 
     /// `sensorFunction`: each particle's weight grown by its likelihood of `data` in `map`,
-    /// and the sum of the weights.
-    pub fn weigh(&self, map: &Map, data: &LaserData, samples: &mut [Sample]) -> f64 {
-        let z_hit_denom = 2.0 * self.sigma_hit * self.sigma_hit;
+    /// and the sum of the weights, if finite and the scan distinguishes particles.
+    /// Resampling when every likelihood is identical can concentrate a cloud by chance.
+    pub fn weigh(&self, map: &Map, data: &LaserData, samples: &mut [Sample]) -> Option<f64> {
         let z_rand_mult = 1.0 / data.range_max;
         let step = (data.beams.len().saturating_sub(1) / (self.max_beams - 1)).max(1);
         let mut total_weight = 0.0;
+        let mut first = None;
+        let mut contrast = false;
         for sample in samples {
             let mut p = 1.0;
             for (index, beam) in data.beams.iter().enumerate().step_by(step) {
@@ -198,14 +200,17 @@ impl LikelihoodField {
                 let hit_y = pose.y + beam.reading * (pose.yaw + bearing).sin();
                 let z = map.occupied_distance_at(hit_x, hit_y);
                 let mut pz = 0.0;
-                pz += self.z_hit * (-(z * z) / z_hit_denom).exp();
+                pz += self.z_hit * (-(z * z) / self.z_hit_denom).exp();
                 pz += self.z_rand * z_rand_mult;
                 p += pz * pz * pz;
+            }
+            if sample.weight > 0.0 {
+                contrast |= *first.get_or_insert(p) != p;
             }
             sample.weight *= p;
             total_weight += sample.weight;
         }
-        total_weight
+        (contrast && total_weight.is_finite()).then_some(total_weight)
     }
 }
 
@@ -220,7 +225,7 @@ mod tests {
         LikelihoodField {
             z_hit: 0.5,
             z_rand: 0.5,
-            sigma_hit: 0.2,
+            z_hit_denom: 2.0 * 0.2 * 0.2,
             max_beams,
             laser_min_range,
             laser_max_range,
@@ -246,7 +251,8 @@ mod tests {
             .collect();
         let total = field.weigh(map, &field.laser_data(scan), &mut samples);
         let weights: Vec<f64> = samples.iter().map(|sample| sample.weight).collect();
-        assert_eq!(total, weights.iter().sum::<f64>());
+        let varied = weights.iter().any(|w| *w != weights[0]);
+        assert_eq!(total, varied.then(|| weights.iter().sum::<f64>()));
         weights
     }
 

@@ -7,7 +7,7 @@
 //! none, recentered obstacles keep the drop and a clear leaves it out of the grid; a lone
 //! wrong far reading in each frame marks no cell, nor do a fiftieth of a forward camera's
 //! readings wrong and far before a box, spread evenly over each frame, and wrong far
-//! readings placed at random mark a cell only where three of one frame cross its floor; a
+//! readings placed at random need three crossings or three hits through confirmed crossings; a
 //! base that sees its own deck as it drives and turns marks no cell; the footprint's
 //! clearing leaves no occupied cell under it and every cell of a saved grid; a laser scan
 //! marks each hit where the sensor stood at its ray's time, a ray that met nothing marking
@@ -230,7 +230,7 @@ fn a_table_above_the_band_marks_only_its_legs_and_the_floor_none(tc: TestCase) {
     let sensor = sensor_at(SENSOR, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         away(),
         on_base(away(), &sensor),
         range(),
@@ -329,7 +329,7 @@ fn a_step_down_deeper_than_the_limit_marks_where_the_rays_cross_the_floor_and_a_
     let sensor = sensor_at(sensor_position, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         away(),
         on_base(away(), &sensor),
         range(),
@@ -401,7 +401,7 @@ fn a_box_before_a_drop() -> LiveObstacles {
     let sensor = sensor_at(sensor_position, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         away(),
         on_base(away(), &sensor),
         range(),
@@ -417,6 +417,20 @@ fn drop_columns(live: &LiveObstacles) -> BTreeSet<(u32, u32)> {
         .into_iter()
         .filter(|&(x, _)| columns.origin()[0] + f64::from(x) * VOXEL_M >= DROP_EDGE.edge_x)
         .collect()
+}
+
+#[test]
+fn an_explicit_clear_removes_both_a_drop_and_a_box() {
+    let mut live = a_box_before_a_drop();
+    let edge = live.columns().cell_of([DROP_EDGE.edge_x, 0.0]).unwrap();
+    let (drops, obstacle): (BTreeSet<_>, BTreeSet<_>) = lethal_cells(&layer(&live))
+        .into_iter()
+        .partition(|&(x, _)| x >= edge.x());
+    assert!(!drops.is_empty());
+    assert!(rim(live.columns(), BOX).is_subset(&obstacle));
+
+    live.clear();
+    assert!(lethal_cells(&layer(&live)).is_empty());
 }
 
 // An overhead sensor sees a box in the band and, beyond an edge, a floor 0.2 m down, past a
@@ -564,7 +578,7 @@ fn a_turned_or_finer_grid_marks_every_cell_under_a_wall_and_knows_the_seen_floor
     let sensor = sensor_at(SENSOR, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         away(),
         on_base(away(), &sensor),
         range(),
@@ -767,7 +781,7 @@ fn drive_toward(
             let base = base_at(base_x);
             live.insert_depth_frame(
                 0,
-                &seen_from(&sensor, &points),
+                &seen_from(&sensor, &points).into(),
                 base,
                 on_base(base, &sensor),
                 range(),
@@ -849,7 +863,7 @@ fn a_cleared_footprint_holds_no_drop() {
     let base_x = DRIVE_EDGE_X + 0.4;
     let base = base_at(base_x);
     let sensor = sensor_at(camera_at(base_x), 0.0);
-    live.insert_depth_frame(0, &[], base, on_base(base, &sensor), range())
+    live.insert_depth_frame(0, &vec![].into(), base, on_base(base, &sensor), range())
         .expect("the live obstacles' one source");
     let lethal = lethal_cells(&layer(&live));
     let geometry = live.columns();
@@ -965,7 +979,7 @@ fn a_lone_wrong_far_reading_in_each_frame_marks_no_cell(tc: TestCase) {
         let base = base_at(base_x);
         live.insert_depth_frame(
             0,
-            &seen_from(&sensor, &points),
+            &seen_from(&sensor, &points).into(),
             base,
             on_base(base, &sensor),
             range(),
@@ -1063,7 +1077,7 @@ fn wrong_far_readings_among_a_forward_cameras_rays_mark_no_drop() {
         let sensor = sensor_at(camera, 0.0);
         live.insert_depth_frame(
             0,
-            &seen_from(&sensor, &points),
+            &seen_from(&sensor, &points).into(),
             base_at(base_x),
             on_base(base_at(base_x), &sensor),
             range(),
@@ -1078,41 +1092,41 @@ fn wrong_far_readings_among_a_forward_cameras_rays_mark_no_drop() {
     }
 }
 
-/// The columns of `geometry` that at least three of `crossings` lie within `rounding_m` of,
-/// each crossing counted once in a column.
-fn columns_crossed_by_three(
+/// A rounded point can land on either side of a cell boundary.
+fn possible_columns(
     geometry: GridGeometry,
-    crossings: &[[f64; 2]],
+    [x, y]: [f64; 2],
     rounding_m: f64,
 ) -> BTreeSet<(u32, u32)> {
-    let crossings_per_column = crossings
-        .iter()
-        .flat_map(|&[x, y]| {
-            [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]]
-                .into_iter()
-                .filter_map(|[sx, sy]| geometry.cell_of([x + sx * rounding_m, y + sy * rounding_m]))
-                .map(|cell| (cell.x(), cell.y()))
-                .collect::<BTreeSet<_>>()
-        })
+    [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]]
+        .into_iter()
+        .filter_map(|[sx, sy]| geometry.cell_of([x + sx * rounding_m, y + sy * rounding_m]))
+        .map(|cell| (cell.x(), cell.y()))
+        .collect()
+}
+
+fn columns_with_three(
+    geometry: GridGeometry,
+    points: impl Iterator<Item = [f64; 2]>,
+    rounding_m: f64,
+) -> BTreeSet<(u32, u32)> {
+    let counts = points
+        .flat_map(|point| possible_columns(geometry, point, rounding_m))
         .fold(BTreeMap::new(), |mut counts, column| {
             *counts.entry(column).or_insert(0_u32) += 1;
             counts
         });
-    crossings_per_column
+    counts
         .into_iter()
         .filter(|&(_, count)| count >= 3)
         .map(|(column, _)| column)
         .collect()
 }
 
-// The forward camera, the base at drawn places before a box in the band on a flat floor,
-// reads a drawn share of its rays wrong and far, each at a depth drawn from where its line
-// crosses the floor's plane out to the range, below the floor where the box hides it as
-// where it shows, the wrong rays placed at random: a cell off the box marks only in a
-// column where at least three wrong rays of one frame cross the floor's plane, so one or
-// two wrong far readings through a column mark none wherever they fall.
+// A drop on flat floor needs three wrong readings in one frame at the crossing
+// or three below-step hits in that column through qualified crossings of that frame.
 #[hegel::test(test_cases = 50)]
-fn drawn_wrong_far_readings_mark_a_drop_only_where_three_of_one_frame_cross(tc: TestCase) {
+fn drawn_wrong_far_readings_need_three_crossings_or_three_confirmed_hits(tc: TestCase) {
     // How far from a column a crossing of the floor's plane may lie and count as crossing
     // it, in meters: a reading just past the step at the range moves its crossing by up to
     // 0.3 x 5 / 0.4^2, 9.4 times its height's single-precision rounding there, 2.4e-7 m.
@@ -1130,7 +1144,7 @@ fn drawn_wrong_far_readings_mark_a_drop_only_where_three_of_one_frame_cross(tc: 
     let columns = live.columns();
     let box_cells = cells_under(columns, FLAT_DRIVE_BOX[0], FLAT_DRIVE_BOX[1]);
     let wrong_share = tc.draw(gs::floats().min_value(0.0).max_value(1.0));
-    let mut crossed_by_three = BTreeSet::new();
+    let mut possible_drops = BTreeSet::new();
     for frame in 0..tc.draw(gs::integers::<u32>().min_value(1).max_value(5)) {
         let base_x = tc.draw(gs::floats().min_value(-0.5).max_value(0.5));
         let camera = camera_at(base_x);
@@ -1156,29 +1170,34 @@ fn drawn_wrong_far_readings_mark_a_drop_only_where_three_of_one_frame_cross(tc: 
             })
             .collect();
         let points: Vec<[f64; 3]> = readings.iter().map(|&(point, _)| point).collect();
-        let crossings: Vec<[f64; 2]> = readings.iter().filter_map(|&(_, at)| at).collect();
         let sensor = sensor_at(camera, 0.0);
         live.insert_depth_frame(
             0,
-            &seen_from(&sensor, &points),
+            &seen_from(&sensor, &points).into(),
             base_at(base_x),
             on_base(base_at(base_x), &sensor),
             range(),
         )
         .expect("the live obstacles' one source");
-        crossed_by_three.extend(columns_crossed_by_three(
-            columns,
-            &crossings,
-            CROSSING_ROUNDING_M,
-        ));
+        let deep = readings.iter().filter_map(|&([x, y, z], crossing)| {
+            let crossing = crossing?;
+            (z < -heights().max_step_down_m() + CROSSING_ROUNDING_M).then_some(([x, y], crossing))
+        });
+        let crossings =
+            columns_with_three(columns, deep.clone().map(|(_, at)| at), CROSSING_ROUNDING_M);
+        let hits = deep.filter_map(|(hit, at)| {
+            let cells = possible_columns(columns, at, CROSSING_ROUNDING_M);
+            (!cells.is_disjoint(&crossings)).then_some(hit)
+        });
+        possible_drops.extend(columns_with_three(columns, hits, CROSSING_ROUNDING_M));
+        possible_drops.extend(crossings);
         let unexplained: Vec<_> = lethal_cells(&layer(&live))
             .into_iter()
-            .filter(|cell| !box_cells.contains(cell) && !crossed_by_three.contains(cell))
+            .filter(|cell| !box_cells.contains(cell) && !possible_drops.contains(cell))
             .collect();
         assert!(
             unexplained.is_empty(),
-            "frame {frame} marks {unexplained:?} off the box, where no three wrong rays of \
-             one frame cross the floor's plane"
+            "frame {frame} marks {unexplained:?} off the box without three matching readings"
         );
     }
 }
@@ -1202,8 +1221,14 @@ fn a_cleared_obstacle_is_marked_again_by_the_next_frame() {
     )
     .expect("whole voxels");
     let insert = |live: &mut LiveObstacles, points: &[[f32; 3]], base: PlanarPose| {
-        live.insert_depth_frame(0, points, base, on_base(base, &sensor), range())
-            .expect("the live obstacles' one source")
+        live.insert_depth_frame(
+            0,
+            &points.to_vec().into(),
+            base,
+            on_base(base, &sensor),
+            range(),
+        )
+        .expect("the live obstacles' one source")
     };
     for _ in 0..10 {
         insert(&mut live, &frame, away());
@@ -1284,7 +1309,7 @@ fn a_base_that_sees_its_own_deck_as_it_drives_and_turns_marks_no_cell(tc: TestCa
             .collect();
         live.insert_depth_frame(
             0,
-            &seen_from(&sensor, &seen),
+            &seen_from(&sensor, &seen).into(),
             base,
             on_base(base, &sensor),
             range(),
@@ -1337,7 +1362,7 @@ fn the_footprint_clearing_leaves_no_occupied_cell_under_it_and_every_saved_cell(
     let sensor = sensor_at(SENSOR, 0.0);
     live.insert_depth_frame(
         0,
-        &seen_from(&sensor, &points),
+        &seen_from(&sensor, &points).into(),
         base,
         on_base(base, &sensor),
         range(),
