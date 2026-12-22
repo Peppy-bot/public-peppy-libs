@@ -123,7 +123,10 @@ voxel holds a log-odds of occupancy in single precision, updated as OctoMap upda
 a hit adds `logit(0.7)`, a miss adds `logit(0.4)`, and the sum is clamped between
 `logit(0.1192)` and `logit(0.971)`. A voxel at or above even odds is occupied, a voxel
 below them free. A voxel that no ray has reached is unknown and holds nothing to collide
-with.
+with. `occupy_unknown` takes to the highest log-odds each unknown voxel that a caller's
+test of its key takes, x slowest and z fastest, and answers how many it marked, so a
+distance field of the map holds space no ray has reached; every voxel a ray has reached
+keeps what it holds.
 
 ## A scan
 
@@ -265,7 +268,9 @@ as touching, since GJK measures a face that touches a voxel's face as a gap of r
 takes the lowest log-odds, as a clip point's voxel does, so the map holds nothing where
 the object stands. `occupy_intersecting` takes the same voxels to the highest log-odds,
 so a distance field of the map holds the object, as MoveIt's CHOMP holds each object of
-its world in its field. A primitive is measured against each voxel whose box meets its
+its world in its field. `forget_intersecting` makes the same voxels unknown, as no ray
+had reached them, so the free space an object's cut-out made does not outlast the object.
+A primitive is measured against each voxel whose box meets its
 bounds, faces included, by GJK. A mesh is measured by its surface: a voxel near one of its
 triangles' bounds is touched when the triangle touches it, and every other voxel lies
 wholly inside the mesh or wholly outside it, as does each region of them joined by their
