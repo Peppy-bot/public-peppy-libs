@@ -142,13 +142,14 @@ The pose of an entry of `objects` may be `{ furnish: <rule>, stations:
 out in the room together with every other such piece, in one call of its
 solver. The rule is an object with one key:
 
-- `{ against_wall: { on_wall } }`: the back of the piece, the side opposite
-  its front, against the wall whose id `on_wall` gives, or against any wall
-  when `on_wall` is left out;
-- `{ in_corner: {} }`: the back against one wall and one side against
-  another wall that meets it;
-- `{ free: { near: [x, y] } }`: walkway room on every side, nearest the
-  point `near` when it is given;
+- `{ against_wall: { on_wall } }` or `{ against_wall: { room } }`: the back
+  of the piece, the side opposite its front, against the wall whose id
+  `on_wall` gives, against any wall of the room `room`, or against any wall
+  when both are left out;
+- `{ in_corner: { room } }`: the back against one wall and one side against
+  another wall that meets it, in the room `room` when it is given;
+- `{ free: { near: [x, y], room } }`: walkway room on every side, nearest the
+  point `near` when it is given, in the room `room` when it is given;
 - `{ beside: { object, gap_m } }`: against the same wall as `object`, side
   by side with it at a gap of `gap_m` metres, at least 0;
 - `{ facing: { object, distance_m } }`: front to front with `object`,
@@ -159,8 +160,9 @@ solver. The rule is an object with one key:
   `sides` lists one or more sides of the frame of `object`, `+x`, `-x`, `+y`
   and `-y`, none twice.
 
-The `object` of `beside`, `facing` and `at_side` is another object of the
-pattern whose pose is `furnish`, `beside` names a piece whose rule is
+A `room` is the name of a room of a scene of several rooms, as the walls of
+the scene name it. The `object` of `beside`, `facing` and `at_side` is
+another object of the pattern whose pose is `furnish`, `beside` names a piece whose rule is
 `against_wall` or `in_corner`, and the rules name each other in no cycle. A
 station is the room that a robot needs to work a work surface of the piece
 from one of its sides: `{ landmark, side, robot }` for a robot of the
