@@ -38,21 +38,26 @@ pub(crate) fn furnish_path() -> SitePath {
 }
 
 /// Where the solver puts a piece in the room. Written as an object with one
-/// key that names the rule: `{ against_wall: { on_wall } }` (`on_wall`
-/// optional), `{ in_corner: {} }`, `{ free: { near } }` (`near` optional),
+/// key that names the rule: `{ against_wall: { on_wall } }` or
+/// `{ against_wall: { room } }` (each optional), `{ in_corner: { room } }`
+/// (`room` optional), `{ free: { near, room } }` (each optional),
 /// `{ beside: { object, gap_m } }`, `{ facing: { object, distance_m } }` or
 /// `{ at_side: { object, sides, gap_m } }`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FurnishRule {
-    /// The back of the piece, the side opposite its front, against a wall:
-    /// the wall whose id `on_wall` gives, or any wall.
-    AgainstWall { on_wall: Option<Name> },
+    /// The back of the piece, the side opposite its front, against a wall.
+    AgainstWall { wall: WallChoice },
     /// The back of the piece against one wall and one of its sides against
-    /// another wall that meets it.
-    InCorner,
+    /// another wall that meets it, in the room `room` of a scene of several
+    /// rooms when it is given.
+    InCorner { room: Option<Name> },
     /// Walkway room on every side of the piece, nearest the point `near`
-    /// (x and y in the world frame, metres) when it is given.
-    Free { near: Option<[f64; 2]> },
+    /// (x and y in the world frame, metres) when it is given, in the room
+    /// `room` of a scene of several rooms when it is given.
+    Free {
+        near: Option<[f64; 2]>,
+        room: Option<Name>,
+    },
     /// Against the same wall as `object`, a piece whose rule is
     /// `against_wall` or `in_corner`, side by side with it on either side at
     /// a gap of `gap_m` metres, at least 0.
@@ -69,6 +74,17 @@ pub enum FurnishRule {
         sides: Sides,
         gap_m: f64,
     },
+}
+
+/// The wall that an `against_wall` piece stands against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WallChoice {
+    /// Any wall of the scene.
+    Any,
+    /// The wall whose id `on_wall` gives.
+    Wall(Name),
+    /// Any wall of the room that `room` names, in a scene of several rooms.
+    OfRoom(Name),
 }
 
 /// The sides of an `at_side`: one or more, none twice, in the order
@@ -119,7 +135,7 @@ impl FurnishRule {
     pub fn key(&self) -> &'static str {
         match self {
             FurnishRule::AgainstWall { .. } => "against_wall",
-            FurnishRule::InCorner => "in_corner",
+            FurnishRule::InCorner { .. } => "in_corner",
             FurnishRule::Free { .. } => "free",
             FurnishRule::Beside { .. } => "beside",
             FurnishRule::Facing { .. } => "facing",
@@ -134,9 +150,9 @@ impl FurnishRule {
             FurnishRule::Beside { object, .. }
             | FurnishRule::Facing { object, .. }
             | FurnishRule::AtSide { object, .. } => Some(object),
-            FurnishRule::AgainstWall { .. } | FurnishRule::InCorner | FurnishRule::Free { .. } => {
-                None
-            }
+            FurnishRule::AgainstWall { .. }
+            | FurnishRule::InCorner { .. }
+            | FurnishRule::Free { .. } => None,
         }
     }
 
@@ -145,7 +161,7 @@ impl FurnishRule {
     fn is_against_a_wall(&self) -> bool {
         matches!(
             self,
-            FurnishRule::AgainstWall { .. } | FurnishRule::InCorner
+            FurnishRule::AgainstWall { .. } | FurnishRule::InCorner { .. }
         )
     }
 }
@@ -181,19 +197,26 @@ enum RuleFields {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, expecting = "an against_wall, { on_wall }")]
+#[serde(
+    deny_unknown_fields,
+    expecting = "an against_wall, { on_wall } or { room }"
+)]
 struct AgainstWallFields {
     on_wall: Option<Name>,
+    room: Option<Name>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, expecting = "an in_corner, {}")]
-struct InCornerFields {}
+#[serde(deny_unknown_fields, expecting = "an in_corner, { room }")]
+struct InCornerFields {
+    room: Option<Name>,
+}
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, expecting = "a free, { near }")]
+#[serde(deny_unknown_fields, expecting = "a free, { near, room }")]
 struct FreeFields {
     near: Option<[f64; 2]>,
+    room: Option<Name>,
 }
 
 #[derive(Deserialize)]
@@ -226,11 +249,11 @@ impl TryFrom<RuleFields> for FurnishRule {
 
     fn try_from(fields: RuleFields) -> Result<FurnishRule, Error> {
         let rule = match fields {
-            RuleFields::AgainstWall(AgainstWallFields { on_wall }) => {
-                FurnishRule::AgainstWall { on_wall }
-            }
-            RuleFields::InCorner(InCornerFields {}) => FurnishRule::InCorner,
-            RuleFields::Free(FreeFields { near }) => FurnishRule::Free { near },
+            RuleFields::AgainstWall(fields) => FurnishRule::AgainstWall {
+                wall: WallChoice::try_from(fields)?,
+            },
+            RuleFields::InCorner(InCornerFields { room }) => FurnishRule::InCorner { room },
+            RuleFields::Free(FreeFields { near, room }) => FurnishRule::Free { near, room },
             RuleFields::Beside(BesideFields { object, gap_m }) => FurnishRule::Beside {
                 object,
                 gap_m: at_least_zero("gap_m", "a gap", gap_m)?,
@@ -250,6 +273,21 @@ impl TryFrom<RuleFields> for FurnishRule {
             },
         };
         Ok(rule)
+    }
+}
+
+impl TryFrom<AgainstWallFields> for WallChoice {
+    type Error = Error;
+
+    fn try_from(fields: AgainstWallFields) -> Result<WallChoice, Error> {
+        match (fields.on_wall, fields.room) {
+            (None, None) => Ok(WallChoice::Any),
+            (Some(wall), None) => Ok(WallChoice::Wall(wall)),
+            (None, Some(room)) => Ok(WallChoice::OfRoom(room)),
+            (Some(wall), Some(room)) => Err(Error::rule(format!(
+                "an against_wall names the wall `{wall}` and the room `{room}`; write `on_wall` for that wall, or `room` for any wall of that room"
+            ))),
+        }
     }
 }
 
@@ -1098,10 +1136,13 @@ mod tests {
         assert_eq!(
             piece(pieces, "desk").rule,
             FurnishRule::AgainstWall {
-                on_wall: Some(name("north"))
+                wall: WallChoice::Wall(name("north"))
             }
         );
-        assert_eq!(piece(pieces, "counter").rule, FurnishRule::InCorner);
+        assert_eq!(
+            piece(pieces, "counter").rule,
+            FurnishRule::InCorner { room: None }
+        );
         assert_eq!(
             piece(pieces, "shelf").rule,
             FurnishRule::Beside {
@@ -1119,7 +1160,8 @@ mod tests {
         assert_eq!(
             piece(pieces, "rug").rule,
             FurnishRule::Free {
-                near: Some([1.0, 2.0])
+                near: Some([1.0, 2.0]),
+                room: None
             }
         );
         assert_eq!(
@@ -1200,10 +1242,46 @@ mod tests {
         let pieces = pieces_of(&placements);
         assert_eq!(
             piece(pieces, "desk").rule,
-            FurnishRule::AgainstWall { on_wall: None }
+            FurnishRule::AgainstWall {
+                wall: WallChoice::Any
+            }
         );
-        assert_eq!(piece(pieces, "rug").rule, FurnishRule::Free { near: None });
+        assert_eq!(
+            piece(pieces, "rug").rule,
+            FurnishRule::Free {
+                near: None,
+                room: None
+            }
+        );
         assert!(piece(pieces, "rug").stations.is_empty());
+    }
+
+    #[test]
+    fn a_rule_of_the_walls_and_a_free_rule_name_the_room_of_their_piece() {
+        let text = room_with(DESK_RULE, r#"{ against_wall: { room: "ward" } }"#)
+            .replace("{ in_corner: {} }", r#"{ in_corner: { room: "lounge" } }"#)
+            .replace("{ near: [1, 2] }", r#"{ near: [1, 2], room: "corridor" }"#);
+        let placements = placements_of(&WorldPattern::parse(&text).unwrap(), 3);
+        let pieces = pieces_of(&placements);
+        assert_eq!(
+            piece(pieces, "desk").rule,
+            FurnishRule::AgainstWall {
+                wall: WallChoice::OfRoom(name("ward"))
+            }
+        );
+        assert_eq!(
+            piece(pieces, "counter").rule,
+            FurnishRule::InCorner {
+                room: Some(name("lounge"))
+            }
+        );
+        assert_eq!(
+            piece(pieces, "rug").rule,
+            FurnishRule::Free {
+                near: Some([1.0, 2.0]),
+                room: Some(name("corridor"))
+            }
+        );
     }
 
     /// Each piece holds the values that the seed drew, its scale range (one
@@ -1565,7 +1643,7 @@ mod tests {
     #[test]
     fn a_rule_or_a_station_of_another_form_is_refused_by_its_object() {
         let rules = "a furnish rule is an object with one key naming a rule: `against_wall`, `in_corner`, `free`, `beside`, `facing`, `at_side`";
-        let cases: [(&[(&str, &str)], String); 27] = [
+        let cases: [(&[(&str, &str)], String); 29] = [
             (
                 &[(DESK_RULE, "{ against_the_wall: {} }")],
                 format!("objects.desk: pose: furnish: {rules}"),
@@ -1580,7 +1658,15 @@ mod tests {
             ),
             (
                 &[(DESK_RULE, r#"{ against_wall: { on_wall: "north", side: 1 } }"#)],
-                "objects.desk: pose: furnish: against_wall.side: unknown field `side`, expected `on_wall`".into(),
+                "objects.desk: pose: furnish: against_wall.side: unknown field `side`, expected `on_wall` or `room`".into(),
+            ),
+            (
+                &[(DESK_RULE, r#"{ against_wall: { on_wall: "ward_north", room: "ward" } }"#)],
+                "objects.desk: pose: furnish: an against_wall names the wall `ward_north` and the room `ward`; write `on_wall` for that wall, or `room` for any wall of that room".into(),
+            ),
+            (
+                &[("{ in_corner: {} }", r#"{ in_corner: { room: "Ward" } }"#)],
+                "objects.counter: pose: furnish: in_corner.room: the name `Ward` is not lowercase letters, digits and `_`".into(),
             ),
             (
                 &[(DESK_RULE, r#"{ against_wall: { on_wall: "North" } }"#)],
@@ -1588,7 +1674,7 @@ mod tests {
             ),
             (
                 &[("{ in_corner: {} }", "{ in_corner: { wall: \"north\" } }")],
-                "objects.counter: pose: furnish: in_corner.wall: unknown field `wall`, there are no fields".into(),
+                "objects.counter: pose: furnish: in_corner.wall: unknown field `wall`, expected `room`".into(),
             ),
             (
                 &[("{ free: { near: [1, 2] } }", "{ free: { near: [1] } }")],
