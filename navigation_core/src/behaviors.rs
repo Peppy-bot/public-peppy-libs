@@ -30,8 +30,7 @@ pub struct SpinParams {
 
 impl SpinParams {
     /// The turn rate, in rad/s, of a spin by `cmd_yaw` (rad, counterclockwise when positive) with
-    /// `remaining_yaw` (rad) of it left, `|cmd_yaw|` less the magnitude of the turn made so far
-    /// (spin.cpp:118-130).
+    /// `remaining_yaw` (rad) left in the requested direction (spin.cpp:118-130).
     pub fn rate(&self, cmd_yaw: f64, remaining_yaw: f64) -> Option<f64> {
         if remaining_yaw < SPIN_DONE_RAD {
             return None;
@@ -60,9 +59,9 @@ pub struct DriveOnHeadingParams {
 
 impl DriveOnHeadingParams {
     /// The speed along x, in m/s, of a drive at `command_speed` (m/s, backward when not above 0)
-    /// with `remaining_distance` (m) of it left, its length less how far the base stands from
-    /// where it started, one cycle after it commanded `current_speed` (m/s, 0 before its first
-    /// command) (drive_on_heading.hpp:131-134, 142-164).
+    /// with `remaining_distance` (m) left in the requested direction, one cycle after it
+    /// commanded `current_speed` (m/s, 0 before its first command).
+    /// See drive_on_heading.hpp:131-134, 142-164.
     pub fn speed(
         &self,
         command_speed: f64,

@@ -77,7 +77,9 @@ nav_msgs::msg::OccupancyGrid map_grid(const nlohmann::json& room, const nlohmann
                                       const Lidar& lidar, karto::LaserRangeFinder* laser) {
   karto::LocalizedRangeScanVector scans;
   for (const auto& map_scan : room.at("map_scans")) {
-    const auto ranges = ranges_of(map_scan, lidar);
+    const PreparedScan prepared{0, {}, ranges_of(map_scan, lidar)};
+    const auto message = laser_scan_of(lidar.parameters, prepared);
+    const auto& ranges = message->ranges;
     auto* scan = new karto::LocalizedRangeScan(
         laser->GetName(), karto::RangeReadingsVector(ranges.begin(), ranges.end()));
     const auto pose = pose_of(map_scan.at("pose"));

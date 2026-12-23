@@ -39,6 +39,7 @@
 //!   among them; here such a start fails [`PlanError::NoPath`], and only a
 //!   start in collision fails [`PlanError::StartOccupied`].
 
+mod approach;
 mod search;
 mod smoother;
 
@@ -52,6 +53,7 @@ use crate::grid::{Cell, CostGrid, GridPoint};
 use crate::planner::search::{SearchLimits, a_star, in_collision};
 use crate::pose::heading;
 
+pub use approach::goal_turn_blocked;
 pub use smoother::SmootherParams;
 
 /// How much a cell's cost grows a step onto it (`cost_travel_multiplier`),
@@ -301,8 +303,11 @@ pub struct LegError {
     pub error: PlanError,
 }
 
-/// The path on `grid` from `start` through `goals` in their order, as Nav2
-/// 1.5.2's `PlannerServer::computePlanThroughPoses` joins the paths of its
+/// The path on `grid` from `start` through `goals` in their order. Where the
+/// final turn is obstructed, the last leg can approach from a heading
+/// with room for that turn. It keeps the requested goal and all prior legs.
+///
+/// Nav2 1.5.2's `PlannerServer::computePlanThroughPoses` joins the paths of its
 /// legs (nav2_planner/src/planner_server.cpp:403-469) with
 /// `allow_partial_planning` false: the first leg is [`plan`] from `start`,
 /// each later leg is [`plan`] from the last pose of the path so far, and the
@@ -323,8 +328,19 @@ pub fn plan_through(
         .enumerate()
         .try_fold(Vec::new(), |path: Vec<PlanarPose>, (leg, &goal)| {
             let leg_start = path.last().copied().unwrap_or(start);
-            let leg_path = plan(grid, footprint, leg_start, goal, params, cancel_checker)
+            let mut leg_path = plan(grid, footprint, leg_start, goal, params, cancel_checker)
                 .map_err(|error| LegError { leg, error })?;
+            if leg + 1 == goals.poses().len() && !params.use_final_approach_orientation {
+                approach::align(
+                    &mut leg_path,
+                    leg_start,
+                    grid,
+                    footprint,
+                    &params.search,
+                    cancel_checker,
+                )
+                .map_err(|error| LegError { leg, error })?;
+            }
             let added = if leg > 0 && leg_path.len() > 1 {
                 &leg_path[1..]
             } else {

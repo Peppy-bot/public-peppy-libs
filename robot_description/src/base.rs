@@ -704,8 +704,7 @@ mod tests {
         );
     }
 
-    // The bundled botshare base's outline is its chassis's 0.78 m by 0.58 m, which holds
-    // the wheels, the casters and the lidar.
+    // The chassis box includes the front E-stop and the rear ToF sensor.
     #[test]
     fn the_bundled_base_gives_its_outline() {
         let outline = crate::model("botshare_base")
@@ -715,7 +714,12 @@ mod tests {
             .expect("an outline");
         assert_corners_near(
             outline,
-            [[0.39, -0.29], [0.39, 0.29], [-0.39, 0.29], [-0.39, -0.29]],
+            [
+                [0.424, -0.291],
+                [0.424, 0.291],
+                [-0.400, 0.291],
+                [-0.400, -0.291],
+            ],
         );
     }
 

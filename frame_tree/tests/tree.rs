@@ -137,6 +137,28 @@ fn robot() -> FrameTree {
     tree
 }
 
+#[test]
+fn a_moving_lookup_requires_the_direct_edge_and_its_start() {
+    let tree = robot();
+    let odom = frame("odom");
+    let base = frame("base");
+    let stamp = Stamp::from_nanos(15);
+    let lookup = |parent, child, from| tree.lookup_moving_at(parent, child, stamp, start(from));
+    let found = lookup(&odom, &base, START).unwrap();
+    assert_eq!(found, tree.lookup(&odom, &base, at(15)).unwrap().placement);
+    assert_eq!(found.position(), [1.5, 0.0, 0.0]);
+    for result in [
+        lookup(&odom, &base, START + 1),
+        lookup(&base, &frame("lidar"), START),
+        lookup(&odom, &frame("arm"), START),
+    ] {
+        assert!(
+            matches!(result, Err(LookupError::NoChain { .. })),
+            "{result:?}"
+        );
+    }
+}
+
 // The root of a frame's chain is where its walk up ends: at a time through each moving
 // transform's value then, and at the latest time through each frame's newest parent.
 #[test]

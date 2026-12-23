@@ -195,6 +195,25 @@ fn a_scan_of_another_number_of_rays_is_refused_and_not_counted() {
     assert_eq!(mapping.scans(), 1);
 }
 
+#[test]
+fn the_first_scan_reads_the_odometry_through_kdl_then_tf2() {
+    let room = Room::new(3.0, 2.0, 0.25, 1);
+    for yaw in [0.1, -2.5] {
+        let odometry = planar(0.0, 0.0, yaw);
+        let mut mapping = Mapping::start(sync_parameters()).expect("valid parameters");
+        let first = mapping
+            .add(&placed(0, odometry, &room.scan(odometry)))
+            .expect("a scan")
+            .expect("the first scan passes the gate");
+
+        // slam_toolbox looks up the base in odometry and applies the identity
+        // reprocessing transform while mapping. Cell boundaries need the exact yaw.
+        let lookup = odometry.seen_from(PlanarPose::IDENTITY).unwrap();
+        let expected = PlanarPose::IDENTITY.compose(lookup).unwrap();
+        assert_eq!(first.pose, expected);
+    }
+}
+
 #[hegel::test(test_cases = 5)]
 fn the_map_frame_is_the_odometry_frame_where_mapping_started(tc: TestCase) {
     let room = room(&tc);

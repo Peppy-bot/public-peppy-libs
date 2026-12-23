@@ -165,7 +165,7 @@ fn grid_of_depth(cases: &Cases, case: &Case) -> (LiveObstacles, CostGrid) {
         .collect();
     live.insert_depth_frame(
         0,
-        &points,
+        &points.into(),
         PlanarPose::IDENTITY,
         sensor_on_base,
         positive(5.0),

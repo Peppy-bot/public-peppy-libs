@@ -21,10 +21,13 @@
 //! are planar, so its scan plane lies level. Each ray keeps its range, karto's reading of
 //! it, a mark of `lidar_2d` as +inf, which karto's readings beyond the laser's limits skip.
 
-use crate::geometry::{Pose2, Vector2};
+use crate::geometry::{Pose2, Vector2, normalize_angle};
+use crate::localization::compose;
 use camera_core::laser_scan::{LaserScan, Sweep};
 use control_core::planar_pose::PlanarPose;
+use control_core::positive_finite::PositiveFinite;
 use frame_tree::NotFinite;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 /// One ray of a placed scan: its reading (m, +inf for a mark), and where the sensor stood at
 /// its time and the heading of the ray, in the base's frame at the scan's timestamp.
@@ -122,6 +125,56 @@ impl PlacedScan {
     pub fn odometry(&self) -> PlanarPose {
         self.odometry.into()
     }
+
+    /// Whether changes from an earlier scan of the same geometry contradict the
+    /// measured motion. Both scans use the same odometry frame. The allowance is
+    /// the matching position limit plus sensor travel and the arc the farther
+    /// return sweeps during the turn, using the larger motion at either end.
+    ///
+    /// Paired returns below the maximum must cover at least a quarter turn. Even
+    /// a full-circle sensor can fall short if masked or missing returns leave
+    /// too little overlap. A contradiction needs an octant each of longer and
+    /// shorter returns or a strict majority of the whole fan. A large moving
+    /// screen can also contradict a scan. A symmetric move can go undetected.
+    pub fn contradicts_motion(&self, prior: &Self, position_limit: PositiveFinite) -> bool {
+        if self.stamp_ns <= prior.stamp_ns || self.geometry != prior.geometry {
+            return false;
+        }
+        let mut travel = 0.0_f64;
+        let mut turn = 0.0_f64;
+        for index in [0, self.beams.len() - 1] {
+            // Corresponding rays share a bearing in the sensor, so their
+            // headings in odometry differ by the sensor's turn.
+            let ray = |scan: &Self| {
+                let b = scan.beams[index];
+                compose(scan.odometry, Pose2::new(b.origin.x, b.origin.y, b.bearing))
+            };
+            let (a, b) = (ray(prior), ray(self));
+            travel = travel.max(a.squared_distance(b).sqrt());
+            turn = turn.max(normalize_angle(a.yaw - b.yaw).abs());
+        }
+        let allowance = position_limit.get() + travel;
+        let max = f64::from(self.geometry.range_max);
+        let (mut paired, mut longer, mut shorter) = (0, 0, 0);
+        for (a, b) in prior.beams.iter().zip(&self.beams) {
+            let (a, b) = (a.reading, b.reading);
+            if a >= max || b >= max {
+                continue;
+            }
+            paired += 1;
+            if (b - a).abs() <= allowance + turn * a.max(b) {
+                continue;
+            }
+            if b > a {
+                longer += 1;
+            } else {
+                shorter += 1;
+            }
+        }
+        let width = |rays: usize| rays.saturating_sub(1) as f32 * self.geometry.angle_increment;
+        width(paired) >= FRAC_PI_2
+            && (width(longer.min(shorter)) >= FRAC_PI_4 || longer + shorter > self.beams.len() / 2)
+    }
 }
 
 #[cfg(test)]
@@ -143,6 +196,43 @@ mod tests {
         Sweep {
             first_ray: at,
             last_ray: at,
+        }
+    }
+
+    #[test]
+    fn a_broad_change_in_both_directions_or_a_majority_requires_paired_returns() {
+        let limit = PositiveFinite::parse(0.2).unwrap();
+        let still_sensor = still(PlanarPose::IDENTITY);
+        let scan = |stamp, readings: &[f32], sensor| {
+            let laser =
+                LaserScan::parse(0.0, 1_f32.to_radians(), 0.001, 0.1, 10.0, readings).unwrap();
+            PlacedScan::new(stamp, &laser, &sensor, PlanarPose::IDENTITY).unwrap()
+        };
+        let prior = [2.0; 360];
+        let before = scan(1, &prior, still_sensor);
+        let mut after = prior;
+        let conflict = |r: &[f32]| {
+            scan(2, r, still_sensor)
+                .contradicts_motion(&scan(1, &prior[..r.len()], still_sensor), limit)
+        };
+        after[..80].fill(1.0);
+        assert!(!conflict(&after));
+        assert!(conflict(&after[..91]));
+        assert!(!conflict(&after[..90]));
+        for mark in [0.0, 10.0, 10000.0] {
+            after[89..120].fill(mark);
+            assert!(!conflict(&after[..120]));
+        }
+        after[80..160].fill(3.0);
+        assert!(conflict(&after));
+        assert!(!scan(1, &after, still_sensor).contradicts_motion(&before, limit));
+        assert!(!scan(2, &after[..120], still_sensor).contradicts_motion(&before, limit));
+        for movement in [pose(0.0, 0.0, 0.5), pose(1.0, 0.0, 0.0)] {
+            let sweep = Sweep {
+                first_ray: PlanarPose::IDENTITY,
+                last_ray: movement,
+            };
+            assert!(!scan(2, &after, sweep).contradicts_motion(&before, limit));
         }
     }
 
@@ -221,16 +311,14 @@ mod tests {
         }
     }
 
-    // lidar_2d's marks, 10000 for no return and 0 for a ray not measured, read as karto's
-    // reading beyond the laser's limits.
     #[test]
-    fn a_mark_reads_as_no_return() {
+    fn the_maximum_is_a_reading_and_marks_lie_outside_the_laser_limits() {
         let base = PlanarPose::IDENTITY;
-        let placed = PlacedScan::new(0, &scan(0.0, &[10000.0, 0.0]), &still(base), base)
-            .expect("finite poses");
+        let scan = scan(0.0, &[10.0, 10.0_f32.next_up(), 10000.0, 0.0]);
+        let placed = PlacedScan::new(0, &scan, &still(base), base).expect("finite poses");
+        assert_eq!(placed.beams[0].reading, 10.0);
         assert!(
-            placed
-                .beams
+            placed.beams[1..]
                 .iter()
                 .all(|beam| beam.reading == f64::INFINITY)
         );

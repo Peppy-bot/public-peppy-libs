@@ -122,7 +122,7 @@ pub fn insert_cloud(
     let [x, y, yaw] = base;
     live.insert_depth_frame(
         0,
-        points,
+        &points.to_vec().into(),
         planar(x, y, yaw),
         on_base(planar(x, y, yaw), &pose),
         PositiveFinite::parse(range_m).expect("a positive range"),

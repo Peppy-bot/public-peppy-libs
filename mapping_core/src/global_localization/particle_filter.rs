@@ -113,10 +113,6 @@ impl ParticleFilter {
         }
     }
 
-    pub fn samples_mut(&mut self) -> &mut [Sample] {
-        &mut self.samples
-    }
-
     /// `set->cov`: the covariance of the whole set, as of its last statistics.
     pub fn covariance(&self) -> &Matrix3 {
         &self.covariance
@@ -143,20 +139,19 @@ impl ParticleFilter {
         self.samples = samples;
     }
 
-    /// `pf_update_sensor`: the weights that `weigh` gives the particles, which it sums,
-    /// normalized; equal weights when they sum to no more than 0.
-    pub fn update_sensor(&mut self, weigh: impl FnOnce(&mut [Sample]) -> f64) {
-        let total = weigh(&mut self.samples);
-        let count = self.samples.len() as f64;
-        if total <= 0.0 || total.is_nan() {
-            for sample in &mut self.samples {
-                sample.weight = 1.0 / count;
-            }
-            return;
-        }
-        for sample in &mut self.samples {
+    /// Predict and weigh a trial cloud. Commit it only when the scan distinguishes
+    /// particles, so rejected scans leave the previous measurement's cloud intact.
+    pub fn update_sensor(
+        &mut self,
+        weigh: impl FnOnce(&mut [Sample]) -> Option<f64>,
+    ) -> Option<()> {
+        let mut next = self.samples.clone();
+        let total = weigh(&mut next)?;
+        for sample in &mut next {
             sample.weight /= total;
         }
+        self.samples = next;
+        Some(())
     }
 
     /// `pf_update_resample`: a new set of particles, each an old particle drawn by weight;
@@ -164,11 +159,12 @@ impl ParticleFilter {
     /// bins it fills. Then the set's statistics are computed again.
     pub fn update_resample(&mut self, generator: &mut Drand48) {
         let old = &self.samples;
-        let cumulative: Vec<f64> = std::iter::once(0.0)
-            .chain(old.iter().scan(0.0, |sum, sample| {
+        let cumulative: Vec<f64> = old
+            .iter()
+            .scan(0.0, |sum, sample| {
                 *sum += sample.weight;
                 Some(*sum)
-            }))
+            })
             .collect();
         let max_samples = self.parameters.max_samples;
         let mut kdtree = KdTree::new(max_samples);
@@ -241,14 +237,12 @@ impl ParticleFilter {
     }
 }
 
-/// The naive discrete event sampler of `pf_update_resample`: the first particle whose
-/// span of the cumulative weights `cumulative` holds `r`, or the last when `r` lies at or
-/// past the end of the spans, which the rounding of the weights' sum leaves below 1.
+/// The first particle whose cumulative weight exceeds the draw. The last particle
+/// takes any remainder when rounding leaves the sum below one.
 fn drawn_by_weight(cumulative: &[f64], r: f64) -> usize {
-    let count = cumulative.len() - 1;
-    (0..count)
-        .find(|&i| cumulative[i] <= r && r < cumulative[i + 1])
-        .unwrap_or(count - 1)
+    cumulative
+        .partition_point(|&weight| weight <= r)
+        .min(cumulative.len() - 1)
 }
 
 /// `pf_cluster_stats` of `samples`, which `kdtree` holds: the leaves of the tree labeled
@@ -332,11 +326,13 @@ mod tests {
     }
 
     #[test]
-    fn a_draw_past_the_cumulative_weights_takes_the_last_particle() {
-        let cumulative = [0.0, 0.25, 0.75, 0.875];
-        assert_eq!(drawn_by_weight(&cumulative, 0.0), 0);
-        assert_eq!(drawn_by_weight(&cumulative, 0.5), 1);
-        assert_eq!(drawn_by_weight(&cumulative, 0.9), 2);
+    fn a_draw_skips_zero_weights_and_any_rounding_remainder_goes_to_the_last_particle() {
+        let cumulative = [0.0, 0.25, 0.25, 0.75, 0.875];
+        assert_eq!(drawn_by_weight(&cumulative, 0.0), 1);
+        assert_eq!(drawn_by_weight(&cumulative, 0.25), 3);
+        assert_eq!(drawn_by_weight(&cumulative, 0.5), 3);
+        assert_eq!(drawn_by_weight(&cumulative, 0.9), 4);
+        assert_eq!(drawn_by_weight(&[1.0], 0.5), 0);
     }
 
     #[test]
@@ -348,12 +344,14 @@ mod tests {
             let (x, y) = poses.next().expect("four poses");
             Pose2::new(x, y, 0.0)
         });
-        filter.update_sensor(|samples| {
-            for (index, sample) in samples.iter_mut().enumerate() {
-                sample.weight = if index == 1 { 1.0 } else { 0.0 };
-            }
-            1.0
-        });
+        filter
+            .update_sensor(|samples| {
+                for (index, sample) in samples.iter_mut().enumerate() {
+                    sample.weight = if index == 1 { 1.0 } else { 0.0 };
+                }
+                Some(1.0)
+            })
+            .unwrap();
         filter.update_resample(&mut generator);
         assert!(
             filter
@@ -421,12 +419,14 @@ mod tests {
             )
         });
         for _ in 0..3 {
-            filter.update_sensor(|samples| {
-                samples.iter_mut().fold(0.0, |total, sample| {
-                    sample.weight = generator.draw();
-                    total + sample.weight
+            filter
+                .update_sensor(|samples| {
+                    Some(samples.iter_mut().fold(0.0, |total, sample| {
+                        sample.weight = generator.draw();
+                        total + sample.weight
+                    }))
                 })
-            });
+                .unwrap();
             filter.update_resample(&mut generator);
             let count = filter.samples.len();
             assert!(
