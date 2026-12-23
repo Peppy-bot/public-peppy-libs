@@ -40,7 +40,8 @@ pub(crate) fn furnish_path() -> SitePath {
 /// Where the solver puts a piece in the room. Written as an object with one
 /// key that names the rule: `{ against_wall: { on_wall } }` or
 /// `{ against_wall: { room } }` (each optional), `{ in_corner: { room } }`
-/// (`room` optional), `{ free: { near, room } }` (each optional), `{ beside: { object, gap_m } }`, `{ facing: { object, distance_m } }` or
+/// (`room` optional), `{ free: { near, room } }` (each optional),
+/// `{ beside: { object, gap_m } }`, `{ facing: { object, distance_m } }` or
 /// `{ at_side: { object, sides, gap_m } }`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FurnishRule {

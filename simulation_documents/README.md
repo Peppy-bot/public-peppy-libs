@@ -162,8 +162,9 @@ solver. The rule is an object with one key:
 
 A `room` is the name of a room of a scene of several rooms, as the walls of
 the scene name it. The `object` of `beside`, `facing` and `at_side` is
-another object of the pattern whose pose is `furnish`, `beside` names a piece whose rule is
-`against_wall` or `in_corner`, and the rules name each other in no cycle. A
+another object of the pattern whose pose is `furnish`, `beside` names a
+piece whose rule is `against_wall` or `in_corner`, and the rules name each
+other in no cycle. A
 station is the room that a robot needs to work a work surface of the piece
 from one of its sides: `{ landmark, side, robot }` for a robot of the
 pattern, or `{ landmark, side, depth_m, width_m }` for a room of that size,
