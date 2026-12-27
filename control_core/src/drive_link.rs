@@ -1,16 +1,16 @@
-//! drive_link's terms that its leaders and its follower share: the window of
-//! the leader's stream, and the follow_state each drive_states reports.
+//! drive_link's terms that its writers and its implementer share: the window of
+//! the writer's stream, and the follow_state each drive_states reports.
 
 use thiserror::Error;
 
 use crate::stream_window::StreamWindow;
 
-/// drive_link's window (ns): the leader streams from each setpoint that
-/// arrives until more than 0.5 s pass with no setpoint, and every hold that
-/// waits on the leader's silence counts it.
+/// drive_link's window (ns): the writer streams from each setpoint that
+/// arrives until more than 0.5 s pass with no setpoint, or until its turn
+/// ends, and every hold that waits on the writer's silence counts it.
 pub const WINDOW_NS: i64 = 500_000_000;
 
-/// The leader's stream, on the clock its follower counts arrivals by: live
+/// The writer's stream, on the clock the implementer counts arrivals by: live
 /// from each setpoint until more than [`WINDOW_NS`] pass with no setpoint.
 pub const LEADER_STREAM: StreamWindow<i64> = StreamWindow::new(WINDOW_NS);
 
@@ -23,9 +23,10 @@ pub const FLEET_HOLD_CAUSES: &str =
 /// `Following` when none does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FollowState {
-    /// The base follows the leader, or would follow its next setpoint.
+    /// The base follows the writer, or would follow the next setpoint of a
+    /// writer.
     Following,
-    /// The fleet hold of robot_stop on the follower's node holds the base:
+    /// The fleet hold of robot_stop on the base's node holds the base:
     /// the stack is halted, or that node has no fleet listing.
     FleetHold,
     /// A mode other than standing and moving holds the base.
@@ -34,7 +35,7 @@ pub enum FollowState {
     BaseSilence,
     /// A robot stop holds it.
     RobotStop,
-    /// A goal of the follower's node holds it.
+    /// A goal of the base's node holds it.
     FollowerGoal,
 }
 
@@ -119,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn the_leaders_stream_ends_once_more_than_half_a_second_passes() {
+    fn the_writers_stream_ends_once_more_than_half_a_second_passes() {
         assert!(LEADER_STREAM.streams(Some(0_i64), 500_000_000));
         assert!(!LEADER_STREAM.streams(Some(0_i64), 500_000_001));
     }

@@ -112,9 +112,9 @@
 //!   newest command within the window its link's contract states.
 //! - [`release_burst`]: the release burst that ends a leader's stream toward a
 //!   robot, its release setpoint sent for a quarter second and at least three times.
-//! - [`drive_link`]: drive_link's window of the leader's stream, the
+//! - [`drive_link`]: drive_link's window of the writer's stream, the
 //!   follow_state of each drive_states and the causes of its fleet_hold,
-//!   shared by its leaders and its follower.
+//!   shared by its writers and its implementer.
 //! - `test_support` (feature `test_support`): the log of a node a test binary
 //!   runs in process, kept for its tests to read, and the fleet that a node's
 //!   harness tests script by the daemon's rules, its stack, robots, leases

@@ -25,7 +25,7 @@ impl StreamTime for Instant {
     }
 }
 
-/// Nanoseconds of the clock a drive_link leader counts its stream on, as
+/// Nanoseconds of the clock a drive_link writer counts its stream on, as
 /// [`crate::drive_link::WINDOW_NS`] counts them; a span past the range of
 /// `i64` counts as `i64::MAX`.
 impl StreamTime for i64 {
