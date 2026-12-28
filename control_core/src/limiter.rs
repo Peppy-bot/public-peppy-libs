@@ -4,7 +4,7 @@
 //! `VelocitySmoother::smootherTimer`, `findEtaConstraint` and
 //! `applyConstraints`, its three-axis branch), and as base_state:v1's limiter
 //! bounds each step of period dt, by an axis's limit times dt, the limiter
-//! drive_link's follower commands a setpoint through.
+//! drive_link's implementer commands a setpoint through.
 //!
 //! Each step of [`Limiter::tick`] is one cycle of Nav2's smoother: the latest
 //! setpoint is clamped to each axis's velocity range, which holds 0, and the
@@ -52,7 +52,7 @@
 //! back, so it keeps stepping after a system clock steps back, where Nav2's
 //! smoother publishes nothing until the clock catches up, and the drive holds
 //! the last command the smoother published only until the drive's command
-//! timeout: drive_link's follower ends a leader's stream 0.5 s after its last
+//! timeout: drive_link's implementer ends a writer's stream 0.5 s after its last
 //! setpoint and brings the base to rest. So at most one step falls in each
 //! period of the grid, and each moves an axis by at most its limit times the
 //! period, the bound base_state:v1's limiter sets on a step.
@@ -60,8 +60,8 @@
 //! A setpoint whose time lies after a tick's time arrived before a clock that
 //! went back, and each tick gives it that tick's time, so a setpoint from
 //! before a step back holds for `velocity_timeout_s` from the first tick after
-//! the step, and the velocity then ramps to rest, as drive_link's follower
-//! ends a leader's stream 0.5 s after its last setpoint. Here the limiter
+//! the step, and the velocity then ramps to rest, as drive_link's implementer
+//! ends a writer's stream 0.5 s after its last setpoint. Here the limiter
 //! departs from Nav2's smoother, whose timer runs again after a jump back of
 //! a ROS time override: it ages its last command as `now() -
 //! last_command_time_`, below 0 after the step back, and drives that command
