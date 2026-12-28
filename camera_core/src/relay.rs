@@ -1,7 +1,9 @@
-//! The pieces of a simulated camera's relay: the route its calls take to the
-//! simulation's camera response model ([`ControlRoute`]), why a call has no
-//! answer, the bounds and messages of the relay, and the macros that map them
-//! onto the generated members a relay names
+//! The pieces of a simulated sensor's relay: the sensor that its link to the
+//! simulation names ([`SimulatedSensor`]), read with
+//! [`linked_sensor!`](crate::linked_sensor); and for a camera, the route its
+//! calls take to the simulation's camera response model ([`ControlRoute`]),
+//! why a call has no answer, the bounds and messages of the relay, and the
+//! macros that map them onto the generated members a relay names
 //! ([`relayed_failure!`](crate::relayed_failure) and
 //! [`spawn_forwarding_control!`](crate::spawn_forwarding_control)). The relay
 //! holds a relayed value's frame to the camera's with
@@ -13,6 +15,45 @@ use std::time::Duration;
 
 use control_core::latched_log::LatchedLog;
 use control_core::sync::wait_for;
+
+/// A sensor that a simulation offers at a named endpoint, as a relay's link
+/// names it: `alpha.wrist_left` is the sensor `wrist_left` of the robot
+/// `alpha`, and `wrist_left` that of a robot outside any copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulatedSensor {
+    /// The robot that carries the sensor, by the name it stands under; `None`
+    /// for a robot outside any copy.
+    pub robot: Option<String>,
+    /// The sensor's name on its robot.
+    pub name: String,
+}
+
+/// The [`SimulatedSensor`](crate::relay::SimulatedSensor) that `$link` names,
+/// the producer a relay's simulation link is bound to; a link to an endpoint
+/// with no name of its own is refused with how to write one of `$class`, a
+/// [`SensorClass`](crate::sensor_mounts::SensorClass).
+#[macro_export]
+macro_rules! linked_sensor {
+    ($class:expr, $link:expr) => {{
+        let link = $link;
+        match link
+            .endpoint
+            .as_ref()
+            .and_then(|endpoint| endpoint.member())
+        {
+            Some(member) => Ok($crate::relay::SimulatedSensor {
+                robot: member.copy().map(::std::string::ToString::to_string),
+                name: member.part().to_string(),
+            }),
+            None => Err(format!(
+                "the simulation link {target:?} names no {noun}: write it as \
+                 <simulation>/<slot>/<{noun}>",
+                target = link.link_target(),
+                noun = $class.noun,
+            )),
+        }
+    }};
+}
 
 /// Bounds every call forwarded to the simulation's camera response model. A
 /// control is one round trip through the simulation's device model, so an
@@ -84,9 +125,8 @@ impl Unanswered {
 /// the relay polls the model with, its node runner.
 pub struct ControlRoute<R> {
     runner: R,
-    /// The camera every forwarded request names: the relay's name in its
-    /// copy.
-    camera: String,
+    /// The camera every forwarded request names, and its robot.
+    camera: SimulatedSensor,
     /// The run of forwarded calls failing in transport. The first failure of
     /// the run is logged and the rest are suppressed until a call reaches the
     /// model, so a caller retrying against a simulation that is gone leaves
@@ -95,7 +135,7 @@ pub struct ControlRoute<R> {
 }
 
 impl<R> ControlRoute<R> {
-    pub fn new(runner: R, camera: String) -> Self {
+    pub fn new(runner: R, camera: SimulatedSensor) -> Self {
         Self {
             runner,
             camera,
@@ -112,15 +152,14 @@ impl<R> ControlRoute<R> {
     /// model's answer relays verbatim. `unanswered_of` reads why a poll
     /// failed in its error. Every way the call gets no answer is an `Err`
     /// that says why: the vacant slot first, fixed for the life of the node;
-    /// then the model's error reply or the transport. The pairing is no
-    /// condition here: the model tells the relay's robot by the pair the
-    /// relay holds, so a relay holding none gets the model's own error reply,
-    /// relayed like any other. Legal only on a multi-thread runtime, as
-    /// [`wait_for`] is.
+    /// then the model's error reply or the transport. Whether the simulation
+    /// offers the camera now is no condition here: a camera of a robot that
+    /// left gets the model's own error reply, relayed like any other. Legal
+    /// only on a multi-thread runtime, as [`wait_for`] is.
     pub fn forward<P, T, E, Fut>(
         &self,
         bound: Option<&P>,
-        call: impl FnOnce(String, P) -> Fut,
+        call: impl FnOnce(SimulatedSensor, P) -> Fut,
         unanswered_of: impl FnOnce(&E) -> Unanswered,
     ) -> Result<T, Unanswered>
     where
@@ -192,7 +231,7 @@ macro_rules! relayed_failure {
 
 /// One camera control of a relay forwarded to its response-model twin: the
 /// exposed member `$service`'s request fields `$field` go through to the
-/// sim_camera_control member `$control` under the camera's name with no
+/// sim_camera_control member `$control` under the names of the camera and its
 /// robot, and the model's response relays verbatim, as does the kind and the
 /// message of its error reply. A call that gets no answer of the model gets
 /// the error reply [`relayed_failure!`](crate::relayed_failure) names.
@@ -223,7 +262,8 @@ macro_rules! spawn_forwarding_control {
                 .forward(
                     $control::bound_producer(route.runner()),
                     |camera, target| async move {
-                        let request = $control::Request::new(None, camera $(, $field)*);
+                        let request =
+                            $control::Request::new(camera.robot, camera.name $(, $field)*);
                         $control::poll(
                             route.runner(),
                             &target,

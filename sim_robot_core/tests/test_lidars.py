@@ -290,16 +290,16 @@ class Caster:
         return [origin[0] for origin, _, _ in self.casts]
 
 
-class Pairs:
-    """Whether a pair views the lidar, and how often the sweeper asked."""
+class Readers:
+    """Whether something reads the lidar, and how often the sweeper asked."""
 
-    def __init__(self, viewed=True):
-        self.viewed = viewed
+    def __init__(self, reading=True):
+        self.reading = reading
         self.asked = 0
 
     def __call__(self) -> bool:
         self.asked += 1
-        return self.viewed
+        return self.reading
 
 
 def moving(sweeper, cast, *times_s) -> list[Scan]:
@@ -314,7 +314,7 @@ def starts(scans) -> list:
 
 class TestWhenRaysAreDue:
     def test_a_scan_starts_on_the_first_whole_period_after_the_first_step(self):
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
 
         moving(sweeper, cast, 0.01)
         assert cast.casts == [], "the first step only takes where the frame stands"
@@ -323,7 +323,7 @@ class TestWhenRaysAreDue:
         assert cast.times() == pytest.approx([0.1, 0.125])
 
     def test_each_ray_is_cast_at_its_own_time_one_time_increment_after_the_last(self):
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
 
         moving(sweeper, cast, 0.01, 0.13, 0.2)
 
@@ -332,7 +332,7 @@ class TestWhenRaysAreDue:
         assert quarter_turns().time_increment_s == pytest.approx(0.025)
 
     def test_a_scan_completes_once_its_last_ray_is_cast_and_starts_at_its_ray_0(self):
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
 
         assert moving(sweeper, cast, 0.01, 0.13) == []
         assert moving(sweeper, cast, 0.2) == [
@@ -340,7 +340,7 @@ class TestWhenRaysAreDue:
         ]
 
     def test_scans_start_one_period_apart_on_the_engine_clock_whatever_the_steps(self):
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
 
         # Sixty steps a second, then one step that spans two scans.
         scans = moving(sweeper, cast, *(step / 60 for step in range(31)), 0.85)
@@ -354,7 +354,7 @@ class TestWhereRaysPoint:
     @pytest.mark.parametrize("steps_s", [(0.0, 0.2), (0.0, 0.13, 0.2)])
     def test_each_ray_leaves_the_frame_along_its_angle_turned_into_world(self, steps_s):
         # The frame stands at (1, 2.3, 0.1) facing +y.
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
         frame = at(1.0, 2.3, 0.1, yaw=math.pi / 2)
 
         for now_s in steps_s:
@@ -376,7 +376,7 @@ class TestWhereRaysPoint:
     def test_a_ray_takes_the_turn_of_the_frame_at_its_own_time(self, sign):
         # One ray a scan, along the frame's +x, while the frame turns a quarter turn
         # counterclockwise from 0.0 s to 0.2 s.
-        sweeper, cast = LidarSweeper(quarter_turns(rays=1, min_angle=0.0), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(rays=1, min_angle=0.0), Readers()), Caster()
         quarter = tuple(sign * c for c in quaternion_of_yaw(math.pi / 2))
 
         sweeper.step(0.0, at(), cast)
@@ -392,7 +392,7 @@ class TestWhereRaysPoint:
     def test_each_ray_points_along_a_unit_vector_from_a_frame_of_a_near_unit_quaternion(self):
         # The frame stands still, facing +y, its quaternion 1e-7 longer than a unit, within
         # UnitQuaternion's tolerance.
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
         longer = tuple((1.0 + 1e-7) * c for c in quaternion_of_yaw(math.pi / 2))
         frame = Placement((0.0, 0.0, 0.0), UnitQuaternion(longer))
 
@@ -407,7 +407,7 @@ class TestWhereRaysPoint:
         # One step casts the four rays of the scan of 0.1 s and the first of the next while the
         # frame moves and turns about a tilted axis from 0.0 s to 0.2 s.
         lidar = quarter_turns()
-        sweeper, cast = LidarSweeper(lidar, Pairs()), Caster()
+        sweeper, cast = LidarSweeper(lidar, Readers()), Caster()
         start = at()
         tilted = product(quaternion_of_yaw(1.1), (math.sin(0.15), 0.0, 0.0, math.cos(0.15)))
         end = Placement((1.0, -0.4, 0.2), UnitQuaternion(tilted))
@@ -428,7 +428,7 @@ class TestWhereRaysPoint:
         ]
 
     def test_each_ray_reaches_as_far_as_the_lidar_measures(self):
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
 
         moving(sweeper, cast, 0.0, 0.2)
 
@@ -439,7 +439,7 @@ def test_each_range_is_in_lidar_2ds_marks():
     # Six rays a sixth of a turn apart, each meeting what the list gives it: nearer than 0.05 m,
     # at 0.05 m, within reach, at 40 m, nothing, and past 40 m.
     meets = [0.01, 0.05, 5.0, 40.0, None, 50.0]
-    sweeper = LidarSweeper(quarter_turns(rays=6, increment=math.pi / 3), Pairs())
+    sweeper = LidarSweeper(quarter_turns(rays=6, increment=math.pi / 3), Readers())
 
     (scan,) = moving(sweeper, Caster(lambda ray: meets[ray % 6]), 0.0, 0.2)
 
@@ -449,7 +449,7 @@ def test_each_range_is_in_lidar_2ds_marks():
 class TestAScanIsDropped:
     @pytest.mark.parametrize("back_s", [0.13, 0.12], ids=["standing_still", "going_back"])
     def test_by_a_step_that_does_not_move_the_engine_clock_forward(self, back_s):
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
         moving(sweeper, cast, 0.01, 0.13)
         assert len(cast.casts) == 2
 
@@ -460,7 +460,7 @@ class TestAScanIsDropped:
         assert cast.times()[2:] == pytest.approx([0.2, 0.225, 0.25, 0.275, 0.3])
 
     def test_by_an_interruption(self):
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
         moving(sweeper, cast, 0.01, 0.13)
 
         sweeper.interrupt()
@@ -472,7 +472,7 @@ class TestAScanIsDropped:
         assert cast.times()[2:] == pytest.approx([0.3, 0.325, 0.35, 0.375, 0.4])
 
     def test_and_the_capture_index_counts_on_across_it(self):
-        sweeper, cast = LidarSweeper(quarter_turns(), Pairs()), Caster()
+        sweeper, cast = LidarSweeper(quarter_turns(), Readers()), Caster()
         before = moving(sweeper, cast, 0.0, 0.29)
 
         sweeper.interrupt()
@@ -485,32 +485,32 @@ class TestAScanIsDropped:
         ]
 
 
-class TestAScanNoPairViews:
+class TestAScanNothingReads:
     def test_is_never_started(self):
-        pairs = Pairs(viewed=False)
-        sweeper, cast = LidarSweeper(quarter_turns(), pairs), Caster()
+        readers = Readers(reading=False)
+        sweeper, cast = LidarSweeper(quarter_turns(), readers), Caster()
 
         assert moving(sweeper, cast, 0.0, 0.29) == []
         assert cast.casts == []
 
-        # A pair forms: the next scan starts.
-        pairs.viewed = True
+        # A reader is linked: the next scan starts.
+        readers.reading = True
         scans = moving(sweeper, cast, 0.39)
 
         assert starts(scans) == pytest.approx([0.3])
         assert [scan.capture_index for scan in scans] == [0]
 
     def test_is_asked_at_each_scan_start_and_one_begun_completes(self):
-        pairs = Pairs()
-        sweeper, cast = LidarSweeper(quarter_turns(), pairs), Caster()
+        readers = Readers()
+        sweeper, cast = LidarSweeper(quarter_turns(), readers), Caster()
         moving(sweeper, cast, 0.0, 0.13)
-        assert pairs.asked == 1
+        assert readers.asked == 1
 
-        # The pair goes while the scan of 0.1 s is measured: that scan completes, and the next
-        # one does not start.
-        pairs.viewed = False
+        # The last reader goes while the scan of 0.1 s is measured: that scan completes, and the
+        # next one does not start.
+        readers.reading = False
         scans = moving(sweeper, cast, 0.21, 0.31)
 
         assert starts(scans) == pytest.approx([0.1])
         assert cast.times() == pytest.approx([0.1, 0.125, 0.15, 0.175])
-        assert pairs.asked == 3
+        assert readers.asked == 3

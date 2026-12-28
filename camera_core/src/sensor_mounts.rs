@@ -4,7 +4,9 @@
 //! sensor's own name, and a consumer whose tree holds no frame of that name drops the
 //! measurement with `unknown_frame`. A sensor node reads it once at its start through
 //! [`read_sensor`], before it opens anything, with the [`SensorClass`] of the sensors it
-//! streams as: a camera with [`CAMERA`], a 2-D lidar with [`LIDAR_2D`]. A node that reads a
+//! streams as: a camera with [`CAMERA`], a 2-D lidar with [`LIDAR_2D`]. A relay of a simulated
+//! sensor takes the name from its link instead of its instance id, and reads the frame through
+//! [`read_linked_sensor`]. A node that reads a
 //! sensor fixed to the base takes the sensor's frame from an answer of `describe_sensors`
 //! through [`DescribedSensors::fixed_to_the_base`], with the class it reads: a depth camera
 //! with [`DEPTH_CAMERA`], a 2-D lidar with [`LIDAR_2D`].
@@ -109,7 +111,7 @@ impl DescribedSensors {
         class: SensorClass,
         name: &str,
     ) -> Result<FrameName, SensorMountsError> {
-        let sensor = sensor_of(class, self, name)?;
+        let sensor = sensor_of(class, self, name, NameSource::InstanceId)?;
         if !sensor.carried_by.is_empty() {
             return Err(SensorMountsError::Carried {
                 class,
@@ -128,6 +130,15 @@ pub struct MountedSensor {
     pub class: SensorClass,
     pub name: String,
     pub frame: FrameName,
+}
+
+/// What gives a sensor its name, which a refusal of the name says how to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameSource {
+    /// The instance id the sensor's node runs under.
+    InstanceId,
+    /// The endpoint of a simulation that a relay's link names.
+    Link,
 }
 
 /// Why a sensor of `class` has no frame to name in its measurements, or no frame fixed to the
@@ -151,12 +162,14 @@ pub enum SensorMountsError {
     NoSuchSensor {
         class: SensorClass,
         name: String,
+        source: NameSource,
         names: Vec<String>,
     },
     /// The answer names a sensor of a kind that is none of `class`'s.
     OtherKind {
         class: SensorClass,
         name: String,
+        source: NameSource,
         kind: String,
     },
     /// The sensor's entry of `sensor_frames` is empty.
@@ -193,28 +206,47 @@ impl Display for SensorMountsError {
                  sensor_kinds, {frames} sensor_frames and {carriers} carried_by: one of each for \
                  each sensor"
             ),
-            SensorMountsError::NoSuchSensor { class, name, names } => {
+            SensorMountsError::NoSuchSensor {
+                class,
+                name,
+                source,
+                names,
+            } => {
                 let listed = if names.is_empty() {
                     "none".to_owned()
                 } else {
                     names.join(", ")
                 };
+                let noun = class.noun;
+                let fix = match source {
+                    NameSource::InstanceId => format!("run the {noun} under one of those names"),
+                    NameSource::Link => format!("link the relay to a {noun} of one of those names"),
+                };
                 write!(
                     f,
                     "sensor_mounts' describe_sensors names no sensor {name:?} (its sensor_names: \
-                     {listed}): run the {noun} under one of those names, or bind its \
-                     sensor_mounts link to the robot that carries it, whose robot_identity \
-                     implementer serves sensor_mounts",
-                    noun = class.noun
+                     {listed}): {fix}, or bind its sensor_mounts link to the robot that carries \
+                     it, whose robot_identity implementer serves sensor_mounts",
                 )
             }
-            SensorMountsError::OtherKind { class, name, kind } => write!(
-                f,
-                "sensor_mounts' describe_sensors names {name:?} a sensor of {kind:?}: run the \
-                 {noun} under the name of a {noun}, a sensor of {kinds}",
-                noun = class.noun,
-                kinds = class.kinds.join(" or ")
-            ),
+            SensorMountsError::OtherKind {
+                class,
+                name,
+                source,
+                kind,
+            } => {
+                let noun = class.noun;
+                let fix = match source {
+                    NameSource::InstanceId => format!("run the {noun} under the name of a {noun}"),
+                    NameSource::Link => format!("link the relay to a {noun}"),
+                };
+                write!(
+                    f,
+                    "sensor_mounts' describe_sensors names {name:?} a sensor of {kind:?}: {fix}, \
+                     a sensor of {kinds}",
+                    kinds = class.kinds.join(" or ")
+                )
+            }
             SensorMountsError::SensorFrame { name, error } => write!(
                 f,
                 "sensor_mounts' describe_sensors gives {name:?} a sensor_frames entry: {error}"
@@ -260,10 +292,34 @@ pub async fn read_sensor<E: Display>(
         let frame = FrameName::parse(&name).expect("a peppy instance id is never empty");
         return Ok(Some(MountedSensor { class, name, frame }));
     };
+    let name = (name, NameSource::InstanceId);
+    ask_sensor(class, name, describe_sensors, cancelled).await
+}
+
+/// The simulated sensor `name` of `class`, as sensor_mounts places it on the robot that carries
+/// it: the name a relay's link gives, and the frame that the relay's poll of its sensor_mounts
+/// link gives that name, asked as [`read_sensor`] asks it. An answer that places no sensor of
+/// `class` under the name is refused with what to link.
+pub async fn read_linked_sensor<E: Display>(
+    class: SensorClass,
+    name: &str,
+    describe_sensors: impl AsyncFnMut() -> Result<DescribedSensors, E>,
+    cancelled: impl Future<Output = ()>,
+) -> Result<Option<MountedSensor>, SensorMountsError> {
+    let name = (name.to_owned(), NameSource::Link);
+    ask_sensor(class, name, describe_sensors, cancelled).await
+}
+
+async fn ask_sensor<E: Display>(
+    class: SensorClass,
+    (name, source): (String, NameSource),
+    describe_sensors: impl AsyncFnMut() -> Result<DescribedSensors, E>,
+    cancelled: impl Future<Output = ()>,
+) -> Result<Option<MountedSensor>, SensorMountsError> {
     let Some(sensors) = asking::ask("describe_sensors", cancelled, describe_sensors).await else {
         return Ok(None);
     };
-    let frame = sensor_frame(class, &sensors, &name)?;
+    let frame = sensor_frame(class, &sensors, &name, source)?;
     Ok(Some(MountedSensor { class, name, frame }))
 }
 
@@ -281,8 +337,8 @@ impl Display for FrameMismatch {
         write!(
             f,
             "the simulation names the frame {simulated:?} where sensor_mounts gives {noun} {name:?} \
-             the frame {frame:?}, so the relay drops it: pair the relay with the simulation's {noun} \
-             {name:?}, or bind the relay's sensor_mounts link to the robot the simulation renders",
+             the frame {frame:?}, so the relay drops it: link its simulation and its sensor_mounts \
+             to the same robot",
             noun = sensor.class.noun,
             name = sensor.name,
             frame = sensor.frame.as_str(),
@@ -291,8 +347,8 @@ impl Display for FrameMismatch {
 }
 
 /// `simulated`, the frame a simulation names in a value a relay forwards, held to `sensor`'s
-/// frame: the pairing carries a frame across unchanged, so another frame is a relay paired with
-/// another sensor or placed on another robot.
+/// frame: the simulation names the frame the sensor's robot gives it, so another frame is a relay
+/// whose two links name two robots.
 pub fn check_relayed_frame(simulated: &str, sensor: &MountedSensor) -> Result<(), FrameMismatch> {
     if simulated == sensor.frame.as_str() {
         return Ok(());
@@ -335,8 +391,9 @@ fn sensor_frame(
     class: SensorClass,
     sensors: &DescribedSensors,
     name: &str,
+    source: NameSource,
 ) -> Result<FrameName, SensorMountsError> {
-    frame_of(sensor_of(class, sensors, name)?)
+    frame_of(sensor_of(class, sensors, name, source)?)
 }
 
 /// The sensor that `sensors`, sensor_mounts' answer, names `name`, when it is of one of
@@ -345,6 +402,7 @@ fn sensor_of<'s>(
     class: SensorClass,
     sensors: &'s DescribedSensors,
     name: &str,
+    source: NameSource,
 ) -> Result<DescribedSensor<'s>, SensorMountsError> {
     let sensor = sensors
         .sensors()?
@@ -353,12 +411,14 @@ fn sensor_of<'s>(
         .ok_or_else(|| SensorMountsError::NoSuchSensor {
             class,
             name: name.to_owned(),
+            source,
             names: sensors.sensor_names.clone(),
         })?;
     if !class.kinds.contains(&sensor.kind) {
         return Err(SensorMountsError::OtherKind {
             class,
             name: name.to_owned(),
+            source,
             kind: sensor.kind.to_owned(),
         });
     }
@@ -423,7 +483,8 @@ mod tests {
                     sensor_frames: items(frames),
                     carried_by: items(carriers),
                 };
-                sensor_frame(CAMERA, &sensors, &unescaped(name)).unwrap_err()
+                sensor_frame(CAMERA, &sensors, &unescaped(name), NameSource::InstanceId)
+                    .unwrap_err()
             }
             _ => panic!(
                 "the table names no call {call} of {} arguments",
@@ -627,19 +688,56 @@ mod tests {
             SensorMountsError::NoSuchSensor {
                 class: CAMERA,
                 name: "head".to_owned(),
+                source: NameSource::InstanceId,
                 names: strings(&["chest", "wrist_left", "lidar"]),
             }
+        );
+    }
+
+    /// The sensor of `class` that a relay's link names `name`, read from one answer.
+    async fn read_linked(
+        class: SensorClass,
+        name: &str,
+    ) -> Result<Option<MountedSensor>, SensorMountsError> {
+        let script = Script::of(vec![Ok(answer())]);
+        read_linked_sensor(class, name, async || script.next(), std::future::pending()).await
+    }
+
+    #[tokio::test]
+    async fn a_linked_sensor_names_the_frame_of_its_name_and_a_refusal_says_what_to_link() {
+        assert_eq!(
+            read_linked(CAMERA, "wrist_left").await,
+            Ok(Some(MountedSensor {
+                class: CAMERA,
+                name: "wrist_left".to_owned(),
+                frame: frame("wrist_left_color_optical_frame"),
+            }))
+        );
+        assert_eq!(
+            read_linked(LIDAR_2D, "rear").await.unwrap_err().to_string(),
+            "sensor_mounts' describe_sensors names no sensor \"rear\" (its sensor_names: chest, \
+             wrist_left, lidar): link the relay to a lidar of one of those names, or bind its \
+             sensor_mounts link to the robot that carries it, whose robot_identity implementer \
+             serves sensor_mounts"
+        );
+        assert_eq!(
+            read_linked(LIDAR_2D, "chest")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "sensor_mounts' describe_sensors names \"chest\" a sensor of \"rgbd_camera\": link \
+             the relay to a lidar, a sensor of lidar_2d"
         );
     }
 
     #[test]
     fn a_class_takes_its_own_kinds_and_its_refusals_use_its_noun() {
         assert_eq!(
-            sensor_frame(LIDAR_2D, &answer(), "lidar"),
+            sensor_frame(LIDAR_2D, &answer(), "lidar", NameSource::InstanceId),
             Ok(frame("lidar_link"))
         );
         assert_eq!(
-            sensor_frame(LIDAR_2D, &answer(), "chest")
+            sensor_frame(LIDAR_2D, &answer(), "chest", NameSource::InstanceId)
                 .unwrap_err()
                 .to_string(),
             "sensor_mounts' describe_sensors names \"chest\" a sensor of \"rgbd_camera\": run the \
@@ -712,8 +810,7 @@ mod tests {
             mismatch.to_string(),
             "the simulation names the frame \"wrist_left_color_optical_frame\" where sensor_mounts \
              gives camera \"chest\" the frame \"chest_color_optical_frame\", so the relay drops it: \
-             pair the relay with the simulation's camera \"chest\", or bind the relay's \
-             sensor_mounts link to the robot the simulation renders"
+             link its simulation and its sensor_mounts to the same robot"
         );
         assert!(check_relayed_frame("", &camera).is_err());
     }
@@ -733,9 +830,8 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "the simulation names the frame \"world\" where sensor_mounts gives lidar \"base\" \
-             the frame \"base_lidar_link\", so the relay drops it: pair the relay with the \
-             simulation's lidar \"base\", or bind the relay's sensor_mounts link to the robot the \
-             simulation renders"
+             the frame \"base_lidar_link\", so the relay drops it: link its simulation and \
+             its sensor_mounts to the same robot"
         );
     }
 
@@ -743,7 +839,7 @@ mod tests {
     fn an_empty_sensor_frame_is_refused() {
         let mut unframed = answer();
         unframed.sensor_frames[0].clear();
-        let error = sensor_frame(CAMERA, &unframed, "chest").unwrap_err();
+        let error = sensor_frame(CAMERA, &unframed, "chest", NameSource::InstanceId).unwrap_err();
         assert_eq!(
             error,
             SensorMountsError::SensorFrame {
@@ -757,7 +853,7 @@ mod tests {
     fn arrays_that_do_not_line_up_are_refused_whatever_the_name() {
         let mut short = answer();
         short.carried_by.pop();
-        let error = sensor_frame(CAMERA, &short, "chest").unwrap_err();
+        let error = sensor_frame(CAMERA, &short, "chest", NameSource::InstanceId).unwrap_err();
         assert_eq!(
             error,
             SensorMountsError::Counts {

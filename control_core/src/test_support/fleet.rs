@@ -144,13 +144,23 @@ pub struct ScriptedDocument {
     pub document: String,
 }
 
-/// A node the stack runs on its one machine: its name and tag, and the
-/// manifest pin and the commit of its build there. The listing gives it each
-/// instance of its name and tag that a robot runs.
+/// An implementation slot at which each instance of a node serves a
+/// contract: its `link_id`, and the name and the tag of the contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptedEndpoint {
+    pub slot: String,
+    pub contract: String,
+    pub contract_tag: String,
+}
+
+/// A node the stack runs on its one machine: its name and tag, its
+/// endpoints, and the manifest pin and the commit of its build there. The
+/// listing gives it each instance of its name and tag that a robot runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptedNode {
     pub name: String,
     pub tag: String,
+    pub endpoints: Vec<ScriptedEndpoint>,
     pub manifest_sha256: String,
     pub commit: String,
 }
@@ -209,17 +219,25 @@ impl FleetState {
         self.leases.iter().find(|lease| lease.robot == robot)
     }
 
-    /// The robot of a request of `check_move`: the robot it names, or the
-    /// robot that runs the instance it names. A harness binds the node under
-    /// test outside any copy, so a fleet of one robot answers every instance
-    /// for that robot.
+    /// The robot of a request of `check_move`: the robot it names, the copy
+    /// of the named endpoint it calls, or the robot that runs the instance it
+    /// calls. A harness binds the node under test outside any copy, so a
+    /// fleet of one robot answers every instance for that robot.
     fn robot_of(&self, ask: &MoveAsk) -> Option<String> {
-        match (ask, self.robots.as_slice()) {
-            (MoveAsk::Robot(robot), _) => Some(robot.clone()),
-            (MoveAsk::Instance(_), [only]) => Some(only.name.clone()),
-            (MoveAsk::Instance(id), robots) => robots
+        let called = match ask {
+            MoveAsk::Robot(robot) => return Some(robot.clone()),
+            MoveAsk::Called(called) => called,
+        };
+        let mut parts = called.splitn(3, '/');
+        let instance = parts.next().unwrap_or_default();
+        if let Some((copy, _)) = parts.nth(1).and_then(|member| member.split_once('.')) {
+            return Some(copy.to_owned());
+        }
+        match self.robots.as_slice() {
+            [only] => Some(only.name.clone()),
+            robots => robots
                 .iter()
-                .find(|robot| robot.runs(id))
+                .find(|robot| robot.runs(instance))
                 .map(|robot| robot.name.clone()),
         }
     }
@@ -268,10 +286,12 @@ pub struct LeaseRefusal {
     pub message: String,
 }
 
-/// A request of `check_move`: the instance or the robot it names.
+/// A request of `check_move`: what the node calls, an instance alone or with
+/// its endpoint (`<instance>/<slot>`, `<instance>/<slot>/<endpoint>`), or the
+/// robot it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MoveAsk {
-    Instance(String),
+    Called(String),
     Robot(String),
 }
 
@@ -282,7 +302,7 @@ impl MoveAsk {
     /// so such a request fails the test.
     pub fn of_request(instance: Option<String>, robot: Option<String>) -> Self {
         match (instance, robot) {
-            (Some(instance), None) => Self::Instance(instance),
+            (Some(called), None) => Self::Called(called),
             (None, Some(robot)) => Self::Robot(robot),
             (instance, robot) => panic!(
                 "peppy rejects a check_move that names both or neither of instance and robot: \
@@ -291,10 +311,10 @@ impl MoveAsk {
         }
     }
 
-    /// The instance or the robot it names.
+    /// What it calls, or the robot it names.
     fn target(&self) -> &str {
         match self {
-            Self::Instance(target) | Self::Robot(target) => target,
+            Self::Called(target) | Self::Robot(target) => target,
         }
     }
 }
@@ -790,9 +810,10 @@ impl ScriptedFleet {
 
     /// Keeps `ask` and gives the answer of `check_move` now, at the newest
     /// revision, by the daemon's rules and in its words: refused with
-    /// `halted` during a halt; for the robot that `ask` names, or that runs
-    /// the instance it names (every instance, in a fleet of one robot),
-    /// allowed under an open lease or one of the client, refused with
+    /// `halted` during a halt; for the robot that `ask` names, whose copy is
+    /// that of the endpoint it calls, or that runs the instance it calls
+    /// (every instance, in a fleet of one robot), allowed under an open
+    /// lease or one of the client, refused with
     /// `leased` under any other lease, and, with no lease, refused with
     /// `not_leased` while a `lease` goal of the client runs and allowed
     /// otherwise; allowed for an instance that no robot runs.
@@ -1048,14 +1069,15 @@ impl Drop for LeaseGoal {
 /// The listing of `state` on `stack`, as the generated type `$listing` of
 /// the node that expands it, built of the generated types of its items: each
 /// robot on the wall clock and running, with its instances and contracts;
-/// every machine, the stack's; and each node with the instances of its name
-/// and tag that the robots run.
+/// every machine, the stack's; and each node with its endpoints and the
+/// instances of its name and tag that the robots run.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __scripted_listing {
     ($stack:expr, $state:expr, $listing:ident {
         $robot:ident, $instance:ident, $contract:ident, $lease:ident,
-        $document:ident, $node:ident, $machine:ident, $node_instance:ident $(,)?
+        $document:ident, $node:ident, $node_endpoint:ident, $machine:ident,
+        $node_instance:ident $(,)?
     }) => {{
         let stack: &$crate::test_support::fleet::ScriptedStack = $stack;
         let state: &$crate::test_support::fleet::FleetState = $state;
@@ -1132,6 +1154,15 @@ macro_rules! __scripted_listing {
                 .map(|node| $node {
                     name: node.name.clone(),
                     tag: node.tag.clone(),
+                    endpoints: node
+                        .endpoints
+                        .iter()
+                        .map(|endpoint| $node_endpoint {
+                            slot: endpoint.slot.clone(),
+                            contract: endpoint.contract.clone(),
+                            contract_tag: endpoint.contract_tag.clone(),
+                        })
+                        .collect(),
                     machines: ::std::vec![$machine {
                         core_node: core_node(),
                         manifest_sha256: node.manifest_sha256.clone(),
@@ -1184,6 +1215,7 @@ macro_rules! serve_fleet_changes {
             RobotLeasesChangesActionFeedbackMessageListingDocumentsItem as ListedDocument,
             RobotLeasesChangesActionFeedbackMessageListingLeasesItem as ListedLease,
             RobotLeasesChangesActionFeedbackMessageListingNodesItem as ListedNode,
+            RobotLeasesChangesActionFeedbackMessageListingNodesItemEndpointsItem as ListedEndpoint,
             RobotLeasesChangesActionFeedbackMessageListingNodesItemInstancesItem as ListedNodeInstance,
             RobotLeasesChangesActionFeedbackMessageListingNodesItemMachinesItem as ListedMachine,
             RobotLeasesChangesActionFeedbackMessageListingRobotsItem as ListedRobot,
@@ -1205,7 +1237,7 @@ macro_rules! serve_fleet_changes {
             revision: step.state.revision,
             listing: $crate::__scripted_listing!(&stack, &step.state, Listing {
                 ListedRobot, ListedInstance, ListedContract, ListedLease,
-                ListedDocument, ListedNode, ListedMachine, ListedNodeInstance,
+                ListedDocument, ListedNode, ListedEndpoint, ListedMachine, ListedNodeInstance,
             }),
         });
         ::tokio::spawn(async move {
@@ -1252,8 +1284,8 @@ macro_rules! serve_fleet_changes {
 /// Serves the `check_move` of the [`ScriptedFleet`] `fleet` on
 /// `check_move`, the service of the fleet mock of the harness of the node
 /// that expands it (`peppygen::mock::deps::fleet::Mock::check_move`), until
-/// the mock stops: each request gets [`ScriptedFleet::check_move`] of the
-/// instance or the robot it names ([`MoveAsk::of_request`]). Gives the task
+/// the mock stops: each request gets [`ScriptedFleet::check_move`] of what
+/// it calls or the robot it names ([`MoveAsk::of_request`]). Gives the task
 /// that serves.
 ///
 /// ```ignore
@@ -1446,9 +1478,9 @@ macro_rules! serve_fleet_list {
     ($list:expr, $fleet:expr $(,)?) => {{
         use peppygen::consumed_services::fleet::list::{
             ResponseData, ResponseDataDocumentsItem, ResponseDataLeasesItem, ResponseDataNodesItem,
-            ResponseDataNodesItemInstancesItem, ResponseDataNodesItemMachinesItem,
-            ResponseDataRobotsItem, ResponseDataRobotsItemContractsItem,
-            ResponseDataRobotsItemInstancesItem,
+            ResponseDataNodesItemEndpointsItem, ResponseDataNodesItemInstancesItem,
+            ResponseDataNodesItemMachinesItem, ResponseDataRobotsItem,
+            ResponseDataRobotsItemContractsItem, ResponseDataRobotsItemInstancesItem,
         };
         use $crate::test_support::fleet::{IDLE, ScriptedFleet};
 
@@ -1467,6 +1499,7 @@ macro_rules! serve_fleet_list {
                         ResponseDataLeasesItem,
                         ResponseDataDocumentsItem,
                         ResponseDataNodesItem,
+                        ResponseDataNodesItemEndpointsItem,
                         ResponseDataNodesItemMachinesItem,
                         ResponseDataNodesItemInstancesItem,
                     }
@@ -1632,7 +1665,7 @@ mod tests {
 
     /// A request of `check_move` that names the instance `instance`.
     fn ask_of(instance: &str) -> MoveAsk {
-        MoveAsk::Instance(instance.to_owned())
+        MoveAsk::Called(instance.to_owned())
     }
 
     #[test]
@@ -1934,6 +1967,17 @@ mod tests {
             None,
             "an instance that no robot runs moves no robot"
         );
+    }
+
+    #[test]
+    fn a_check_of_a_call_reads_the_robot_of_its_endpoint() {
+        let fleet = of_the_client();
+        fleet.start_lease_of("bravo", DIRECTOR, "run 7");
+        let refused = |called: &str| fleet.check_move(ask_of(called)).refusal.is_some();
+        assert!(refused("bravo_arm/limb"), "the robot runs the instance");
+        assert!(refused("simulation_inst/arms/bravo.left"));
+        assert!(!refused("simulation_inst/arms/alpha.left"));
+        assert!(!refused("simulation_inst/arms/left"), "no robot's endpoint");
     }
 
     #[tokio::test]

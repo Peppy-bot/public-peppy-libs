@@ -17,7 +17,7 @@ starts, as Waldo sweeps its lidars.
 After each step of the engine every ray due since the step before is cast
 from the frame's pose at the ray's own time, between the frame's poses at the
 two steps: linear in position, spherical in orientation. A scan starts only
-while a pair views the lidar. A step that does not move the engine's clock
+while something reads the lidar. A step that does not move the engine's clock
 forward drops the scan in progress, and so does an interruption, which an
 engine makes at each rebuild or edit of its scene: the sweep starts again at
 the next scan. The capture index counts the scans a sweep completes, across
@@ -229,13 +229,13 @@ class LidarSweeper:
     """Sweeps one lidar of one robot on the engine's clock: `step` after
     each step of the engine, with the step's engine time, where the lidar's
     frame stands then and how the engine casts a ray, gives the scans the
-    step completes, and `interrupt` drops the scan in progress. `viewed`
-    says whether a pair views the lidar, which a scan starts only while it
+    step completes, and `interrupt` drops the scan in progress. `is_read`
+    says whether something reads the lidar, which a scan starts only while it
     does."""
 
-    def __init__(self, lidar: LidarConfig, viewed: Callable[[], bool]) -> None:
+    def __init__(self, lidar: LidarConfig, is_read: Callable[[], bool]) -> None:
         self._lidar = lidar
-        self._viewed = viewed
+        self._is_read = is_read
         # When each ray is due after its scan starts (ns), in ray order, which
         # is the order they fall due in, and the unit vector each points along
         # in the lidar's frame.
@@ -264,7 +264,7 @@ class LidarSweeper:
         scan = self._scan
         start_ns = self._first_start_after(previous.at_ns) if scan is None else scan.start_ns
         while start_ns <= now.at_ns:
-            if scan is None and not self._viewed():
+            if scan is None and not self._is_read():
                 start_ns += self._lidar.period_ns
                 continue
             scan = scan or _ScanInProgress(start_ns)

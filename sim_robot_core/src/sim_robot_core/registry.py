@@ -5,7 +5,8 @@ engine has put it on the stage, so a limb commanded while the scene is still
 recompiling keeps its latest setpoint until the robot stands. Each robot's
 limbs and base reach it through its own pairs, and the copy the engine reads
 on a pair is the name the robot attached under, which is how one robot's
-parts are told from another's.
+parts are told from another's. Its cameras and lidars are endpoints that the
+copy names (`Robot.copy`).
 
 A robot's limbs and base reach it once their nodes are up, however long that
 takes, and until the first of them does its stay is its attach goal's. From
@@ -36,6 +37,12 @@ class Caller:
         return f"{self.instance_id}@{self.core_node}"
 
 
+def _copy_of(name: str, caller: Caller) -> str | None:
+    """The copy that `caller` attaches a robot as under `name`, or None for a
+    robot outside one."""
+    return None if name == caller.instance_id else name
+
+
 class StillJoining(ValueError):
     """The refusal of a caller re-attaching its own robot while the robot
     still joins: the same attach takes the robot over once it stands, so the
@@ -50,7 +57,7 @@ class Robot:
 
     name: str
     # What a robot of its model is made of: the limbs and the base its pairs
-    # drive and the cameras they stream.
+    # drive, and the cameras and the lidars it offers.
     entry: ModelEntry
     caller: Caller
     stood: bool = False
@@ -63,6 +70,13 @@ class Robot:
     @property
     def model(self) -> str:
         return self.entry.model
+
+    @property
+    def copy(self) -> str | None:
+        """The copy the robot runs as, which its endpoints are named by, or
+        None for a robot launched outside one: its initializer attaches it
+        under its own instance id."""
+        return _copy_of(self.name, self.caller)
 
     def standing(self) -> bool:
         with self.lock:
@@ -87,9 +101,11 @@ class Registry:
     def admit(self, name: str, entry: ModelEntry, caller: Caller) -> bool:
         """Admits this caller's robot under `name`, and says whether it was
         already standing. Raises ValueError when a robot of another caller
-        stands under the name, when this caller stands another robot, or when
-        this caller re-attaches its robot as another model, and StillJoining
-        when this caller re-attaches its robot while the robot still joins.
+        stands under the name, when this caller stands another robot, when
+        this caller re-attaches its robot as another model, or when both this
+        robot and one in the scene run outside a copy, since neither has a
+        name that tells its cameras from the other's, and StillJoining when
+        this caller re-attaches its robot while the robot still joins.
 
         A caller re-attaching the robot it already stands is re-registering
         the same live copy: the robot stays exactly as it is and the new goal
@@ -120,6 +136,11 @@ class Registry:
                 if other.caller == caller:
                     raise ValueError(
                         f"{caller} already stands a robot in this scene, as '{other.name}'"
+                    )
+                if _copy_of(name, caller) is None and other.copy is None:
+                    raise ValueError(
+                        f"'{other.name}' stands outside a robot copy, and a scene takes one such "
+                        "robot: launch this robot as a copy of a fleet"
                     )
             self._robots[name] = Robot(name=name, entry=entry, caller=caller)
             return False

@@ -53,6 +53,21 @@ class TestJoining:
             robots.admit("alpha", V1, held)
         assert robots.of_name("alpha").model == "openarm_v2"
 
+    def test_a_robot_attached_under_its_initializers_id_runs_outside_a_copy(self):
+        robots, _ = standing()
+        robots.admit("init_inst", V2, caller("init_inst"))
+        assert robots.of_name("alpha").copy == "alpha"
+        assert robots.of_name("init_inst").copy is None
+
+    def test_a_second_robot_outside_a_copy_is_refused(self):
+        robots = Registry()
+        robots.admit("init_inst", V2, caller("init_inst"))
+        with pytest.raises(ValueError, match="'init_inst' stands outside a robot copy"):
+            robots.admit("other_init_inst", V1, caller("other_init_inst"))
+        assert robots.admit("alpha", V1, caller()) is False, "a copy has a name of its own"
+        robots.stand("init_inst")
+        assert robots.admit("init_inst", V2, caller("init_inst")) is True
+
     def test_a_robot_still_joining_is_not_taken_over_until_it_stands(self):
         robots = Registry()
         held = caller()

@@ -1,18 +1,23 @@
 //! `spawn_forwarding_control!` expanded over a relay played in memory: the
 //! modules below are shaped as the generated members a relay names, and the
-//! serving macro answers one request.
+//! serving macro answers one request. `linked_sensor!` reads the played
+//! producer of a relay's link.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use camera_core::relay::{CONTROL_TIMEOUT, ControlRoute, NO_RESPONSE_MODEL_MESSAGE};
-use camera_core::spawn_forwarding_control;
+use camera_core::relay::{
+    CONTROL_TIMEOUT, ControlRoute, NO_RESPONSE_MODEL_MESSAGE, SimulatedSensor,
+};
+use camera_core::sensor_mounts::{CAMERA as CAMERA_CLASS, LIDAR_2D};
+use camera_core::{linked_sensor, spawn_forwarding_control};
 use control_core::sync::lock_ignoring_poison;
 use control_core::test_support::{keep_the_log, logged_with};
 
-/// The camera the played relay runs as.
+/// The camera the played relay is linked to, and its robot.
 const CAMERA: &str = "wrist_left";
+const ROBOT: &str = "alpha";
 
 /// The failure kinds of peppy that the played members declare, by their wire
 /// names.
@@ -265,7 +270,11 @@ macro_rules! serve_once {
 }
 
 fn route(runner: &Arc<Runner>) -> Arc<ControlRoute<Arc<Runner>>> {
-    Arc::new(ControlRoute::new(runner.clone(), CAMERA.to_owned()))
+    let camera = SimulatedSensor {
+        robot: Some(ROBOT.to_owned()),
+        name: CAMERA.to_owned(),
+    };
+    Arc::new(ControlRoute::new(runner.clone(), camera))
 }
 
 /// What the relay answers a gain of 9000 over `route`.
@@ -292,7 +301,12 @@ async fn a_control_goes_to_its_twin_under_the_camera_and_relays_the_models_answe
     );
     assert_eq!(
         runner.asked(),
-        [("set_camera_gain", None, CAMERA.to_owned(), Some(9000))]
+        [(
+            "set_camera_gain",
+            Some(ROBOT.to_owned()),
+            CAMERA.to_owned(),
+            Some(9000)
+        )]
     );
 }
 
@@ -309,7 +323,12 @@ async fn a_control_with_no_field_and_no_reading_forwards_too() {
     assert_eq!(answered, Ok(()));
     assert_eq!(
         runner.asked(),
-        [("reset_camera", None, CAMERA.to_owned(), None)]
+        [(
+            "reset_camera",
+            Some(ROBOT.to_owned()),
+            CAMERA.to_owned(),
+            None
+        )]
     );
 }
 
@@ -393,5 +412,74 @@ async fn a_run_of_transport_failures_is_logged_once_until_the_model_answers() {
         logged(),
         3,
         "an error reply is an answer, which ends the run"
+    );
+}
+
+/// The producer of a link, shaped as peppy's: the endpoint a contract link
+/// names, and the member of that endpoint when its slot offers several.
+struct Producer {
+    endpoint: Option<Endpoint>,
+}
+
+struct Endpoint {
+    member: Option<Member>,
+}
+
+struct Member {
+    copy: Option<&'static str>,
+    part: &'static str,
+}
+
+impl Producer {
+    fn of(member: Option<Member>) -> Self {
+        Self {
+            endpoint: Some(Endpoint { member }),
+        }
+    }
+
+    fn link_target(&self) -> &'static str {
+        "simulation_inst/cameras"
+    }
+}
+
+impl Endpoint {
+    fn member(&self) -> Option<&Member> {
+        self.member.as_ref()
+    }
+}
+
+impl Member {
+    fn copy(&self) -> Option<&str> {
+        self.copy
+    }
+
+    fn part(&self) -> &str {
+        self.part
+    }
+}
+
+#[test]
+fn a_link_names_the_sensor_and_the_robot_of_a_copy() {
+    for (copy, robot) in [(Some(ROBOT), Some(ROBOT.to_owned())), (None, None)] {
+        let link = Producer::of(Some(Member { copy, part: CAMERA }));
+        assert_eq!(
+            linked_sensor!(CAMERA_CLASS, &link),
+            Ok(SimulatedSensor {
+                robot,
+                name: CAMERA.to_owned(),
+            })
+        );
+    }
+}
+
+#[test]
+fn a_link_to_an_endpoint_with_no_name_is_refused_with_how_to_write_one() {
+    assert_eq!(
+        linked_sensor!(LIDAR_2D, &Producer::of(None)),
+        Err(
+            "the simulation link \"simulation_inst/cameras\" names no lidar: write it as \
+             <simulation>/<slot>/<lidar>"
+                .to_owned()
+        )
     );
 }
