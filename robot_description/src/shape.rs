@@ -95,7 +95,7 @@ fn on_counts<O: OnShape>(joints: usize, arms: usize, on: O) -> Result<O::Output,
 }
 
 /// The arms a node is compiled for: `K` arms of `N` joints each, in place order, each with
-/// a gripper. Each arm and each gripper goes by the name the node's pairing slots carry
+/// a gripper. Each arm and each gripper goes by the name the node's contract slots carry
 /// for it, the name its description's group gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeArms<const N: usize, const K: usize> {

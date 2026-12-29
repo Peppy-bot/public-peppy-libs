@@ -1,5 +1,4 @@
-"""The robots in the scene: who may join, and when a robot's pair grace time
-runs out."""
+"""The robots in the scene: who may join, and who holds which robot."""
 
 from __future__ import annotations
 
@@ -109,12 +108,6 @@ class TestJoining:
         assert robots.standing() == {}
         assert robots.of_name("alpha").standing() is False
 
-    def test_the_name_of_the_only_robot_is_what_an_uncopied_pair_belongs_to(self):
-        robots, _ = standing()
-        assert robots.sole_name() == "alpha"
-        robots.admit("bravo", V2, caller("bravo_init_inst"))
-        assert robots.sole_name() is None, "a pair with no copy names no robot in a fleet"
-
     def test_a_released_name_is_free_again(self):
         robots, _ = standing()
         assert robots.release("alpha").name == "alpha"
@@ -126,54 +119,3 @@ class TestJoining:
         robots, held = standing()
         assert robots.of_caller(held).name == "alpha"
         assert robots.of_caller(caller("nobody")) is None
-
-
-class TestPairGrace:
-    """The pair grace stamp each robot holds, which its stay reads to see whether
-    the robot still holds the pairs its model asks for. It is set the first
-    time a limb or its base reaches the robot: until then the robot's stay is its
-    goal's."""
-
-    def test_a_robot_holding_its_pairs_marks_its_pair_grace_stamp(self):
-        robots, _ = standing()
-        robots.note_paired({"alpha"}, now_s=10.0)
-        assert robots.of_name("alpha").last_paired_s == 10.0
-
-    def test_a_pair_of_a_robot_the_scene_does_not_hold_marks_nothing(self):
-        robots, _ = standing()
-        robots.note_paired({"nobody"}, now_s=10.0)
-        assert robots.of_name("alpha").last_paired_s is None
-
-    def test_a_robot_no_limb_or_base_reached_has_no_pair_grace_time_to_run_out(self):
-        robots, _ = standing()
-        robot = robots.of_name("alpha")
-        assert not robot.pair_grace_ran_out(now_s=1_000_000.0, pair_grace_s=2.0)
-
-    def test_a_limb_or_a_base_reaching_a_robot_starts_its_pair_grace_time_once(self):
-        robots, _ = standing()
-        robots.note_driven_part_reached("alpha", now_s=10.0)
-        robots.note_driven_part_reached("alpha", now_s=11.0)
-        robot = robots.of_name("alpha")
-        assert robot.last_paired_s == 10.0
-        assert not robot.pair_grace_ran_out(now_s=12.0, pair_grace_s=2.0)
-        assert robot.pair_grace_ran_out(now_s=12.5, pair_grace_s=2.0)
-
-    def test_a_part_reaching_a_robot_the_scene_does_not_hold_starts_nothing(self):
-        robots, _ = standing()
-        robots.note_driven_part_reached("nobody", now_s=10.0)
-        assert robots.of_name("alpha").last_paired_s is None
-
-    def test_the_pair_grace_time_runs_out_once_the_pairs_have_been_gone_for_it(self):
-        robots, _ = standing()
-        robots.note_paired({"alpha"}, now_s=10.0)
-        robot = robots.of_name("alpha")
-        assert not robot.pair_grace_ran_out(now_s=12.0, pair_grace_s=2.0)
-        assert robot.pair_grace_ran_out(now_s=12.5, pair_grace_s=2.0)
-
-    def test_a_scene_that_changed_starts_every_running_pair_grace_time_again(self):
-        robots, _ = standing()
-        robots.admit("bravo", V2, caller("bravo_init_inst"))
-        robots.note_paired({"alpha"}, now_s=10.0)
-        robots.renew(now_s=100.0)
-        assert robots.of_name("alpha").last_paired_s == 100.0
-        assert robots.of_name("bravo").last_paired_s is None

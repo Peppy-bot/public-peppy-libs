@@ -5,8 +5,8 @@ use std::future::Future;
 
 use crate::latched_log::LatchedLog;
 
-/// Where a setpoint stream sends each message: a node wraps its pairing
-/// slot's publisher in one, and a test supplies a fake.
+/// Where a setpoint stream sends each message: a node wraps the publisher of
+/// its writer slot in one, and a test supplies a fake.
 pub trait SetpointSink {
     type Message;
 

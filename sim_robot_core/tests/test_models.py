@@ -10,17 +10,9 @@ import pytest
 from robot_description_py import HOME, NoDifferentialBase, RobotDescription, model
 
 from sim_robot_core import models as models_module
+from sim_robot_core.endpoints import parts_of
 from sim_robot_core.errors import ModelEntryError
 from sim_robot_core.models import Base, Models, hold_to_bundled, shipped_entry
-from sim_robot_core.pairs import Held
-from sim_robot_core.sensors import sensors_of
-
-OPENARM_LIMBS = Held(
-    arms=frozenset({"left_arm", "right_arm"}),
-    grippers=frozenset({"left_gripper", "right_gripper"}),
-)
-SO101_LIMBS = Held(arms=frozenset({"arm"}), grippers=frozenset({"gripper"}))
-BASE = Held(bases=frozenset({"base"}))
 
 
 def bundled(name: str):
@@ -81,7 +73,10 @@ class TestShippedEntries:
 
     def test_only_the_v2_carries_the_camera_rig(self):
         assert bundled("openarm_v1").cameras == ()
-        assert sensors_of(bundled("openarm_v2"), renders=True) == {
+        assert parts_of(bundled("openarm_v2"), renders=True) == {
+            "arms": ["left_arm", "right_arm"],
+            "grippers": ["left_gripper", "right_gripper"],
+            "bases": [],
             "rgb_cameras": ["wrist_left", "wrist_right"],
             "rgbd_cameras": ["chest"],
             "lidars": [],
@@ -91,7 +86,10 @@ class TestShippedEntries:
         so101 = bundled("so101")
         assert (so101.arm_names(), so101.arm_joint_counts()) == (["arm"], [5])
         assert so101.gripper_names() == ["gripper"]
-        assert sensors_of(so101, renders=True) == {
+        assert parts_of(so101, renders=True) == {
+            "arms": ["arm"],
+            "grippers": ["gripper"],
+            "bases": [],
             "rgb_cameras": ["wrist"],
             "rgbd_cameras": [],
             "lidars": [],
@@ -101,7 +99,10 @@ class TestShippedEntries:
         base = bundled("botshare_base")
         assert (base.arms, base.grippers) == ((), ())
         assert base.base == Base(name="base", wheels=("left_wheel_joint", "right_wheel_joint"))
-        assert sensors_of(base, renders=True) == {
+        assert parts_of(base, renders=True) == {
+            "arms": [],
+            "grippers": [],
+            "bases": ["base"],
             "rgb_cameras": [],
             "rgbd_cameras": ["base_camera"],
             "lidars": ["lidar"],
@@ -188,15 +189,13 @@ class TestFromTheDescription:
         assert base.joints() == ["left_wheel_joint", "right_wheel_joint"]
         assert base.start_posture == {}
 
-    def test_a_part_is_moved_by_its_joints_in_the_order_its_pair_carries_them(self):
+    def test_each_driven_part_is_moved_by_its_joints_in_the_order_its_setpoints_carry_them(self):
         so101, base = bundled("so101"), bundled("botshare_base")
-        assert so101.joints_of("arms", "arm") == so101.arms[0].joints
-        assert so101.joints_of("arms", "left_arm") is None
-        assert so101.joints_of("grippers", "gripper") == so101.grippers[0].joints
-        assert so101.joints_of("grippers", "left_gripper") is None
-        assert so101.joints_of("bases", "base") is None
-        assert base.joints_of("bases", "base") == ("left_wheel_joint", "right_wheel_joint")
-        assert base.joints_of("bases", "wheels") is None
+        assert so101.driven_parts("arms") == {"arm": so101.arms[0].joints}
+        assert so101.driven_parts("grippers") == {"gripper": so101.grippers[0].joints}
+        assert so101.driven_parts("bases") == {}
+        assert base.driven_parts("arms") == {}
+        assert base.driven_parts("bases") == {"base": ("left_wheel_joint", "right_wheel_joint")}
 
     def test_a_description_with_no_arm_and_no_base_is_refused_naming_why_its_wheels_make_none(self):
         bare = RobotDescription.parse('<robot name="r"><link name="base_link"/></robot>', '<robot name="r"/>')
@@ -259,53 +258,6 @@ class TestFromTheDescription:
         description = so101_with(srdf=('<group_state name="home" group="arm">', '<group_state name="rest" group="arm">'))
         with pytest.raises(ModelEntryError, match="^model so101: the description gives the arm 'arm' no home state$"):
             shipped_entry("so101", description)
-
-
-class TestTheMatch:
-    def test_every_limb_and_nothing_else_is_a_match(self):
-        assert bundled("openarm_v2").mismatch(OPENARM_LIMBS) is None
-        assert bundled("so101").mismatch(SO101_LIMBS) is None
-
-    def test_a_missing_limb_names_both_lists(self):
-        one_arm = Held(arms=frozenset({"left_arm"}), grippers=OPENARM_LIMBS.grippers)
-        assert bundled("openarm_v2").mismatch(one_arm) == (
-            "its pairs name arms ['left_arm'], grippers ['left_gripper', 'right_gripper'], "
-            "bases [], and the model openarm_v2 has arms ['left_arm', 'right_arm'], "
-            "grippers ['left_gripper', 'right_gripper'], bases []"
-        )
-
-    def test_an_so101_paired_as_an_openarm_matches_nothing(self):
-        so101 = bundled("so101")
-        assert not so101.holds_every_driven_part(OPENARM_LIMBS)
-        assert so101.foreign(OPENARM_LIMBS) == OPENARM_LIMBS
-        assert "the model so101 has arms ['arm'], grippers ['gripper']" in so101.mismatch(OPENARM_LIMBS)
-
-    def test_a_limb_the_model_lacks_is_foreign_even_beside_every_limb_it_has(self):
-        extra = Held(arms=frozenset({"arm", "left_arm"}), grippers=SO101_LIMBS.grippers)
-        so101 = bundled("so101")
-        assert so101.holds_every_driven_part(extra)
-        assert so101.foreign(extra) == Held(arms=frozenset({"left_arm"}))
-        assert so101.mismatch(extra) is not None
-
-    def test_a_base_is_a_match_once_its_base_is_paired(self):
-        base = bundled("botshare_base")
-        assert base.holds_every_driven_part(BASE)
-        assert base.mismatch(BASE) is None
-        assert not base.holds_every_driven_part(Held())
-        assert base.mismatch(Held()) == (
-            "its pairs name arms [], grippers [], bases [], and the model botshare_base has "
-            "arms [], grippers [], bases ['base']"
-        )
-
-    def test_a_base_the_model_lacks_is_foreign(self):
-        assert bundled("botshare_base").foreign(Held(bases=frozenset({"wheels"}))) == Held(
-            bases=frozenset({"wheels"})
-        )
-        so101_on_a_base = Held(arms=SO101_LIMBS.arms, grippers=SO101_LIMBS.grippers, bases=BASE.bases)
-        so101 = bundled("so101")
-        assert so101.holds_every_driven_part(so101_on_a_base)
-        assert so101.foreign(so101_on_a_base) == BASE
-        assert so101.mismatch(so101_on_a_base) is not None
 
 
 class TestAnEnginesModels:

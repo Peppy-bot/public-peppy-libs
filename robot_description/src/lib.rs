@@ -63,7 +63,7 @@
 //!
 //! [`on_shape`] runs code compiled for the shapes of a robot's arms, its arm count and
 //! its arms' joint count, at the shape of a description's arms. [`NodeArms`] holds a
-//! bundled model to the arms a node is compiled for, by the names the node's pairing
+//! bundled model to the arms a node is compiled for, by the names the node's contract
 //! slots carry, and gives the model it drives as a [`Driven`]; [`DrivenModels`] lists the
 //! models a node drives by model id. A model a node does not drive is an
 //! [`UndrivenModel`].
