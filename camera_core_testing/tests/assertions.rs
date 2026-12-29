@@ -13,6 +13,7 @@ use camera_core_testing::{assert_forwards, assert_refuses};
 
 const TIMEOUT: Duration = Duration::from_secs(1);
 const CAMERA: &str = "wrist_left";
+const ROBOT: Option<&str> = Some("alpha");
 const VACANT_SLOT_MESSAGE: &str = "the vacant slot, as this test words it";
 
 /// Why a call of the played relay or of its model failed.
@@ -82,7 +83,7 @@ struct Model {
 struct Relay<'a> {
     model: Option<&'a Model>,
     camera: &'static str,
-    robot: Option<String>,
+    robot: Option<&'static str>,
     answer_of: fn(i32, TwinResponse) -> i32,
     refusal: &'static str,
 }
@@ -102,7 +103,7 @@ impl Relay<'_> {
         };
         let twin = &model.set_camera_gain;
         twin.requests.borrow_mut().push(TwinRequest {
-            robot: self.robot.clone(),
+            robot: self.robot.map(str::to_owned),
             camera: self.camera.to_owned(),
             value,
         });
@@ -174,7 +175,7 @@ fn vacant_relay(refusal: &'static str) -> Relay<'static> {
     Relay {
         model: None,
         camera: CAMERA,
-        robot: None,
+        robot: ROBOT,
         answer_of: the_models_answer,
         refusal,
     }
@@ -183,7 +184,7 @@ fn vacant_relay(refusal: &'static str) -> Relay<'static> {
 fn forwarding_relay<'a>(
     model: &'a Model,
     camera: &'static str,
-    robot: Option<String>,
+    robot: Option<&'static str>,
 ) -> Relay<'a> {
     Relay {
         model: Some(model),
@@ -207,6 +208,7 @@ async fn forwards(relay: Relay<'_>, model: &Model) -> Result<(), CallFailed> {
     assert_forwards!(
         harness: relay,
         model: model,
+        robot: ROBOT,
         camera: CAMERA,
         timeout: TIMEOUT,
         set_gain => set_camera_gain {
@@ -232,7 +234,7 @@ fn a_relay_that_answers_without_a_model_fails() {
         .set_camera_gain
         .enqueue_response(TwinResponse::new(10))
         .unwrap();
-    run(refuses(forwarding_relay(&model, CAMERA, None)));
+    run(refuses(forwarding_relay(&model, CAMERA, ROBOT)));
 }
 
 #[test]
@@ -242,20 +244,21 @@ fn a_relay_that_refuses_with_another_message_fails() {
 }
 
 #[test]
-fn a_relay_that_forwards_under_the_camera_with_no_robot_passes() {
+fn a_relay_that_forwards_under_the_camera_and_its_robot_passes() {
     let model = Model::default();
-    run(forwards(forwarding_relay(&model, CAMERA, None), &model)).unwrap();
+    run(forwards(forwarding_relay(&model, CAMERA, ROBOT), &model)).unwrap();
 }
 
 #[test]
 fn an_answer_held_in_a_variable_goes_to_the_model() {
     let model = Model::default();
-    let relay = forwarding_relay(&model, CAMERA, None);
+    let relay = forwarding_relay(&model, CAMERA, ROBOT);
     let answer = TwinResponse::new(10);
     run(async {
         assert_forwards!(
             harness: relay,
             model: model,
+            robot: ROBOT,
             camera: CAMERA,
             timeout: TIMEOUT,
             set_gain => set_camera_gain {
@@ -276,7 +279,7 @@ fn a_relay_that_alters_the_models_answer_fails() {
     let model = Model::default();
     let altering = Relay {
         answer_of: |_requested, answer| answer.current_value + 1,
-        ..forwarding_relay(&model, CAMERA, None)
+        ..forwarding_relay(&model, CAMERA, ROBOT)
     };
     run(forwards(altering, &model)).unwrap();
 }
@@ -287,7 +290,7 @@ fn a_relay_that_echoes_the_request_fails() {
     let model = Model::default();
     let echoing = Relay {
         answer_of: |requested, _answer| requested,
-        ..forwarding_relay(&model, CAMERA, None)
+        ..forwarding_relay(&model, CAMERA, ROBOT)
     };
     run(forwards(echoing, &model)).unwrap();
 }
@@ -296,16 +299,20 @@ fn a_relay_that_echoes_the_request_fails() {
 #[should_panic(expected = "chest")]
 fn a_relay_that_forwards_under_another_camera_fails() {
     let model = Model::default();
-    run(forwards(forwarding_relay(&model, "chest", None), &model)).unwrap();
+    run(forwards(forwarding_relay(&model, "chest", ROBOT), &model)).unwrap();
 }
 
 #[test]
-#[should_panic(expected = "alpha")]
-fn a_relay_that_names_a_robot_fails() {
+#[should_panic(expected = "bravo")]
+fn a_relay_that_forwards_under_another_robot_fails() {
     let model = Model::default();
-    run(forwards(
-        forwarding_relay(&model, CAMERA, Some("alpha".to_owned())),
-        &model,
-    ))
-    .unwrap();
+    let relay = forwarding_relay(&model, CAMERA, Some("bravo"));
+    run(forwards(relay, &model)).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "left: None")]
+fn a_relay_that_names_no_robot_fails() {
+    let model = Model::default();
+    run(forwards(forwarding_relay(&model, CAMERA, None), &model)).unwrap();
 }

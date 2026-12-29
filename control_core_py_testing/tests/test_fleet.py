@@ -21,6 +21,7 @@ from control_core_py_testing.fleet import (
     RobotKind,
     ScriptedContract,
     ScriptedDocument,
+    ScriptedEndpoint,
     ScriptedFleet,
     ScriptedInstance,
     ScriptedLease,
@@ -131,6 +132,24 @@ def test_a_check_answers_from_the_newest_step_in_the_daemons_words():
     assert fleet._check_move(ask_of("backbone_inst")) == MoveAnswer(HALTED_REFUSAL, 4), (
         "a held feed holds nothing back from a check"
     )
+
+
+def test_a_check_of_a_call_reads_the_robot_of_its_endpoint():
+    fleet = ScriptedFleet(ROBOT)
+    fleet.start_lease("director_inst", "run 7")
+    refused = {
+        called: fleet._check_move(ask_of(called)).refusal is not None
+        for called in (
+            "backbone_inst/limb",
+            "simulation_inst/arms/alpha.left",
+            "simulation_inst/arms/bravo.left",
+        )
+    }
+    assert refused == {
+        "backbone_inst/limb": True,
+        "simulation_inst/arms/alpha.left": True,
+        "simulation_inst/arms/bravo.left": False,
+    }
 
 
 def test_each_check_is_kept_with_what_it_names_in_order():
@@ -283,6 +302,7 @@ PEPPYGEN = SimpleNamespace(
                         "FeedbackMessageListingLeasesItem",
                         "FeedbackMessageListingDocumentsItem",
                         "FeedbackMessageListingNodesItem",
+                        "FeedbackMessageListingNodesItemEndpointsItem",
                         "FeedbackMessageListingNodesItemMachinesItem",
                         "FeedbackMessageListingNodesItemInstancesItem",
                     )
@@ -307,7 +327,15 @@ def test_a_changes_feedback_lists_the_stack_and_the_state_of_its_step():
         core_node="cn-1",
         version="0.36.0",
         documents=(TEST_ARM,),
-        nodes=(ScriptedNode("test_arm_node", "v1", "a" * 64, "0123456"),),
+        nodes=(
+            ScriptedNode(
+                "test_arm_node",
+                "v1",
+                (ScriptedEndpoint("arm", "test_arm", "v1"),),
+                "a" * 64,
+                "0123456",
+            ),
+        ),
     )
     state = FleetState(7, BY, (alpha,), (ScriptedLease(ROBOT, CLIENT, "run 7", open=True),))
     feedback = changes_feedback(PEPPYGEN, stack, FleetStep(ChangeKind.LEASE_OPEN, ROBOT, state))
@@ -337,6 +365,9 @@ def test_a_changes_feedback_lists_the_stack_and_the_state_of_its_step():
         ("test_arm", TEST_ARM.document)
     ]
     [node] = listing.nodes
+    assert [(item.slot, item.contract, item.contract_tag) for item in node.endpoints] == [
+        ("arm", "test_arm", "v1")
+    ]
     assert [(machine.core_node, machine.commit) for machine in node.machines] == [
         ("cn-1", "0123456")
     ]

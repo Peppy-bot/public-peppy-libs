@@ -13,6 +13,7 @@ from sim_robot_core import models as models_module
 from sim_robot_core.errors import ModelEntryError
 from sim_robot_core.models import Base, Models, hold_to_bundled, shipped_entry
 from sim_robot_core.pairs import Held
+from sim_robot_core.sensors import sensors_of
 
 OPENARM_LIMBS = Held(
     arms=frozenset({"left_arm", "right_arm"}),
@@ -80,21 +81,31 @@ class TestShippedEntries:
 
     def test_only_the_v2_carries_the_camera_rig(self):
         assert bundled("openarm_v1").cameras == ()
-        v2 = bundled("openarm_v2")
-        assert v2.rgb_camera_names() == ["wrist_left", "wrist_right"]
-        assert v2.rgbd_camera_names() == ["chest"]
+        assert sensors_of(bundled("openarm_v2"), renders=True) == {
+            "rgb_cameras": ["wrist_left", "wrist_right"],
+            "rgbd_cameras": ["chest"],
+            "lidars": [],
+        }
 
     def test_the_so101_is_one_arm_one_jaw_and_a_wrist_camera(self):
         so101 = bundled("so101")
         assert (so101.arm_names(), so101.arm_joint_counts()) == (["arm"], [5])
         assert so101.gripper_names() == ["gripper"]
-        assert (so101.rgb_camera_names(), so101.rgbd_camera_names()) == (["wrist"], [])
+        assert sensors_of(so101, renders=True) == {
+            "rgb_cameras": ["wrist"],
+            "rgbd_cameras": [],
+            "lidars": [],
+        }
 
     def test_the_botshare_base_is_a_base_on_two_wheels_and_a_depth_camera(self):
         base = bundled("botshare_base")
         assert (base.arms, base.grippers) == ((), ())
         assert base.base == Base(name="base", wheels=("left_wheel_joint", "right_wheel_joint"))
-        assert (base.rgb_camera_names(), base.rgbd_camera_names()) == ([], ["base_camera"])
+        assert sensors_of(base, renders=True) == {
+            "rgb_cameras": [],
+            "rgbd_cameras": ["base_camera"],
+            "lidars": ["lidar"],
+        }
         (camera,) = base.cameras
         assert (camera.frame, camera.width, camera.height, camera.fps) == (
             "base_camera_optical_frame",
@@ -255,21 +266,12 @@ class TestTheMatch:
         assert bundled("openarm_v2").mismatch(OPENARM_LIMBS) is None
         assert bundled("so101").mismatch(SO101_LIMBS) is None
 
-    def test_a_camera_may_go_unpaired(self):
-        rig = Held(
-            arms=OPENARM_LIMBS.arms,
-            grippers=OPENARM_LIMBS.grippers,
-            rgb_cameras=frozenset({"wrist_left"}),
-        )
-        assert bundled("openarm_v2").mismatch(rig) is None
-
     def test_a_missing_limb_names_both_lists(self):
         one_arm = Held(arms=frozenset({"left_arm"}), grippers=OPENARM_LIMBS.grippers)
         assert bundled("openarm_v2").mismatch(one_arm) == (
             "its pairs name arms ['left_arm'], grippers ['left_gripper', 'right_gripper'], "
-            "bases [], rgb_cameras [], rgbd_cameras [], lidars [], and the model openarm_v2 has "
-            "arms ['left_arm', 'right_arm'], grippers ['left_gripper', 'right_gripper'], bases [], "
-            "rgb_cameras ['wrist_left', 'wrist_right'], rgbd_cameras ['chest'], lidars []"
+            "bases [], and the model openarm_v2 has arms ['left_arm', 'right_arm'], "
+            "grippers ['left_gripper', 'right_gripper'], bases []"
         )
 
     def test_an_so101_paired_as_an_openarm_matches_nothing(self):
@@ -288,21 +290,12 @@ class TestTheMatch:
     def test_a_base_is_a_match_once_its_base_is_paired(self):
         base = bundled("botshare_base")
         assert base.holds_every_driven_part(BASE)
-        assert base.mismatch(BASE) is None, "its camera and its lidar may go unpaired"
-        viewed = Held(rgbd_cameras=frozenset({"base_camera"}), lidars=frozenset({"lidar"}))
-        assert not base.holds_every_driven_part(viewed)
-        assert base.mismatch(viewed) == (
-            "its pairs name arms [], grippers [], bases [], rgb_cameras [], rgbd_cameras "
-            "['base_camera'], lidars ['lidar'], and the model botshare_base has arms [], "
-            "grippers [], bases ['base'], rgb_cameras [], rgbd_cameras ['base_camera'], "
-            "lidars ['lidar']"
+        assert base.mismatch(BASE) is None
+        assert not base.holds_every_driven_part(Held())
+        assert base.mismatch(Held()) == (
+            "its pairs name arms [], grippers [], bases [], and the model botshare_base has "
+            "arms [], grippers [], bases ['base']"
         )
-
-    def test_a_lidar_the_model_lacks_is_foreign(self):
-        base = bundled("botshare_base")
-        stray = Held(bases=BASE.bases, lidars=frozenset({"lidar", "rear_lidar"}))
-        assert base.foreign(stray) == Held(lidars=frozenset({"rear_lidar"}))
-        assert base.mismatch(stray) is not None
 
     def test_a_base_the_model_lacks_is_foreign(self):
         assert bundled("botshare_base").foreign(Held(bases=frozenset({"wheels"}))) == Held(
@@ -313,20 +306,6 @@ class TestTheMatch:
         assert so101.holds_every_driven_part(so101_on_a_base)
         assert so101.foreign(so101_on_a_base) == BASE
         assert so101.mismatch(so101_on_a_base) is not None
-
-    def test_a_camera_of_the_wrong_kind_is_foreign(self):
-        depth_wrist = Held(
-            arms=SO101_LIMBS.arms, grippers=SO101_LIMBS.grippers, rgbd_cameras=frozenset({"wrist"})
-        )
-        assert bundled("so101").foreign(depth_wrist) == Held(rgbd_cameras=frozenset({"wrist"}))
-
-    def test_a_camera_on_a_model_with_no_rig_is_foreign(self):
-        v1_rig = Held(
-            arms=OPENARM_LIMBS.arms,
-            grippers=OPENARM_LIMBS.grippers,
-            rgbd_cameras=frozenset({"chest"}),
-        )
-        assert bundled("openarm_v1").mismatch(v1_rig) is not None
 
 
 class TestAnEnginesModels:

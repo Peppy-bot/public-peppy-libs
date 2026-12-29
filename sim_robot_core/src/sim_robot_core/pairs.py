@@ -1,11 +1,9 @@
-"""The six pairing slots of a simulation engine, and what each pair names.
+"""The three pairing slots of a simulation engine, and what each pair names.
 
 An engine declares one slot per kind of pair, each holding any number of
-pairs: `arms` and `grippers` for the limbs it follows, `bases` for the wheels
-of the robots' bases it follows, `rgb_cameras` and `rgbd_cameras` for the
-cameras it renders and `lidars` for the 2-D lidars it sweeps. Nothing in a
-slot's name says which robot, limb, base, camera or lidar a pair is, so every
-pair is read for it:
+pairs: `arms` and `grippers` for the limbs it follows and `bases` for the
+wheels of the robots' bases it follows. Nothing in a slot's name says which
+robot, limb or base a pair is, so every pair is read for it:
 
 - its robot is the copy the pair carries, the name the robot attached under.
   A pair with no copy belongs to a robot launched outside one, and outside a
@@ -13,13 +11,11 @@ pair is read for it:
 - a limb pair's limb is the link the pair comes from on the robot's side, so
   a backbone names its downstream links after its limbs (`left_arm`, `arm`),
   and a base pair's base is named the same way, by the link its base node
-  pairs it from, `base` (BASE_NAME);
-- a camera pair's camera and a lidar pair's lidar is its relay's name in the
-  copy (`wrist_left`, `wrist`, `lidar`): the relay's instance id without the
-  copy's prefix.
+  pairs it from, `base` (BASE_NAME).
 
-A new robot, limb, base, camera or lidar therefore changes no engine's
-interface.
+A new robot, limb or base therefore changes no engine's interface. The
+cameras and the lidars of a robot are endpoints of the engine and hold no
+pair (sim_robot_core.sensors).
 """
 
 from __future__ import annotations
@@ -30,69 +26,30 @@ from typing import Callable, Iterable, Optional
 ARMS = "arms"
 GRIPPERS = "grippers"
 BASES = "bases"
-RGB_CAMERAS = "rgb_cameras"
-RGBD_CAMERAS = "rgbd_cameras"
-LIDARS = "lidars"
-# The slots a driven part of a robot pairs on: its limbs and its base.
-DRIVEN_SLOTS = (ARMS, GRIPPERS, BASES)
-CAMERA_SLOTS = (RGB_CAMERAS, RGBD_CAMERAS)
-SLOTS = (*DRIVEN_SLOTS, *CAMERA_SLOTS, LIDARS)
+SLOTS = (ARMS, GRIPPERS, BASES)
 
 # The name a robot answers to for its base, in base_state and on its base
 # pair: the link its base node pairs its wheels from.
 BASE_NAME = "base"
 
 
-def limb_of(member) -> str:
+def part_of(member) -> str:
     """The limb a limb pair drives, or the base a base pair drives: the link
     it comes from on the robot's side."""
     return member.info.peer_link_id
 
 
-def relay_of(member) -> str:
-    """The camera a camera pair streams or the lidar a lidar pair streams:
-    its relay's name in the copy. A launch mints a copy's instance ids as
-    `<copy>_<id>`, so the name is the id the launcher wrote; a relay outside
-    a copy runs under that id as it is. An id that does not carry its copy's
-    prefix is read as it is too: it names no camera or lidar of any model,
-    so the match refuses the robot naming it, and every other pair is read."""
-    instance_id = member.info.producer.instance_id
-    if member.copy is None:
-        return instance_id
-    prefix = f"{member.copy}_"
-    name = instance_id[len(prefix):] if instance_id.startswith(prefix) else ""
-    return name or instance_id
-
-
-_NAME_OF = {
-    ARMS: limb_of,
-    GRIPPERS: limb_of,
-    BASES: limb_of,
-    RGB_CAMERAS: relay_of,
-    RGBD_CAMERAS: relay_of,
-    LIDARS: relay_of,
-}
-
-
 @dataclass(frozen=True)
 class Held:
-    """What one robot holds, or what one model can hold, on the six slots:
-    the limb, base, camera and lidar names, by slot."""
+    """What one robot holds, or what one model can hold, on the three slots:
+    the limb and base names, by slot."""
 
     arms: frozenset = frozenset()
     grippers: frozenset = frozenset()
     bases: frozenset = frozenset()
-    rgb_cameras: frozenset = frozenset()
-    rgbd_cameras: frozenset = frozenset()
-    lidars: frozenset = frozenset()
 
     def of_slot(self, slot: str) -> frozenset:
         return getattr(self, slot)
-
-    def holds_a_driven_part(self) -> bool:
-        """Whether an arm, a gripper or a base is paired: the pairs that
-        drive."""
-        return any(self.of_slot(slot) for slot in DRIVEN_SLOTS)
 
     def is_empty(self) -> bool:
         return not any(self.of_slot(slot) for slot in SLOTS)
@@ -103,8 +60,7 @@ class Held:
 
 
 class PairTable:
-    """Reads the members of the six slots into robots, limbs, bases,
-    cameras and lidars.
+    """Reads the members of the three slots into robots, limbs and bases.
 
     `members` gives, per slot, the callable that returns the slot's live
     members (a generated `peers(node_runner)` bound to the runner), and
@@ -132,14 +88,14 @@ class PairTable:
             if member.info != peer:
                 continue
             robot = self._robot_of(member)
-            return None if robot is None else (robot, _NAME_OF[slot](member))
+            return None if robot is None else (robot, part_of(member))
         return None
 
     def peer_of(self, slot: str, robot: str, name: str):
         """The peer of the pair this robot holds for `name` on `slot`, or None
         while it holds none."""
         for member in self._members[slot]():
-            if self._robot_of(member) == robot and _NAME_OF[slot](member) == name:
+            if self._robot_of(member) == robot and part_of(member) == name:
                 return member.info
         return None
 
@@ -151,7 +107,7 @@ class PairTable:
                 robot = self._robot_of(member)
                 if robot is None:
                     continue
-                names.setdefault(robot, {}).setdefault(slot, set()).add(_NAME_OF[slot](member))
+                names.setdefault(robot, {}).setdefault(slot, set()).add(part_of(member))
         return {
             robot: Held(**{slot: frozenset(by_slot.get(slot, ())) for slot in SLOTS})
             for robot, by_slot in names.items()

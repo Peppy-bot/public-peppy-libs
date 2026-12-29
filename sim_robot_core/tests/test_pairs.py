@@ -1,5 +1,5 @@
-"""The six slots, and what each pair names: its robot, its limb, its base, its
-camera or its lidar."""
+"""The three slots, and what each pair names: its robot, and its limb or its
+base."""
 
 from __future__ import annotations
 
@@ -11,45 +11,21 @@ from sim_robot_core.pairs import (
     BASE_NAME,
     BASES,
     GRIPPERS,
-    LIDARS,
-    RGB_CAMERAS,
-    RGBD_CAMERAS,
     SLOTS,
     Held,
     PairTable,
-    limb_of,
-    relay_of,
+    part_of,
 )
 
 
 class TestWhatAPairNames:
     def test_a_limb_is_the_link_the_pair_comes_from_on_the_robots_side(self):
-        assert limb_of(member("alpha_backbone_inst", "left_arm")) == "left_arm"
+        assert part_of(member("alpha_backbone_inst", "left_arm")) == "left_arm"
 
     def test_a_base_is_the_link_its_base_node_pairs_it_from(self):
         pairs = table(bases=[member("alpha_base_inst", BASE_NAME)])
         assert pairs.held_by("alpha") == Held(bases=frozenset({"base"}))
         assert pairs.pair_of(BASES, member("alpha_base_inst", "base").info) == ("alpha", "base")
-
-    def test_a_camera_is_its_relays_name_in_the_copy(self):
-        assert relay_of(member("alpha_wrist_left", "simulation")) == "wrist_left"
-
-    def test_a_relay_outside_a_copy_runs_under_the_name_the_launcher_wrote(self):
-        assert relay_of(member("wrist", "simulation", copy=None)) == "wrist"
-
-    def test_a_relay_that_does_not_carry_its_copys_prefix_keeps_its_whole_id(self):
-        """Such an id names no camera of any model, so the match refuses it."""
-        assert relay_of(member("bravo_wrist", "simulation", copy="alpha")) == "bravo_wrist"
-        assert relay_of(member("alpha_", "simulation", copy="alpha")) == "alpha_"
-
-    def test_one_misnamed_relay_does_not_stop_the_reading_of_the_other_pairs(self):
-        pairs = table(
-            arms=[member("alpha_backbone_inst", "left_arm")],
-            rgb_cameras=[member("stray", "simulation", copy="alpha")],
-        )
-        assert pairs.held_by("alpha") == Held(
-            arms=frozenset({"left_arm"}), rgb_cameras=frozenset({"stray"})
-        )
 
 
 class TestPairTable:
@@ -63,16 +39,10 @@ class TestPairTable:
         pairs = table(
             arms=[member("alpha_backbone_inst", "left_arm"), member("charlo_backbone_inst", "arm", "charlo")],
             grippers=[member("charlo_backbone_inst", "gripper", "charlo")],
-            rgb_cameras=[member("charlo_wrist", "simulation", "charlo")],
-            rgbd_cameras=[member("alpha_chest", "simulation")],
         )
         assert pairs.held() == {
-            "alpha": Held(arms=frozenset({"left_arm"}), rgbd_cameras=frozenset({"chest"})),
-            "charlo": Held(
-                arms=frozenset({"arm"}),
-                grippers=frozenset({"gripper"}),
-                rgb_cameras=frozenset({"wrist"}),
-            ),
+            "alpha": Held(arms=frozenset({"left_arm"})),
+            "charlo": Held(arms=frozenset({"arm"}), grippers=frozenset({"gripper"})),
         }
 
     def test_a_pair_with_no_copy_belongs_to_the_only_robot_in_the_scene(self):
@@ -103,22 +73,9 @@ class TestPairTable:
         assert pairs.peer_of(GRIPPERS, "alpha", "gripper") is None
         assert pairs.peer_of(GRIPPERS, "bravo", "right_gripper") is None
 
-    def test_a_frame_goes_to_the_relay_of_its_own_camera(self):
-        wrist = member("charlo_wrist", "simulation", "charlo")
-        pairs = table(rgb_cameras=[wrist])
-        assert pairs.peer_of(RGB_CAMERAS, "charlo", "wrist") == wrist.info
-        assert pairs.peer_of(RGBD_CAMERAS, "charlo", "wrist") is None
-
-    def test_a_scan_goes_to_the_relay_of_its_own_lidar(self):
-        lidar = member("alpha_lidar", "simulation")
-        pairs = table(lidars=[lidar])
-        assert pairs.held_by("alpha") == Held(lidars=frozenset({"lidar"}))
-        assert pairs.peer_of(LIDARS, "alpha", "lidar") == lidar.info
-        assert pairs.peer_of(RGBD_CAMERAS, "alpha", "lidar") is None
-
     def test_a_robot_with_no_pair_holds_nothing(self):
         assert table().held_by("alpha") == Held()
-        assert Held().is_empty() and not Held().holds_a_driven_part()
+        assert Held().is_empty()
 
     @pytest.mark.parametrize(
         "held",
@@ -128,13 +85,9 @@ class TestPairTable:
             Held(bases=frozenset({"base"})),
         ],
     )
-    def test_an_arm_a_gripper_and_a_base_each_drive(self, held):
-        assert held.holds_a_driven_part()
-
-    def test_a_camera_and_a_lidar_drive_nothing(self):
-        assert not Held(rgbd_cameras=frozenset({"base_camera"})).holds_a_driven_part()
-        assert not Held(lidars=frozenset({"lidar"})).holds_a_driven_part()
+    def test_a_pair_of_any_slot_is_held(self, held):
+        assert not held.is_empty()
 
     def test_a_table_missing_a_slot_is_refused(self):
-        with pytest.raises(ValueError, match="lacks \\['rgbd_cameras'\\]"):
-            PairTable({slot: tuple for slot in SLOTS if slot != RGBD_CAMERAS}, lambda: None)
+        with pytest.raises(ValueError, match="lacks \\['bases'\\]"):
+            PairTable({slot: tuple for slot in SLOTS if slot != BASES}, lambda: None)

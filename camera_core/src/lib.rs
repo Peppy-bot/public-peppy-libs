@@ -32,17 +32,20 @@
 //!   carries its alignment and names its frame.
 //! - [`laser_scan`]: the scans of a 2-D lidar as lidar_2d:v1 carries them,
 //!   each ray's hit placed where the sensor stood at the ray's time.
-//! - [`relay`]: the pieces of a simulated camera's relay: the route its
-//!   calls take to the simulation's camera response model, why a call has no
-//!   answer, the bounds and messages of the relay, and the
-//!   `relayed_failure!` and `spawn_forwarding_control!` macros that map them
-//!   onto the generated members a relay names.
+//! - [`relay`]: the pieces of a simulated sensor's relay: the sensor and the
+//!   robot that its link to the simulation names, read with the
+//!   `linked_sensor!` macro, the route a camera's calls take to the
+//!   simulation's camera response model, why a call has no answer, the bounds
+//!   and messages of the relay, and the `relayed_failure!` and
+//!   `spawn_forwarding_control!` macros that map them onto the generated
+//!   members a relay names.
 //! - [`sensor_mounts`]: the sensor a node runs as, of a class that holds the
 //!   kinds it takes, the camera, the depth camera and the 2-D lidar classes
 //!   among them, read once at its start: the name it runs under in its copy and
 //!   the frame it names in each measurement, the one sensor_mounts:v1's
 //!   `describe_sensors` gives that name through the node's poll of its bound
-//!   link, or a frame of its own name with the link vacant; the check that holds
+//!   link, or a frame of its own name with the link vacant; the same for a
+//!   relay, whose link gives the name; the check that holds
 //!   a value a relay forwards to that frame; and the frame of a sensor of a name
 //!   that `describe_sensors` places fixed to the base, for a node that reads it.
 

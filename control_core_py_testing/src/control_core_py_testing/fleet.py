@@ -113,13 +113,24 @@ class ScriptedDocument:
 
 
 @dataclass(frozen=True)
+class ScriptedEndpoint:
+    """An implementation slot at which each instance of a node serves a contract: its `link_id`, and
+    the name and the tag of the contract."""
+
+    slot: str
+    contract: str
+    contract_tag: str
+
+
+@dataclass(frozen=True)
 class ScriptedNode:
-    """A node the stack runs on its one machine: its name and tag, and the manifest pin and the
-    commit of its build there. The listing gives it each instance of its name and tag that a robot
-    runs."""
+    """A node the stack runs on its one machine: its name and tag, its endpoints, and the manifest
+    pin and the commit of its build there. The listing gives it each instance of its name and tag
+    that a robot runs."""
 
     name: str
     tag: str
+    endpoints: tuple[ScriptedEndpoint, ...]
     manifest_sha256: str
     commit: str
 
@@ -197,8 +208,9 @@ class ScriptedRefusal:
 
 @dataclass(frozen=True)
 class MoveAsk:
-    """A request of `check_move`: the instance or the robot it names. peppy rejects a check_move
-    that names both or neither (peppy
+    """A request of `check_move`: what the node calls, an instance alone or with its endpoint
+    (`<instance>/<slot>`, `<instance>/<slot>/<endpoint>`), or the robot it names. peppy rejects a
+    check_move that names both or neither (peppy
     `crates/core-node-internal/src/services/daemon_interfaces/robot_leases.rs:143-144`), so such a
     request fails the test."""
 
@@ -210,6 +222,14 @@ class MoveAsk:
             "peppy rejects a check_move that names both or neither of instance and robot: "
             f"instance {self.instance!r}, robot {self.robot!r}"
         )
+
+
+    def _copy(self) -> str | None:
+        """The robot whose copy the endpoint it calls belongs to, None for an endpoint of no copy."""
+        _, _, endpoint = (self.instance or "").partition("/")
+        _, _, member = endpoint.partition("/")
+        copy, dot, _ = member.partition(".")
+        return copy if dot else None
 
 
 @dataclass(frozen=True)
@@ -338,8 +358,9 @@ class ScriptedFleet:
     def _check_move(self, ask: MoveAsk) -> MoveAnswer:
         """Keeps `ask` and gives the answer of `check_move` now, at the newest revision, by the
         daemon's rules and in its words: refused with `halted` during a halt; refused with `leased`
-        under the lease of the robot that `ask` names, and allowed otherwise. A harness binds the
-        node under test outside any copy, so the fleet answers every instance for its robot."""
+        under the lease of the robot that `ask` names, or whose copy is that of the endpoint it
+        calls, and allowed otherwise. A harness binds the node under test outside any copy, so the
+        fleet answers every other call for its robot."""
         self._asks.append(ask)
         now = self.now()
         return MoveAnswer(self._move_refusal(now, ask), now.revision)
@@ -351,7 +372,7 @@ class ScriptedFleet:
                 MoveRefusalKind.HALTED,
                 f"the stack is halted (by {now.halted_by}): no move until the halt is cleared",
             )
-        robot = self._robot if ask.robot is None else ask.robot
+        robot = ask.robot or ask._copy() or self._robot
         lease = now.lease_of(robot)
         if lease is None:
             return None
@@ -451,6 +472,7 @@ class _ListingTypes:
     lease: type
     document: type
     node: type
+    node_endpoint: type
     machine: type
     node_instance: type
 
@@ -465,6 +487,7 @@ class _ListingTypes:
             "LeasesItem",
             "DocumentsItem",
             "NodesItem",
+            "NodesItemEndpointsItem",
             "NodesItemMachinesItem",
             "NodesItemInstancesItem",
         )
@@ -473,8 +496,8 @@ class _ListingTypes:
 
 def _listing(types: _ListingTypes, stack: ScriptedStack, state: FleetState) -> Any:
     """The listing of `state` on `stack`, as `types` give it: each robot on the wall clock and
-    running, with its instances and contracts; every machine, the stack's; and each node with the
-    instances of its name and tag that the robots run."""
+    running, with its instances and contracts; every machine, the stack's; and each node with its
+    endpoints and the instances of its name and tag that the robots run."""
     core_node = stack.core_node
     robots = [
         types.robot(
@@ -531,6 +554,14 @@ def _listing(types: _ListingTypes, stack: ScriptedStack, state: FleetState) -> A
         types.node(
             name=node.name,
             tag=node.tag,
+            endpoints=[
+                types.node_endpoint(
+                    slot=endpoint.slot,
+                    contract=endpoint.contract,
+                    contract_tag=endpoint.contract_tag,
+                )
+                for endpoint in node.endpoints
+            ],
             machines=[
                 types.machine(
                     core_node=core_node, manifest_sha256=node.manifest_sha256, commit=node.commit
@@ -654,7 +685,7 @@ def serve_fleet_check_move(
 ) -> asyncio.Task:
     """Serves the `check_move` of `fleet` on `check_move`, the service of the fleet mock of the
     node's harness (`mocks.deps.fleet.check_move`), until the mock stops: each request gets the
-    answer of `check_move` now, for the instance or the robot it names, and `ScriptedFleet.asked`
+    answer of `check_move` now, for what it calls or the robot it names, and `ScriptedFleet.asked`
     keeps it. Gives the task that serves."""
     return asyncio.get_running_loop().create_task(_serve_check_move(peppygen, check_move, fleet))
 

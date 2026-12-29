@@ -6,8 +6,8 @@
 //!   `rejected` and one message, such as a relay whose control slot is vacant
 //!   or a camera asked for a setpoint its mode does not take.
 //! - [`assert_forwards!`]: each exposed control of a relay goes to its twin on
-//!   the response model with the request's own fields under the camera's
-//!   name with no robot, and the model's answer comes back verbatim.
+//!   the response model with the request's own fields under the names of the
+//!   camera and its robot, and the model's answer comes back verbatim.
 //!
 //! Each assertion takes the node's generated members by their modules, and
 //! the harness, the mock of the response model, the timeout, the camera and
@@ -47,7 +47,7 @@ macro_rules! assert_refuses {
 
 /// Asserts that each exposed control `$service`, polled on `$harness` with
 /// `$request` within `$timeout`, goes to its twin `$twin` on the mock of the
-/// response model `$model` once, naming `$camera` and no robot, and that the
+/// response model `$model` once, naming `$camera` of `$robot`, and that the
 /// relay answers the `$reading` of the model's scripted `$answer`. `$expect`
 /// checks the rest of the captured request. An answer that differs from the
 /// request's value tells a relayed answer from an echoed request.
@@ -56,6 +56,7 @@ macro_rules! assert_forwards {
     (
         harness: $harness:expr,
         model: $model:expr,
+        robot: $robot:expr,
         camera: $camera:expr,
         timeout: $timeout:expr,
         $($service:ident => $twin:ident {
@@ -78,9 +79,7 @@ macro_rules! assert_forwards {
             let captured = $model.$twin.captured()?;
             assert_eq!(captured.len(), 1, stringify!($twin));
             assert_eq!(captured[0].camera, $camera);
-            // The relay names no robot: the simulation tells its robot by
-            // the pair the relay holds.
-            assert_eq!(captured[0].robot, None);
+            assert_eq!(captured[0].robot.as_deref(), $robot);
             $expect(&captured[0]);
         });+
     };

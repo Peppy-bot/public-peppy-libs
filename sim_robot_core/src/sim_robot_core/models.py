@@ -43,7 +43,7 @@ from sim_robot_core.cameras import (
 )
 from sim_robot_core.errors import ModelEntryError
 from sim_robot_core.lidars import LidarConfig, LidarSweep, lidar_configs, parse_sweeps
-from sim_robot_core.pairs import ARMS, BASE_NAME, BASES, DRIVEN_SLOTS, GRIPPERS, SLOTS, Held
+from sim_robot_core.pairs import ARMS, BASE_NAME, BASES, GRIPPERS, SLOTS, Held
 
 _ENTRIES_DIR = Path(__file__).parent / "models"
 _ENTRY_SUFFIX = ".json5"
@@ -149,24 +149,12 @@ class ModelEntry:
         """Every joint a robot of this model moves."""
         return [*self.arm_joints(), *self.finger_joints(), *self.wheel_joints()]
 
-    def rgb_camera_names(self) -> list[str]:
-        return [camera.name for camera in self.cameras if camera.depth is None]
-
-    def rgbd_camera_names(self) -> list[str]:
-        return [camera.name for camera in self.cameras if camera.depth is not None]
-
-    def lidar_names(self) -> list[str]:
-        return [lidar.name for lidar in self.lidars]
-
     def has(self) -> Held:
         """Everything a robot of this model can hold a pair for."""
         return Held(
             arms=frozenset(self.arm_names()),
             grippers=frozenset(self.gripper_names()),
             bases=frozenset(self.base_names()),
-            rgb_cameras=frozenset(self.rgb_camera_names()),
-            rgbd_cameras=frozenset(self.rgbd_camera_names()),
-            lidars=frozenset(self.lidar_names()),
         )
 
     def holds_every_driven_part(self, held: Held) -> bool:
@@ -174,12 +162,12 @@ class ModelEntry:
         is what a robot's readiness asks: a setpoint reaches each of them and
         its state comes back."""
         has = self.has()
-        return all(has.of_slot(slot) <= held.of_slot(slot) for slot in DRIVEN_SLOTS)
+        return all(has.of_slot(slot) <= held.of_slot(slot) for slot in SLOTS)
 
     def foreign(self, held: Held) -> Held:
-        """The pairs of `held` that name a limb, a base, a camera or a lidar
-        this model lacks. Such a pair never drives or streams anything, so a robot
-        holding one does not stay."""
+        """The pairs of `held` that name a limb or a base this model lacks.
+        Such a pair never drives anything, so a robot holding one does not
+        stay."""
         has = self.has()
         return Held(**{slot: held.of_slot(slot) - has.of_slot(slot) for slot in SLOTS})
 
@@ -199,9 +187,7 @@ class ModelEntry:
     def mismatch(self, held: Held) -> str | None:
         """Why `held` is not what a robot of this model pairs, naming both
         lists, or None when it is: every limb and the base of the model and
-        nothing the model lacks. A camera or a lidar the model has may go
-        unpaired, since a camera nobody views is not rendered and a lidar
-        nobody views is not swept."""
+        nothing the model lacks."""
         if self.holds_every_driven_part(held) and self.foreign(held).is_empty():
             return None
         return (
