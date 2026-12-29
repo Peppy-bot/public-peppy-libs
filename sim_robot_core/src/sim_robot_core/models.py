@@ -43,7 +43,7 @@ from sim_robot_core.cameras import (
 )
 from sim_robot_core.errors import ModelEntryError
 from sim_robot_core.lidars import LidarConfig, LidarSweep, lidar_configs, parse_sweeps
-from sim_robot_core.pairs import ARMS, BASE_NAME, BASES, GRIPPERS, SLOTS, Held
+from sim_robot_core.slots import ARMS, BASE_NAME, BASES, GRIPPERS
 
 _ENTRIES_DIR = Path(__file__).parent / "models"
 _ENTRY_SUFFIX = ".json5"
@@ -53,7 +53,7 @@ _ENTRY_KEYS = frozenset({"cameras", "lidars"})
 @dataclass(frozen=True)
 class Arm:
     """One arm of a robot: the name the robot answers to for it, and the
-    joints it moves, in the order its pair carries them."""
+    joints it moves, in the order its setpoints carry them."""
 
     name: str
     joints: tuple[str, ...]
@@ -95,7 +95,7 @@ class Gripper:
 class Base:
     """The base of a robot: the name the robot answers to for it, and the
     continuous joints of its two driven wheels, left then right, in the
-    order its pair carries them, as the description's differential base
+    order its setpoints carry them, as the description's differential base
     gives them."""
 
     name: str
@@ -149,51 +149,16 @@ class ModelEntry:
         """Every joint a robot of this model moves."""
         return [*self.arm_joints(), *self.finger_joints(), *self.wheel_joints()]
 
-    def has(self) -> Held:
-        """Everything a robot of this model can hold a pair for."""
-        return Held(
-            arms=frozenset(self.arm_names()),
-            grippers=frozenset(self.gripper_names()),
-            bases=frozenset(self.base_names()),
-        )
-
-    def holds_every_driven_part(self, held: Held) -> bool:
-        """Whether `held` drives every limb and the base of this model, which
-        is what a robot's readiness asks: a setpoint reaches each of them and
-        its state comes back."""
-        has = self.has()
-        return all(has.of_slot(slot) <= held.of_slot(slot) for slot in SLOTS)
-
-    def foreign(self, held: Held) -> Held:
-        """The pairs of `held` that name a limb or a base this model lacks.
-        Such a pair never drives anything, so a robot holding one does not
-        stay."""
-        has = self.has()
-        return Held(**{slot: held.of_slot(slot) - has.of_slot(slot) for slot in SLOTS})
-
-    def joints_of(self, slot: str, name: str) -> tuple[str, ...] | None:
-        """The joints the arm, the gripper or the base `name` of this model
-        moves, by the slot its pair is on: an arm's group's joints in the
-        order its pair carries them, a gripper's fingers, a base's wheels,
-        left then right. None for a part the model lacks, whose pair drives
-        nothing."""
-        parts = {
-            ARMS: [(arm.name, arm.joints) for arm in self.arms],
-            GRIPPERS: [(gripper.name, gripper.joints) for gripper in self.grippers],
-            BASES: [(base.name, base.wheels) for base in (self.base,) if base is not None],
+    def driven_parts(self, slot: str) -> dict[str, tuple[str, ...]]:
+        """The arms, the grippers or the base of this model, by the slot that
+        offers them: the joints each part moves, by its name. An arm's joints
+        are its group's, in the order its setpoints carry them, a gripper's its
+        fingers, and a base's its wheels, left then right."""
+        return {
+            ARMS: {arm.name: arm.joints for arm in self.arms},
+            GRIPPERS: {gripper.name: gripper.joints for gripper in self.grippers},
+            BASES: {} if self.base is None else {self.base.name: self.base.wheels},
         }[slot]
-        return next((joints for part, joints in parts if part == name), None)
-
-    def mismatch(self, held: Held) -> str | None:
-        """Why `held` is not what a robot of this model pairs, naming both
-        lists, or None when it is: every limb and the base of the model and
-        nothing the model lacks."""
-        if self.holds_every_driven_part(held) and self.foreign(held).is_empty():
-            return None
-        return (
-            f"its pairs name {held.describe()}, and the model {self.model} has "
-            f"{self.has().describe()}"
-        )
 
 
 def _fail(source: str, reason: str) -> ModelEntryError:

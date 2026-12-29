@@ -1,7 +1,7 @@
 """The setpoints an engine takes on its driven slots: one position per joint, no velocities or one
 per joint, every value a number the simulation holds; a gripper's opening and max effort; the
-base's setpoint, which belongs to the pair it came on and drives its wheels for the window of its
-leader's stream; and the intake that takes each setpoint a pair carries for its robot's part."""
+base's setpoint, which drives its wheels while the turn of its writer runs and for the window of
+that writer's stream; and the intake that takes each setpoint of the writer of a part."""
 
 from __future__ import annotations
 
@@ -12,20 +12,17 @@ from types import SimpleNamespace
 
 import pytest
 from control_core_py import runtime
-from members import member, table
-from robot_description_py import model
+from turns import Turn
 
-from sim_robot_core.models import shipped_entry
-from sim_robot_core.pairs import ARMS, BASE_NAME, BASES, GRIPPERS, SLOTS, PairTable
-from sim_robot_core.registry import Caller, Registry
 from sim_robot_core.setpoints import (
-    LEADER_STREAMING_WINDOW_S,
     MAX_VALUE,
+    WRITER_STREAMING_WINDOW_S,
     GripperSetpoint,
     JointSetpoint,
     Setpoints,
     _BaseSetpoints,
 )
+from sim_robot_core.slots import ARMS, BASE_NAME, BASES, GRIPPERS
 
 
 class TestTheParse:
@@ -41,7 +38,7 @@ class TestTheParse:
         assert (setpoint.positions, setpoint.velocities) == ((0.5, -0.5), (1.0, 1.5))
 
     def test_a_bases_setpoint_with_no_velocities_is_refused_saying_to_send_them(self):
-        """joint_link's leader of a velocity-mode follower always sends the
+        """joint_link's writer of a device in velocity mode always sends the
         velocities."""
         refusal = (
             "has 2 wheels run in velocity mode, and the command carries no velocities: "
@@ -104,7 +101,6 @@ class TestTheParse:
 
 FIRST_READ_S = 10.0
 DRIVE = JointSetpoint.parse_wheels([0.0, 0.0], [1.0, 1.5], 2)
-BASE_NODE = member("alpha_base_inst", BASE_NAME)
 
 
 def _clocks(now_s: float) -> tuple[int, int]:
@@ -112,123 +108,70 @@ def _clocks(now_s: float) -> tuple[int, int]:
     return now_ns, now_ns
 
 
-@pytest.fixture(name="bases")
-def bases_fixture():
-    """The members of the bases slot, which a test changes between two
-    readings."""
-    return [BASE_NODE]
-
-
-@pytest.fixture(name="pairs")
-def pairs_fixture(bases):
-    return table(bases=bases)
-
-
 class TestTheBasesSetpoint:
-    def test_the_wheels_follow_the_latest_setpoint_of_their_pair(self, pairs):
-        setpoints = _BaseSetpoints(_clocks)
+    def test_the_wheels_follow_the_latest_setpoint_of_their_writer(self):
+        setpoints, turn = _BaseSetpoints(_clocks), Turn()
         assert setpoints.latest("alpha", FIRST_READ_S) == (None, False)
-        assert setpoints.put("alpha", BASE_NODE.info, DRIVE, FIRST_READ_S), "its first setpoint"
-        assert not setpoints.put("alpha", BASE_NODE.info, DRIVE, FIRST_READ_S)
-        assert setpoints.keep_paired(pairs) == []
+        assert setpoints.put("alpha", turn, DRIVE, FIRST_READ_S), "its first setpoint"
+        assert not setpoints.put("alpha", turn, DRIVE, FIRST_READ_S)
         assert setpoints.latest("alpha", FIRST_READ_S) == (DRIVE, False)
 
-    def test_a_reading_that_finds_the_pair_gone_holds_the_wheels_at_rate_0(self, pairs, bases):
-        setpoints = _BaseSetpoints(_clocks)
-        setpoints.put("alpha", BASE_NODE.info, DRIVE, FIRST_READ_S)
-        bases.clear()
-        assert setpoints.latest("alpha", FIRST_READ_S) == (DRIVE, False)
-        assert setpoints.keep_paired(pairs) == [("alpha", BASE_NODE.info)]
-        assert setpoints.latest("alpha", FIRST_READ_S) == (None, True)
-        assert setpoints.latest("alpha", FIRST_READ_S) == (None, False)
-        assert setpoints.keep_paired(pairs) == [], "a pair is named once"
+    @pytest.mark.parametrize("stopped", [False, True], ids=["driving", "stopped"])
+    def test_the_end_of_the_turn_holds_the_wheels_at_rate_0_from_the_next_step_on(self, stopped, caplog):
+        setpoints, turn = _BaseSetpoints(_clocks), Turn("alpha_base_inst")
+        rates = [0.0, 0.0] if stopped else [1.0, 1.5]
+        command = JointSetpoint.parse_wheels([0.0, 0.0], rates, 2)
+        setpoints.put("alpha", turn, command, FIRST_READ_S)
+        assert setpoints.latest("alpha", FIRST_READ_S) == (command, False)
 
-    def test_a_pair_that_ends_after_its_setpoint_was_dropped_is_named_and_releases_nothing(
-        self, pairs, bases
-    ):
-        """The leader's window released the wheels, and later its pair ends:
-        the reading names the pair, and the wheels, held already, are not
-        released again."""
-        setpoints = _BaseSetpoints(_clocks)
-        setpoints.put("alpha", BASE_NODE.info, DRIVE, FIRST_READ_S)
+        turn.end()
+        with caplog.at_level("INFO", logger="sim_robot_core.setpoints"):
+            assert setpoints.latest("alpha", FIRST_READ_S) == (None, True)
+            assert setpoints.latest("alpha", FIRST_READ_S) == (None, False), "once"
+        assert [record.getMessage() for record in caplog.records] == [
+            "the base of 'alpha': its writer alpha_base_inst is gone: its wheels hold where they stand"
+        ]
+
+    def test_a_turn_that_ends_after_its_setpoint_expired_releases_nothing(self):
+        setpoints, turn = _BaseSetpoints(_clocks), Turn()
+        setpoints.put("alpha", turn, DRIVE, FIRST_READ_S)
         assert setpoints.latest("alpha", FIRST_READ_S) == (DRIVE, False)
-        expired_s = FIRST_READ_S + LEADER_STREAMING_WINDOW_S + 1e-3
+        expired_s = FIRST_READ_S + WRITER_STREAMING_WINDOW_S + 1e-3
         assert setpoints.latest("alpha", expired_s) == (None, True)
-        assert setpoints.keep_paired(pairs) == [], "the pair still stands"
 
-        bases.clear()
-        assert setpoints.keep_paired(pairs) == [("alpha", BASE_NODE.info)]
+        turn.end()
         assert setpoints.latest("alpha", expired_s) == (None, False)
-        assert setpoints.keep_paired(pairs) == [], "once"
 
-    def test_a_base_set_down_keeps_its_leader_until_its_pair_ends(self, pairs, bases):
-        setpoints = _BaseSetpoints(_clocks)
-        setpoints.put("alpha", BASE_NODE.info, DRIVE, FIRST_READ_S)
+    def test_a_base_set_down_drives_nothing_and_releases_nothing(self):
+        setpoints, turn = _BaseSetpoints(_clocks), Turn()
+        setpoints.put("alpha", turn, DRIVE, FIRST_READ_S)
         setpoints.set_down("alpha")
         assert setpoints.latest("alpha", FIRST_READ_S) == (None, False)
 
-        bases.clear()
-        assert setpoints.keep_paired(pairs) == [("alpha", BASE_NODE.info)]
+        turn.end()
         assert setpoints.latest("alpha", FIRST_READ_S) == (None, False)
 
-    def test_a_pair_whose_leader_never_sent_is_not_named(self, pairs, bases):
-        """Two pairs end in one reading: the one whose leader sent is named,
-        and the one whose leader never sent is not."""
-        bases.append(member("bravo_base_inst", BASE_NAME, copy="bravo"))
-        setpoints = _BaseSetpoints(_clocks)
-        setpoints.put("alpha", BASE_NODE.info, DRIVE, FIRST_READ_S)
-        assert setpoints.keep_paired(pairs) == [], "both pairs stand"
-
-        bases.clear()
-        assert setpoints.keep_paired(pairs) == [("alpha", BASE_NODE.info)]
-
-    @pytest.mark.parametrize("read_while_gone", [True, False])
-    def test_a_pair_that_comes_back_drives_nothing_until_its_leader_sends(
-        self, pairs, bases, read_while_gone
-    ):
-        setpoints = _BaseSetpoints(_clocks)
-        setpoints.put("alpha", BASE_NODE.info, DRIVE, FIRST_READ_S)
-        # The base node came back on another core node between two readings,
-        # on a pair of its own.
-        again = member("alpha_base_inst", BASE_NAME, core_node="sim17")
-        bases[:] = [again]
-        assert setpoints.keep_paired(pairs) == [("alpha", BASE_NODE.info)]
-        if read_while_gone:
+    @pytest.mark.parametrize("read_between", [True, False])
+    def test_the_next_writer_drives_from_its_own_first_setpoint(self, read_between):
+        setpoints, first, second = _BaseSetpoints(_clocks), Turn(), Turn()
+        setpoints.put("alpha", first, DRIVE, FIRST_READ_S)
+        first.end()
+        if read_between:
             assert setpoints.latest("alpha", FIRST_READ_S) == (None, True)
-        assert setpoints.put("alpha", again.info, DRIVE, FIRST_READ_S), "its first setpoint"
-        assert setpoints.latest("alpha", FIRST_READ_S) == (DRIVE, False)
-        assert setpoints.keep_paired(pairs) == []
-        assert setpoints.latest("alpha", FIRST_READ_S) == (DRIVE, False)
+        reverse = JointSetpoint.parse_wheels([0.0, 0.0], [-1.0, -1.0], 2)
+        assert setpoints.put("alpha", second, reverse, FIRST_READ_S) is read_between
+        assert setpoints.latest("alpha", FIRST_READ_S) == (reverse, False)
 
     def test_a_robot_that_left_drives_nothing(self):
         setpoints = _BaseSetpoints(_clocks)
-        setpoints.put("alpha", BASE_NODE.info, DRIVE, FIRST_READ_S)
-        setpoints.keep_paired(table())
+        setpoints.put("alpha", Turn(), DRIVE, FIRST_READ_S)
         setpoints.forget("alpha")
         assert setpoints.latest("alpha", FIRST_READ_S) == (None, False)
 
-    def test_a_setpoint_put_while_the_pairs_are_read_is_kept(self):
-        """A new leader pairs and sends while a reading finds the old pair
-        gone: its setpoint came on the pair the slot holds, so it drives."""
-        setpoints = _BaseSetpoints(_clocks)
-        setpoints.put("alpha", BASE_NODE.info, DRIVE, FIRST_READ_S)
-        leader = member("alpha_base_inst", BASE_NAME, core_node="sim17")
-
-        def bases_while_the_leader_sends():
-            setpoints.put("alpha", leader.info, DRIVE, FIRST_READ_S)
-            return ()
-
-        pairs = PairTable(
-            {slot: bases_while_the_leader_sends if slot == BASES else tuple for slot in SLOTS},
-            lambda: None,
-        )
-        assert setpoints.keep_paired(pairs) == []
-        assert setpoints.latest("alpha", FIRST_READ_S) == (DRIVE, False)
-
 
 class _Subscription:
-    """A slot's setpoint subscription: hands over each arrival, in order,
-    then ends."""
+    """The subscription to one endpoint's setpoints: hands over each arrival,
+    in order, then ends."""
 
     def __init__(self, arrivals) -> None:
         self._arrivals = list(arrivals)
@@ -247,72 +190,91 @@ class _Token:
         await asyncio.Event().wait()
 
 
-ARM_NODE = member("alpha_backbone_inst", "arm")
-GRIPPER_NODE = member("alpha_backbone_inst", "gripper")
-INDIA_BASE = member("india_base_inst", BASE_NAME, copy="india")
-
-
-def _intake(clocks=_clocks, **members) -> Setpoints:
-    """The setpoints of an SO-101 standing as alpha and a botshare base as
-    india, the slots holding `members`, by slot, as `table` reads them."""
-    robots = Registry()
-    for name, robot_model in (("alpha", "so101"), ("india", "botshare_base")):
-        entry = shipped_entry(robot_model, model(robot_model).description())
-        robots.admit(name, entry, Caller("sim16", f"{name}_init"))
-    return Setpoints(table(**members), robots, clocks)
+# An arm, a gripper and a base, each with the count of its joints.
+ALPHA_ARM = (ARMS, "alpha", "arm", 5)
+ALPHA_GRIPPER = (GRIPPERS, "alpha", "gripper", 1)
+INDIA_BASE = (BASES, "india", BASE_NAME, 2)
 
 
 @pytest.fixture(name="intake")
 def intake_fixture():
-    return _intake(arms=[ARM_NODE], grippers=[GRIPPER_NODE], bases=[INDIA_BASE])
+    return Setpoints(_clocks)
 
 
-def _joints(sender, positions, velocities=(), timestamp=FIRST_READ_S):
-    return sender.info, SimpleNamespace(
+@pytest.fixture(name="turn")
+def turn_fixture():
+    """The turn of the writer of the part under test."""
+    return Turn()
+
+
+def _joints(turn, positions, velocities=(), timestamp=FIRST_READ_S):
+    return turn, SimpleNamespace(
         positions=list(positions), velocities=list(velocities), timestamp=timestamp
     )
 
 
-def _opening(sender, opening, max_effort=0.0):
-    return sender.info, SimpleNamespace(opening=opening, max_effort=max_effort)
+def _opening(turn, opening, max_effort=0.0):
+    return turn, SimpleNamespace(opening=opening, max_effort=max_effort)
 
 
-def _consume(intake: Setpoints, slot: str, *arrivals) -> None:
-    async def subscribe():
-        return _Subscription(arrivals)
-
-    asyncio.run(intake.consume(slot, subscribe, _Token()))
+def _follow(intake: Setpoints, part: tuple[str, str, str, int], *arrivals) -> None:
+    """Hands `part` the commands `arrivals`, each with its turn, as they reach
+    its endpoint."""
+    asyncio.run(intake.follow(*part, _Subscription(arrivals), _Token()))
 
 
 class TestTheIntake:
-    def test_each_part_takes_the_latest_setpoint_of_its_own_pair(self, intake):
-        _consume(intake, ARMS, _joints(ARM_NODE, [0.1] * 5), _joints(ARM_NODE, [0.2] * 5, [1.0] * 5))
-        _consume(intake, GRIPPERS, _opening(GRIPPER_NODE, 0.75, 2.0))
-        _consume(intake, BASES, _joints(INDIA_BASE, [0.0, 0.0], [1.0, 1.5]))
+    def test_each_part_takes_the_latest_setpoint_of_its_own_endpoint(self, intake, turn):
+        _follow(intake, ALPHA_ARM, _joints(turn, [0.1] * 5), _joints(turn, [0.2] * 5, [1.0] * 5))
+        _follow(intake, (ARMS, "bravo", "arm", 5), _joints(turn, [0.3] * 5))
+        _follow(intake, ALPHA_GRIPPER, _opening(turn, 0.75, 2.0))
+        _follow(intake, INDIA_BASE, _joints(turn, [0.0, 0.0], [1.0, 1.5]))
 
         assert intake.arm("alpha", "arm") == JointSetpoint((0.2,) * 5, (1.0,) * 5)
+        assert intake.arm("bravo", "arm") == JointSetpoint((0.3,) * 5, ())
         assert intake.gripper("alpha", "gripper") == GripperSetpoint(0.75, 2.0)
+        assert intake.gripper("bravo", "gripper") is None
         assert intake.base("india", FIRST_READ_S) == (JointSetpoint((0.0, 0.0), (1.0, 1.5)), False)
 
-    def test_a_part_the_model_lacks_a_robot_the_scene_lacks_and_a_peer_no_slot_holds_drive_nothing(self):
-        alpha_base = member("alpha_base_inst", BASE_NAME)
-        india_gripper = member("india_backbone_inst", "gripper", copy="india")
-        bravo_arm = member("bravo_backbone_inst", "arm", copy="bravo")
-        intake = _intake(arms=[bravo_arm], grippers=[india_gripper], bases=[alpha_base])
+    def test_an_arm_and_a_gripper_hold_their_last_setpoint_once_their_writer_is_gone(self, intake, turn):
+        _follow(intake, ALPHA_ARM, _joints(turn, [0.1] * 5))
+        _follow(intake, ALPHA_GRIPPER, _opening(turn, 0.25, 2.0))
 
-        _consume(intake, BASES, _joints(alpha_base, [0.0, 0.0], [1.0, 1.0]))
-        _consume(intake, GRIPPERS, _opening(india_gripper, 0.5))
-        _consume(intake, ARMS, _joints(bravo_arm, [0.1] * 5), _joints(ARM_NODE, [0.1] * 5))
+        turn.end()
 
-        assert intake.base("alpha", FIRST_READ_S) == (None, False)
-        assert intake.gripper("india", "gripper") is None
-        assert intake.arm("bravo", "arm") is None
-        assert intake.arm("alpha", "arm") is None
+        assert intake.arm("alpha", "arm") == JointSetpoint((0.1,) * 5, ())
+        assert intake.gripper("alpha", "gripper") == GripperSetpoint(0.25, 2.0)
 
-    def test_a_part_whose_setpoints_do_not_fit_is_logged_once_until_one_fits(self, intake, caplog):
-        unfit = _joints(INDIA_BASE, [0.0], [1.0])
+    @pytest.mark.parametrize("next_writer", [False, True], ids=["nobody", "the next writer"])
+    def test_a_setpoint_taken_after_its_turn_ended_changes_nothing(self, intake, next_writer):
+        """A command waited in the engine while its writer went: what the part
+        holds by then stays, the next writer's first setpoint included."""
+        first, second = Turn("first"), Turn("second")
+        _follow(intake, ALPHA_ARM, _joints(first, [0.1] * 5))
+        _follow(intake, ALPHA_GRIPPER, _opening(first, 0.25))
+        _follow(intake, INDIA_BASE, _joints(first, [0.0, 0.0], [1.0, 1.0]))
+        first.end()
+        assert intake.base("india", FIRST_READ_S) == (None, True)
+        held = 0.1
+        if next_writer:
+            held = 0.2
+            _follow(intake, ALPHA_ARM, _joints(second, [held] * 5))
+            _follow(intake, ALPHA_GRIPPER, _opening(second, held))
+            _follow(intake, INDIA_BASE, _joints(second, [0.0, 0.0], [held, held]))
+
+        _follow(intake, ALPHA_ARM, _joints(first, [0.9] * 5))
+        _follow(intake, ALPHA_GRIPPER, _opening(first, 0.9))
+        _follow(intake, INDIA_BASE, _joints(first, [0.0, 0.0], [9.0, 9.0]))
+
+        assert intake.arm("alpha", "arm") == JointSetpoint((held,) * 5, ())
+        assert intake.gripper("alpha", "gripper") == GripperSetpoint(held if next_writer else 0.25, 0.0)
+        driving = JointSetpoint((0.0, 0.0), (held, held)) if next_writer else None
+        assert intake.base("india", FIRST_READ_S) == (driving, False)
+
+    def test_a_part_whose_setpoints_do_not_fit_is_logged_once_until_one_fits(self, intake, turn, caplog):
+        unfit = _joints(turn, [0.0], [1.0])
         with caplog.at_level("WARNING"):
-            _consume(intake, BASES, unfit, unfit, _joints(INDIA_BASE, [0.0, 0.0], [1.0, 1.0]), unfit)
+            _follow(intake, INDIA_BASE, unfit, unfit, _joints(turn, [0.0, 0.0], [1.0, 1.0]), unfit)
 
         dropped = [record.getMessage() for record in caplog.records if "dropping" in record.getMessage()]
         assert dropped == [
@@ -321,9 +283,9 @@ class TestTheIntake:
         ] * 2
         assert intake.base("india", FIRST_READ_S) == (JointSetpoint((0.0, 0.0), (1.0, 1.0)), False)
 
-    def test_a_gripper_setpoint_the_parse_refuses_is_logged_as_a_joint_one_is(self, intake, caplog):
+    def test_a_gripper_setpoint_the_parse_refuses_is_logged_as_a_joint_one_is(self, intake, turn, caplog):
         with caplog.at_level("WARNING"):
-            _consume(intake, GRIPPERS, _opening(GRIPPER_NODE, math.nan), _opening(GRIPPER_NODE, math.nan))
+            _follow(intake, ALPHA_GRIPPER, _opening(turn, math.nan), _opening(turn, math.nan))
 
         assert intake.gripper("alpha", "gripper") is None
         assert [record.getMessage() for record in caplog.records] == [
@@ -346,71 +308,37 @@ class TestTheIntake:
                     raise RuntimeError("a frame that does not read")
                 return None
 
-        async def subscribe():
-            return FailingTwiceThenClosed()
-
         with caplog.at_level("WARNING", logger="sim_robot_core.setpoints"):
-            asyncio.run(intake.consume(BASES, subscribe, _Token()))
+            asyncio.run(intake.follow(*INDIA_BASE, FailingTwiceThenClosed(), _Token()))
 
         assert [record.getMessage() for record in caplog.records] == [
-            "bases setpoints receive error: RuntimeError('a frame that does not read'); suppressing repeats"
+            "'india' base setpoints receive error: RuntimeError('a frame that does not read'); suppressing repeats"
         ]
 
-    def test_a_base_whose_pair_is_gone_holds_where_it_stands(self):
-        bases = [INDIA_BASE]
-        intake = _intake(bases=bases)
-        _consume(intake, BASES, _joints(INDIA_BASE, [0.0, 0.0], [1.0, 1.0]))
-
-        bases.clear()
-        intake.keep_paired_bases()
-
-        assert intake.base("india", FIRST_READ_S) == (None, True)
-
-    @pytest.mark.parametrize("released_first", [False, True], ids=["driving", "released"])
-    def test_the_end_of_a_base_pair_is_logged_once_naming_its_leader(self, caplog, released_first):
-        """In Waldo's words, whether the wheels still followed the leader or
-        its window had released them."""
-        bases = [INDIA_BASE]
-        intake = _intake(bases=bases)
-        _drive(intake)
-        if released_first:
-            intake.base("india", FIRST_READ_S)
-            intake.base("india", FIRST_READ_S + LEADER_STREAMING_WINDOW_S + 1e-3)
-
-        bases.clear()
-        with caplog.at_level("INFO", logger="sim_robot_core.setpoints"):
-            intake.keep_paired_bases()
-            intake.keep_paired_bases()
-
-        assert [record.getMessage() for record in caplog.records] == [
-            "the base pair of robot 'india' with 'india_base_inst' on core node 'sim16' is gone: "
-            "its wheels hold where they stand"
-        ]
-
-    def test_a_base_set_down_drives_nothing_until_its_leader_sends(self, intake):
-        _consume(intake, BASES, _joints(INDIA_BASE, [0.0, 0.0], [1.0, 1.0]))
+    def test_a_base_set_down_drives_nothing_until_its_writer_sends(self, intake, turn):
+        _follow(intake, INDIA_BASE, _joints(turn, [0.0, 0.0], [1.0, 1.0]))
 
         intake.drop_base("india")
         assert intake.base("india", FIRST_READ_S) == (None, False)
-        _consume(intake, BASES, _joints(INDIA_BASE, [0.0, 0.0], [0.5, 0.5]))
+        _follow(intake, INDIA_BASE, _joints(turn, [0.0, 0.0], [0.5, 0.5]))
         assert intake.base("india", FIRST_READ_S) == (JointSetpoint((0.0, 0.0), (0.5, 0.5)), False)
 
-    def test_a_robot_that_joins_again_under_a_name_is_told_of_its_own_refusals(self, intake, caplog):
+    def test_a_robot_that_joins_again_under_a_name_is_told_of_its_own_refusals(self, intake, turn, caplog):
         """The log names a part once until one of its setpoints fits, for the
         robot that sent them: one that left takes its refusals with it."""
-        unfit = _joints(INDIA_BASE, [0.0], [1.0])
+        unfit = _joints(turn, [0.0], [1.0])
         with caplog.at_level("WARNING"):
-            _consume(intake, BASES, unfit)
+            _follow(intake, INDIA_BASE, unfit)
             intake.forget("india")
-            _consume(intake, BASES, unfit)
+            _follow(intake, INDIA_BASE, unfit)
 
         dropped = [record.getMessage() for record in caplog.records if "dropping" in record.getMessage()]
         assert len(dropped) == 2
 
-    def test_a_robot_that_left_takes_every_setpoint_with_it(self, intake):
-        _consume(intake, ARMS, _joints(ARM_NODE, [0.1] * 5))
-        _consume(intake, GRIPPERS, _opening(GRIPPER_NODE, 0.5))
-        _consume(intake, BASES, _joints(INDIA_BASE, [0.0, 0.0], [1.0, 1.0]))
+    def test_a_robot_that_left_takes_every_setpoint_with_it(self, intake, turn):
+        _follow(intake, ALPHA_ARM, _joints(turn, [0.1] * 5))
+        _follow(intake, ALPHA_GRIPPER, _opening(turn, 0.5))
+        _follow(intake, INDIA_BASE, _joints(turn, [0.0, 0.0], [1.0, 1.0]))
 
         intake.forget("alpha")
         intake.forget("india")
@@ -420,18 +348,18 @@ class TestTheIntake:
 
 
 def _drive(intake: Setpoints, stamp: float = FIRST_READ_S, rates=(1.0, 1.0)) -> None:
-    """Hands india's base one setpoint on its pair."""
-    _consume(intake, BASES, _joints(INDIA_BASE, [0.0, 0.0], rates, stamp))
+    """Hands india's base one setpoint of its writer."""
+    _follow(intake, INDIA_BASE, _joints(Turn(), [0.0, 0.0], rates, stamp))
 
 
-class TestTheLeadersWindow:
+class TestTheWritersWindow:
     """joint_link's age and silence limits at each engine step."""
 
     def test_an_undelayed_setpoint_remains_valid_through_the_full_window(self, intake):
         _drive(intake)
 
         assert intake.base("india", FIRST_READ_S)[0] is not None
-        assert intake.base("india", FIRST_READ_S + LEADER_STREAMING_WINDOW_S) == (
+        assert intake.base("india", FIRST_READ_S + WRITER_STREAMING_WINDOW_S) == (
             JointSetpoint((0.0, 0.0), (1.0, 1.0)), False
         )
 
@@ -439,7 +367,7 @@ class TestTheLeadersWindow:
         _drive(intake)
         intake.base("india", FIRST_READ_S)
 
-        assert intake.base("india", FIRST_READ_S + LEADER_STREAMING_WINDOW_S + 1e-3) == (None, True)
+        assert intake.base("india", FIRST_READ_S + WRITER_STREAMING_WINDOW_S + 1e-3) == (None, True)
         assert intake.base("india", FIRST_READ_S + 1.0) == (None, False)
 
     def test_each_newer_setpoint_starts_the_window_again(self, intake):
@@ -448,7 +376,7 @@ class TestTheLeadersWindow:
         _drive(intake, FIRST_READ_S + 0.4)
 
         assert intake.base("india", FIRST_READ_S + 0.4)[0] is not None
-        assert intake.base("india", FIRST_READ_S + 0.4 + LEADER_STREAMING_WINDOW_S)[0] is not None
+        assert intake.base("india", FIRST_READ_S + 0.4 + WRITER_STREAMING_WINDOW_S)[0] is not None
 
     def test_delayed_motion_keeps_only_the_time_left_at_its_first_step(self, intake):
         _drive(intake, 0.0)
@@ -483,7 +411,7 @@ class TestTheLeadersWindow:
         self, rewind_engine, pending
     ):
         now_ns = 400_000_000
-        intake = _intake(clocks=lambda s: (round(s * 1e9), now_ns), bases=[INDIA_BASE])
+        intake = Setpoints(lambda s: (round(s * 1e9), now_ns))
         _drive(intake, 0.0)
         assert intake.base("india", 0.4)[0] is not None
         if pending:
@@ -497,7 +425,7 @@ class TestTheLeadersWindow:
         assert intake.base("india", 0.4)[0] is not None
 
     def test_engine_silence_expires_rates_on_a_paused_state_clock(self):
-        intake = _intake(clocks=lambda s: (round(s * 1e9), 0), bases=[INDIA_BASE])
+        intake = Setpoints(lambda s: (round(s * 1e9), 0))
         _drive(intake, 0.0)
         assert intake.base("india", 0.0)[0] is not None
         _drive(intake, 0.0, (-1.0, -1.0))
@@ -507,7 +435,7 @@ class TestTheLeadersWindow:
 
     def test_a_stop_needs_no_clock_and_new_motion_can_start_on_the_first_tick(self):
         now_ns = None
-        intake = _intake(clocks=lambda s: (round(s * 1e9), now_ns), bases=[INDIA_BASE])
+        intake = Setpoints(lambda s: (round(s * 1e9), now_ns))
         _drive(intake, 0.0, (0.0, 0.0))
         assert intake.base("india", 0.0)[0].velocities == (0.0, 0.0)
         now_ns = 1

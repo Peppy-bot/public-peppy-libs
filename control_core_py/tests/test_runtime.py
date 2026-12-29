@@ -240,7 +240,7 @@ async def test_consume_gated_rejects_an_invalid_stale_timeout(stale_timeout_s):
     with pytest.raises(ValueError):
         await runtime.consume_gated(
             FakeSubscription([]), FakeToken(), "test", time.time,
-            stale_timeout_s, lambda m: None,
+            stale_timeout_s, lambda _sender, _m: None,
         )
 
 
@@ -254,7 +254,7 @@ async def test_consume_gated_drops_stale_future_and_unstampable():
             Message(float("nan"), "unstampable"),
             Message(time.time(), "fresh"),
         ],
-        lambda m: handled.append(m.value),
+        lambda _sender, m: handled.append(m.value),
     )
     assert handled == ["fresh"]
 
@@ -263,7 +263,7 @@ async def test_consume_gated_passes_a_message_with_no_timestamp():
     handled = []
     await run_gated(
         [Message(None, "latest"), Message(time.time() - 60.0, "stale")],
-        lambda m: handled.append(m.value),
+        lambda _sender, m: handled.append(m.value),
     )
     assert handled == ["latest"]
 
@@ -271,7 +271,7 @@ async def test_consume_gated_passes_a_message_with_no_timestamp():
 async def test_consume_gated_awaits_an_awaitable_handler_in_order():
     handled = []
 
-    async def handle(m):
+    async def handle(_sender, m):
         await asyncio.sleep(0)
         if m.value == "bad":
             raise SetpointError("bad value")
@@ -293,7 +293,7 @@ async def test_consume_gated_awaits_an_awaitable_handler_in_order():
 async def test_consume_gated_reject_and_conform_lifecycle():
     events = []
 
-    def handle(m):
+    def handle(_sender, m):
         if m.value == "bad":
             raise SetpointError("bad value")
         events.append(("handled", m.value))
@@ -316,7 +316,7 @@ async def test_consume_gated_reject_and_conform_lifecycle():
 async def test_consume_gated_survives_handler_surprises():
     handled = []
 
-    def handle(m):
+    def handle(_sender, m):
         if m.value == "boom":
             raise RuntimeError("surprise")
         handled.append(m.value)

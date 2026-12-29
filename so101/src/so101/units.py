@@ -1,4 +1,4 @@
-"""Wire-unit conversions between lerobot device units and pairing contracts.
+"""Wire-unit conversions between lerobot device units and the units of joint_link and gripper_link.
 
 The device side speaks lerobot's normalized units: calibration-centered
 degrees for the five joints, 0..100 percent travel for the gripper. The wire

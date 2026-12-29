@@ -158,8 +158,10 @@ async def consume_gated(
     on_conform=None,
 ) -> None:
     """One wire-input stream: age-gate on the wire timestamp, then
-    handle(message), awaiting what it returns when that is awaitable. The
-    gate is symmetric and what arrival-side freshness cannot give: a backlog
+    handle(sender, message), awaiting what it returns when that is awaitable.
+    The sender is what the subscription gives with the message: its producer,
+    or, for the commands of a device, the turn of its writer. The gate is
+    symmetric and what arrival-side freshness cannot give: a backlog
     replayed after a stall, a future-stamped message, or an unstampable one
     must not be followed as fresh commands. A message with no timestamp, a
     command at the latest time, has no age, and the gate passes it.
@@ -173,7 +175,7 @@ async def consume_gated(
     require_positive("stale_timeout_s", stale_timeout_s)
     rejected = Latch()
     stale = Latch()
-    async for _producer, message in messages(subscription, token, label):
+    async for sender, message in messages(subscription, token, label):
         try:
             if message.timestamp is not None:
                 age_s = now_s() - message.timestamp
@@ -181,7 +183,7 @@ async def consume_gated(
                     stale.trip(f"{label} stale, future-stamped, or unstampable on arrival; dropping")
                     continue
             stale.clear()
-            handled = handle(message)
+            handled = handle(sender, message)
             if inspect.isawaitable(handled):
                 await handled
         except SetpointError as e:

@@ -142,7 +142,7 @@ Code compiled for the shapes of a robot's arms runs at a description's with
 joints in all, and a description of no arm, of arms of two joint counts or of a
 shape no code is compiled for is refused ([`UnsupportedShape`]). A node compiled
 for its own arms holds the table of them, [`NodeArms`]: each arm's name and its
-gripper's name, the names its pairing slots carry, in place order. It names an
+gripper's name, the names its contract slots carry, in place order. It names an
 arm by its [`ArmId`] and gives the bundled model a launcher names as a
 [`Driven`]: the model, its description, and each arm's joint limits and states,
 one value per joint. A model whose arms are not these is refused

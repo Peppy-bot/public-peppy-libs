@@ -2,7 +2,7 @@
 lidars and a model entry's sweeps, when each ray of a scan is due and where
 it points, a ray's range in lidar_2d's marks, and the sweep on the engine's
 clock: which rays each step casts and from where, the scans it completes and
-the ones it drops, their capture index, and the scans no pair views."""
+the ones it drops, their capture index, and the scans of a lidar nothing is linked to."""
 
 import math
 from dataclasses import dataclass, field
