@@ -24,7 +24,7 @@ motion_planning_core, so the host builds that crate. Run it from any directory:
 The second keeps every scene with a path of the first 200 drawn, in place of those it picks, a
 large set for a local run, which the README describes, planned at a clearance of 4 cm.
 `--min-clearance` sets the clearance, draw_arm_planning.py's MIN_CLEARANCE by default: the
-min_clearance_m of motion_planning_core's plans, and the padding of each link of MoveIt's robot
+uniform clearance of motion_planning_core's plans, and the padding of each link of MoveIt's robot
 against the octomap and the objects in the reference's probes; it goes with a drawn set.
 """
 
@@ -125,7 +125,7 @@ def main():
         type=float,
         default=MIN_CLEARANCE,
         metavar="METERS",
-        help="the clearance of the input paths, min_clearance_m, and MoveIt's link padding",
+        help="the clearance of the input paths and MoveIt's link padding",
     )
     args = parser.parse_args()
     if not 0 <= args.min_clearance < math.inf:

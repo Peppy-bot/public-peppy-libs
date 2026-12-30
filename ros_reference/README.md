@@ -262,7 +262,7 @@ arguments that the launcher fragment gives, and names each episode it drops and 
    motion planner's launcher fragment bounds a plan by `max_iterations`); a set planned so
    gives other paths on each run, and runs locally, never committed. Its
    `--min-clearance <meters>` plans at that clearance: motion_planning_core's
-   `min_clearance_m`, and the padding of each of MoveIt's links against the octomap and
+   `Clearances::uniform`, and the padding of each of MoveIt's links against the octomap and
    the objects, the robot meeting itself unpadded, as a collision request's defaults ask.
    The scenes of one arm plan it without its self model, and MoveIt's links may all meet
    each other, so no part of a gap at a clearance comes from this crate's clearance within
@@ -287,7 +287,7 @@ arguments that the launcher fragment gives, and names each episode it drops and 
    this crate's clearance. Each such drawn scene starts where the self model holds the
    robot's own bodies apart, and its goal of joints, or the configuration whose grasp
    poses a goal of both arms' poses holds in every other scene, or whose grasp point
-   SO-101's goal holds, stands at least `min_clearance_m` apart, which the example
+   SO-101's goal holds, stands at least the requested self clearance apart, which the example
    `self_distances` measures: a nearer goal is one this crate refuses and MoveIt,
    checking them unpadded, reaches. The self model's hulls enclose the meshes MoveIt
    checks, so MoveIt holds them apart there too. The statistical

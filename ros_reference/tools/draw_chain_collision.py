@@ -43,7 +43,7 @@ from drawing import (
 )
 
 DRAWN_CONFIGURATIONS = 1
-# The paddings of the collision spheres, in meters: none, and the min_clearance_m of
+# The paddings of the collision spheres, in meters: none, and the world_clearance_m of
 # OpenArm v2's motion planner (launchers-hub openarm/fragments/motion_planner.json5).
 SPHERE_PADDINGS = [0.0, 0.04]
 

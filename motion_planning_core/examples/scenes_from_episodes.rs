@@ -49,9 +49,9 @@ use control_core::positive_finite::PositiveFinite;
 use frame_tree::FrameName;
 use frame_tree::Transform;
 use motion_planning_core::{
-    Arm, ArmGoal, Arms, DepthCamera, Frame, Goal, IkGoalSampler, JointHistory, OrientationTarget,
-    PositionTarget, Reference, Surroundings, insert_cut_out, sample_goals, start_inside_limits,
-    term_clearances,
+    Arm, ArmGoal, Arms, Clearances, DepthCamera, Frame, Goal, IkGoalSampler, JointHistory,
+    OrientationTarget, PositionTarget, Reference, Surroundings, insert_cut_out, sample_goals,
+    start_inside_limits,
 };
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use occupancy_map::{Bounds, DistanceField, MeshFilterSettings, Scan, VoxelMap};
@@ -697,7 +697,8 @@ fn scene_of(
     };
     let kind_map = map_of(scenes.voxel_size, scenes.map_half_side, &scene.boxes);
     let field = DistanceField::of(&kind_map);
-    let surroundings = Surroundings::new(&kind_map, &field, term_clearances(scenes.min_clearance));
+    let surroundings =
+        Surroundings::for_request(&kind_map, &field, Clearances::uniform(scenes.min_clearance));
     let deadline = Instant::now() + Duration::from_secs_f64(scenes.time_limit);
     let alone = Arms::<JOINTS, JOINTS>::new(vec![arm.clone()], None);
     let sampled = sample_goals(

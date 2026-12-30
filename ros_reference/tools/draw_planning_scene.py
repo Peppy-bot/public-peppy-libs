@@ -114,7 +114,7 @@ POST_RADIUS = 0.03
 CLUTTER_PATHS = 12
 CLUTTER_REACH_RAD = 0.3
 # The padding of MoveIt's second check of each path, and the clearance of this crate's: the
-# motion planner's launch min_clearance_m. MoveIt pads each link with collision geometry,
+# motion planner's world_clearance_m. MoveIt pads each link with collision geometry,
 # moving each vertex of its mesh along the vertex's normal, so a face beside a right-angled
 # edge moves out the padding over the square root of 2; it pads no object the hand holds,
 # which takes the padding of the grasp point, a link with no collision geometry.

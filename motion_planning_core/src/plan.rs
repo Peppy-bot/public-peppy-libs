@@ -8,9 +8,9 @@
 //! of the robot or an object, at most that angle times the joint's reach (`Arm::reach`);
 //! a point rides one arm, so a motion moves it at most the largest of the arms' bounds
 //! (`Arms::displacement`). Each term of the clearances, as `Surroundings` holds them, is
-//! asked a clearance (`term_clearances`): `min_clearance_m` from the map and the objects
-//! and within the robot's own body, and 0 between an attached object and the links of the
-//! arm that carries it, outside its touch links, which keep out of contact. A term has
+//! asked a clearance by `Clearances`: each link's world clearance from the map and
+//! the objects, the self clearance within the robot's own body, and 0 between an
+//! attached object and its carrying arm outside the object's touch links. A term has
 //! `k` moving bodies: 1 for the map and the objects, which stand still, and 2 for the
 //! robot's own body and for an attached object against the arm that carries it, both
 //! bodies of whose pairs move. At each checked state the walk measures each term's
@@ -26,12 +26,12 @@
 //!   short of it. The voxel's size needs no inflation: a state is measured against each
 //!   occupied voxel's whole box, which holds every point the voxel stands for.
 //! - The robot runs a path from its measured joints, the start. A start nearer than
-//!   `min_clearance_m` to the map or to an object no arm holds is refused, as MoveIt's
+//!   the requested clearance to the map or to an object no arm holds is refused, as MoveIt's
 //!   collision check, padded by the clearance, refuses a start in collision
 //!   (START_STATE_IN_COLLISION), and so is one in contact; MoveIt pads no pair of the
 //!   robot's own body. A term the start otherwise falls short of the plan's clearance of,
 //!   the robot's own body, an attached object against the arm that carries it, or the map
-//!   and the objects within the spare above `min_clearance_m`, departs along the straight
+//!   and the objects within the spare above the requested clearance, departs along the straight
 //!   line from the start by the start rule until it keeps it. At each checked state the term lies no nearer than
 //!   the farthest checked state before it, or than its plan clearance where that is
 //!   nearer, to the rounding of the arithmetic, `ROUNDING_SLACK_M`. The start sets the
@@ -131,7 +131,10 @@ use ompl_bridge::{
 use crate::arm::{ArmSet, Moving};
 use crate::arms::Arms;
 use crate::chomp;
-use crate::clearance::{Overlap, Reading, Surroundings, TERMS, term_clearances};
+use crate::clearance::{
+    Clearances, HELD, LinkClearance, OWN, Overlap, Reading, Surroundings, TERMS, WORLD,
+    distance_in_range,
+};
 use crate::goal::{Goal, GoalSampler, PlacedGoal, frame_pose_at};
 use crate::path_orientation::{Holder, PathOrientation, PathOrientations, Turned};
 use crate::scene::Objects;
@@ -149,7 +152,7 @@ const MIN_SPARE_M: f64 = 1e-3;
 /// The farthest any point of a link moves between two checked states. 1.5 cm: a corner's
 /// repair adds waypoints at states its runs' walks check, so each run of a path holds a
 /// checked state within this of any point of it, and a state's distance from the map and
-/// the objects is measured exactly up to `min_clearance_m` plus this, past which a body's
+/// the objects is measured exactly up to the requested clearance plus this, past which a body's
 /// bounding sphere bounds it.
 pub const MAX_STEP_M: f64 = 0.015;
 
@@ -255,8 +258,8 @@ pub struct PlanRequest<'a, const N: usize, const D: usize> {
     /// hybridization.
     pub attempts: NonZeroU32,
     pub seed: u32,
-    /// The clearance each state keeps, as `term_clearances` asks it of each term.
-    pub min_clearance_m: f64,
+    /// The world and self clearances for this request.
+    pub clearances: Clearances<'a>,
     /// A flag the caller sets to end the plan, at any part of it.
     pub stop: Option<&'a AtomicBool>,
 }
@@ -270,8 +273,8 @@ pub struct CheckRequest<'a, const D: usize> {
     pub start_tolerance: [f64; D],
     /// The waypoints after the start, at least one, each holding every arm's joints.
     pub waypoints: &'a [[f64; D]],
-    /// The clearance each state keeps, as `term_clearances` asks it of each term.
-    pub min_clearance_m: f64,
+    /// The world and self clearances for this request.
+    pub clearances: Clearances<'a>,
     /// The instant the check ends by.
     pub deadline: Instant,
 }
@@ -302,8 +305,8 @@ pub enum StartFault {
     /// The pair the start touches and how deep it overlaps.
     #[error("the start is in contact: {0}")]
     InCollision(Overlap),
-    /// The nearest pair of a body and the map or an object, out of contact, nearer than
-    /// `min_clearance_m` at the start, and that clearance (m).
+    /// The limiting pair of a body and the map or an object, out of contact, nearer than
+    /// the requested clearance at the start, and that clearance (m).
     #[error("the start keeps {reading}, inside the clearance {clearance:.4} m")]
     InsideClearance { reading: Reading, clearance: f64 },
 }
@@ -334,14 +337,11 @@ pub enum PathFault {
         low: f64,
         high: f64,
     },
-    /// A state at `place` of a path of `arms` arms falls short of a plan clearance: it
-    /// lies `distances` meters from the bodies of each term, each exact where it falls
-    /// short of its clearance and a lower bound elsewhere, and the plan keeps
-    /// `clearances`.
-    #[error("{place}, {}", nearness(*arms, distances, clearances))]
+    /// The limiting pair of each term and its physical distance and threshold.
+    #[error("{place}, {details}")]
     Clearance {
         place: Place,
-        arms: usize,
+        details: String,
         distances: [f64; TERMS],
         clearances: [f64; TERMS],
     },
@@ -368,44 +368,6 @@ impl std::fmt::Display for Place {
             Self::Corner(k) => write!(f, "on the corner rounded at waypoint {k}"),
         }
     }
-}
-
-/// How near a state of a path of `arms` arms comes that lies `distances` meters from the
-/// bodies of each term, of each term it keeps less than its plan clearance of
-/// `clearances`.
-fn nearness(arms: usize, distances: &[f64; TERMS], clearances: &[f64; TERMS]) -> String {
-    let [world, own, held] = *distances;
-    let [world_clearance, own_clearance, held_clearance] = *clearances;
-    let moving = if arms == 1 {
-        "the arm comes"
-    } else {
-        "the arms come"
-    };
-    let terms = [
-        (world < world_clearance).then(|| {
-            format!(
-                "{moving} {world:.4} m from the map and the objects, nearer than the plan's \
-                 clearance, {world_clearance:.4} m"
-            )
-        }),
-        (own < own_clearance).then(|| {
-            format!(
-                "the robot's own links and what they carry come {own:.4} m apart, nearer \
-                 than the plan's clearance, {own_clearance:.4} m"
-            )
-        }),
-        (held < held_clearance).then(|| {
-            format!(
-                "an attached object comes {held:.4} m from a link of the arm that carries it, \
-                 nearer than the plan's clearance, {held_clearance:.4} m"
-            )
-        }),
-    ];
-    terms
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(", and ")
 }
 
 /// Why a plan gives no path.
@@ -454,14 +416,14 @@ pub fn plan_path<const N: usize, const D: usize>(
             holder.into_iter().chain(held.target.reference.arm())
         }));
     assert_frames_in_group(referenced, count);
-    distances_in_range(request.min_clearance_m, &request.start_tolerance)
+    distances_in_range(arms, request.clearances, &request.start_tolerance)
         .map_err(PlanFailure::Request)?;
     let start = start_clear(
         arms,
         scene,
         &request.start,
         &request.start_tolerance,
-        request.min_clearance_m,
+        request.clearances,
     )?;
     let orientations = PathOrientations::new(arms, request.path_orientations, &start)?;
     if let Some(apart) = (request.goals.iter().enumerate())
@@ -470,7 +432,7 @@ pub fn plan_path<const N: usize, const D: usize>(
         return Err(PlanFailure::NoPath(apart));
     }
     let deadline = request.deadline;
-    let checks = PathChecks::new(arms, scene, start, request.min_clearance_m)
+    let checks = PathChecks::new(arms, scene, start, request.clearances)
         .holding(orientations)
         .walking_until(deadline);
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -545,7 +507,7 @@ fn refined<const N: usize, const D: usize>(
         arms,
         field,
         &path,
-        request.min_clearance_m,
+        request.clearances,
         seed,
         || is_set(request.stop),
         |waypoints| answered(checks, &vectors(waypoints), None, request.stop).ok(),
@@ -595,7 +557,7 @@ fn answered<const N: usize, const D: usize>(
         Ok(None) => Ok(answer),
         Ok(Some((k, broken))) => Err(PlanFailure::NoPath(format!(
             "the planned path falls short {}",
-            checks.fault(Place::Run(k), broken.distances)
+            checks.fault(Place::Run(k), broken.state)
         ))),
     }
 }
@@ -647,7 +609,7 @@ pub(crate) fn check_path_until<const N: usize, const D: usize>(
     request: &CheckRequest<D>,
     ended: &dyn Fn() -> bool,
 ) -> Result<PathCheck, CheckFailure> {
-    distances_in_range(request.min_clearance_m, &request.start_tolerance)
+    distances_in_range(arms, request.clearances, &request.start_tolerance)
         .map_err(CheckFailure::Request)?;
     if request.waypoints.is_empty() {
         return Err(CheckFailure::Request(
@@ -659,7 +621,7 @@ pub(crate) fn check_path_until<const N: usize, const D: usize>(
         scene,
         &request.start,
         &request.start_tolerance,
-        request.min_clearance_m,
+        request.clearances,
     ) {
         Ok(start) => start,
         Err(fault) => {
@@ -669,7 +631,7 @@ pub(crate) fn check_path_until<const N: usize, const D: usize>(
             });
         }
     };
-    let checks = PathChecks::new(arms, scene, start, request.min_clearance_m);
+    let checks = PathChecks::new(arms, scene, start, request.clearances);
     let limits = arms.limits();
     let path: Vec<[f64; D]> = std::iter::once(start)
         .chain(
@@ -695,13 +657,13 @@ pub(crate) fn check_path_until<const N: usize, const D: usize>(
     let walked = walked.as_slice();
     let outside = outside.map(|(k, fault)| (k - 1, 2, fault));
     let short = first_short_waypoint(&checks, inside)
-        .map(|(k, distances)| (k - 1, 2, checks.fault(Place::Waypoint(k), distances)));
+        .map(|(k, state)| (k - 1, 2, checks.fault(Place::Waypoint(k), state)));
     let on_run = first_failing_run(&checks, walked, ended)
         .map_err(|Ended| CheckFailure::TimeEnded)?
-        .map(|(k, broken)| (k, 1, checks.fault(Place::Run(k), broken.distances)));
+        .map(|(k, broken)| (k, 1, checks.fault(Place::Run(k), broken.state)));
     let on_corner = first_failing_probe(&checks, &RoundedPath::joint_path(&vectors(walked)), ended)
         .map_err(|Ended| CheckFailure::TimeEnded)?
-        .map(|(k, broken)| (k, 0, checks.fault(Place::Corner(k), broken.distances)));
+        .map(|(k, broken)| (k, 0, checks.fault(Place::Corner(k), broken.state)));
     let first = [outside, short, on_run, on_corner]
         .into_iter()
         .flatten()
@@ -718,25 +680,39 @@ pub(crate) fn check_path_until<const N: usize, const D: usize>(
     })
 }
 
-/// Refuses `min_clearance_m` or a start tolerance that is no distance, saying why.
-pub(crate) fn distances_in_range<const N: usize>(
-    min_clearance_m: f64,
-    start_tolerance: &[f64; N],
+pub(crate) fn distances_in_range<const N: usize, const D: usize>(
+    arms: &Arms<N, D>,
+    clearances: Clearances<'_>,
+    start_tolerance: &[f64; D],
 ) -> Result<(), String> {
-    let distance = |what: &str, value: f64| {
-        (value.is_finite() && value >= 0.0)
-            .then_some(())
-            .ok_or_else(|| format!("{what} is {value}; it is a finite distance of 0 or more"))
-    };
-    distance("min_clearance_m", min_clearance_m)?;
+    distance_in_range("world_clearance_m", clearances.world)?;
+    distance_in_range("self_clearance_m", clearances.own)?;
+    LinkClearance::validate(clearances.links)?;
+    for link in clearances.links {
+        let name = &link.link_name;
+        let moves = arms.arms().iter().any(|arm| {
+            let chain = arm.geometry().chain();
+            let tree = chain.tree();
+            tree.link_index(name).is_some_and(|index| {
+                tree.path_to(index)
+                    .iter()
+                    .any(|&j| tree.joint(j).name == chain.joint_name(0))
+            })
+        });
+        if !moves {
+            return Err(format!(
+                "link_clearances names {name:?}. Use a link of a requested arm from describe_arms"
+            ));
+        }
+    }
     start_tolerance
         .iter()
-        .try_for_each(|&t| distance("a start tolerance", t))
+        .try_for_each(|&t| distance_in_range("a start tolerance", t))
 }
 
 /// The start a plan or a check of `arms` takes from `start`: each arm's joints inside its
 /// joint limits by `tolerance`, the arms in the group's order, out of contact with the map,
-/// the objects and the robot's own body, and `min_clearance_m` or farther from the map and
+/// the objects and the robot's own body, and the requested clearance or farther from the map and
 /// the objects, as MoveIt's collision check, padded by the clearance, refuses a start in
 /// collision.
 pub(crate) fn start_clear<const N: usize, const D: usize>(
@@ -744,7 +720,7 @@ pub(crate) fn start_clear<const N: usize, const D: usize>(
     scene: &Scene,
     start: &[f64; D],
     tolerance: &[f64; D],
-    min_clearance_m: f64,
+    clearances: Clearances<'_>,
 ) -> Result<[f64; D], StartFault> {
     let inside = arms
         .arms()
@@ -762,16 +738,15 @@ pub(crate) fn start_clear<const N: usize, const D: usize>(
     if let Some(overlap) = scene.surroundings([0.0; TERMS]).contact(arms, &start) {
         return Err(StartFault::InCollision(overlap));
     }
-    let nearest = scene
-        .surroundings(term_clearances(min_clearance_m))
-        .nearest_in_the_world(arms, &start);
-    match nearest.filter(|reading| reading.distance < min_clearance_m) {
-        Some(reading) => Err(StartFault::InsideClearance {
-            reading,
-            clearance: min_clearance_m,
-        }),
-        None => Ok(start),
+    let surroundings =
+        Surroundings::for_request(scene.map, scene.field, clearances).with_objects(scene.objects);
+    if let Some(reading) = surroundings.nearest_in_the_world(arms, &start) {
+        let clearance = surroundings.threshold(&reading, WORLD);
+        if reading.distance < clearance {
+            return Err(StartFault::InsideClearance { reading, clearance });
+        }
     }
+    Ok(start)
 }
 
 /// `waypoint` as execute_joint_path runs it: each joint at most
@@ -1490,11 +1465,10 @@ fn placed_at<const N: usize, const D: usize>(
 }
 
 /// Where a walk breaks: the position of the last state it checks that keeps its
-/// clearances, the walk's first among them, and the distances of the state that breaks it
-/// from the bodies of each term.
-struct Break {
+/// clearances, the walk's first among them, and the state that breaks it.
+struct Break<const D: usize> {
     last_valid: f64,
-    distances: [f64; TERMS],
+    state: [f64; D],
 }
 
 /// A walk of a path that its caller ended before it reached the path's end: the plan's
@@ -1509,7 +1483,7 @@ pub(crate) struct PathChecks<'a, const N: usize, const D: usize> {
     /// The surroundings at which a state's distances are measured, exactly up to the
     /// distance a step of `MAX_STEP_M` needs.
     measuring: Surroundings<'a>,
-    /// The clearance the caller asks of each term (`term_clearances`).
+    /// The clearance the caller asks of each term (`Clearances`).
     asked: [f64; TERMS],
     start: [f64; D],
     /// Whether the start falls short of the plan's clearance of each term.
@@ -1531,23 +1505,23 @@ pub(crate) struct PathChecks<'a, const N: usize, const D: usize> {
 }
 
 impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
-    /// The checks of `arms`' states and motions around `scene`, keeping the clearance
-    /// `min_clearance_m` asks of each term along every path from `start`, as the module
+    /// The checks of `arms`' states and motions around `scene`, keeping each pair's
+    /// requested clearance along every path from `start`, as the module
     /// says.
     pub(crate) fn new(
         arms: &'a Arms<'a, N, D>,
         scene: &Scene<'a>,
         start: [f64; D],
-        min_clearance_m: f64,
+        policy: Clearances<'a>,
     ) -> Self {
-        let asked = term_clearances(min_clearance_m);
+        let asked = policy.for_walk();
         let clearance = std::array::from_fn(|term| asked[term] + MOVED[term] * MIN_SPARE_M);
         let measured = std::array::from_fn(|term| asked[term] + MOVED[term] * MAX_STEP_M);
-        let measuring = scene.surroundings(measured);
+        let measuring = scene.surroundings(measured).with_policy(policy);
         let at_start = measuring.distances(arms, &start, Moving::All);
         Self {
             arms,
-            surroundings: scene.surroundings(clearance),
+            surroundings: scene.surroundings(clearance).with_policy(policy),
             measuring,
             asked,
             start,
@@ -1636,14 +1610,35 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
         }
     }
 
-    /// The fault of a state at `place` that lies `distances` meters from the bodies of
-    /// each term, as a check of a path answers it.
-    fn fault(&self, place: Place, distances: [f64; TERMS]) -> PathFault {
+    fn fault(&self, place: Place, state: [f64; D]) -> PathFault {
+        let pairs = self.measuring.nearest_pairs(self.arms, &state, Moving::All);
+        let clearances = std::array::from_fn(|term| {
+            pairs[term].as_ref().map_or(self.clearance[term], |pair| {
+                self.surroundings.threshold(pair, term)
+            })
+        });
+        let distances = std::array::from_fn(|term| {
+            pairs[term]
+                .as_ref()
+                .map_or(f64::INFINITY, |pair| pair.distance)
+        });
+        let details = pairs
+            .iter()
+            .enumerate()
+            .filter_map(|(term, pair)| {
+                let reading = pair.as_ref()?;
+                let threshold = clearances[term];
+                (reading.distance < threshold).then(|| {
+                    format!("{reading}, nearer than the plan's clearance, {threshold:.4} m")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", and ");
         PathFault::Clearance {
             place,
-            arms: self.arms.arms().len(),
+            details,
             distances,
-            clearances: self.clearance,
+            clearances,
         }
     }
 
@@ -1676,29 +1671,38 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
     }
 
     /// What `q` falls short of the plan's clearances against in the pairs that a body of a
-    /// `moving` arm is one of, as a message names it: the nearest pair of each term it falls
+    /// `moving` arm is one of, as a message names it: the limiting pair of each term it falls
     /// short of, the robot's own body first, then an attached object against the arm that
     /// carries it, then the map and the objects, and how far apart they stand.
     fn short_of(&self, q: &[f64; D], moving: Moving) -> String {
         let [world, own, held] = self.surroundings.nearest_pairs(self.arms, q, moving);
-        let [world_clearance, own_clearance, held_clearance] = self.clearance;
-        [
-            (own, own_clearance),
-            (held, held_clearance),
-            (world, world_clearance),
-        ]
-        .into_iter()
-        .filter_map(|(nearest, clearance)| nearest.filter(|r| r.distance < clearance))
-        .map(|reading| reading.to_string())
-        .collect::<Vec<_>>()
-        .join(" and ")
+        [(own, OWN), (held, HELD), (world, WORLD)]
+            .into_iter()
+            .filter_map(|(pair, term)| {
+                let reading = pair?;
+                let clearance = self.surroundings.threshold(&reading, term);
+                if reading.distance >= clearance {
+                    return None;
+                }
+                Some(if term == WORLD && self.surroundings.has_overrides() {
+                    format!("{reading}, nearer than the plan's clearance, {clearance:.4} m")
+                } else {
+                    reading.to_string()
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(" and ")
     }
 
     /// The plan's clearances, as a message names them.
     fn plan_clearance(&self) -> String {
         let [world, own, held] = self.clearance;
         let terms = [
-            Some(format!("{world:.4} m from the map and the objects")),
+            Some(if self.surroundings.has_overrides() {
+                format!("each link's world clearance plus {MIN_SPARE_M:.4} m")
+            } else {
+                format!("{world:.4} m from the map and the objects")
+            }),
             (self.arms.self_model().is_some()
                 || (self.arms.arms().len() > 1 && self.arms.carries_an_object()))
             .then(|| format!("{own:.4} m between the robot's own links and what they carry")),
@@ -1729,8 +1733,8 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
     /// start by the start rule from the start, and any other run by its spare, as
     /// `advance_by_spare` walks it. Whether a term the start falls short of still falls
     /// short of its plan clearance at `to`; where the run breaks, the share of it before
-    /// the state that breaks it, and that state's distances.
-    fn walk_run(&self, reached: &[[f64; D]], to: &[f64; D]) -> Result<bool, Break> {
+    /// the state that breaks it, and that state.
+    fn walk_run(&self, reached: &[[f64; D]], to: &[f64; D]) -> Result<bool, Break<D>> {
         self.walk_run_checking(reached, to, &mut |_| {})
     }
 
@@ -1750,7 +1754,7 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
         reached: &[[f64; D]],
         to: &[f64; D],
         checked: &mut dyn FnMut(f64),
-    ) -> Result<bool, Break> {
+    ) -> Result<bool, Break<D>> {
         let from = reached.last().expect("a run leaves a waypoint");
         if self.departs_by_rule(reached, to) {
             let skipped = self.arms.displacement(&self.start, from);
@@ -1778,8 +1782,7 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
     /// position past `from` at which it checks a state that keeps the plan's clearances.
     /// The motion's state at `from` sets the first step, and a state from which a step
     /// would move a point less than `MIN_SPARE_M` ends it. Where the motion breaks, the
-    /// position of the last state it checks, `from` among them, and the distances of the
-    /// state that breaks it.
+    /// position of the last state it checks, `from` among them, and the state that breaks it.
     fn advance_by_spare(
         &self,
         from: f64,
@@ -1787,15 +1790,15 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
         lever: f64,
         at: impl Fn(f64) -> [f64; D],
         checked: &mut dyn FnMut(f64),
-    ) -> Result<(), Break> {
+    ) -> Result<(), Break<D>> {
         let mut position = from;
         let mut here = self.distances(&at(from));
         while position < to {
-            let broken = |distances| Break {
+            let broken = |state| Break {
                 last_valid: position,
-                distances,
+                state,
             };
-            let step = self.spare_step(&here).ok_or(broken(here))?;
+            let step = self.spare_step(&here).ok_or_else(|| broken(at(position)))?;
             let next = if lever > 0.0 {
                 (position + step / lever).min(to)
             } else {
@@ -1803,7 +1806,7 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
             };
             here = self.distances(&at(next));
             if !self.keeps_clearances(&here) {
-                return Err(broken(here));
+                return Err(broken(at(next)));
             }
             checked(next);
             position = next;
@@ -1816,16 +1819,16 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
     /// from the bodies of each term: the least spare of the terms, at most `MAX_STEP_M`.
     /// None under `MIN_SPARE_M`.
     fn spare_step(&self, distances: &[f64; TERMS]) -> Option<f64> {
-        let step = (0..TERMS)
-            .map(|term| self.spare(term, distances[term]))
-            .fold(MAX_STEP_M, f64::min);
-        (step >= MIN_SPARE_M).then_some(step)
+        (0..TERMS).try_fold(MAX_STEP_M, |step, term| {
+            Some(step.min(self.spare(term, distances[term])?))
+        })
     }
 
-    /// The spare of a term `distance` meters from its bodies: its distance above the
-    /// clearance asked of it over its moving bodies.
-    fn spare(&self, term: usize, distance: f64) -> f64 {
-        (distance - self.asked[term]) / MOVED[term]
+    fn spare(&self, term: usize, distance: f64) -> Option<f64> {
+        // At exact equality, subtracting the requested gap can round the spare below
+        // MIN_SPARE_M. Use the same threshold as the state check.
+        (distance >= self.clearance[term])
+            .then(|| ((distance - self.asked[term]) / MOVED[term]).max(MIN_SPARE_M))
     }
 
     /// Whether a state `distances` meters from the bodies of each term keeps each of the
@@ -1838,26 +1841,30 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
     /// handing `checked` the share of the motion at each state it checks that passes.
     /// Whether a term the start falls short of still falls short of its plan clearance
     /// at `to`; where the rule breaks, the share of the motion before the state that
-    /// breaks it, and that state's distances.
+    /// breaks it, and that state.
     fn depart_from_start(
         &self,
         to: &[f64; D],
         checked: &mut dyn FnMut(f64),
-    ) -> Result<bool, Break> {
+    ) -> Result<bool, Break<D>> {
         let total = self.arms.displacement(&self.start, to);
-        let mut here = self.distances(&self.start);
+        let mut state = self.start;
+        let mut here = self.distances(&state);
         let mut before = here;
         let mut t = 0.0;
         while t < 1.0 {
-            let broken = |distances| Break {
+            let broken = |state| Break {
                 last_valid: t,
-                distances,
+                state,
             };
-            let step = self.step_from(&here, &before).ok_or(broken(here))?;
+            let step = self
+                .step_from(&state, &here, &before)
+                .ok_or_else(|| broken(state))?;
             let next = advance(t, step, total);
-            here = self.distances(&toward(&self.start, to, next));
+            state = toward(&self.start, to, next);
+            here = self.distances(&state);
             if !self.keeps(&here, &before) {
-                return Err(broken(here));
+                return Err(broken(state));
             }
             checked(next);
             before = std::array::from_fn(|term| before[term].max(here[term]));
@@ -1877,18 +1884,26 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
     /// short of the plan's clearance steps by its room, at least `MIN_DEPARTURE_STEP_M`,
     /// and any other term by its spare, as `spare_step` says. None where a term's step
     /// falls under its floor.
-    fn step_from(&self, here: &[f64; TERMS], before: &[f64; TERMS]) -> Option<f64> {
+    fn step_from(
+        &self,
+        state: &[f64; D],
+        here: &[f64; TERMS],
+        before: &[f64; TERMS],
+    ) -> Option<f64> {
         (0..TERMS).try_fold(MAX_STEP_M, |step, term| {
-            let (term_step, least) =
-                if self.start_short[term] && before[term] < self.clearance[term] {
-                    (
-                        departing_step(before[term], self.floor[term], MOVED[term]),
-                        MIN_DEPARTURE_STEP_M,
-                    )
-                } else {
-                    (self.spare(term, here[term]), MIN_SPARE_M)
-                };
-            (term_step >= least).then_some(step.min(term_step))
+            if !self.start_short[term] || before[term] >= self.clearance[term] {
+                return Some(step.min(self.spare(term, here[term])?));
+            }
+            let room = departing_step(before[term], self.floor[term], MOVED[term]);
+            if room >= MIN_DEPARTURE_STEP_M {
+                return Some(step.min(room));
+            }
+            // A small normalized gap can come from a different link's zero clearance.
+            // The minimum departure step still needs twice its length in physical room.
+            (term == WORLD
+                && self.measuring.has_overrides()
+                && self.measuring.world_gap(self.arms, state) >= 2.0 * MIN_DEPARTURE_STEP_M)
+                .then_some(step.min(MIN_DEPARTURE_STEP_M))
         })
     }
 
@@ -1983,6 +1998,11 @@ impl<const N: usize, const D: usize> Checks for PathChecks<'_, N, D> {
     }
 }
 
+enum CornerFault<const D: usize> {
+    Clearance([f64; D]),
+    Orientation(Turned),
+}
+
 /// The planned waypoints, with waypoints added near each corner whose rounding, as
 /// execute_joint_path rounds it, does not keep its clearance, until each does; or why some
 /// corner cannot before `deadline`, when there is one, or which planned waypoint after the
@@ -1996,10 +2016,10 @@ fn rounded_clear<const N: usize, const D: usize>(
 ) -> Result<Vec<[f64; D]>, PlanFailure> {
     // Each planned waypoint after the start keeps the plan's clearances, so the start rule
     // holds at no corner, and each arc keeps the plan's clearances.
-    if let Some((k, distances)) = first_short_waypoint(checks, planned) {
+    if let Some((k, state)) = first_short_waypoint(checks, planned) {
         return Err(PlanFailure::NoPath(format!(
             "the planned path falls short {}",
-            checks.fault(Place::Waypoint(k), distances)
+            checks.fault(Place::Waypoint(k), state)
         )));
     }
     // For each planned waypoint, the share of its runs within which the waypoints added at
@@ -2017,15 +2037,15 @@ fn rounded_clear<const N: usize, const D: usize>(
         let path = RoundedPath::joint_path(&vectors(&waypoints));
         let failing = first_failing_probe(checks, &path, &|| is_set(stop))
             .map_err(|Ended| PlanFailure::Stopped)?
-            .map(|(corner, _)| (corner_of[corner], None));
+            .map(|(corner, broken)| (corner_of[corner], CornerFault::Clearance(broken.state)));
         let turning = if failing.is_some() || checks.orientations.is_empty() {
             None
         } else {
             first_turning_arc(checks, &path, &|| is_set(stop))
                 .map_err(|Ended| PlanFailure::Stopped)?
-                .map(|(corner, turned)| (corner_of[corner], Some(turned)))
+                .map(|(corner, turned)| (corner_of[corner], CornerFault::Orientation(turned)))
         };
-        let Some((corner, turned)) = failing.or(turning) else {
+        let Some((corner, failure)) = failing.or(turning) else {
             return Ok(waypoints);
         };
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -2036,9 +2056,11 @@ fn rounded_clear<const N: usize, const D: usize>(
         }
         let fraction = added[corner].map_or(FIRST_CORNER_FRACTION, |(f, _)| f / 2.0);
         let repair = (corner > 0 && corner + 1 < planned.len())
-            .then(|| match turned {
-                None => repair_waypoints(checks, planned, corner, fraction),
-                Some(_) => turning_repair_waypoints(checks, planned, corner, fraction),
+            .then(|| match failure {
+                CornerFault::Clearance(_) => repair_waypoints(checks, planned, corner, fraction),
+                CornerFault::Orientation(_) => {
+                    turning_repair_waypoints(checks, planned, corner, fraction)
+                }
             })
             .flatten()
             .filter(|added| {
@@ -2047,12 +2069,12 @@ fn rounded_clear<const N: usize, const D: usize>(
                     .all(|q| stands_apart_from_corner(q, &planned[corner]))
             });
         let Some(repair) = repair else {
-            return Err(PlanFailure::NoPath(match turned {
-                None => format!(
-                    "the rounded path falls short of {} at the corner of waypoint {corner}, however near it the waypoints added lie",
-                    checks.plan_clearance()
+            return Err(PlanFailure::NoPath(match failure {
+                CornerFault::Clearance(state) => format!(
+                    "the rounded path falls short {}, however near it the waypoints added lie",
+                    checks.fault(Place::Corner(corner), state)
                 ),
-                Some(turned) => format!(
+                CornerFault::Orientation(turned) => format!(
                     "the rounded path falls short {}, however near it the waypoints added lie; \
                      send a wider tolerance_rad",
                     checks.turned(Place::Corner(corner), &turned)
@@ -2136,10 +2158,10 @@ fn toward<const N: usize>(at: &[f64; N], other: &[f64; N], fraction: f64) -> [f6
 fn first_short_waypoint<const N: usize, const D: usize>(
     checks: &PathChecks<N, D>,
     path: &[[f64; D]],
-) -> Option<(usize, [f64; TERMS])> {
+) -> Option<(usize, [f64; D])> {
     (1..path.len())
         .find(|&k| !checks.surroundings.clear(checks.arms, &path[k]))
-        .map(|k| (k, checks.distances(&path[k])))
+        .map(|k| (k, path[k]))
 }
 
 /// The first run of `path`, which leaves from the start, by the waypoint it leaves from,
@@ -2149,7 +2171,7 @@ fn first_failing_run<const N: usize, const D: usize>(
     checks: &PathChecks<N, D>,
     path: &[[f64; D]],
     ended: &dyn Fn() -> bool,
-) -> Result<Option<(usize, Break)>, Ended> {
+) -> Result<Option<(usize, Break<D>)>, Ended> {
     for k in 0..path.len().saturating_sub(1) {
         if ended() {
             return Err(Ended);
@@ -2185,7 +2207,7 @@ fn first_failing_probe<const N: usize, const D: usize>(
     checks: &PathChecks<N, D>,
     path: &RoundedPath,
     ended: &dyn Fn() -> bool,
-) -> Result<Option<(usize, Break)>, Ended> {
+) -> Result<Option<(usize, Break<D>)>, Ended> {
     first_failing_arc(path, ended, &|from, to, share, at| {
         let lever = checks.arms.lever_along(share);
         checks.advance_by_spare(from, to, lever, at, &mut |_| {})
@@ -2470,7 +2492,12 @@ pub(crate) mod tests {
             stamp: 0,
             objects: Objects::none(),
         };
-        let checks = PathChecks::new(&arms, &scene, [0.0, 0.0], MIN_CLEARANCE_M);
+        let checks = PathChecks::new(
+            &arms,
+            &scene,
+            [0.0, 0.0],
+            Clearances::uniform(MIN_CLEARANCE_M),
+        );
         let path = [[0.0, 0.0], [0.5, 0.5], [1.0, 0.0]];
         let far = Instant::now() + Duration::from_secs(3600);
         let (clear, set) = (AtomicBool::new(false), AtomicBool::new(true));
@@ -2578,7 +2605,10 @@ pub(crate) mod tests {
         }];
         let held = PathOrientations::new(&arms, &orientations, &start)
             .unwrap_or_else(|failure| panic!("{failure}"));
-        body(&PathChecks::new(&arms, &scene, start, MIN_CLEARANCE_M).holding(held))
+        body(
+            &PathChecks::new(&arms, &scene, start, Clearances::uniform(MIN_CLEARANCE_M))
+                .holding(held),
+        )
     }
 
     // A corner's rounding can leave an orientation both of its runs hold: the held axis stands
@@ -2638,7 +2668,12 @@ pub(crate) mod tests {
                 stamp: 0,
                 objects: Objects::none(),
             };
-            let checks = PathChecks::new(&arms, &scene, planned[0], MIN_CLEARANCE_M);
+            let checks = PathChecks::new(
+                &arms,
+                &scene,
+                planned[0],
+                Clearances::uniform(MIN_CLEARANCE_M),
+            );
             turning_repair_waypoints(&checks, &planned, 1, FIRST_CORNER_FRACTION)
         };
         let [into, out] = repair_with_a_block_at([0.533, 0.136, 0.0]).expect("a share clear of it");
@@ -2727,7 +2762,7 @@ pub(crate) mod tests {
             stamp: 0,
             objects: Objects::none(),
         };
-        let checks = PathChecks::new(&arms, &scene, [0.45], MIN_CLEARANCE_M);
+        let checks = PathChecks::new(&arms, &scene, [0.45], Clearances::uniform(MIN_CLEARANCE_M));
         checks.walk_run(&[[-0.3]], &[0.3]).is_ok()
     }
 
@@ -2779,10 +2814,10 @@ pub(crate) mod tests {
         ]
     }
 
-    // On drawn worlds about a planar arm, at a drawn `min_clearance_m`, every straight
+    // On drawn worlds about a planar arm, at a drawn clearance, every straight
     // motion and every rounded path through three drawn configurations that the walk
     // passes, a path at the lever of its tangent (`Arms::lever_along`), keeps
-    // `min_clearance_m` from the map and between its own pair at every state of a dense
+    // the requested clearance from the map and between its own pair at every state of a dense
     // check, each link point moving at most `DENSE_M` between two. Each world
     // holds a voxel within 1.5 cm of where an outer corner of the second link passes
     // partway along the first motion, where a corner grazing a voxel's edge comes nearer
@@ -2831,9 +2866,14 @@ pub(crate) mod tests {
             stamp: 0,
             objects: Objects::none(),
         };
-        let checks = PathChecks::new(&arms, &scene, [2.9, 2.9], min_clearance);
+        let checks = PathChecks::new(
+            &arms,
+            &scene,
+            [2.9, 2.9],
+            Clearances::uniform(min_clearance),
+        );
         tc.assume(checks.surroundings.clear(&arms, &from));
-        let dense = Surroundings::new(&map, &field, term_clearances(min_clearance));
+        let dense = Surroundings::for_request(&map, &field, Clearances::uniform(min_clearance));
         let keeps = |q: &[f64; 2]| dense.clear(&arms, q);
         if checks.walk_run(&[from], &via).is_ok() {
             let count = (arms.displacement(&from, &via) / DENSE_M).ceil() as usize;
@@ -2868,10 +2908,10 @@ pub(crate) mod tests {
         }
     }
 
-    // A departure from a start below `min_clearance_m` keeps the floor 0 its start set as
-    // its distance rises through `min_clearance_m`: just above it, a step of either term
+    // A departure from a start below the requested clearance keeps the floor 0 its start set as
+    // its distance rises through the requested clearance: just above it, a step of either term
     // is its distance over twice its moving bodies. From a start at or above
-    // `min_clearance_m`, a step is the room above it over twice the moving bodies.
+    // the requested clearance, a step is the room above it over twice the moving bodies.
     #[test]
     fn a_departure_steps_by_the_room_above_the_floor_its_start_set() {
         let just_above = MIN_CLEARANCE_M + 1e-5;
@@ -2886,8 +2926,8 @@ pub(crate) mod tests {
         }
     }
 
-    // A start below `min_clearance_m` sets the floor 0, and one far enough above it sets
-    // `min_clearance_m`. From one 0.1 mm above it, under twice the moving bodies times
+    // A start below the requested clearance sets the floor 0, and one far enough above it sets
+    // the requested clearance. From one 0.1 mm above it, under twice the moving bodies times
     // the shortest step above it, a step of either term is the shortest step. The floor
     // is never below 0.
     #[test]
@@ -2934,7 +2974,7 @@ pub(crate) mod tests {
         };
         let from = [face - 0.005 - PLATE[0] / 2.0];
         let to = [face + 0.03];
-        let checks = PathChecks::new(&arms, &scene, [-0.4], 0.0);
+        let checks = PathChecks::new(&arms, &scene, [-0.4], Clearances::uniform(0.0));
         let touching = Surroundings::new(&map, &field, [0.0; TERMS]);
         assert!(touching.contact(&arms, &[face + VOXEL / 2.0]).is_some());
         let gap = checks.distances(&from)[0];
@@ -3138,7 +3178,7 @@ pub(crate) mod tests {
                 max_iterations: NonZeroU64::new(20_000).expect("nonzero"),
                 attempts: NonZeroU32::MIN,
                 seed: 7,
-                min_clearance_m: MIN_CLEARANCE_M,
+                clearances: Clearances::uniform(MIN_CLEARANCE_M),
                 stop: None,
             },
         );
@@ -3173,9 +3213,14 @@ pub(crate) mod tests {
             objects: Objects::none(),
         };
         let planned = [[-0.5, 0.0], [0.0, 0.0], [0.0, 0.5]];
-        let checks = PathChecks::new(&arms, &scene, planned[0], MIN_CLEARANCE_M);
+        let checks = PathChecks::new(
+            &arms,
+            &scene,
+            planned[0],
+            Clearances::uniform(MIN_CLEARANCE_M),
+        );
         let rounded_first = RoundedPath::joint_path(&vectors(&planned));
-        let dense = Surroundings::new(&map, &field, term_clearances(MIN_CLEARANCE_M));
+        let dense = Surroundings::for_request(&map, &field, Clearances::uniform(MIN_CLEARANCE_M));
         let at = |path: &RoundedPath, s: f64| -> [f64; 2] {
             path.at(s).as_slice().try_into().expect("a configuration")
         };
@@ -3213,7 +3258,7 @@ pub(crate) mod tests {
                     start: planned[0],
                     start_tolerance: [0.0; 2],
                     waypoints,
-                    min_clearance_m: MIN_CLEARANCE_M,
+                    clearances: Clearances::uniform(MIN_CLEARANCE_M),
                     deadline,
                 },
             )
@@ -3498,7 +3543,7 @@ pub(crate) mod tests {
                 max_iterations: NonZeroU64::new(20_000).expect("nonzero"),
                 attempts: NonZeroU32::MIN,
                 seed: 7,
-                min_clearance_m: MIN_CLEARANCE_M,
+                clearances: Clearances::uniform(MIN_CLEARANCE_M),
                 stop: None,
             }
         }
@@ -3519,7 +3564,7 @@ pub(crate) mod tests {
                         start: path[0],
                         start_tolerance: [0.0; 2],
                         waypoints: &path[1..],
-                        min_clearance_m: MIN_CLEARANCE_M,
+                        clearances: Clearances::uniform(MIN_CLEARANCE_M),
                         deadline: far,
                     },
                 )
@@ -3592,7 +3637,12 @@ pub(crate) mod tests {
             .unwrap_or_else(|failure| panic!("{failure}"));
         let arms = one_arm(&course.geometry, None);
         let scene = course.scene();
-        let checks = PathChecks::new(&arms, &scene, course.start, MIN_CLEARANCE_M);
+        let checks = PathChecks::new(
+            &arms,
+            &scene,
+            course.start,
+            Clearances::uniform(MIN_CLEARANCE_M),
+        );
         let goal = joint_goal(course.end);
         let sampler = At(course.end);
         let refine = |deadline: Instant| {
@@ -3626,7 +3676,7 @@ pub(crate) mod tests {
             start,
             start_tolerance: [0.0; 2],
             waypoints,
-            min_clearance_m: MIN_CLEARANCE_M,
+            clearances: Clearances::uniform(MIN_CLEARANCE_M),
             deadline: Instant::now(),
         };
         check_path_until(&arms, &scene, &request, ended)
@@ -3680,7 +3730,7 @@ pub(crate) mod tests {
                     start: [0.0, 0.0],
                     start_tolerance: [0.0; 2],
                     waypoints,
-                    min_clearance_m: MIN_CLEARANCE_M,
+                    clearances: Clearances::uniform(MIN_CLEARANCE_M),
                     deadline: Instant::now() + Duration::from_secs(3600),
                 },
             )
@@ -3713,7 +3763,12 @@ pub(crate) mod tests {
                 stamp: 0,
                 objects: Objects::none(),
             };
-            let checks = PathChecks::new(&arms, &scene, [0.0, 0.0], MIN_CLEARANCE_M);
+            let checks = PathChecks::new(
+                &arms,
+                &scene,
+                [0.0, 0.0],
+                Clearances::uniform(MIN_CLEARANCE_M),
+            );
             answer_of(&checks, &planned, &simplified, deadline, None)
                 .unwrap_or_else(|failure| panic!("{failure}"))
         };
@@ -3797,7 +3852,7 @@ pub(crate) mod tests {
         };
         check(&PathChecks {
             walks_until: until,
-            ..PathChecks::new(&arms, &scene, [0.0, 0.0], 0.0)
+            ..PathChecks::new(&arms, &scene, [0.0, 0.0], Clearances::uniform(0.0))
         })
     }
 
@@ -3974,7 +4029,7 @@ pub(crate) mod tests {
                         max_iterations: NonZeroU64::new(20_000).expect("nonzero"),
                         attempts: NonZeroU32::MIN,
                         seed,
-                        min_clearance_m: 0.0,
+                        clearances: Clearances::uniform(0.0),
                         stop: None,
                     },
                 );
@@ -4034,7 +4089,7 @@ pub(crate) mod tests {
                 start: [0.0, 0.0],
                 start_tolerance: [0.0; 2],
                 waypoints: &[[0.3, 0.0]],
-                min_clearance_m: MIN_CLEARANCE_M,
+                clearances: Clearances::uniform(MIN_CLEARANCE_M),
                 deadline: Instant::now() + Duration::from_secs(3600),
             },
         )
@@ -4059,7 +4114,7 @@ pub(crate) mod tests {
     }
 
     // A start 1 cm from a voxel or from an object, out of contact and nearer than
-    // `min_clearance_m`, is refused, naming the pair, its distance and the clearance; the
+    // the requested clearance, is refused, naming the pair, its distance and the clearance; the
     // same starts 3 cm away pass. A start 1 cm from the robot's own body, which MoveIt does
     // not pad, and one in the spare above the clearance from an object, leave by the start
     // rule.
@@ -4238,7 +4293,7 @@ pub(crate) mod tests {
             start: [0.0, 0.0],
             start_tolerance: [0.0; 2],
             waypoints: &[[1e12, 0.0]],
-            min_clearance_m: MIN_CLEARANCE_M,
+            clearances: Clearances::uniform(MIN_CLEARANCE_M),
             deadline: Instant::now(),
         };
         let check = check_path_until(&arms, &scene, &request, &|| false)
@@ -4292,7 +4347,12 @@ pub(crate) mod tests {
             stamp: 0,
             objects: Objects::none(),
         };
-        let checks = PathChecks::new(&arms, &scene, [0.0, 0.0], MIN_CLEARANCE_M);
+        let checks = PathChecks::new(
+            &arms,
+            &scene,
+            [0.0, 0.0],
+            Clearances::uniform(MIN_CLEARANCE_M),
+        );
         assert!(
             checks.start_short[0],
             "the start keeps the plan's clearance"

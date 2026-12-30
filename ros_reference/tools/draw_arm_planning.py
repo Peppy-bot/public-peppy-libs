@@ -33,7 +33,7 @@ With --both-arms it writes BOTH_NAME, with --objects BOTH_OBJECTS_NAME, or with 
 BOTH_POSES_NAME, scenes of both arms planned as one group, each start and goal of the
 drawn scenes one configuration of each arm, which the example self_distances, this
 crate's self model of a plan of both arms, holds apart, the goal by at least
-min_clearance_m: boxes stand in front of either
+the requested self clearance. Boxes stand in front of either
 arm, mirrored for the right one; among objects, the left hand holds an object in every
 other scene, the right hand a cube in every third, and in every eighth the left hand sets
 its object down on a table; to poses, each arm's goal is a pose of its grasp point, short
@@ -69,7 +69,7 @@ COMMITTED_HAND_FRAME.
 With --robot so101 it writes SO101_NAME, scenes of SO-101's arm among one to three collision
 objects within its reach, each start and goal configuration of the drawn scenes one that the
 example self_distances, this crate's self model of a plan of the arm, holds apart, the goal by
-at least min_clearance_m: its goal, by --goal, the position of the grasp point at the goal
+at least the requested self clearance. The --goal option selects the position of the grasp point at the goal
 configuration, that configuration, or that pose tilted and held within a tolerance, the hand
 holding an object in every other scene with --holding. Two scenes, one starting and one ending
 with the arm's own bodies meeting, take them more than MEETING_DEPTH into each other in the
@@ -116,7 +116,7 @@ committed scenario of both arms whose constraints name the arms' links; `--hand-
 both arms, and goes with every option but `--episodes`, `--objects`, `--poses`,
 `--path-orientation` and `--robot so101`.
 `--min-clearance` sets the clearance of the plans, MIN_CLEARANCE by default: the
-min_clearance_m of motion_planning_core's plans, and the padding of each link of MoveIt's
+uniform clearance of motion_planning_core's plans, and the padding of each link of MoveIt's
 robot against the octomap and the objects, which meets itself unpadded; it goes with a
 drawn set or the episodes' scenes.
 """
@@ -839,7 +839,7 @@ def self_distances(scenario_header, pairs):
 def self_clear_pairs(rng, scenario_header, limits, count):
     """The first `count` starts and goals of the arms of `scenario_header` drawn inside
     `limits`, in batches of PAIRS_BATCH, whose start the self model holds apart and whose goal
-    it holds at least min_clearance_m apart, a goal nearer than that being one this crate's
+    it holds at least the requested self clearance apart, a goal nearer than that being one this crate's
     plans refuse and MoveIt's, which check the robot's own bodies unpadded, reach; and the
     scenes of the first drawn whose start holds the robot's own bodies meeting, by more than
     MEETING_DEPTH, its goal apart, and of the first whose goal holds them so, its start
@@ -1122,7 +1122,7 @@ def main():
         type=float,
         default=MIN_CLEARANCE,
         metavar="METERS",
-        help="the clearance each plan keeps: min_clearance_m, and MoveIt's link padding",
+        help="the clearance each plan keeps and MoveIt's link padding",
     )
     parser.add_argument(
         "--path-orientation",

@@ -44,7 +44,7 @@ of.
 
 ```rust
 use collision_geometry::chain::{CarriedPart, Rider};
-use motion_planning_core::{Arm, ArmGoal, Arms, IkGoalSampler, PlanRequest, Scene, plan_path};
+use motion_planning_core::{Arm, ArmGoal, Arms, Clearances, IkGoalSampler, PlanRequest, Scene, plan_path};
 
 // The scene as a plan of both arms meets it.
 let grasp_links = ["openarm_left_tcp", "openarm_right_tcp"];
@@ -98,7 +98,7 @@ let waypoints = plan_path(
         max_iterations: NonZeroU64::new(20_000).unwrap(),
         attempts: NonZeroU32::new(4).unwrap(),
         seed: 1,
-        min_clearance_m: 0.02,
+        clearances: Clearances::uniform(0.02),
         stop: Some(&stop),
     },
 )?;
@@ -134,17 +134,21 @@ A robot's node and a replay of its recorded frames, such as the example
 
 ## A valid state
 
-A state keeps the plan's clearance of three terms (`TERMS`): the clearance asked of the
-term (`term_clearances`) plus 1 mm for each of its bodies that moves; the next section
-says why each is as large as it is:
+`Clearances` sets the default distance from the world (`world`) and the distance
+between the robot's own links (`own`). Its `links` slice replaces `world` for each
+named link throughout this request. Give the plan and its check the same settings.
+Each world pair contributes its physical gap less its link's required distance.
+The smallest remaining gap controls the step and identifies the limiting pair.
 
-- The map and the objects, which stand still through a plan: `min_clearance_m` plus
-  1 mm. Each body of the arms, a piece of a link, a piece of a part a link carries or a
+At checked states the plan reserves 1 mm per body that can move, subject to the start rule.
+
+- The map and the objects require the link's world clearance plus 1 mm.
+  Each body of the arms, a piece of a link, a piece of a part a link carries or a
   shape of an object it carries, keeps it from every occupied voxel and from each
   obstacle, an object of the scene where it stands or where an arm the plan does not move
   holds it; and each object the arms carry keeps it from each part of the robot the plan
   does not move, such as an arm it does not move and the torso (`RobotPart`).
-- The robot's own body, where both bodies of a pair move: `min_clearance_m` plus 2 mm.
+- The robot's own body requires `own` plus 2 mm for each checked pair.
   Each pair of the self model keeps it, and so does each object an arm carries from each
   piece of another arm of the plan and of the parts it carries, and from each object
   another arm of the plan carries.
@@ -165,7 +169,7 @@ there: an attached object keeps 2 mm, the spare of its two moving bodies, from t
 that carries it at each checked state, and the clearance it keeps from an object from the
 parts of the robot and from the other arms, which MoveIt checks it against unpadded. An
 object an arm the plan does not move holds is an obstacle here: the arms a plan moves and
-the objects they carry keep `min_clearance_m` from it, where MoveIt holds it as an
+the objects they carry keep their world clearance from it, where MoveIt holds it as an
 attached body of that arm and checks those pairs in its self check, unpadded
 (`CollisionRequest`'s `pad_self_collisions`, false by default,
 moveit_core/collision_detection/include/moveit/collision_detection/collision_common.hpp:157;
@@ -226,16 +230,15 @@ first, and sets aside a body whose screen, a voxel whose bounding sphere, or a p
 spheres lie apart past the least distance it has found: what it sets aside lies no nearer.
 A body's distance from an occupied voxel or an object, which stand still, falls by at most
 how far the body moves, and the distance of a pair of its own body, each of whose bodies
-moves, by at most twice that. So the walk steps no farther than the least spare: the
-distance from the map and the objects above `min_clearance_m`, half the own body's above
-it, and half the distance between an attached object and the arm that carries it, and at
-most `MAX_STEP_M`, 1.5 cm. Every state between two checked states keeps the clearance
+moves, by at most twice that. The walk uses the smallest of the remaining world gap
+for each link, half the remaining self gap above `own`, half the distance between an
+attached object and its carrier, and `MAX_STEP_M` (1.5 cm). Every state between two checked states keeps the clearance
 asked of each term. A state from which the step would fall under 1 mm falls short of the
 plan's clearance and ends the motion: near a surface at the clearance asked of its term
 the spare, and the step with it, shrinks toward 0, and the floor bounds a motion's checks
 by its length over 1 mm. The cap keeps a checked state within 1.5 cm of any point of a
 run, where a corner's repair adds its waypoints, and the distance from the map is measured
-exactly up to `min_clearance_m` plus 1.5 cm, past which a body's bounding sphere bounds
+exactly up to the link's world clearance plus 1.5 cm, past which a body's bounding sphere bounds
 it, and so is the distance from an object or within the robot's own body, past which the
 self model's lower bound of a pair stands for it. Each arc of the
 rounded path is walked the same way along the path: a step of its length moves a point at
@@ -254,9 +257,9 @@ a request. A start in contact with an obstacle or with its own body refuses it t
 the refusal names the pair and how deep it overlaps (`StartFault::InCollision`, `Overlap`):
 the deepest of the pair's overlaps, as MoveIt's signed distance takes the deepest contact of
 a pair, a body against the map as deep as its deepest occupied voxel. So does a start nearer
-than `min_clearance_m` to the map or to an object no arm holds, as MoveIt's collision
+than its link's world clearance to the map or to an object no arm holds, as MoveIt's collision
 check, padded by the clearance, refuses a start in collision (START_STATE_IN_COLLISION):
-the refusal names the nearest such pair and how far apart it stands
+the refusal names the limiting pair, its gap and the required clearance
 (`StartFault::InsideClearance`). MoveIt pads no pair of the robot's own body.
 
 The robot runs a path from its measured joints, the start. A start otherwise closer than the
@@ -375,9 +378,9 @@ goal. A plan whose sampling finds no goal fails `Unreachable`, saying so and, fo
 several arms, naming the first arm in the order of the samples that met its goal in no
 sample; one whose sampling rejects states and finds no goal fails `Unreachable` and says
 that instead, how many states the sampling rejected, naming, of the state that falls short
-least, the nearest pair the check judged: of the robot's own body, of an attached object and
+least, the limiting pair the check judged: of the robot's own body, of an attached object and
 the arm that carries it, or of a body of an arm and the map, an object or a part of the
-robot, of each clearance it falls short of and how far apart they stand.
+robot. Each reported gap is measured against the applicable threshold, including the sampling margin.
 
 `IkGoalSampler` makes a sample. For a goal of joints it draws one configuration inside the
 joint limits, the targeted joints inside their targets, as MoveIt's `JointConstraintSampler`

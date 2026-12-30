@@ -16,8 +16,8 @@ use chain_kinematics::{Aims, ChainFrame, ChainSpec, Draws, Ends, IkSolver, Joint
 use collision_geometry::chain::ChainGeometry;
 use control_core::path_timing::RoundedPath;
 use motion_planning_core::{
-    Arm, ArmGoal, Arms, Axis, Frame, Goal, GoalSampler, Holder, IkGoalSampler, JointTarget,
-    Objects, OrientationTarget, PathOrientation, PlacedGoal, PlanFailure, PlanRequest,
+    Arm, ArmGoal, Arms, Axis, Clearances, Frame, Goal, GoalSampler, Holder, IkGoalSampler,
+    JointTarget, Objects, OrientationTarget, PathOrientation, PlacedGoal, PlanFailure, PlanRequest,
     PositionTarget, Reference, Scene, plan_path,
 };
 use nalgebra::{Isometry3, Translation3, Unit, UnitQuaternion, Vector3};
@@ -262,7 +262,7 @@ fn plan_until<const N: usize, const D: usize>(
             max_iterations: NonZeroU64::new(20_000).expect("nonzero"),
             attempts: NonZeroU32::MIN,
             seed: 7,
-            min_clearance_m: MIN_CLEARANCE_M,
+            clearances: Clearances::uniform(MIN_CLEARANCE_M),
             stop: None,
         },
     );
