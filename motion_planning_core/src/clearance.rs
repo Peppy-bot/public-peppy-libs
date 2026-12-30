@@ -243,6 +243,8 @@ pub struct Surroundings<'a> {
     clearances: [f64; TERMS],
     policy: Clearances<'a>,
     minimum: f64,
+    /// The walk compares gaps here even when measuring farther to choose its next step.
+    world_cutoff: f64,
 }
 
 impl<'a> Surroundings<'a> {
@@ -257,6 +259,7 @@ impl<'a> Surroundings<'a> {
             clearances,
             policy: Clearances::uniform(clearances[WORLD]),
             minimum: clearances[WORLD],
+            world_cutoff: clearances[WORLD],
         }
     }
 
@@ -265,13 +268,15 @@ impl<'a> Surroundings<'a> {
         field: &'a DistanceField,
         policy: Clearances<'a>,
     ) -> Self {
-        Self::new(map, field, policy.for_walk()).with_policy(policy)
+        let asked = policy.for_walk();
+        Self::new(map, field, asked).with_policy(policy, asked[WORLD])
     }
 
-    pub(crate) fn with_policy(self, policy: Clearances<'a>) -> Self {
+    pub(crate) fn with_policy(self, policy: Clearances<'a>, world_cutoff: f64) -> Self {
         Self {
             policy,
             minimum: policy.for_walk()[WORLD],
+            world_cutoff,
             ..self
         }
     }
@@ -371,9 +376,8 @@ impl<'a> Surroundings<'a> {
                 } else {
                     0.0
                 };
-                least_with_offset(least, self.clearances[term], offset, |limit, threshold| {
-                    pair.least_with(limit, threshold)
-                })
+                let distance = pair.least_with(least + offset, self.clearances[term] + offset);
+                least.min(walk_distance(distance, self.world_cutoff, offset))
             })
         };
         [
@@ -715,9 +719,14 @@ impl<'a> Surroundings<'a> {
                 if screen - offset - SPHERE_BOUND_MARGIN_M >= least {
                     return least;
                 }
-                least_with_offset(least, self.clearances[WORLD], offset, |limit, threshold| {
-                    self.body_distance_below(body, screen, limit, kept, threshold)
-                })
+                let distance = self.body_distance_below(
+                    body,
+                    screen,
+                    least + offset,
+                    kept,
+                    self.clearances[WORLD] + offset,
+                );
+                least.min(walk_distance(distance, self.world_cutoff, offset))
             })
     }
 
@@ -953,21 +962,21 @@ impl Pair<'_> {
     }
 }
 
-fn least_with_offset(
-    least: f64,
-    clearance: f64,
-    offset: f64,
-    measure: impl FnOnce(f64, f64) -> f64,
-) -> f64 {
-    let threshold = clearance + offset;
-    let distance = measure(least + offset, threshold);
-    // A voxel search can return its exact cutoff. Subtracting the offset
-    // from that cutoff can round a clear state below the Cartesian margin.
-    least.min(if distance == threshold {
+/// Subtracting a link's offset can round a gap onto the cutoff or an exact
+/// cutoff below it. Preserve the comparison made in physical coordinates.
+fn walk_distance(distance: f64, clearance: f64, offset: f64) -> f64 {
+    if offset == 0.0 {
+        return distance;
+    }
+    let cutoff = clearance + offset;
+    let gap = distance - offset;
+    if distance == cutoff {
         clearance
+    } else if distance < cutoff && gap >= clearance {
+        clearance.next_down()
     } else {
-        distance - offset
-    })
+        gap
+    }
 }
 
 /// The least distance between the pairs of the self model of `arms` at `q` that `moving`
@@ -1303,6 +1312,18 @@ mod tests {
                 b: "the torso".to_string()
             })
         );
+    }
+
+    #[test]
+    fn a_gap_just_below_the_physical_cutoff_stays_below_the_walk_clearance() {
+        // A 7 mm override sets the minimum. Another link keeps 8 mm plus the 1 mm spare.
+        let clearance = 0.007_f64 + 0.001;
+        let offset = 0.008 - 0.007;
+        let cutoff = clearance + offset;
+        let gap = |distance| walk_distance(distance, clearance, offset);
+        assert!(gap(cutoff.next_down()) < clearance);
+        assert_eq!(gap(cutoff), clearance);
+        assert!(gap(cutoff.next_up()) >= clearance);
     }
 
     #[test]

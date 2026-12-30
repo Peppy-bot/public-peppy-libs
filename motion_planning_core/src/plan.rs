@@ -1517,11 +1517,15 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
         let asked = policy.for_walk();
         let clearance = std::array::from_fn(|term| asked[term] + MOVED[term] * MIN_SPARE_M);
         let measured = std::array::from_fn(|term| asked[term] + MOVED[term] * MAX_STEP_M);
-        let measuring = scene.surroundings(measured).with_policy(policy);
+        let measuring = scene
+            .surroundings(measured)
+            .with_policy(policy, clearance[WORLD]);
         let at_start = measuring.distances(arms, &start, Moving::All);
         Self {
             arms,
-            surroundings: scene.surroundings(clearance).with_policy(policy),
+            surroundings: scene
+                .surroundings(clearance)
+                .with_policy(policy, clearance[WORLD]),
             measuring,
             asked,
             start,
