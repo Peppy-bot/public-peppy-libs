@@ -60,8 +60,11 @@
 //!   `VALID_SEGMENT_FRACTION` of the space's extent at most, by the sum of the joints'
 //!   changes, each keeping the plan's clearances (`sampled`). A plan from a start short
 //!   of them walks each motion as above, one from the start by the start rule (`walk`).
-//!   OMPL's simplifier walks each motion as above (`simplifier_motion`), and keeps only
-//!   motions that walk passes. The plan then walks the path the robot
+//!   OMPL's simplifier checks a motion in the states of the search first and walks as above
+//!   only one that passes there (`simplifier_motion`), a motion that passed its walk once
+//!   for all of its parts. Its first pass runs whatever the time: past the plan's deadline
+//!   it begins no walk and takes a motion on those states alone, one that leaves a start
+//!   short of the clearances excepted. The plan then walks the path the robot
 //!   runs through the simplified path, every run and arc of it, and answers it when that
 //!   passes its check, the planned path when only that one passes, and no path when
 //!   neither does. MoveIt checks the simplified path at its checked states alone and
@@ -466,8 +469,10 @@ pub fn plan_path<const N: usize, const D: usize>(
     {
         return Err(PlanFailure::NoPath(apart));
     }
-    let checks = PathChecks::new(arms, scene, start, request.min_clearance_m).holding(orientations);
     let deadline = request.deadline;
+    let checks = PathChecks::new(arms, scene, start, request.min_clearance_m)
+        .holding(orientations)
+        .walking_until(deadline);
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(PlanFailure::NoPath(format!(
@@ -1518,6 +1523,11 @@ pub(crate) struct PathChecks<'a, const N: usize, const D: usize> {
     /// The farthest apart, by the sum of the joints' changes, that the planner's search
     /// checks two states of a motion.
     longest_segment: f64,
+    /// From when on the simplifier begins no walk of a motion that passes in the states the
+    /// search checks; None for never.
+    walks_until: Option<Instant>,
+    /// The motions the simplifier has walked that passed, none of them by the start rule.
+    walked: Mutex<Vec<([f64; D], [f64; D])>>,
 }
 
 impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
@@ -1547,6 +1557,16 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
             orientations: PathOrientations::none(),
             longest_segment: VALID_SEGMENT_FRACTION
                 * arms.limits().iter().map(|l| l.hi - l.lo).sum::<f64>(),
+            walks_until: None,
+            walked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The checks of a plan whose simplifier walks its motions until `deadline`.
+    fn walking_until(self, deadline: Instant) -> Self {
+        Self {
+            walks_until: Some(deadline),
+            ..self
         }
     }
 
@@ -1585,6 +1605,12 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
             Err(Break { last_valid, .. }) if !by_rule => Motion::Invalid { last_valid },
             Ok(true) | Err(_) => Motion::Invalid { last_valid: 0.0 },
         }
+    }
+
+    /// Whether the plan's start falls short of its clearances and the motion from `from` to
+    /// `to` lies on a straight line from it or ends at it.
+    fn leaves_a_short_start(&self, from: &[f64; D], to: &[f64; D]) -> bool {
+        self.start_short.contains(&true) && (on_segment(from, &self.start, to) || *to == self.start)
     }
 
     /// The search's check of the motion from `from` to `to`, as OMPL's discrete motion
@@ -1930,8 +1956,30 @@ impl<const N: usize, const D: usize> Checks for PathChecks<'_, N, D> {
 
     fn simplifier_motion(&self, from: &[f64], to: &[f64]) -> Result<Motion, CheckError> {
         let (from, to) = (from.try_into()?, to.try_into()?);
-        // The simplifier keeps only motions this walk passes.
-        Ok(self.walk(from, to))
+        if self.leaves_a_short_start(from, to) {
+            return Ok(self.walk(from, to));
+        }
+        let walked = || self.walked.lock().unwrap_or_else(PoisonError::into_inner);
+        if (walked().iter()).any(|(a, b)| on_segment(from, a, b) && on_segment(to, a, b)) {
+            return Ok(Motion::Valid);
+        }
+        if *from != self.start && !self.surroundings.clear(self.arms, from) {
+            return Ok(Motion::Invalid { last_valid: 0.0 });
+        }
+        // The states of the search take a small part of a walk's time.
+        let sampled = self.sampled(from, to);
+        if !matches!(sampled, Motion::Valid)
+            || self
+                .walks_until
+                .is_some_and(|until| Instant::now() >= until)
+        {
+            return Ok(sampled);
+        }
+        let motion = self.walk(from, to);
+        if matches!(motion, Motion::Valid) {
+            walked().push((*from, *to));
+        }
+        Ok(motion)
     }
 }
 
@@ -3680,12 +3728,13 @@ pub(crate) mod tests {
     }
 
     /// A self model of the gantry: its pair stands as far apart as the cube stands along x
-    /// from a wall across x at `at`, `thickness` thick, or `at_origin` plus the cube's
-    /// distance from the origin where that is nearer. It records the x of each
-    /// configuration it reads.
+    /// from a wall across x at `at`, `thickness` thick, which ends at `end` along y, or
+    /// `at_origin` plus the cube's distance from the origin where that is nearer. It records
+    /// the x of each configuration it reads.
     struct WallAcrossX {
         at: f64,
         thickness: f64,
+        end: f64,
         at_origin: f64,
         read: std::sync::Mutex<Vec<f64>>,
     }
@@ -3695,6 +3744,7 @@ pub(crate) mod tests {
             Self {
                 at,
                 thickness,
+                end: f64::INFINITY,
                 at_origin,
                 read: std::sync::Mutex::new(Vec::new()),
             }
@@ -3709,7 +3759,13 @@ pub(crate) mod tests {
     impl SelfModel<2> for WallAcrossX {
         fn clearance(&self, q: &[f64; 2], _: Moving, _: f64) -> f64 {
             self.read.lock().expect("an unpoisoned record").push(q[0]);
-            let from_the_wall = (q[0] - self.at).abs() - self.thickness / 2.0;
+            let across = (q[0] - self.at).abs() - self.thickness / 2.0;
+            let past_its_end = q[1] - self.end;
+            let from_the_wall = if past_its_end > 0.0 {
+                across.max(0.0).hypot(past_its_end)
+            } else {
+                across
+            };
             from_the_wall.min(self.at_origin + q[0].hypot(q[1]))
         }
 
@@ -3721,6 +3777,15 @@ pub(crate) mod tests {
     /// What `check` gives of the checks of the gantry from the origin, on a map with no
     /// voxel, at a clearance of 0, its own body read by `wall`.
     fn with_the_wall<T>(wall: &WallAcrossX, check: impl FnOnce(&PathChecks<2, 2>) -> T) -> T {
+        with_the_wall_walking(wall, None, check)
+    }
+
+    /// `with_the_wall`, the simplifier walking its motions until `until`.
+    fn with_the_wall_walking<T>(
+        wall: &WallAcrossX,
+        until: Option<Instant>,
+        check: impl FnOnce(&PathChecks<2, 2>) -> T,
+    ) -> T {
         let (map, field) = world(VOXEL_M, [-1.2, -1.2, -0.1], [1.2, 1.2, 0.1], &[]);
         let geometry = gantry();
         let arms = one_arm(&geometry, Some(wall));
@@ -3730,7 +3795,10 @@ pub(crate) mod tests {
             stamp: 0,
             objects: Objects::none(),
         };
-        check(&PathChecks::new(&arms, &scene, [0.0, 0.0], 0.0))
+        check(&PathChecks {
+            walks_until: until,
+            ..PathChecks::new(&arms, &scene, [0.0, 0.0], 0.0)
+        })
     }
 
     /// The search's check of the gantry's motion from `from` to `to`.
@@ -3810,26 +3878,110 @@ pub(crate) mod tests {
         });
     }
 
+    // The simplifier walks a motion that passes once for all of its parts. Past the plan's
+    // deadline it begins no walk: it takes the motion through the thin wall, which the walk
+    // of the plan's answer then refuses, and still no motion through a wall the search sees.
+    #[test]
+    fn the_simplifier_walks_a_passed_motion_once_and_begins_no_walk_past_the_deadline() {
+        let open = WallAcrossX::new(5.0, 0.0, 1.0);
+        with_the_wall(&open, |checks| {
+            let passes = |from: [f64; 2], to: [f64; 2]| {
+                open.taken();
+                let answer = checks.simplifier_motion(&from, &to);
+                assert_eq!(answer.expect("states of the gantry"), Motion::Valid);
+                open.taken().len()
+            };
+            assert!(passes([0.0, 0.0], [0.5, 0.0]) > 13);
+            assert_eq!(passes([0.1, 0.0], [0.4, 0.0]), 0);
+            assert!(passes([0.1, 0.0], [0.4, 0.1]) > 0);
+        });
+        let (at, thickness) = THIN_WALL;
+        for (thickness, passed_late) in [(thickness, true), (0.08, false)] {
+            let passes = |until: Option<Instant>| {
+                let wall = WallAcrossX::new(at, thickness, 1.0);
+                with_the_wall_walking(&wall, until, |checks| {
+                    let answer = checks.simplifier_motion(&[0.0, 0.0], &[0.5, 0.0]);
+                    matches!(answer, Ok(Motion::Valid))
+                })
+            };
+            let later = Instant::now() + Duration::from_secs(3600);
+            assert!(!passes(None) && !passes(Some(later)));
+            assert_eq!(passes(Some(Instant::now())), passed_late, "{thickness} m");
+        }
+    }
+
     // A plan from a start short of its clearances walks each motion: from a start 1 mm from
     // the robot's own body, inside the plan's clearance of 2 mm, the motion through the thin
-    // wall that the search passes from a start clear of it fails, and the same motion with
-    // no wall on its way passes.
+    // wall that the search passes from a start clear of it fails, and so does one beside the
+    // start, and the same motion with no wall on its way passes.
     #[test]
     fn a_plan_from_a_start_short_of_its_clearances_walks_each_motion() {
         let (at, thickness) = THIN_WALL;
         let short_start = MIN_SPARE_M;
         with_the_wall(&WallAcrossX::new(at, thickness, short_start), |checks| {
-            assert!(
-                matches!(
-                    motion_of(checks, [0.0, 0.0], [0.5, 0.0]),
-                    Motion::Invalid { .. }
-                ),
-                "the walk passes the wall from a start short of its clearance"
-            );
+            for y in [0.0, 0.1] {
+                assert!(
+                    matches!(
+                        motion_of(checks, [0.0, y], [0.5, y]),
+                        Motion::Invalid { .. }
+                    ),
+                    "the walk passes the wall at y {y} from a start short of its clearance"
+                );
+            }
         });
         with_the_wall(&WallAcrossX::new(5.0, 0.0, short_start), |checks| {
             assert_eq!(motion_of(checks, [0.0, 0.0], [0.5, 0.0]), Motion::Valid);
         });
+    }
+
+    // A plan from a start short of its clearances goes around the end of the thin wall,
+    // whatever its seed: its search joins no two states through the wall, between two of the
+    // states another plan's search checks.
+    #[test]
+    fn a_plan_from_a_start_short_of_its_clearances_finds_the_way_around_a_thin_wall() {
+        let (at, thickness) = THIN_WALL;
+        let wall = WallAcrossX {
+            end: 0.1,
+            ..WallAcrossX::new(at, thickness, MIN_SPARE_M)
+        };
+        let (map, field) = world(VOXEL_M, [-1.2, -1.2, -0.1], [1.2, 1.2, 0.1], &[]);
+        let geometry = gantry();
+        let end = [0.5, 0.0];
+        let goal = joint_goal(end);
+        let sampler = At(end);
+        let without_path: Vec<u32> = (1..=40)
+            .filter(|&seed| {
+                let answer = plan_path(
+                    &one_arm(&geometry, Some(&wall)),
+                    &Scene {
+                        map: &map,
+                        field: &field,
+                        stamp: 1,
+                        objects: Objects::none(),
+                    },
+                    &PlanRequest {
+                        start: [0.0, 0.0],
+                        start_tolerance: [0.0; 2],
+                        goals: vec![ArmGoal {
+                            goal: &goal,
+                            sampler: &sampler,
+                        }],
+                        path_orientations: &[],
+                        goal_samples: NonZeroUsize::MIN,
+                        planner: Planner::RrtConnect,
+                        refiner: None,
+                        deadline: Instant::now() + Duration::from_secs(600),
+                        max_iterations: NonZeroU64::new(20_000).expect("nonzero"),
+                        attempts: NonZeroU32::MIN,
+                        seed,
+                        min_clearance_m: 0.0,
+                        stop: None,
+                    },
+                );
+                answer.is_err()
+            })
+            .collect();
+        assert_eq!(without_path, [0_u32; 0], "seeds whose plan finds no path");
     }
 
     // A simplified path the search finds through the thin wall fails the walk of the plan's
