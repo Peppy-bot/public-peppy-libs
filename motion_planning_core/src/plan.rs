@@ -132,7 +132,7 @@ use crate::arm::{ArmSet, Moving};
 use crate::arms::Arms;
 use crate::chomp;
 use crate::clearance::{
-    Clearances, HELD, LinkClearance, OWN, Overlap, Reading, Surroundings, TERMS, WORLD,
+    Clearances, Contact, HELD, LinkClearance, OWN, Overlap, Reading, Surroundings, TERMS, WORLD,
     distance_in_range,
 };
 use crate::goal::{Goal, GoalSampler, PlacedGoal, frame_pose_at};
@@ -1633,7 +1633,11 @@ impl<'a, const N: usize, const D: usize> PathChecks<'a, N, D> {
                 let reading = pair.as_ref()?;
                 let threshold = clearances[term];
                 (reading.distance < threshold).then(|| {
-                    format!("{reading}, nearer than the plan's clearance, {threshold:.4} m")
+                    let limit = match reading.pair {
+                        Contact::Object { .. } => "obstacle clearance",
+                        Contact::Map { .. } | Contact::Own { .. } => "clearance",
+                    };
+                    format!("{reading}, nearer than the plan's {limit}, {threshold:.4} m")
                 })
             })
             .collect::<Vec<_>>()
@@ -2290,7 +2294,6 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::arm::{Arm, Body, SelfModel};
-    use crate::clearance::Contact;
     use crate::goal::{
         Frame, IkGoalSampler, JointTarget, OrientationTarget, PositionTarget, Reference,
     };
