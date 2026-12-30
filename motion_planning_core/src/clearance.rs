@@ -371,7 +371,9 @@ impl<'a> Surroundings<'a> {
                 } else {
                     0.0
                 };
-                least.min(pair.least_with(least + offset, self.clearances[term] + offset) - offset)
+                least_with_offset(least, self.clearances[term], offset, |limit, threshold| {
+                    pair.least_with(limit, threshold)
+                })
             })
         };
         [
@@ -713,15 +715,9 @@ impl<'a> Surroundings<'a> {
                 if screen - offset - SPHERE_BOUND_MARGIN_M >= least {
                     return least;
                 }
-                least.min(
-                    self.body_distance_below(
-                        body,
-                        screen,
-                        least + offset,
-                        kept,
-                        self.clearances[WORLD] + offset,
-                    ) - offset,
-                )
+                least_with_offset(least, self.clearances[WORLD], offset, |limit, threshold| {
+                    self.body_distance_below(body, screen, limit, kept, threshold)
+                })
             })
     }
 
@@ -955,6 +951,23 @@ impl Pair<'_> {
             },
         }
     }
+}
+
+fn least_with_offset(
+    least: f64,
+    clearance: f64,
+    offset: f64,
+    measure: impl FnOnce(f64, f64) -> f64,
+) -> f64 {
+    let threshold = clearance + offset;
+    let distance = measure(least + offset, threshold);
+    // A voxel search can return its exact cutoff. Subtracting the offset
+    // from that cutoff can round a clear state below the Cartesian margin.
+    least.min(if distance == threshold {
+        clearance
+    } else {
+        distance - offset
+    })
 }
 
 /// The least distance between the pairs of the self model of `arms` at `q` that `moving`
@@ -1290,6 +1303,30 @@ mod tests {
                 b: "the torso".to_string()
             })
         );
+    }
+
+    #[test]
+    fn relaxing_another_link_keeps_a_screened_voxel_outside_the_cartesian_margin() {
+        let geometry = geometry::<2>(BOXES_AND_A_BALL, "link_2");
+        let arms = one_arm(&geometry, None);
+        let (map, field) = world(0.01, &[[0.105, 0.055, 0.005]]);
+        let scene = crate::plan::Scene {
+            map: &map,
+            field: &field,
+            stamp: 0,
+            objects: Objects::none(),
+        };
+        let policy = Clearances {
+            links: &[LinkClearance {
+                link_name: "link_2".into(),
+                clearance_m: 0.005,
+            }],
+            ..Clearances::uniform(0.02)
+        };
+        let checks = crate::plan::PathChecks::new(&arms, &scene, [0.0; 2], policy);
+        // The first box stands 25 mm from the voxel. Its bounding sphere reaches it.
+        assert!(checks.shortfall(&[0.0; 2], Moving::All) <= 0.0);
+        assert!(checks.shortfall(&[0.1, 0.0], Moving::All) > 0.0);
     }
 
     // On drawn configurations of an arm of boxes and a ball among drawn voxels just
