@@ -146,6 +146,7 @@ pub struct ArmCapability {
 pub struct SensorCapability {
     pub name: String,
     pub kind: SensorKind,
+    /// Name of the nearest arm or lift that moves the sensor, empty for a fixed mount.
     pub mounted_on: String,
 }
 
@@ -380,29 +381,35 @@ impl RobotDescription {
             }
         };
 
-        let carrier = |link: &str| -> String {
-            self.arm_carrying(link)
-                .expect("a sensor's link is a link of the URDF")
-                .map_or_else(String::new, |arm| arm.name.clone())
-        };
-        let cameras = self.cameras().iter().map(|camera| SensorCapability {
-            name: camera.name.clone(),
-            kind: match camera.depth_range {
-                Some(_) => SensorKind::RgbdCamera,
-                None => SensorKind::RgbCamera,
-            },
-            mounted_on: carrier(&camera.parent_link),
-        });
-        let lidars = self.lidars().iter().map(|lidar| SensorCapability {
-            name: lidar.name.clone(),
-            kind: SensorKind::Lidar2d,
-            mounted_on: carrier(&lidar.frame),
-        });
-
         Ok(RobotCapabilities {
             locomotion: raw.locomotion,
             arms,
-            sensors: cameras.chain(lidars).collect(),
+            sensors: self.sensor_mounts().map(|(sensor, _)| sensor).collect(),
+        })
+    }
+
+    /// Each sensor and its measurement frame, cameras first and then 2-D lidars,
+    /// each in URDF order. The nearest arm or lift joint above the frame
+    /// determines the carrier shared by sensor_mounts and robot_capabilities.
+    pub fn sensor_mounts(&self) -> impl Iterator<Item = (SensorCapability, String)> {
+        let cameras = self.cameras().iter().map(|camera| {
+            let kind = match camera.depth_range {
+                Some(_) => SensorKind::RgbdCamera,
+                None => SensorKind::RgbCamera,
+            };
+            (&camera.name, kind, camera.frame())
+        });
+        let lidars = self
+            .lidars()
+            .iter()
+            .map(|lidar| (&lidar.name, SensorKind::Lidar2d, lidar.frame.clone()));
+        cameras.chain(lidars).map(|(name, kind, frame)| {
+            let sensor = SensorCapability {
+                name: name.clone(),
+                kind,
+                mounted_on: self.sensor_carrier(&frame),
+            };
+            (sensor, frame)
         })
     }
 }
@@ -559,8 +566,40 @@ mod tests {
         assert!(mobile.sensors.contains(&SensorCapability {
             name: "head_camera".to_owned(),
             kind: SensorKind::RgbdCamera,
-            mounted_on: String::new(),
+            mounted_on: "lift".to_owned(),
         }));
+    }
+
+    #[test]
+    fn sensor_carriers_follow_the_frame_and_the_nearest_group() {
+        let mobile = model("openamrobot_v2").unwrap();
+        let urdf = mobile
+            .urdf()
+            .replace(
+                r#"<parent link="head_camera_link" />"#,
+                r#"<parent link="base_camera_link" />"#,
+            )
+            .replace(
+                r#"<parent link="lidar_link" />"#,
+                r#"<parent link="head_camera_link" />"#,
+            );
+        let srdf = mobile.srdf().replace(r#""lift""#, r#""slide""#);
+        let description = RobotDescription::parse(&urdf, &srdf).unwrap();
+        let mounts: Vec<_> = description
+            .sensor_mounts()
+            .map(|(sensor, frame)| (frame, sensor.mounted_on))
+            .collect();
+        assert_eq!(
+            mounts,
+            [
+                ("base_camera_optical_frame", ""),
+                ("head_camera_optical_frame", ""),
+                ("wrist_left_optical_frame", "left_arm"),
+                ("wrist_right_optical_frame", "right_arm"),
+                ("lidar_frame", "slide"),
+            ]
+            .map(|(frame, carrier)| (frame.to_owned(), carrier.to_owned()))
+        );
     }
 
     #[test]

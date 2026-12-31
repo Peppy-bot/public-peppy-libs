@@ -152,6 +152,11 @@ and [`RobotDescription::arm_carrying`] the arm whose chain carries a link: of
 the joints of every arm, the arm that holds the one nearest above the link, the
 first in the SRDF's order of two that hold it, and none for a link no arm's
 joint moves, such as one fixed to the root.
+[`RobotDescription::sensor_mounts`] pairs each camera and lidar with its
+measurement frame. Each sensor names the first arm or lift on the way from
+that frame to the root. Sensors fixed to the base have an empty carrier.
+On `openamrobot_v2`, the wrists move with their arms and the head camera
+moves with the lift.
 [`Model::digest`] covers the files `robot_identity` serves. It hashes the URDF,
 SRDF and each collision mesh's name and contents with SHA-256.
 [`Model::capabilities`] returns the
