@@ -1,5 +1,4 @@
-//! The loop that serves one service for the life of a node, and the pause
-//! after a runtime error.
+//! The service loop and the handoff from a generated action to its handler.
 
 use std::fmt::Display;
 use std::future::Future;
@@ -50,6 +49,40 @@ pub async fn serve<F, E>(
             return;
         }
     }
+}
+
+/// Wait for the next accepted goal on a generated action handle. For each
+/// request, `admit` takes a reference to its data and returns the parsed goal
+/// with its claims or a refusal `(kind, message)`. Keep the claims while the
+/// handle opens the accepted context, then yield `(goal, context)`.
+///
+/// Call inside an async action loop. A closed handle returns `Ok(())` from
+/// the loop's function. A handle error drops the claims and propagates.
+#[macro_export]
+macro_rules! next_goal {
+    ($handle:ident, $action:ident, |$data:ident| $admit:expr) => {{
+        let accepted_goal = ::std::sync::OnceLock::new();
+        let accepted = $handle
+            .handle_goal_next_request(|request| {
+                let $data = &request.data;
+                Ok(match $admit {
+                    Ok(goal) => {
+                        assert!(
+                            accepted_goal.set(goal).is_ok(),
+                            "one acceptance per context"
+                        );
+                        $action::GoalDecision::accept()
+                    }
+                    Err((kind, message)) => $action::GoalDecision::refuse(kind, message),
+                })
+            })
+            .await?;
+        let Some(ctx) = accepted else { return Ok(()) };
+        let goal = accepted_goal
+            .into_inner()
+            .expect("the decider keeps the goal it accepts");
+        (goal, ctx)
+    }};
 }
 
 #[cfg(test)]
@@ -198,5 +231,88 @@ mod tests {
             .await;
         });
         serving.await.expect("the loop ends at the cancel");
+    }
+
+    mod action {
+        use crate::move_slot::MoveSlot;
+
+        pub struct GoalRequest {
+            pub data: u8,
+        }
+
+        #[derive(Debug, PartialEq)]
+        pub enum GoalDecision {
+            Accept,
+            Refuse(&'static str, &'static str),
+        }
+
+        impl GoalDecision {
+            pub fn accept() -> Self {
+                Self::Accept
+            }
+
+            pub fn refuse(kind: &'static str, message: &'static str) -> Self {
+                Self::Refuse(kind, message)
+            }
+        }
+
+        pub struct Handle<'a> {
+            pub slot: &'a MoveSlot,
+            pub opening: Result<Option<u8>, &'static str>,
+        }
+
+        impl Handle<'_> {
+            pub async fn handle_goal_next_request(
+                &mut self,
+                decide: impl Fn(&GoalRequest) -> Result<GoalDecision, &'static str>,
+            ) -> Result<Option<u8>, &'static str> {
+                assert_eq!(
+                    decide(&GoalRequest { data: 0 })?,
+                    GoalDecision::Refuse("rejected", "zero")
+                );
+                if self.opening != Ok(None) {
+                    assert_eq!(decide(&GoalRequest { data: 2 })?, GoalDecision::Accept);
+                    assert!(self.slot.is_claimed());
+                }
+                self.opening
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_accepted_goal_holds_its_claim_until_delivery_or_a_handle_error() {
+        async fn run(
+            mut handle: action::Handle<'_>,
+            delivered: &mut Option<u8>,
+        ) -> Result<(), &'static str> {
+            let slot = handle.slot;
+            let ((goal, claim), context) = next_goal!(handle, action, |data| {
+                if *data == 0 {
+                    Err(("rejected", "zero"))
+                } else {
+                    Ok((data * 2, slot.claim().unwrap()))
+                }
+            });
+            assert_eq!(goal, 4);
+            *delivered = Some(context);
+            assert!(handle.slot.is_claimed());
+            drop(claim);
+            Ok(())
+        }
+
+        let slot = crate::move_slot::MoveSlot::default();
+        for opening in [Ok(Some(2)), Ok(None), Err("closed")] {
+            let mut delivered = None;
+            let result = run(
+                action::Handle {
+                    slot: &slot,
+                    opening,
+                },
+                &mut delivered,
+            )
+            .await;
+            assert_eq!(result.map(|()| delivered), opening);
+            assert!(!slot.is_claimed());
+        }
     }
 }

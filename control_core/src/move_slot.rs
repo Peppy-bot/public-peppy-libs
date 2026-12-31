@@ -5,27 +5,28 @@
 //! the move that runs it, so every end of the goal frees the slot, an end
 //! before the goal reaches the loop that runs it included.
 //!
-//! A stop that finds the slot claimed and no goal of it in its loop came
-//! between the admission of the goal and the loop's take of it. The stop
-//! marks the slot ([`MoveSlot::stop_unstarted`]), and the loop ends the goal
-//! cancelled for the stop's reason when it takes the goal
-//! ([`MoveSlot::take_stop`]).
+//! A stop or clock reset can arrive after admission and before the loop
+//! receives the goal. The first interruption marks the claimed slot. The loop
+//! takes that mark with [`MoveSlot::take_interruption`] when it receives the goal.
 
 use std::sync::{Arc, Mutex};
 
 use crate::sync::lock_ignoring_poison;
 
-/// Who holds a move slot.
-#[derive(Debug, Default, PartialEq)]
+/// Why an admitted goal must end before it starts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Interruption {
+    /// Cancel the goal for the stop's reason.
+    Stop(String),
+    /// Fail the goal because the clock went back after admission.
+    ClockWentBack,
+}
+
+#[derive(Default)]
 enum Holder {
-    /// No goal holds the slot.
     #[default]
     Free,
-    /// An admitted goal holds the slot.
-    Goal,
-    /// An admitted goal holds the slot, and a stop came, for this reason,
-    /// before the loop that runs the goal took it.
-    StoppedGoal(String),
+    Goal(Option<Interruption>),
 }
 
 /// A move slot, shared by the handlers that claim it and the loop that runs
@@ -45,54 +46,53 @@ impl MoveSlot {
     #[must_use]
     pub fn claim(&self) -> Option<SlotRelease> {
         self.with_holder(|holder| {
-            if *holder != Holder::Free {
+            if matches!(holder, Holder::Goal(_)) {
                 return None;
             }
-            *holder = Holder::Goal;
+            *holder = Holder::Goal(None);
             Some(SlotRelease(self.clone()))
         })
     }
 
     /// Whether a goal holds the slot.
     pub fn is_claimed(&self) -> bool {
-        self.with_holder(|holder| *holder != Holder::Free)
+        self.with_holder(|holder| matches!(holder, Holder::Goal(_)))
     }
 
-    /// Free the slot. The mark of a stop goes with the goal that held it.
+    /// Free the slot and discard any interruption of the released goal.
     fn release(&self) {
         self.with_holder(|holder| *holder = Holder::Free);
     }
 
-    /// Mark the goal that holds the slot as stopped for `reason`, which names
-    /// the stop: for a stop that ended no goal of this slot, so the goal is
-    /// admitted and its loop has not taken it. A free slot gets no
-    /// mark, and a goal that an earlier stop marked keeps that stop's reason.
-    /// Whether this stop marked a goal.
+    /// Mark an admitted goal for cancellation if it has no earlier interruption.
+    /// Returns whether this stop marked a goal.
     pub fn stop_unstarted(&self, reason: &str) -> bool {
-        self.with_holder(|holder| {
-            let unstarted = *holder == Holder::Goal;
-            if unstarted {
-                *holder = Holder::StoppedGoal(reason.to_string());
+        self.interrupt_unstarted(|| Interruption::Stop(reason.to_owned()))
+    }
+
+    /// Mark an admitted goal for failure if it has no earlier interruption.
+    /// Returns whether this clock reset marked a goal.
+    pub fn reset_unstarted(&self) -> bool {
+        self.interrupt_unstarted(|| Interruption::ClockWentBack)
+    }
+
+    fn interrupt_unstarted(&self, cause: impl FnOnce() -> Interruption) -> bool {
+        self.with_holder(|holder| match holder {
+            Holder::Goal(mark) if mark.is_none() => {
+                *mark = Some(cause());
+                true
             }
-            unstarted
+            _ => false,
         })
     }
 
-    /// The reason of the stop that came before the loop took the goal
-    /// that holds the slot, or `None` when no stop came. The mark is taken:
-    /// the goal still holds the slot, for its caller to end it, which drops
-    /// its release.
+    /// Take the first interruption since admission. The goal keeps the slot
+    /// until its release drops.
     #[must_use]
-    pub fn take_stop(&self) -> Option<String> {
-        self.with_holder(|holder| match std::mem::take(holder) {
-            Holder::StoppedGoal(reason) => {
-                *holder = Holder::Goal;
-                Some(reason)
-            }
-            unmarked => {
-                *holder = unmarked;
-                None
-            }
+    pub fn take_interruption(&self) -> Option<Interruption> {
+        self.with_holder(|holder| match holder {
+            Holder::Goal(mark) => mark.take(),
+            Holder::Free => None,
         })
     }
 }
@@ -141,7 +141,7 @@ mod tests {
     fn a_stop_marks_the_goal_that_holds_the_slot_and_the_mark_is_taken_once() {
         let slot = MoveSlot::default();
         let _release = claimed(&slot);
-        assert_eq!(slot.take_stop(), None, "no stop came");
+        assert_eq!(slot.take_interruption(), None, "no stop came");
         assert!(
             slot.stop_unstarted("stopped: the operator asked"),
             "the stop marks the goal"
@@ -152,10 +152,12 @@ mod tests {
             "a stopped goal refuses a second claim"
         );
         assert_eq!(
-            slot.take_stop(),
-            Some("stopped: the operator asked".to_string())
+            slot.take_interruption(),
+            Some(Interruption::Stop(
+                "stopped: the operator asked".to_string()
+            ))
         );
-        assert_eq!(slot.take_stop(), None, "the mark is taken once");
+        assert_eq!(slot.take_interruption(), None, "the mark is taken once");
         assert!(
             slot.is_claimed(),
             "the goal holds the slot until its release"
@@ -171,14 +173,39 @@ mod tests {
         );
         assert!(!slot.is_claimed(), "a stop claims nothing");
         let _release = claimed(&slot);
-        assert_eq!(slot.take_stop(), None, "the stop came before the goal");
+        assert_eq!(
+            slot.take_interruption(),
+            None,
+            "the stop came before the goal"
+        );
 
         assert!(slot.stop_unstarted("stopped: first"));
         assert!(
             !slot.stop_unstarted("stopped: second"),
             "a goal an earlier stop marked is not marked again"
         );
-        assert_eq!(slot.take_stop(), Some("stopped: first".to_string()));
+        assert!(
+            !slot.reset_unstarted(),
+            "a later clock reset preserves the stop"
+        );
+        assert_eq!(
+            slot.take_interruption(),
+            Some(Interruption::Stop("stopped: first".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_clock_reset_marks_only_a_claimed_goal_and_precedes_a_later_stop() {
+        let slot = MoveSlot::default();
+        assert!(!slot.reset_unstarted());
+        assert_eq!(slot.take_interruption(), None);
+        let _release = claimed(&slot);
+        assert!(slot.reset_unstarted());
+        assert!(!slot.reset_unstarted());
+        assert!(!slot.stop_unstarted("stopped"));
+        assert_eq!(slot.take_interruption(), Some(Interruption::ClockWentBack));
+        assert_eq!(slot.take_interruption(), None);
+        assert!(slot.is_claimed());
     }
 
     #[test]
@@ -188,8 +215,20 @@ mod tests {
         assert!(slot.stop_unstarted("stopped"));
         drop(release);
         assert!(!slot.is_claimed());
-        let _next = claimed(&slot);
-        assert_eq!(slot.take_stop(), None, "the next goal is not stopped");
+        let next = claimed(&slot);
+        assert_eq!(
+            slot.take_interruption(),
+            None,
+            "the next goal is not stopped"
+        );
+        assert!(slot.reset_unstarted());
+        drop(next);
+        let _last = claimed(&slot);
+        assert_eq!(
+            slot.take_interruption(),
+            None,
+            "the clock reset went with its goal"
+        );
     }
 
     #[test]

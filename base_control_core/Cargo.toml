@@ -1,0 +1,22 @@
+[package]
+name = "base_control_core"
+version = "0.1.0"
+edition = "2024"
+description = "Differential base control, drive_link following, motion goals, wheel odometry and fleet holds."
+
+[workspace]
+
+[features]
+test_support = []
+
+[dependencies]
+control_core = { path = "../control_core" }
+frame_tree = { path = "../frame_tree" }
+robot_description = { path = "../robot_description" }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+hegeltest = { version = "0.51", features = ["static-engine"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
