@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use control_core::halt::{HaltGate, HoldEdge};
-use control_core::move_slot::MoveSlot;
+use control_core::move_slot::{Interruption, MoveSlot};
 use control_core::sync::lock_ignoring_poison;
 use tokio::sync::mpsc;
 
@@ -108,13 +108,14 @@ impl HoldReader {
     }
 }
 
-/// The take of an admitted goal by the coordination loop: the count of the
-/// changes of the hold made before it (`HoldReader::take`), which the
-/// goal's move keeps, or the reason that ends the goal unstarted: the stop
-/// that came since its admission ([`MoveSlot::take_stop`]), or else the
-/// fleet hold, while it holds the robot.
-pub(crate) fn take_goal(move_slot: &MoveSlot, hold: &HoldReader) -> Result<u64, String> {
-    move_slot.take_stop().map_or_else(|| hold.take(), Err)
+/// An admitted goal keeps the count of fleet hold changes when the loop
+/// takes it. A stop or clock reset since admission takes precedence over
+/// the current fleet hold.
+pub(crate) fn take_goal(move_slot: &MoveSlot, hold: &HoldReader) -> Result<u64, Interruption> {
+    if let Some(cause) = move_slot.take_interruption() {
+        return Err(cause);
+    }
+    hold.take().map_err(Interruption::Stop)
 }
 
 #[cfg(test)]
@@ -171,11 +172,11 @@ mod tests {
         slot.stop_unstarted("stopped: the operator asked");
         assert_eq!(
             take_goal(&slot, &hold.reader()),
-            Err("stopped: the operator asked".to_owned())
+            Err(Interruption::Stop("stopped: the operator asked".to_owned()))
         );
         assert_eq!(
             take_goal(&slot, &hold.reader()),
-            Err(NO_LISTING_REASON.to_owned())
+            Err(Interruption::Stop(NO_LISTING_REASON.to_owned()))
         );
         hold.send(hold.gate.follow(listing(None)));
         assert_eq!(take_goal(&slot, &hold.reader()), Ok(1));

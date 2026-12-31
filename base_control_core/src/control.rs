@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use control_core::drive_link;
 use control_core::limiter::Limiter;
-use control_core::move_slot::MoveSlot;
+use control_core::move_slot::{Interruption, MoveSlot};
 use control_core::node_clock::wire_from_ns;
 use control_core::odometry::{Odometry, WheelSetpoint};
 use control_core::planar_pose::PlanarPose;
@@ -143,28 +143,25 @@ fn expired_at(now_ns: i64) -> i64 {
     now_ns - drive_link::WINDOW_NS - 1
 }
 
-/// Why a goal fails when the base's clock reads earlier than a time the
-/// base already stepped or admitted at.
+/// A rewind invalidates a goal even if the clock catches up before delivery.
 const CLOCK_WENT_BACK: &str = "the base's clock went back";
 
 /// Why a goal fails when the base's odometry starts over.
 const ODOMETRY_STARTED_OVER: &str = "the base's odometry started over";
 
-/// How an admitted goal ends as the loop takes it, when it does: cancelled
-/// for a stop that came on its way, `stop`; failed when the base's clock went
-/// back past its admission, or when the odometry it was placed by started
-/// over; started otherwise.
+/// The first stop or clock reset during delivery ends the goal. An odometry
+/// reset also invalidates a goal placed before it.
 fn refusal_at_start(
-    stop: Option<String>,
+    interruption: Option<Interruption>,
     clock_went_back: bool,
     started_over: bool,
 ) -> Option<Outcome> {
     let failed = |message| Outcome::Failed(Failure::new(FailureKind::ResourceUnavailable, message));
-    match (stop, clock_went_back, started_over) {
-        (Some(reason), _, _) => Some(Outcome::Ending(Ending::Cancelled(reason))),
-        (None, true, _) => Some(failed(CLOCK_WENT_BACK)),
-        (None, false, true) => Some(failed(ODOMETRY_STARTED_OVER)),
-        (None, false, false) => None,
+    match interruption.or(clock_went_back.then_some(Interruption::ClockWentBack)) {
+        Some(Interruption::Stop(reason)) => Some(Outcome::Ending(Ending::Cancelled(reason))),
+        Some(Interruption::ClockWentBack) => Some(failed(CLOCK_WENT_BACK)),
+        None if started_over => Some(failed(ODOMETRY_STARTED_OVER)),
+        None => None,
     }
 }
 
@@ -903,10 +900,8 @@ impl<P: BasePort> Base<P> {
         }
     }
 
-    /// Start an accepted goal in the robot frame where the base stands, or
-    /// end it at once: cancelled for a stop that came while it was on its
-    /// way to the loop, and failed when the base's clock reads earlier than
-    /// its admission or its odometry resets by the next limiter step.
+    /// Start an accepted goal where the base stands unless a stop, clock
+    /// rewind or odometry reset has interrupted it since admission.
     async fn start_goal(&mut self, accepted: AcceptedGoal<P>) {
         let goal = RunningGoal::new(accepted, self.pose());
         let admitted_ns = goal.claim.admitted_ns();
@@ -916,7 +911,7 @@ impl<P: BasePort> Base<P> {
         });
         let odometry_start = self.epoch.as_ref().map(|epoch| epoch.odometry_start);
         let refusal = refusal_at_start(
-            self.slot.take_stop(),
+            self.slot.take_interruption(),
             clock_went_back,
             reset_pending || Some(goal.claim.odometry_start()) != odometry_start,
         );
@@ -986,17 +981,19 @@ impl<P: BasePort> Base<P> {
         }
     }
 
-    /// The base's timing starts over at `now_ns` after a rewind. A goal
-    /// in flight fails with
-    /// `resource_unavailable` and the base comes to rest through the
-    /// limiter, the steps fall on the grid of the new time, the writer's
-    /// stream and the robot stop's hold last on from `now_ns`, and an epoch
-    /// with an unreached or queued measurement closes, so the wheels
-    /// start a new epoch on their next measurement.
+    /// A rewind fails the active goal or marks an admitted goal for failure
+    /// on delivery, preserving any earlier stop. The base comes to rest
+    /// through the limiter on the new grid. The writer's stream and the
+    /// robot stop's hold continue from `now_ns`. Unreached or queued
+    /// measurements close the epoch until the next wheel measurement.
     async fn start_timing_over(&mut self, last_step_ns: i64, now_ns: i64, old_pending: bool) {
         warn!("the base's clock went back to {now_ns} ns: its timing starts over");
-        let failure = Failure::new(FailureKind::ResourceUnavailable, CLOCK_WENT_BACK);
-        self.fail_goal_now(failure, now_ns).await;
+        if self.goal.is_some() {
+            let failure = Failure::new(FailureKind::ResourceUnavailable, CLOCK_WENT_BACK);
+            self.end_goal_now(Outcome::Failed(failure)).await;
+        } else {
+            self.slot.reset_unstarted();
+        }
         self.bring_to_rest(now_ns);
         // Run each grid point at most once when the rewind stays between steps.
         self.last_step_ns = (last_step_ns == grid_point_at_or_before(now_ns, self.config.step_ns))

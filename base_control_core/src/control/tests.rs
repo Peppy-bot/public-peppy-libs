@@ -146,7 +146,7 @@ fn a_goal_on_its_way_ends_for_a_stop_then_a_clock_back_then_an_odometry_start_ov
         _ => None,
     };
     assert!(matches!(
-        refusal_at_start(Some("stopped".to_string()), true, true),
+        refusal_at_start(Some(Interruption::Stop("stopped".to_string())), true, true),
         Some(Outcome::Ending(Ending::Cancelled(reason))) if reason == "stopped"
     ));
     assert_eq!(

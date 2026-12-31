@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use control_core::chase::{chase_along, chase_step};
 use control_core::geometry::pose_arrays;
-use control_core::move_slot::{MoveSlot, SlotRelease};
+use control_core::move_slot::{Interruption, MoveSlot, SlotRelease};
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use control_core::positive_finite::PositiveFinite;
 use control_core::time::{duration_from_secs, ticks_within};
@@ -40,7 +40,7 @@ use srs_model::{Arm, JointVec, Limit, plan_line};
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
-use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
+use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure, clock_went_back_failure};
 use crate::fleet::{HoldReader, take_goal};
 use crate::goal_queue::{Cancellable, Cancelled, GoalQueue};
 use crate::governor::{HandBasis, PathArms};
@@ -437,6 +437,19 @@ impl Goal {
         match self {
             Goal::Joint { reply, .. } => reply.goal(),
             Goal::Cartesian { ctx, .. } => &**ctx,
+        }
+    }
+
+    /// End a goal interrupted between admission and delivery to the planner.
+    pub(crate) async fn interrupt(
+        self,
+        cause: Interruption,
+        measured: Measurement,
+        planner: &Planner,
+    ) {
+        match cause {
+            Interruption::Stop(reason) => self.stop(&reason, measured, planner).await,
+            Interruption::ClockWentBack => self.fail(clock_went_back_failure(), planner).await,
         }
     }
 
@@ -906,11 +919,8 @@ impl Planner {
 
     /// Produce this tick's candidate setpoint: admit a pending goal, advance the
     /// active mode to a joint target, then chase it under the velocity limits.
-    /// A pending goal that a stop came before, after its admission
-    /// ([`MoveSlot::take_stop`]), or that the planner takes while
-    /// robot_stop's fleet hold, `fleet_hold`, holds the robot, does not start:
-    /// it ends cancelled for the stop's reason or the hold's, reporting
-    /// `measured`, and frees its move slot ([`take_goal`]). A goal that starts
+    /// A stop or fleet hold cancels a pending goal with the measured pose.
+    /// A clock reset fails it without a result ([`take_goal`]). A goal that starts
     /// keeps the count of the hold's changes made before its take.
     ///
     /// A streamed tick also carries the end-effector Jacobians of its step: the
@@ -930,7 +940,7 @@ impl Planner {
         // Drain fully: every queued goal is answered, never left parked.
         while let Some(goal) = goals.take() {
             match take_goal(move_slot, fleet_hold) {
-                Err(reason) => goal.stop(&reason, Ok(measured), self).await,
+                Err(cause) => goal.interrupt(cause, Ok(measured), self).await,
                 Ok(made) if matches!(mode, Mode::Follow) => {
                     self.taken = made;
                     mode = self.start_goal(goal, now).await;

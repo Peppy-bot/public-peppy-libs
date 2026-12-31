@@ -13,7 +13,7 @@
 use std::time::{Duration, Instant};
 
 use crate::goal_queue::{GripperResult, Reply};
-use control_core::move_slot::{MoveSlot, SlotRelease};
+use control_core::move_slot::{Interruption, MoveSlot, SlotRelease};
 use control_core::positive_finite::PositiveFinite;
 use robot_description::ArmId;
 use tracing::{error, warn};
@@ -108,6 +108,14 @@ impl GripperGoal {
             travel_timeout: Some(CLOSE_TRAVEL_TIMEOUT),
             reply: GripperReply::Close { arm, share },
             move_slot,
+        }
+    }
+
+    /// End a goal interrupted between admission and delivery to the loop.
+    pub(crate) async fn interrupt(self, cause: Interruption, measured: f64) {
+        match cause {
+            Interruption::Stop(reason) => self.stop(&reason, measured).await,
+            Interruption::ClockWentBack => self.fail(clock_went_back_failure()).await,
         }
     }
 
@@ -512,15 +520,10 @@ fn gripper_move_terminal(
     (since_end >= motion.settle_timeout).then_some(GripperTerminal::SettleTimedOut)
 }
 
-/// Admit a queued gripper goal into a free arm, the move taking the release
-/// of the goal's claim, and end an in-flight move on the terminal
-/// `gripper_move_terminal` decides. A queued goal does not start, and frees
-/// the move slot its admission claimed:
-/// - after a stop that came since its admission ([`MoveSlot::take_stop`]),
-///   or while robot_stop's fleet hold holds the robot as the coordinator
-///   takes it (`fleet_hold`): it ends cancelled for the stop's reason or the
-///   hold's;
-/// - while the follower is stale (`GripperGoal::end_on_stale_follower`).
+/// Admit a queued gripper goal and check the terminal condition of a running
+/// move. A clock reset fails a pending goal. A stop or fleet hold cancels
+/// it with the reason. A stale follower prevents the move from starting
+/// (`GripperGoal::end_on_stale_follower`). Each outcome frees the slot.
 ///
 /// A goal that finds another gripper move in flight fails. `commanded` is
 /// the opening the governor published last tick and whether the guard held
@@ -544,7 +547,7 @@ pub async fn service_gripper_move(
     // Drain fully: every queued goal is answered, never left parked.
     while let Some(goal) = goals.take() {
         match take_goal(move_slot, fleet_hold) {
-            Err(reason) => goal.stop(&reason, measured.frac).await,
+            Err(cause) => goal.interrupt(cause, measured.frac).await,
             Ok(_) if admission == Admission::Stale => goal.end_on_stale_follower().await,
             Ok(made) if mv.is_none() => {
                 *mv = Some(GripperMove {
@@ -1323,6 +1326,32 @@ mod tests {
             ends.try_recv(),
             Ok(Outcome::Cancelled(
                 "stopped: the operator asked".to_string()
+            ))
+        );
+        assert!(mv.is_none() && !move_slot.is_claimed());
+    }
+
+    #[tokio::test]
+    async fn a_reset_after_admission_fails_a_close_before_it_starts() {
+        let (move_slot, claim) = claimed_move_slot();
+        move_slot.reset_unstarted();
+        let (queue, mut goals) = goal_queue(1);
+        let (goal, mut ends, _cancelled) = left_close(claim);
+        queue.try_send(goal).expect("queue the close");
+        let mut mv = None;
+        tick_close(
+            &mut mv,
+            &mut goals,
+            &move_slot,
+            CommandedOpening::idle(1.0),
+            fresh(1.0),
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(
+            ends.try_recv(),
+            Ok(Outcome::Failed(
+                clock_went_back_failure().labelled("left_gripper")
             ))
         );
         assert!(mv.is_none() && !move_slot.is_claimed());

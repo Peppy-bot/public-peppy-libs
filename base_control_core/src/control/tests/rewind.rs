@@ -1,4 +1,4 @@
-//! Wall time can go back and catch up before the next limiter step.
+//! Clock resets during goal delivery and execution.
 
 use std::sync::OnceLock;
 
@@ -51,14 +51,12 @@ impl MoveContext for Drive {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wall_clock_rewind_between_steps_fails_the_active_drive() {
+async fn admitted_drive() -> (Base<Rig>, Event<Rig>, Arc<OnceLock<Outcome>>) {
     let config = Arc::new(
         botshare_sim_parameters()
             .configure("botshare_base", SystemTime::UNIX_EPOCH)
             .unwrap(),
     );
-    let step = config.step_ns;
     let request = goal::drive(
         &DriveGoal {
             velocity: Velocity {
@@ -75,29 +73,68 @@ async fn a_wall_clock_rewind_between_steps_fails_the_active_drive() {
     )
     .unwrap();
 
+    let status = BaseStatus::new(clear_gate(), 1);
+    let mut base = Base::new(config, status.clone(), MoveSlot::default(), Rig);
+    let wheels = WheelState::parse([0.0; 2], wire_from_ns(0), Some(0), 0).unwrap();
+    base.handle(Event::Wheels(wheels)).await;
+    base.advance(0, 0).await;
+    let claim = status
+        .admit(Some(0), status.odometry_start(), &base.slot)
+        .unwrap();
+    let result = Arc::new(OnceLock::new());
+    let event = Event::Goal(AcceptedGoal::Drive {
+        request,
+        ctx: Box::new(Drive(result.clone())),
+        claim,
+    });
+    (base, event, result)
+}
+
+fn assert_clock_failure(result: &OnceLock<Outcome>) {
+    let Some(Outcome::Failed(failure)) = result.get() else {
+        panic!("a rewind ends the drive");
+    };
+    assert_eq!(failure.kind, FailureKind::ResourceUnavailable);
+    assert_eq!(failure.message, CLOCK_WENT_BACK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_during_goal_delivery_fails_the_drive_and_keeps_an_earlier_stop() {
+    for stopped in [false, true] {
+        let (mut base, event, result) = admitted_drive().await;
+        if stopped {
+            assert_eq!(base.stop("operator"), [BASE_NAME]);
+        }
+        // The clock is back at admission time when the goal arrives.
+        base.advance(0, 1).await;
+        assert!(base.slot.is_claimed());
+        base.handle(event).await;
+        if stopped {
+            assert!(matches!(
+                result.get(),
+                Some(Outcome::Ending(Ending::Cancelled(reason))) if reason == "stopped: operator"
+            ));
+        } else {
+            assert_clock_failure(&result);
+        }
+        assert!(!base.slot.is_claimed());
+        base.advance(base.config.step_ns, 1).await;
+        assert_eq!(base.velocity(), PlanarTwist::ZERO);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wall_clock_rewind_between_steps_fails_the_active_drive() {
     for caught_up in [false, true] {
-        let status = BaseStatus::new(clear_gate(), 1);
-        let slot = MoveSlot::default();
-        let mut base = Base::new(config.clone(), status.clone(), slot.clone(), Rig);
-        let wheels = WheelState::parse([0.0; 2], wire_from_ns(0), Some(0), 0).unwrap();
-        base.handle(Event::Wheels(wheels)).await;
-        base.advance(0, 0).await;
-        let claim = status
-            .admit(Some(0), status.odometry_start(), &slot)
-            .unwrap();
-        let result = Arc::new(OnceLock::new());
-        base.handle(Event::Goal(AcceptedGoal::Drive {
-            request,
-            ctx: Box::new(Drive(result.clone())),
-            claim,
-        }))
-        .await;
+        let (mut base, event, result) = admitted_drive().await;
+        let step = base.config.step_ns;
+        base.handle(event).await;
         base.advance(7 * step / 4, 0).await;
-        assert!(slot.is_claimed() && base.velocity().linear_x() > 0.0);
+        assert!(base.slot.is_claimed() && base.velocity().linear_x() > 0.0);
         if caught_up {
             // The clock reads zero only while the loop checks a queued command.
             base.handle(Event::Setpoint(Setpoint {
-                velocity: request.velocity(),
+                velocity: base.velocity(),
                 stamp_ns: step,
                 received_ns: step,
                 permit: SetpointPermit::Held,
@@ -108,12 +145,8 @@ async fn a_wall_clock_rewind_between_steps_fails_the_active_drive() {
         } else {
             base.advance(3 * step / 2, 0).await;
         }
-        let Some(Outcome::Failed(failure)) = result.get() else {
-            panic!("a rewind ends the drive");
-        };
-        assert_eq!(failure.kind, FailureKind::ResourceUnavailable);
-        assert_eq!(failure.message, CLOCK_WENT_BACK);
-        assert!(!slot.is_claimed());
+        assert_clock_failure(&result);
+        assert!(!base.slot.is_claimed());
         assert_eq!(base.last_step_ns, Some(step));
         base.advance(2 * step, 0).await;
         assert_eq!(base.velocity(), PlanarTwist::ZERO);

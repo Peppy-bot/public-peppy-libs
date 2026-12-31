@@ -55,7 +55,7 @@ use tracing::{error, info, warn};
 use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
 use control_core::halt::HoldEdge;
-use control_core::move_slot::MoveSlot;
+use control_core::move_slot::{Interruption, MoveSlot};
 use control_core::positive_finite::PositiveFinite;
 use control_core::stop_reason::stop_reason;
 use control_core::stream_window::StreamWindow;
@@ -809,7 +809,11 @@ fn start_requested_path(
 ) -> Option<PathJudgment> {
     let made = match take_path(&path.goal, channels) {
         Ok(made) => made,
-        Err(reason) => {
+        Err(Interruption::ClockWentBack) => {
+            let _ = path.started.send(Err(clock_went_back_failure()));
+            return None;
+        }
+        Err(Interruption::Stop(reason)) => {
             stop_unstarted_path(path, &reason, channels, planners, arm_admission);
             return None;
         }
@@ -866,13 +870,12 @@ async fn start_over(
     arm_liveness: &mut PerArm<Liveness, ARMS>,
     gripper_liveness: &mut PerArm<Liveness, ARMS>,
 ) -> Vec<String> {
-    let reason = clock_went_back_failure().message;
     for arm in PerArm::<(), ARMS>::ids() {
         let channel = &mut channels[arm];
         // A posture can still hold its arm claims while the grippers close.
         // Invalidate a share that reaches the loop after the reset.
-        channel.move_slot.stop_unstarted(&reason);
-        channel.gripper_move_slot.stop_unstarted(&reason);
+        channel.move_slot.reset_unstarted();
+        channel.gripper_move_slot.reset_unstarted();
         channel.leader.forget();
         channel.gripper_leader.forget();
         channel.measured.mark_unchanged();
@@ -895,10 +898,20 @@ async fn start_over(
     for arm in PerArm::<(), ARMS>::ids() {
         let channel = &mut channels[arm];
         while let Some(goal) = channel.goals.take() {
-            goal.fail(clock_went_back_failure(), &planners[arm]).await;
+            let cause = channel
+                .move_slot
+                .take_interruption()
+                .unwrap_or(Interruption::ClockWentBack);
+            goal.interrupt(cause, Err(Unmeasured::Stale), &planners[arm])
+                .await;
         }
         while let Some(goal) = channel.gripper_goals.take() {
-            goal.fail(clock_went_back_failure()).await;
+            let cause = channel
+                .gripper_move_slot
+                .take_interruption()
+                .unwrap_or(Interruption::ClockWentBack);
+            goal.interrupt(cause, gripper_fraction(&channel.gripper))
+                .await;
         }
     }
     ended
@@ -968,8 +981,8 @@ async fn end_cancelled_goals(
 
 /// End every planned move for `reason`, which names robot_stop's stop:
 /// each move in flight ([`end_moves_in_flight`]), then each goal admitted and
-/// not started, cancelled for `reason`. A goal queued for the loop ends now; a
-/// goal that holds a limb and that the loop has not taken yet is marked on its
+/// still waiting. A queued goal keeps any earlier interruption. A goal
+/// that holds a limb and has yet to reach the queue is marked on its
 /// move slot
 /// ([`MoveSlot::stop_unstarted`](control_core::move_slot::MoveSlot::stop_unstarted)),
 /// and ends when the loop takes it.
@@ -995,15 +1008,21 @@ async fn stop_every_move(
     .await;
     for arm in PerArm::<(), ARMS>::ids() {
         let channel = &mut channels[arm];
+        let mut stop_queued = |slot: &MoveSlot, limb: &str| {
+            slot.take_interruption().unwrap_or_else(|| {
+                stopped.push(limb.to_owned());
+                Interruption::Stop(reason.to_owned())
+            })
+        };
         let measured = seeded_measurement(channel, arm_admission[arm]);
         while let Some(goal) = channel.goals.take() {
-            goal.stop(reason, measured, &planners[arm]).await;
-            stopped.push(LIMBS.arm_name(arm).to_string());
+            let cause = stop_queued(&channel.move_slot, LIMBS.arm_name(arm));
+            goal.interrupt(cause, measured, &planners[arm]).await;
         }
         let measured_frac = gripper_fraction(&channel.gripper);
         while let Some(goal) = channel.gripper_goals.take() {
-            goal.stop(reason, measured_frac).await;
-            stopped.push(LIMBS.gripper_name(arm).to_string());
+            let cause = stop_queued(&channel.gripper_move_slot, LIMBS.gripper_name(arm));
+            goal.interrupt(cause, measured_frac).await;
         }
         // Every goal the loop held is ended and its slot freed, so a
         // slot still claimed holds a goal the loop has not taken.
@@ -1152,17 +1171,14 @@ async fn follow_the_hold(
     }
 }
 
-/// The take of the path of an execute_joint_path goal by the loop, its
-/// arms in order ([`take_goal`]): the count of the fleet hold's changes made
-/// before it, or the reason that ends the path before it starts: the mark
-/// that a stop after the goal's admission left on the move slot of an arm
-/// of the path, or the fleet hold's, while it holds the robot.
-fn take_path(goal: &PathGoal, channels: &PerArm<ArmChannels, ARMS>) -> Result<u64, String> {
+/// The earliest fleet hold count across the arms of a path, or the first
+/// interruption in path order ([`take_goal`]).
+fn take_path(goal: &PathGoal, channels: &PerArm<ArmChannels, ARMS>) -> Result<u64, Interruption> {
     let takes = goal.path.arms.ids().iter().map(|&arm| {
         let channel = &channels[arm];
         take_goal(&channel.move_slot, &channel.fleet_hold)
     });
-    let made = takes.collect::<Result<Vec<u64>, String>>()?;
+    let made = takes.collect::<Result<Vec<u64>, _>>()?;
     Ok(made.into_iter().min().expect("a path moves an arm"))
 }
 
@@ -1639,7 +1655,11 @@ async fn tick_arm(
     if admission == Admission::Stale {
         planner.fail_active(stale_failure()).await;
         while let Some(goal) = channels.goals.take() {
-            goal.fail(stale_failure(), planner).await;
+            if let Some(cause) = channels.move_slot.take_interruption() {
+                goal.interrupt(cause, Err(Unmeasured::Stale), planner).await;
+            } else {
+                goal.fail(stale_failure(), planner).await;
+            }
         }
         return planner::Tick {
             candidate: planner.setpoint(),
@@ -2432,10 +2452,15 @@ mod tests {
         let stopped = stop_alone(&mut channels, &mut planners, Instant::now()).await;
         assert_eq!(stopped, ["left_arm", "right_gripper"]);
 
-        let reason = Some("stopped: the operator asked".to_string());
-        assert_eq!(channels[LEFT].move_slot.take_stop(), reason);
-        assert_eq!(channels[RIGHT].gripper_move_slot.take_stop(), reason);
-        assert_eq!(channels[RIGHT].move_slot.take_stop(), None);
+        let reason = Some(Interruption::Stop(
+            "stopped: the operator asked".to_string(),
+        ));
+        assert_eq!(channels[LEFT].move_slot.take_interruption(), reason);
+        assert_eq!(
+            channels[RIGHT].gripper_move_slot.take_interruption(),
+            reason
+        );
+        assert_eq!(channels[RIGHT].move_slot.take_interruption(), None);
         assert!(
             !channels[RIGHT].move_slot.is_claimed(),
             "a stop claims no limb"
@@ -2472,6 +2497,60 @@ mod tests {
         );
         assert_eq!(tick.candidate, BOTH_HELD[LEFT], "the arm holds");
         assert!(!channels[LEFT].move_slot.is_claimed(), "the arm is freed");
+    }
+
+    #[tokio::test]
+    async fn a_reset_after_admission_fails_an_arm_goal_even_after_the_follower_recovers() {
+        for admission in [Admission::Stale, Admission::Live] {
+            let (mut channels, mut planners) = both_arms();
+            let mut done = queue_share(&mut channels, LEFT, [0.5; ARM_DOF]);
+            channels[LEFT].move_slot.reset_unstarted();
+
+            let tick = tick_arm(
+                &mut channels[LEFT],
+                &mut planners[LEFT],
+                admission,
+                Instant::now(),
+            )
+            .await;
+            assert_eq!(
+                done.try_recv(),
+                Ok(Outcome::Failed(
+                    clock_went_back_failure().labelled("left_arm")
+                ))
+            );
+            assert_eq!(tick.candidate, BOTH_HELD[LEFT]);
+            assert!(!channels[LEFT].move_slot.is_claimed());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_keeps_the_reset_that_already_ended_a_queued_goal() {
+        let (mut channels, mut planners) = both_arms();
+        let mut done = queue_share(&mut channels, LEFT, [0.5; ARM_DOF]);
+        channels[LEFT].move_slot.reset_unstarted();
+
+        let stopped = stop_alone(&mut channels, &mut planners, Instant::now()).await;
+        assert!(stopped.is_empty());
+        assert_eq!(
+            done.try_recv(),
+            Ok(Outcome::Failed(
+                clock_went_back_failure().labelled("left_arm")
+            ))
+        );
+        assert!(!channels[LEFT].move_slot.is_claimed());
+    }
+
+    #[tokio::test]
+    async fn a_reset_after_admission_fails_a_path_before_either_arm_starts() {
+        let (mut channels, mut planners) = both_arms();
+        let (goal, _reports) = path_goal(&channels, &["left_arm", "right_arm"]);
+        channels[RIGHT].move_slot.reset_unstarted();
+        let (started, judgment) =
+            start_path_of(goal, &mut channels, &mut planners, LIVE, Instant::now()).await;
+        assert_eq!(started, Err(clock_went_back_failure()));
+        assert!(judgment.is_none());
+        assert!(channels.iter().all(|arm| !arm.move_slot.is_claimed()));
     }
 
     /// A stop that came on an earlier tick than the start of a path, after
@@ -2842,7 +2921,7 @@ mod tests {
             &channels[RIGHT].move_slot,
             &channels[RIGHT].gripper_move_slot,
         ] {
-            assert_eq!(slot.take_stop(), Some(clock_went_back_failure().message));
+            assert_eq!(slot.take_interruption(), Some(Interruption::ClockWentBack));
         }
         assert!(leader.streaming(now), "the leader streams the arm");
         assert!(command.borrow().is_some(), "its command waits for the loop");
