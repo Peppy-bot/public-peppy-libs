@@ -666,6 +666,12 @@ impl<P: BasePort> Base<P> {
         )
     }
 
+    fn report_rest(&self, now_ns: i64) {
+        let measured_ns = self.epoch.as_ref().map(|epoch| epoch.last.timestamp_ns);
+        self.status
+            .set_stationary(measured_ns, self.stillness(now_ns) == Stillness::AtRest);
+    }
+
     /// Whether the wheels report, as of `now_ns`: base_state's motion sensing
     /// is not silent. The follower holds the base while it is.
     fn set_reporting(&mut self, reporting: bool, now_ns: i64) {
@@ -1033,6 +1039,10 @@ impl<P: BasePort> Base<P> {
         }
         self.apply_fleet_hold(now_ns);
         self.rest_after_an_ended_turn(now_ns);
+        if let Some(reason) = self.status.interlock() {
+            self.fail_goal_now(reason, now_ns).await;
+            self.bring_to_rest(now_ns);
+        }
         let dt = seconds(self.config.step_ns);
         let pose = self.pose();
         let velocity = self.velocity();
@@ -1054,6 +1064,7 @@ impl<P: BasePort> Base<P> {
         if command == PlanarTwist::ZERO {
             self.status.set_resting(false);
         }
+        self.report_rest(now_ns);
         if let Some(velocity) = output {
             self.send_wheel_setpoint(velocity, reporting, now_ns).await;
         }
@@ -1139,6 +1150,7 @@ impl<P: BasePort> Base<P> {
         self.set_reporting(true, now_ns);
         self.rest
             .note(report.timestamp_ns, [report.linear, 0.0, report.angular]);
+        self.report_rest(now_ns);
         self.publish(report, now_ns).await;
     }
 

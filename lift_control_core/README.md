@@ -1,0 +1,31 @@
+# Lift control
+
+`lift_control_core` controls one vertical prismatic joint. Build a
+`LiftModel` from the lift in `robot_description` and the name of its
+endpoint. The step is the smallest spacing between adjacent named states.
+
+Pass joint measurements in meters and meters per second to
+`LiftControl::observe`. Publish the accepted measurements and the joint's
+transform with the measurement timestamp. The instance clock supplies
+the time in nanoseconds. A sample can arrive up to 0.5 s before its
+clock tick. The nearest early sample waits until the clock reaches it.
+Call `advance` before checking the other parts on each tick and publish
+any sample it returns. Samples expire 0.5 s after measurement or arrival,
+whichever comes first. Duplicate and older stamps are discarded.
+Use `measured` for a fresh sample and `at_rest`
+to check for an idle lift within 1 mm of its hold and moving at most
+1 mm/s.
+
+The node checks the other moving parts, starts a goal with `start` and
+calls `tick` on the instance clock. The goal travels at constant speed
+within the joint limit, then waits for the measured position to settle.
+Each tick supplies the command for the driver and any goal outcome for
+the node. Success holds the target. Cancellation or failure holds the
+measured position. Silent sensing ends the move and holds the last
+command at zero speed until a fresh measurement arrives.
+
+Call `reset` on a simulation reset, including one between ticks. It ends
+an active move and clears the measurement and command. A tick earlier
+than the preceding tick also resets the controller.
+
+Run `cargo test --locked --all-features` here.

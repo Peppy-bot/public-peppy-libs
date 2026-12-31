@@ -26,6 +26,9 @@ const GOAL_RUNS: &str =
 
 struct BaseStatusState<T> {
     wheels_report: bool,
+    stationary: bool,
+    measured_ns: Option<i64>,
+    interlock: Option<Failure>,
     // A hold can start and end between two steps of the limiter.
     pending_hold: Option<String>,
     writer_generation: u64,
@@ -71,6 +74,9 @@ impl<T: WriterTurn> BaseStatus<T> {
             state: Arc::new(Mutex::new(BaseStatusState {
                 motion_epoch: motion_epoch.max(1),
                 wheels_report: false,
+                stationary: false,
+                measured_ns: None,
+                interlock: None,
                 pending_hold: None,
                 writer_generation: 0,
                 setpoint: None,
@@ -153,6 +159,9 @@ impl<T: WriterTurn> BaseStatus<T> {
         {
             return Err(Failure::new(FailureKind::LeaderStreaming, WRITER_STREAMS));
         }
+        if let Some(failure) = &state.interlock {
+            return Err(failure.clone());
+        }
         if state.resting {
             return Err(Failure::new(FailureKind::PreconditionFailed, GOAL_RUNS));
         }
@@ -169,6 +178,83 @@ impl<T: WriterTurn> BaseStatus<T> {
         })
     }
 
+    /// Check the base before planning a move that needs it to stand still.
+    pub fn check_for_part(&self, slot: &MoveSlot, now_ns: i64) -> Result<(), Failure> {
+        self.check_rest(&lock_ignoring_poison(&self.state), Some(slot), now_ns)
+    }
+
+    /// A setpoint dropped during the hold counts toward stream ownership,
+    /// but cannot interrupt a move that already owns the base.
+    pub fn check_held(&self, now_ns: i64) -> Result<(), Failure> {
+        self.check_rest(&lock_ignoring_poison(&self.state), None, now_ns)
+    }
+
+    fn check_rest(
+        &self,
+        state: &BaseStatusState<T>,
+        admission: Option<&MoveSlot>,
+        now_ns: i64,
+    ) -> Result<(), Failure> {
+        if let Some(refusal) = self.gate.state().refusal() {
+            return Err(Failure::new(refusal.kind.into(), refusal.message));
+        }
+        if !state.wheels_report
+            || !state
+                .measured_ns
+                .is_some_and(|at| crate::control::fresh_at(at, now_ns))
+        {
+            return Err(Failure::new(
+                FailureKind::ResourceUnavailable,
+                WHEELS_SILENT,
+            ));
+        }
+        if admission.is_some()
+            && state
+                .setpoint
+                .as_ref()
+                .is_some_and(|last| last.streams_at(now_ns))
+        {
+            return Err(Failure::new(FailureKind::LeaderStreaming, WRITER_STREAMS));
+        }
+        if admission.is_some_and(MoveSlot::is_claimed) || state.resting || !state.stationary {
+            return Err(Failure::new(
+                FailureKind::PreconditionFailed,
+                "wait for the base goal to end and base_states to report standing",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Claim the hold under the lock that accepts a drive goal or writer setpoint.
+    pub fn hold_for_part(&self, slot: &MoveSlot, now_ns: i64) -> Result<(), Failure> {
+        let mut state = lock_ignoring_poison(&self.state);
+        self.check_rest(&state, Some(slot), now_ns)?;
+        state.writer_generation += 1;
+        state.interlock = Some(Failure::new(
+            FailureKind::PreconditionFailed,
+            "another part holds the base. Wait for its move to end",
+        ));
+        Ok(())
+    }
+
+    pub fn set_interlock(&self, failure: Option<Failure>) {
+        let mut state = lock_ignoring_poison(&self.state);
+        if state.interlock.is_none() && failure.is_some() {
+            state.writer_generation += 1;
+        }
+        state.interlock = failure;
+    }
+
+    pub(crate) fn set_stationary(&self, measured_ns: Option<i64>, stationary: bool) {
+        let mut state = lock_ignoring_poison(&self.state);
+        state.measured_ns = measured_ns;
+        state.stationary = stationary;
+    }
+
+    pub(crate) fn interlock(&self) -> Option<Failure> {
+        lock_ignoring_poison(&self.state).interlock.clone()
+    }
+
     /// The robot's tree took the transform odom to base_footprint of the
     /// odometry whose odometry_start_timestamp is `start`.
     pub(crate) fn set_odometry_start(&self, start: SystemTime) {
@@ -180,6 +266,8 @@ impl<T: WriterTurn> BaseStatus<T> {
     pub(crate) fn start_epoch(&self) {
         let mut state = lock_ignoring_poison(&self.state);
         state.resting = false;
+        state.measured_ns = None;
+        state.stationary = false;
         state.invalidate_motion();
     }
 
@@ -200,7 +288,7 @@ impl<T: WriterTurn> BaseStatus<T> {
         slot: &MoveSlot,
     ) -> (drive_link::FollowState, u64) {
         let state = lock_ignoring_poison(&self.state);
-        let follow = follower.state(now_ns, slot.is_claimed());
+        let follow = follower.state(now_ns, state.interlock.is_some() || slot.is_claimed());
         let motion_epoch = if follow == drive_link::FollowState::FleetHold {
             0
         } else {
@@ -223,18 +311,20 @@ impl<T: WriterTurn> BaseStatus<T> {
         if motion_epoch != state.motion_epoch {
             return None;
         }
-        Some(if state.wheels_report && !slot.is_claimed() {
-            SetpointPermit::Following(state.writer_generation)
-        } else {
-            SetpointPermit::Held
-        })
+        Some(
+            if state.wheels_report && state.interlock.is_none() && !slot.is_claimed() {
+                SetpointPermit::Following(state.writer_generation)
+            } else {
+                SetpointPermit::Held
+            },
+        )
     }
 
     /// A placed setpoint counts for the stream even if a hold invalidated it.
     pub(crate) fn note_setpoint(&self, setpoint: Arrival<T>, permit: SetpointPermit) -> bool {
         let mut state = lock_ignoring_poison(&self.state);
         state.setpoint = Some(setpoint);
-        permit == SetpointPermit::Following(state.writer_generation)
+        state.interlock.is_none() && permit == SetpointPermit::Following(state.writer_generation)
     }
 
     /// The base's clock went back to `now_ns`: the writer's newest setpoint,
@@ -308,6 +398,65 @@ mod tests {
 
     fn kind(admitted: Result<Admitted, Failure>) -> Option<FailureKind> {
         admitted.err().map(|failure| failure.kind)
+    }
+
+    #[test]
+    fn a_part_hold_and_a_drive_claim_exclude_each_other_and_discard_queued_setpoints() {
+        let status = BaseStatus::new(clear_gate(), 1);
+        let slot = MoveSlot::default();
+        let mut follower = Follower::new(status.gate().clone());
+        follower.silence_ends();
+        status.set_wheels_report(true);
+        status.set_stationary(Some(1), true);
+        let goal = status.admit(Some(1), REPORTED, &slot).unwrap();
+        assert_eq!(
+            status.hold_for_part(&slot, 1).unwrap_err().kind,
+            FailureKind::PreconditionFailed
+        );
+        drop(goal);
+        status.check_for_part(&slot, 1).unwrap();
+        let queued = permit(&status, &slot);
+        assert_ne!(queued, SetpointPermit::Held);
+        status.hold_for_part(&slot, 1).unwrap();
+        assert_eq!(
+            status.drive_state(&follower, 1, &slot).0,
+            drive_link::FollowState::FollowerGoal
+        );
+        assert_eq!(
+            kind(status.admit(Some(1), REPORTED, &slot)),
+            Some(FailureKind::PreconditionFailed)
+        );
+        assert_eq!(permit(&status, &slot), SetpointPermit::Held);
+        status.set_interlock(None);
+        assert!(!status.note_setpoint(at(1), queued));
+        assert_eq!(
+            status.hold_for_part(&slot, 1).unwrap_err().kind,
+            FailureKind::LeaderStreaming
+        );
+        status.check_held(1).unwrap();
+    }
+
+    #[test]
+    fn a_part_requires_fresh_wheel_rest_throughout_travel() {
+        let status = BaseStatus::new(clear_gate(), 1);
+        status.set_wheels_report(true);
+        status.set_stationary(Some(5), false);
+        assert_eq!(
+            status.check_held(5).unwrap_err().kind,
+            FailureKind::PreconditionFailed
+        );
+        status.set_stationary(Some(5), true);
+        let last = 5 + crate::control::SILENT_AFTER_NS;
+        status.check_held(last).unwrap();
+        assert_eq!(
+            status.check_held(last + 1).unwrap_err().kind,
+            FailureKind::ResourceUnavailable
+        );
+        status.set_wheels_report(false);
+        assert_eq!(
+            status.check_held(5).unwrap_err().kind,
+            FailureKind::ResourceUnavailable
+        );
     }
 
     /// The halt gate refuses a goal ahead of every other check, the wheels'

@@ -90,10 +90,8 @@ pub enum NoDifferentialBase {
     },
 }
 
-/// The rectangle on the floor plane of the root link's frame that holds every collision
-/// element of a robot, every joint at zero: how far it reaches ahead of the root link's
-/// origin along +x (`front`) and behind it (`rear`, at most `front`), and along +y
-/// (`left`) and -y (`right`, at most `left`), each in meters as a coordinate.
+/// A rectangle on the floor in the root link's frame. Its boundaries are coordinates
+/// in meters along x (`rear` to `front`) and y (`right` to `left`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Outline {
     pub front: f64,
@@ -103,6 +101,27 @@ pub struct Outline {
 }
 
 impl Outline {
+    /// Bound collision hulls projected onto the floor. Each vertex gives its
+    /// `[x, y]` in the root frame and its hull's rounding radius, in meters.
+    pub fn from_projected_vertices(
+        vertices: impl IntoIterator<Item = ([f64; 2], f64)>,
+    ) -> Result<Self, NoOutline> {
+        let mut outline: Option<Self> = None;
+        for ([x, y], radius) in vertices {
+            let part = Self {
+                front: x + radius,
+                rear: x - radius,
+                left: y + radius,
+                right: y - radius,
+            };
+            if radius < 0.0 || !part.corners().iter().flatten().all(|v| v.is_finite()) {
+                return Err(NoOutline::InvalidVertex { x, y, radius });
+            }
+            outline = Some(outline.map_or(part, |prior| prior.holding(part)));
+        }
+        outline.ok_or(NoOutline::NoGeometry)
+    }
+
     /// The rectangle's corners, counterclockwise from the front right one.
     pub fn corners(&self) -> [[f64; 2]; 4] {
         let Self {
@@ -132,7 +151,11 @@ pub enum NoOutline {
         "link {link}: the outline holds boxes, cylinders and spheres, and one of its collision elements is none of them"
     )]
     Shape { link: String },
-    #[error("no link has collision geometry, so the robot has no outline")]
+    #[error(
+        "vertex [{x}, {y}] m with radius {radius} m needs finite bounds and a nonnegative radius"
+    )]
+    InvalidVertex { x: f64, y: f64, radius: f64 },
+    #[error("no collision geometry defines the outline")]
     NoGeometry,
 }
 
@@ -725,6 +748,45 @@ mod tests {
                 [-0.400, -0.291],
             ],
         );
+    }
+
+    #[test]
+    fn a_projected_hull_extends_the_base_by_its_overhang_and_rounding_radius() {
+        let base = crate::model("botshare_base")
+            .unwrap()
+            .description()
+            .outline()
+            .unwrap();
+        let chassis = base.corners().into_iter().map(|p| (p, 0.0));
+        let overhangs = [([0.5, 0.2], 0.02), ([-0.1, -0.35], 0.01)];
+        let outline = Outline::from_projected_vertices(chassis.chain(overhangs)).unwrap();
+        assert_corners_near(
+            outline,
+            [
+                [0.52, -0.36],
+                [0.52, base.left],
+                [base.rear, base.left],
+                [base.rear, -0.36],
+            ],
+        );
+    }
+
+    #[test]
+    fn a_missing_or_invalid_projection_gives_no_outline() {
+        assert_eq!(
+            Outline::from_projected_vertices([]),
+            Err(NoOutline::NoGeometry)
+        );
+        for invalid in [
+            ([0.0, 0.0], -0.1),
+            ([f64::NAN, 0.0], 0.0),
+            ([0.0, 0.0], f64::INFINITY),
+        ] {
+            assert!(matches!(
+                Outline::from_projected_vertices([([0.0, 0.0], 0.0), invalid]),
+                Err(NoOutline::InvalidVertex { .. })
+            ));
+        }
     }
 
     // The outline holds every part placed with every joint at zero: the wheels' cylinders,

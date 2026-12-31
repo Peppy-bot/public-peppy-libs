@@ -199,16 +199,18 @@ pub struct PathStart {
     pub(crate) started: oneshot::Sender<Result<(), Failure>>,
 }
 
-/// Positions supplied by the controller of the carriage that carries both arms.
+/// The carriage controller checks the freshness of its measurement at each read.
+pub type LiftPosition = Box<dyn Fn() -> Option<f64> + Send + Sync>;
+
 pub(crate) struct MovingMount {
     joint: String,
-    pub(crate) position: watch::Receiver<f64>,
+    pub(crate) position: LiftPosition,
 }
 
 impl MovingMount {
     pub(crate) fn connect(
         governor: &Governor,
-        position: Option<watch::Receiver<f64>>,
+        position: Option<LiftPosition>,
     ) -> Result<Option<Self>, String> {
         match (governor.lift_joint(), position) {
             (None, None) => Ok(None),
@@ -225,11 +227,10 @@ impl MovingMount {
         &self,
         planners: &mut PerArm<Planner, ARMS>,
         governor: &mut Governor,
-    ) -> Result<(), String> {
-        let meters = *self.position.borrow();
-        if self.position.has_changed().is_err() {
-            return Err(format!("the position feed of {} closed", self.joint));
-        }
+    ) -> Result<bool, String> {
+        let Some(meters) = (self.position)() else {
+            return Ok(false);
+        };
         for arm in PerArm::<(), ARMS>::ids() {
             planners[arm]
                 .set_mount_position(&self.joint, meters)
@@ -237,7 +238,8 @@ impl MovingMount {
         }
         governor
             .set_lift_position(meters)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(true)
     }
 }
 
@@ -258,7 +260,7 @@ pub async fn run<S: Schedule>(
     channels: PerArm<ArmChannels, ARMS>,
     mut requests: mpsc::Receiver<CoordinatorRequest>,
     governor_config: watch::Receiver<GovernorConfig>,
-    lift_position: Option<watch::Receiver<f64>>,
+    lift_position: Option<LiftPosition>,
     mut hold_changes: mpsc::UnboundedReceiver<HoldChange>,
     config: RunConfig,
     clock: Clock,
@@ -375,9 +377,9 @@ pub async fn run<S: Schedule>(
                 continue;
             }
             Some(request) = requests.recv() => {
-                let (arm_admission, at) = last_step;
-                if !matches!(request, CoordinatorRequest::Stop { .. }) && let Some(mount) = &mount {
-                    mount.place(&mut planners, &mut governor)?;
+                let (mut arm_admission, at) = last_step;
+                if let Some(mount) = &mount && !mount.place(&mut planners, &mut governor)? {
+                    arm_admission = PerArm::from_fn(|_| Admission::Stale);
                 }
                 let judgment = serve_request(
                     request,
@@ -417,17 +419,29 @@ pub async fn run<S: Schedule>(
             last_step = (PerArm::from_fn(|_| Admission::Stale), clock.monotonic());
             continue;
         };
-        if let Some(mount) = &mount {
-            mount.place(&mut planners, &mut governor)?;
+        let mounted = match &mount {
+            Some(mount) => mount.place(&mut planners, &mut governor)?,
+            None => true,
+        };
+        if !mounted {
+            for arm in PerArm::<(), ARMS>::ids() {
+                arm_liveness[arm].forget();
+                gripper_liveness[arm].forget();
+            }
         }
-        wipe_streams(&channels, MoveSlot::is_claimed);
+        wipe_streams(&channels, |slot| !mounted || slot.is_claimed());
         apply_controls(&mut governor, &mut planners, *governor_config.borrow());
         // Re-read every tick: the operator retunes this live, and the chase and
         // the governor's own clamp agree on it within the tick.
         let gripper_rate = governor.max_gripper_rate_frac_s();
 
-        let gripper_delivered =
-            PerArm::from_fn(|arm| take_delivery(&mut channels[arm].gripper, |g| g.received));
+        let gripper_delivered = PerArm::from_fn(|arm| {
+            if mounted {
+                take_delivery(&mut channels[arm].gripper, |g| g.received)
+            } else {
+                None
+            }
+        });
         let gripper_admission = admit_grippers(
             &mut gripper_liveness,
             gripper_delivered,
@@ -447,6 +461,7 @@ pub async fn run<S: Schedule>(
         };
         let arm_admission = admit_and_serve(
             tick_state,
+            mounted,
             &gripper_fraction,
             |held| governor.guard_at(held),
             now,
@@ -667,6 +682,7 @@ struct TickState<'a> {
 /// The arms' admissions this tick.
 async fn admit_and_serve(
     state: TickState<'_>,
+    mounted: bool,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
     guard_at: impl Fn(GovState) -> GuardAt,
     now: Instant,
@@ -681,7 +697,11 @@ async fn admit_and_serve(
         gripper_moves,
         path_checks,
     } = state;
-    let arm_admission = admit_arms(arm_liveness, channels, planners, now);
+    let arm_admission = if mounted {
+        admit_arms(arm_liveness, channels, planners, now)
+    } else {
+        PerArm::from_fn(|_| Admission::Stale)
+    };
     let held = last_governed(planners, commanded_grippers);
     follow_the_hold(
         hold_changes,
@@ -779,7 +799,12 @@ async fn serve_request(
             None
         }
         CoordinatorRequest::CheckArmMove { request, reply } => {
-            let _ = reply.send(planners[request.arm].check_cartesian(&request, now));
+            let plan = if arm_admission[request.arm] == Admission::Stale {
+                Err(stale_failure())
+            } else {
+                planners[request.arm].check_cartesian(&request, now)
+            };
+            let _ = reply.send(plan);
             None
         }
         CoordinatorRequest::MeasureGrasps { reply } => {
@@ -997,6 +1022,7 @@ async fn stop_every_move(
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
 ) -> Vec<String> {
+    wipe_streams(channels, |_| true);
     let mut stopped = end_moves_in_flight(
         Ending::Stop(reason),
         channels,
@@ -1204,8 +1230,8 @@ fn stop_unstarted_path(
 
 /// Wipe the streamed command of each arm and gripper whose move slot
 /// `wiped` picks: every tick, of each limb running a discrete move
-/// ([`MoveSlot::is_claimed`]), and at the end of robot_stop's fleet hold, of
-/// every limb.
+/// ([`MoveSlot::is_claimed`]), and of every limb on a robot stop, while the
+/// mount is unmeasured and at the end of robot_stop's fleet hold.
 ///
 /// A setpoint still in flight when the move was fired (the leading node streams
 /// at the control rate, so one is almost always queued) would otherwise survive in
@@ -2438,6 +2464,28 @@ mod tests {
         stopped.await.expect("the loop answers the stop")
     }
 
+    #[tokio::test]
+    async fn a_stop_drops_queued_targets_and_keeps_the_writers_stream_window() {
+        let (mut channels, mut planners) = both_arms();
+        let now = Instant::now();
+        channels[LEFT].leader.note(now, active_turn());
+        channels[LEFT]
+            .command
+            .send_replace(Some(Upstream::Joints(BOTH_HELD[LEFT])));
+        channels[RIGHT].gripper_leader.note(now, active_turn());
+        channels[RIGHT].gripper_command.send_replace(cmd(0.5));
+
+        assert!(
+            stop_alone(&mut channels, &mut planners, now)
+                .await
+                .is_empty()
+        );
+        assert!(channels[LEFT].command.borrow().is_none());
+        assert!(channels[RIGHT].gripper_command.borrow().is_none());
+        assert!(channels[LEFT].leader.streaming(now));
+        assert!(channels[RIGHT].gripper_leader.streaming(now));
+    }
+
     /// A stop marks each goal that holds a limb and that the loop has not
     /// taken, on the move slot of the limb, and no free limb; it names each
     /// limb it marked, in ascending byte order.
@@ -3666,6 +3714,7 @@ mod tests {
         };
         let admission = admit_and_serve(
             state,
+            true,
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
             GuardAt::disabled,
             back,

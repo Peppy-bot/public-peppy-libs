@@ -12,10 +12,10 @@ ends active moves. Each limb waits for a new measurement before following
 commands again.
 
 A fixed mount takes `None` for the lift feed. For a moving mount, supply
-a watch receiver with the measured joint position in meters. The caller
-keeps that position fresh, aligns it with the arm measurements and
-coordinates lift motion with the arms. Each path check holds the height
-from the start of its check. A missing or closed feed ends the loop.
+a `LiftPosition` function that returns the measured height in meters or
+`None` when the measurement is stale. The coordinator holds both arms
+and grippers on a missing height and anchors them to fresh measurements
+when the feed resumes. Each path check uses the height at its start.
 
 Run `cargo test --locked --all-features` here. The `test_support` feature
 provides model and goal fixtures for node harnesses.
