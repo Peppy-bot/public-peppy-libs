@@ -42,6 +42,9 @@
 //! - [`RobotDescription::outline`]: the rectangle on the floor that holds every collision
 //!   element of the robot, each a box, a cylinder or a sphere, with every joint at zero, of
 //!   their bounds along the root link's axes ([`chain_kinematics::primitive_bounds`]).
+//! - [`RobotDescription::lift`]: the robot's [`Lift`] with its limits and [`NamedStates`].
+//!   Its SRDF group has one prismatic joint outside the arms and grippers. The joint's
+//!   parent is fixed to the root and the joint moves along the root frame's +z axis.
 //!
 //! The reader is strict: an element or attribute of the SRDF or of a `<gazebo>` element of
 //! the URDF that it does not read, or a name the URDF lacks, is a refusal
@@ -79,6 +82,7 @@ mod digest;
 mod driven;
 mod error;
 mod gazebo;
+mod lift;
 mod shape;
 mod srdf;
 mod transforms;
@@ -101,6 +105,7 @@ pub use driven::{Driven, DrivenModels, UndrivenModel};
 pub use error::{
     DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownLink, UnknownState,
 };
+pub use lift::{Lift, LiftError, NamedState, NamedStates};
 pub use shape::{NodeArms, OnShape, UnsupportedShape, on_shape};
 pub use transforms::{LinkTransform, LinkTransformError};
 

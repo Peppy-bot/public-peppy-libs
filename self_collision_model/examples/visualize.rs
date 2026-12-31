@@ -34,7 +34,7 @@ use std::collections::HashSet;
 use chain_kinematics::{Chain, ChainSpec, JointSelection};
 use collision_geometry::urdf_collision::UrdfCollisions;
 use robot_description::{Arm, OnShape, RobotDescription, on_shape, states};
-use self_collision_model::nalgebra::{Point3, Vector3};
+use self_collision_model::nalgebra::{Isometry3, Point3, Vector3};
 use self_collision_model::{Joints, Placed, SelfCollisionModel};
 
 /// Wireframes are decimated to about this many triangles per body.
@@ -288,7 +288,7 @@ fn render<const N: usize, const K: usize>(
         .collect();
 
     let wireframes = if args.wireframes {
-        mesh_wireframes(description, meshes, &chains, &chain_links, &q, &openings)?
+        mesh_wireframes(description, meshes, chains, &chain_links, &q, &openings)?
     } else {
         Vec::new()
     };
@@ -320,12 +320,13 @@ fn render<const N: usize, const K: usize>(
 fn mesh_wireframes<const N: usize, const K: usize>(
     description: &RobotDescription,
     meshes: &str,
-    chains: &[Chain<N>],
+    chains: Vec<Chain<N>>,
     chain_links: &[Vec<String>],
     q: &Joints<N, K>,
     openings: &[f64; K],
-) -> Result<Vec<serde_json::Value>, String> {
-    let urdf = UrdfCollisions::from_urdf(description.urdf()).map_err(|e| e.to_string())?;
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let urdf = UrdfCollisions::from_urdf(description.urdf())?;
+    let lift = description.lift()?;
     let on_a_chain = |link: &str| chain_links.iter().flatten().any(|name| name == link);
     let attached: Vec<String> = chain_links
         .iter()
@@ -339,12 +340,25 @@ fn mesh_wireframes<const N: usize, const K: usize>(
         if on_a_chain(&name) || attached.contains(&name) {
             continue;
         }
-        let surfaces = urdf
-            .fixed_surfaces_in_root(&name, meshes)
-            .map_err(|e| e.to_string())?;
-        out.push(wire_json(decimate(&surfaces.concat())));
+        let mut pose = Isometry3::identity();
+        let mut link = name.as_str();
+        while let Some((joint, parent)) = urdf.parent_of(link) {
+            let position = lift
+                .as_ref()
+                .filter(|lift| lift.joint == joint.name)
+                .map_or(0.0, |lift| lift.lower);
+            pose = joint.pose_at(position) * pose;
+            link = parent;
+        }
+        let vertices = decimate(&urdf.link_surfaces(&name, meshes)?.concat());
+        out.push(wire_json(vertices.into_iter().map(|v| pose * v).collect()));
     }
-    for (((arm, chain), q), opening) in description.arms().iter().zip(chains).zip(q).zip(openings) {
+    for (((arm, mut chain), q), opening) in
+        description.arms().iter().zip(chains).zip(q).zip(openings)
+    {
+        if let Some(lift) = &lift {
+            chain.set_mount_position(&lift.joint, lift.lower)?;
+        }
         let posed = chain.at(q);
         for i in 0..N {
             let name = posed.link_name(i);

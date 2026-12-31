@@ -14,10 +14,11 @@ use fixture::{
     check_every_model, description, least_distance_within_the_limits, model, posture, unordered,
 };
 
-/// The least distance every pair a bundled SRDF disables as never touching keeps over the
-/// grid of [`fixture::least_distance_within_the_limits`]: the millimeter below the least
-/// such distance of every bundled model, 1.4 mm, between OpenArm v1's link3 and link5.
+/// The minimum clearance for links that move relative to each other. On the
+/// carriage, the rigid arm base is 31 mm from the center of a 60 mm rail.
+/// The STL projects 0.102446 micrometers past its mounting plane.
 const NEVER_TOUCHING_LEAST_M: f64 = 0.001;
+const MOUNT_GAP_M: f64 = 0.031 - 0.060 / 2.0 - 0.102446e-6;
 
 struct BuildsAndStandsClearAtHome(&'static str);
 
@@ -114,21 +115,95 @@ impl OnShape for NeverTouchingPairsStayApart {
             .filter_map(|pair| {
                 let (a, b) = (pair.link1.as_str(), pair.link2.as_str());
                 let least = least_distance_within_the_limits(&mut model, &description, a, b);
-                println!("{id} {a} - {b}: least {least:.4} m");
-                (least < NEVER_TOUCHING_LEAST_M).then(|| format!("{a} - {b} at {least:.4} m"))
+                let (a, b) = if a < b { (a, b) } else { (b, a) };
+                let required = if id == "botshare_openarm_v2"
+                    && a == "arm_profile_link"
+                    && matches!(b, "openarm_left_base_link" | "openarm_right_base_link")
+                {
+                    MOUNT_GAP_M - collision_geometry::gjk::EPA_TOL
+                } else {
+                    NEVER_TOUCHING_LEAST_M
+                };
+                println!("{id} {a} - {b}: least {least:.7} m");
+                (least < required)
+                    .then(|| format!("{a} - {b} at {least:.10} m, expected {required} m"))
             })
             .collect();
         assert!(
             nearer.is_empty(),
-            "{id}: pairs nearer than {NEVER_TOUCHING_LEAST_M} m: {nearer:#?}"
+            "{id}: pairs below their minimum clearance: {nearer:#?}"
         );
     }
 }
 
-// The pairs each model's SRDF disables as never touching stay NEVER_TOUCHING_LEAST_M or
-// farther apart over the grid of the joints between each pair's two bodies within their
-// limits.
+// Check each pair over the grid of the joints between its two bodies.
 #[test]
 fn the_pairs_disabled_as_never_touching_stay_apart_within_the_joint_limits() {
     check_every_model(NeverTouchingPairsStayApart);
+}
+
+#[test]
+fn a_misplaced_wheel_reports_the_base_geometry_error() {
+    let id = "botshare_openarm_v2";
+    let description = fixture::edited(
+        id,
+        |urdf| urdf.replacen(r#"xyz="0 0.200 0""#, r#"xyz="0 0.210 0""#, 1),
+        str::to_owned,
+    )
+    .unwrap();
+    let reason = description.differential_base().unwrap_err();
+    assert!(matches!(
+        reason,
+        robot_description::NoDifferentialBase::AxleOffOrigin { .. }
+    ));
+    let meshes = fixture::meshes(id);
+    let error = self_collision_model::SelfCollisionModel::<7, 2>::from_description(
+        &description,
+        meshes.path().to_str().unwrap(),
+    )
+    .err()
+    .expect("a wheel off center is refused")
+    .to_string();
+    assert!(error.contains(&reason.to_string()), "{error}");
+}
+
+#[test]
+fn only_the_carriage_and_its_descendants_move_with_the_lift() {
+    let id = "botshare_openarm_v2";
+    let description = description(id);
+    let tree = chain_kinematics::Tree::from_robot(description.robot()).unwrap();
+    let lift = description.lift().unwrap().unwrap();
+    let joint = tree.joint_index(&lift.joint).unwrap();
+    let home = posture::<7, 2>(&description, states::HOME);
+    let mut model = model(id);
+    let initial = model
+        .pieces_in_root(&home)
+        .unwrap()
+        .into_iter()
+        .map(|(name, pieces)| (name.to_owned(), *pieces[0].pose()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for height in [0.175, 0.350, 0.0] {
+        model.set_lift_position(height).unwrap();
+        for (name, pieces) in model.pieces_in_root(&home).unwrap() {
+            let mut expected = initial[name];
+            if tree
+                .path_to(tree.link_index(name).unwrap())
+                .contains(&joint)
+            {
+                expected.translation.z += height;
+            }
+            for piece in pieces {
+                let error = piece.pose().to_homogeneous() - expected.to_homogeneous();
+                assert!(error.norm() < 1e-12, "{name} at {height} m: {error}");
+            }
+        }
+    }
+    assert!(matches!(
+        model.set_lift_position(f64::NAN),
+        Err(self_collision_model::CollisionError::NonFinite)
+    ));
+    assert!(matches!(
+        fixture::openarm::model().set_lift_position(0.1),
+        Err(self_collision_model::CollisionError::NoLift)
+    ));
 }

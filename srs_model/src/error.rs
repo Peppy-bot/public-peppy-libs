@@ -1,6 +1,6 @@
 //! The crate's error type.
 
-/// A failure building an SRS arm / FK model from a URDF.
+/// A failure building an SRS arm from a URDF or placing its base.
 /// [`UrdfRead`](Self::UrdfRead) is a missing or unreadable file;
 /// [`NotSrsArm`](Self::NotSrsArm) is a chain that parsed but is not a clean 7-DOF
 /// SRS arm; other opaque parse/model failures use the [`Model`](Self::Model)
@@ -20,8 +20,7 @@ pub enum SrsError {
     #[error("{0}")]
     NotSrsArm(String),
 
-    /// The URDF parsed but is otherwise unusable (parse failure, a missing link,
-    /// or non-SRS geometry). Carries the underlying reason.
+    /// A parse error, missing link, incompatible geometry or invalid mount position.
     #[error("{0}")]
     Model(String),
 

@@ -19,8 +19,8 @@
 //!
 //! Frames: FK and IK work in the **arm base frame** (the arm's own mounting link).
 //! Gravity / Coriolis compute in the **root frame**, the frame of the URDF's root
-//! link, with gravity along its -Z. The fixed root <-> base mount transform
-//! relating the two is captured at load (see [`Arm::base_from_root`]).
+//! link, with gravity along its -Z. [`Arm::set_mount_position`] updates
+//! [`Arm::base_from_root`] for an arm on a movable mount.
 //!
 //! Robot-agnostic: geometry, joint limits and inertials are all derived from
 //! whatever URDF the caller passes, and a non-SRS chain is rejected with `Err`.

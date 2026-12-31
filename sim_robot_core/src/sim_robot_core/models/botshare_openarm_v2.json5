@@ -1,0 +1,29 @@
+// The base carries botshare_base's Gemini 336L and RPLIDAR S3.
+// The carriage carries the ZED Mini from openarm_v2's chest and the arms
+// carry its wrist cameras. Each sensor uses its original stream settings.
+{
+  cameras: {
+    base_camera: {
+      fovy_deg: 65.0,
+      color: { width: 640, height: 400 },
+      depth: { width: 640, height: 400 },
+      fps: 15,
+    },
+    head_camera: {
+      fovy_deg: 52.0,
+      color: { width: 1280, height: 720 },
+      depth: { width: 640, height: 360 },
+      fps: 15,
+    },
+    wrist_left: { fovy_deg: 66.0, color: { width: 960, height: 600 }, fps: 15 },
+    wrist_right: { fovy_deg: 66.0, color: { width: 960, height: 600 }, fps: 15 },
+  },
+  lidars: {
+    lidar: {
+      min_angle_rad: -3.141592653589793,
+      angle_increment_rad: 0.001939853444637106,
+      rays: 3240,
+      scan_rate_hz: 10,
+    },
+  },
+}

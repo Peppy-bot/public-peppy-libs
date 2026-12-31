@@ -4,22 +4,29 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chain_kinematics::Joint;
+use crate::nalgebra::Isometry3;
+use chain_kinematics::{Joint, JointKind};
 use collision_geometry::GeometryError;
-use collision_geometry::fit::{fit_fixed_link, fit_pieces};
+use collision_geometry::fit::fit_pieces;
 use collision_geometry::gjk::Hull;
 use collision_geometry::urdf_collision::UrdfCollisions;
-use robot_description::{Finger, FingerSpan};
+use robot_description::{DifferentialBase, Finger, FingerSpan, Lift, NoDifferentialBase};
 
 use crate::BuildError;
 
-/// Convex-hull pieces for every collision body: bodies fixed to the root (in
-/// the root frame), chain links (in link frame, with any *fixed* collision-bearing child
+/// A body outside the arm chains, in the root frame at lift position zero.
+pub(crate) struct Support {
+    pub name: String,
+    pub hulls: Vec<Hull>,
+    pub lifted: bool,
+}
+
+/// Convex-hull pieces for every collision body: supports, chain links (in link frame, with any *fixed* collision-bearing child
 /// baked in), and the fingers, each fit as its own body in its finger-link frame
 /// and placed live from its chain's opening. A body has one piece per collision
 /// element of its links.
 pub(crate) struct FittedBodies {
-    pub fixed: Vec<(String, Vec<Hull>)>,
+    pub supports: Vec<Support>,
     pub links: HashMap<String, Vec<Hull>>,
     pub fingers: Vec<FittedFinger>,
 }
@@ -38,14 +45,14 @@ pub(crate) struct FittedFinger {
 }
 
 /// Fit all collision bodies. `chains` are the moving-link names per chain (from
-/// FK); every other collision-bearing link must be fixed to the root or an attached
-/// child of a chain link, anything else is an error rather than a silently
-/// unmodeled body. A child on a movable joint is a finger, which `fingers` must name
-/// with its closed and open positions.
+/// FK). Every other collision body belongs to a support, a fixed child or a
+/// finger whose closed and open positions come from the description.
 pub(crate) fn fit_bodies(
     urdf: &UrdfCollisions,
     chains: &[Vec<String>],
     fingers: &[&Finger],
+    lift: Option<&Lift>,
+    base: Result<&DifferentialBase, &NoDifferentialBase>,
     meshes_dir: &str,
 ) -> Result<FittedBodies, BuildError> {
     let chain_set: HashSet<&str> = chains.iter().flatten().map(String::as_str).collect();
@@ -111,23 +118,52 @@ pub(crate) fn fit_bodies(
         });
     }
 
-    let mut fixed = Vec::new();
+    let mut supports = Vec::new();
     for name in urdf.collision_link_names() {
         if chain_set.contains(name.as_str()) || attached.contains(&name) {
             continue;
         }
-        let hulls = fit_fixed_link(urdf, &name, meshes_dir)
-            .map_err(|error| match error {
-                GeometryError::NotFixedToTheRoot { .. } => BuildError::Geometry(format!(
-                    "collision link '{name}' is neither a chain link, an attached child, nor fixed to the root: {error}"
-                )),
-                fit => BuildError::Fit(fit),
-            })?;
-        fixed.push((name, hulls));
+        let mut pose = Isometry3::identity();
+        let mut lifted = false;
+        let mut link = name.as_str();
+        while let Some((joint, parent)) = urdf.parent_of(link) {
+            // A validated wheel is a cylinder centered on its axle at every turn.
+            if lift.is_some_and(|lift| joint.name == lift.joint) {
+                lifted = true;
+            } else if joint.placement.kind.is_movable()
+                && !base.is_ok_and(|base| {
+                    joint.name == base.left.joint || joint.name == base.right.joint
+                })
+            {
+                if let (JointKind::Continuous { .. }, Err(reason)) = (joint.placement.kind, base) {
+                    return Err(BuildError::Geometry(format!(
+                        "collision link '{name}' on joint '{}': {reason}",
+                        joint.name
+                    )));
+                }
+                return Err(BuildError::Geometry(format!(
+                    "collision link '{name}' is neither a chain link, an attached child, nor fixed to the root: unsupported joint '{}'",
+                    joint.name
+                )));
+            }
+            pose = joint.pose_at(0.0) * pose;
+            link = parent;
+        }
+        let mut surfaces = urdf
+            .link_surfaces(&name, meshes_dir)
+            .map_err(GeometryError::from)?;
+        for point in surfaces.iter_mut().flatten() {
+            *point = pose * *point;
+        }
+        supports.push(Support {
+            hulls: fit_pieces(&name, &surfaces)?,
+            name,
+            lifted,
+        });
     }
 
     Ok(FittedBodies {
-        fixed,
+        supports,
         links,
         fingers: fitted_fingers,
     })

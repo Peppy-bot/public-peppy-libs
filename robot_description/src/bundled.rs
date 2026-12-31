@@ -16,6 +16,7 @@ pub struct Model {
     srdf: &'static str,
     capabilities: &'static str,
     digest: &'static str,
+    /// Each collision mesh by its file name.
     #[cfg(feature = "meshes")]
     meshes: &'static [(&'static str, &'static [u8])],
 }
@@ -116,8 +117,7 @@ impl Model {
         })
     }
 
-    /// The model's description. Panics only if a bundled file is malformed, which this
-    /// crate's tests rule out.
+    /// The description parsed from this model's bundled URDF and SRDF.
     pub fn description(&self) -> RobotDescription {
         RobotDescription::parse(self.urdf, self.srdf)
             .unwrap_or_else(|error| panic!("the bundled description of {}: {error}", self.id))
@@ -249,8 +249,20 @@ mod tests {
     fn the_models_with_arms_are_every_model_but_the_armless_base() {
         let all: Vec<&str> = models().map(Model::id).collect();
         let with_arms: Vec<&str> = models_with_arms().map(Model::id).collect();
-        assert_eq!(all, ["botshare_base", "openarm_v1", "openarm_v2", "so101"]);
-        assert_eq!(with_arms, ["openarm_v1", "openarm_v2", "so101"]);
+        assert_eq!(
+            all,
+            [
+                "botshare_base",
+                "botshare_openarm_v2",
+                "openarm_v1",
+                "openarm_v2",
+                "so101"
+            ]
+        );
+        assert_eq!(
+            with_arms,
+            ["botshare_openarm_v2", "openarm_v1", "openarm_v2", "so101"]
+        );
     }
 
     #[test]
@@ -448,6 +460,17 @@ mod tests {
                 .collect();
             let held: BTreeSet<&str> = bundled.meshes().iter().map(|(name, _)| *name).collect();
             assert_eq!(held, named, "{}", bundled.id());
+        }
+    }
+
+    #[cfg(feature = "meshes")]
+    #[test]
+    fn the_platform_uses_openarm_v2s_arm_and_gripper_meshes() {
+        let platform = model("botshare_openarm_v2").expect("bundled platform");
+        let arm = model("openarm_v2").expect("bundled arms");
+        assert!(!platform.meshes().is_empty());
+        for mesh in platform.meshes() {
+            assert!(arm.meshes().contains(mesh), "{}", mesh.0);
         }
     }
 }

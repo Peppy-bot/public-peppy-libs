@@ -39,7 +39,9 @@ pub struct ChainSpec<'a> {
 #[derive(Debug, Clone)]
 pub struct Chain<const N: usize> {
     tree: Tree,
-    /// Joint indices from the URDF root down to the tip, in order.
+    /// Joint indices from the URDF root to the base.
+    mount: Vec<usize>,
+    /// Joint indices from the base to the tip.
     path: Vec<usize>,
     /// Where each actuated joint sits in `path`.
     actuated: [usize; N],
@@ -56,6 +58,7 @@ pub struct Chain<const N: usize> {
     /// sits, counting from 0 at the base.
     rank_of: [usize; N],
     tip_link: usize,
+    base_in_root: Isometry3<f64>,
     base_from_root: Isometry3<f64>,
     axes_local: [Vector3<f64>; N],
     /// How each actuated joint moves, so the Jacobian gives a prismatic joint
@@ -88,14 +91,15 @@ impl<const N: usize> Chain<N> {
                 .link_index(name)
                 .ok_or_else(|| ChainError::NoSuchLink(name.to_string()))?,
         };
-        let path = tree.path_to(tip_link);
-        let base_path = tree.path_to(base_link);
-        if !path.starts_with(&base_path) {
-            return Err(ChainError::TipNotBelowBase {
+        let mount = tree.path_to(base_link);
+        let full_path = tree.path_to(tip_link);
+        let path = full_path
+            .strip_prefix(mount.as_slice())
+            .ok_or_else(|| ChainError::TipNotBelowBase {
                 tip: spec.tip_link.to_string(),
                 base: tree.link(base_link).name.clone(),
-            });
-        }
+            })?
+            .to_vec();
 
         let actuated = select_joints(&tree, &path, spec.joints)?;
         let axes_local =
@@ -147,15 +151,18 @@ impl<const N: usize> Chain<N> {
             driven_by[slot] = Some(i);
         }
 
-        let mut chain = Self {
+        let base_in_root = mount_pose(&tree, &mount, 0.0);
+        Ok(Self {
             tree,
+            mount,
             path,
             actuated,
             driven_by,
             proximal_order,
             rank_of,
             tip_link,
-            base_from_root: Isometry3::identity(),
+            base_in_root,
+            base_from_root: base_in_root.inverse(),
             axes_local,
             kinds,
             masses,
@@ -163,24 +170,31 @@ impl<const N: usize> Chain<N> {
             inertias_local,
             limits,
             tool: Isometry3::identity(),
-        };
-        // Every joint above the base is fixed by the `starts_with` check, so the
-        // base's root-frame pose at home is its root-frame pose always.
-        chain.base_from_root = chain.root_pose_at_home(base_link).inverse();
-        Ok(chain)
+        })
     }
 
-    /// Root-frame pose of a link on the path, at the home configuration.
-    fn root_pose_at_home(&self, link: usize) -> Isometry3<f64> {
-        let mut here = Isometry3::identity();
-        for &j in &self.path {
-            let joint = self.tree.joint(j);
-            here *= joint.pose_at(0.0);
-            if joint.child == link {
-                return here;
-            }
+    /// Place the base at the measured position of the one movable joint between
+    /// the URDF root and the base. Its position defaults to zero. Supply meters
+    /// for a prismatic joint or radians for a rotating one.
+    pub fn set_mount_position(&mut self, joint: &str, position: f64) -> Result<(), ChainError> {
+        let movable = self
+            .mount
+            .iter()
+            .map(|&index| self.tree.joint(index))
+            .filter(|j| j.placement.kind.is_movable())
+            .map(|j| j.name.as_str());
+        if !movable.eq([joint]) {
+            return Err(ChainError::NotSoleMountJoint(joint.to_owned()));
         }
-        Isometry3::identity()
+        if !position.is_finite() {
+            return Err(ChainError::NonFiniteMountPosition {
+                joint: joint.to_owned(),
+                position,
+            });
+        }
+        self.base_in_root = mount_pose(&self.tree, &self.mount, position);
+        self.base_from_root = self.base_in_root.inverse();
+        Ok(())
     }
 
     /// Mount a tool frame the URDF carries, which must sit below the tip on
@@ -221,8 +235,7 @@ impl<const N: usize> Chain<N> {
         self.tool
     }
 
-    /// The fixed `root -> base` transform resolved from the URDF. Identity when
-    /// the base is the URDF root.
+    /// The current `root -> base` transform. Identity when the base is the URDF root.
     pub fn base_from_root(&self) -> Isometry3<f64> {
         self.base_from_root
     }
@@ -234,6 +247,7 @@ impl<const N: usize> Chain<N> {
 
     /// Convert a base-frame pose back into the root frame.
     pub fn root_pose(&self, base: &Isometry3<f64>) -> Isometry3<f64> {
+        // Inverting the base transform preserves the exact rounding of SRS frame conversions.
         self.base_from_root.inverse() * base
     }
 
@@ -252,7 +266,7 @@ impl<const N: usize> Chain<N> {
     /// and the tip's are retained, which is every frame the readers below need.
     pub fn at(&self, q: &[f64; N]) -> Posed<'_, N> {
         let mut joint_in_root = [Isometry3::identity(); N];
-        let mut here = Isometry3::identity();
+        let mut here = self.base_in_root;
         for (slot, &j) in self.path.iter().enumerate() {
             let joint = self.tree.joint(j);
             // Fixed mounts, and movable joints the caller did not name, are frozen
@@ -425,8 +439,7 @@ impl<const N: usize> Posed<'_, N> {
         })
     }
 
-    /// The chain's constant `root -> base` transform, so a caller holding a
-    /// posed view does not have to keep the chain to hand as well.
+    /// The `root -> base` transform at this pose.
     pub fn base_from_root(&self) -> Isometry3<f64> {
         self.chain.base_from_root
     }
@@ -434,6 +447,12 @@ impl<const N: usize> Posed<'_, N> {
     fn to_base(&self, in_root: Isometry3<f64>) -> Isometry3<f64> {
         self.chain.base_pose(&in_root)
     }
+}
+
+fn mount_pose(tree: &Tree, mount: &[usize], position: f64) -> Isometry3<f64> {
+    mount.iter().fold(Isometry3::identity(), |pose, &index| {
+        pose * tree.joint(index).pose_at(position)
+    })
 }
 
 /// The actuated joints' position limits, or a refusal.

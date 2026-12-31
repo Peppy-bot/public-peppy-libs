@@ -33,6 +33,8 @@ pub type Joints<const N: usize, const K: usize> = [[f64; N]; K];
 enum Placement {
     /// Already in the root frame (a torso, a base, a mount); identity for the whole run.
     Fixed,
+    /// Root-frame hulls at zero, shifted by the carriage height.
+    Lift,
     /// Link `segment` of chain `chain`; placed by FK every query.
     Chain { chain: usize, segment: usize },
 }
@@ -41,7 +43,7 @@ impl Placement {
     /// The chain the body rides, none for a fixed body.
     fn chain(self) -> Option<usize> {
         match self {
-            Placement::Fixed => None,
+            Placement::Fixed | Placement::Lift => None,
             Placement::Chain { chain, .. } => Some(chain),
         }
     }
@@ -86,6 +88,14 @@ impl Body {
         match &self.finger {
             Some(f) => link_pose * f.offset(opening),
             None => link_pose,
+        }
+    }
+}
+
+fn place_carriage(bodies: &[Body], poses: &mut [Isometry3<f64>], meters: f64) {
+    for (body, pose) in bodies.iter().zip(poses) {
+        if matches!(body.placement, Placement::Lift) {
+            pose.translation.z = meters;
         }
     }
 }
@@ -259,6 +269,7 @@ pub struct DistanceGradient<'a, const N: usize, const K: usize> {
 #[derive(Clone)]
 pub struct SelfCollisionModel<const N: usize, const K: usize> {
     chains: [Chain<N>; K],
+    lift_joint: Option<String>,
     bodies: Vec<Body>,
     pairs: Vec<Pair>,
     /// Per-body root-frame pose, refreshed by [`place`](Self::place). Fixed bodies
@@ -396,7 +407,7 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
             .iter()
             .map(|spec| Chain::<N>::from_urdf(description.robot(), spec))
             .collect::<Result<_, _>>()?;
-        let chains: [Chain<N>; K] = built
+        let mut chains: [Chain<N>; K] = built
             .try_into()
             .unwrap_or_else(|_| unreachable!("one chain per spec"));
 
@@ -409,7 +420,22 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
             .collect();
 
         let parsed = UrdfCollisions::from_urdf(description.urdf())?;
-        let fitted = fit_bodies(&parsed, &names, fingers, meshes_dir)?;
+        let lift = description
+            .lift()
+            .map_err(|e| BuildError::Geometry(e.to_string()))?;
+        if let Some(lift) = &lift {
+            for chain in &mut chains {
+                chain.set_mount_position(&lift.joint, lift.lower)?;
+            }
+        }
+        let fitted = fit_bodies(
+            &parsed,
+            &names,
+            fingers,
+            lift.as_ref(),
+            description.differential_base().as_ref(),
+            meshes_dir,
+        )?;
 
         let mut bodies: Vec<Body> = Vec::new();
         let push_body = |bodies: &mut Vec<Body>, body: Body| -> Result<(), BuildError> {
@@ -422,14 +448,18 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
             Ok(())
         };
         let mut links = fitted.links;
-        for (name, hulls) in fitted.fixed {
-            let bound = BoundingSphere::of(&hulls);
+        for support in fitted.supports {
+            let bound = BoundingSphere::of(&support.hulls);
             push_body(
                 &mut bodies,
                 Body {
-                    name,
-                    local: hulls,
-                    placement: Placement::Fixed,
+                    name: support.name,
+                    local: support.hulls,
+                    placement: if support.lifted {
+                        Placement::Lift
+                    } else {
+                        Placement::Fixed
+                    },
                     bound,
                     finger: None,
                 },
@@ -474,9 +504,13 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
             )?;
         }
 
-        let poses_in_root = vec![Isometry3::identity(); bodies.len()];
+        let mut poses_in_root = vec![Isometry3::identity(); bodies.len()];
+        if let Some(lift) = &lift {
+            place_carriage(&bodies, &mut poses_in_root, lift.lower);
+        }
         Ok(Self {
             chains,
+            lift_joint: lift.map(|lift| lift.joint),
             bodies,
             pairs: Vec::new(),
             poses_in_root,
@@ -1007,6 +1041,22 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
         Ok(finger.offset(self.openings[chain]))
     }
 
+    /// Place the arms and carriage at the measured lift joint position in meters.
+    /// The model starts at the lower stop. Queries use the last measurement.
+    pub fn set_lift_position(&mut self, meters: f64) -> Result<(), CollisionError> {
+        let joint = self.lift_joint.as_deref().ok_or(CollisionError::NoLift)?;
+        if !meters.is_finite() {
+            return Err(CollisionError::NonFinite);
+        }
+        for chain in &mut self.chains {
+            chain
+                .set_mount_position(joint, meters)
+                .expect("assembly verifies the mount and the measurement is finite");
+        }
+        place_carriage(&self.bodies, &mut self.poses_in_root, meters);
+        Ok(())
+    }
+
     /// Set each chain's opening as a fraction in `[0, 1]` (0 = shut, 1 = fully open);
     /// values are clamped. Finger bodies are placed at this opening on every
     /// subsequent query, so the reported clearance follows the fingers' true
@@ -1171,7 +1221,7 @@ mod tests {
 
     /// The fixture's model built from `description`, or why it is refused.
     fn built(description: &RobotDescription) -> Result<Model, CollisionError> {
-        SelfCollisionModel::from_description(description, &meshes(MODEL))
+        SelfCollisionModel::from_description(description, meshes(MODEL).path().to_str().unwrap())
     }
 
     /// Check every analytic gradient column (both arms' joints and both opening
@@ -1376,10 +1426,12 @@ mod tests {
     // joints, is refused, naming the counts.
     #[test]
     fn rejects_a_description_of_another_shape() {
-        let one_arm =
-            SelfCollisionModel::<ARM_DOF, 1>::from_description(&description(MODEL), &meshes(MODEL))
-                .err()
-                .expect("two arms are not one");
+        let one_arm = SelfCollisionModel::<ARM_DOF, 1>::from_description(
+            &description(MODEL),
+            meshes(MODEL).path().to_str().unwrap(),
+        )
+        .err()
+        .expect("two arms are not one");
         assert!(
             matches!(
                 &one_arm,
@@ -1390,9 +1442,12 @@ mod tests {
             ),
             "{one_arm}"
         );
-        let six = SelfCollisionModel::<6, 2>::from_description(&description(MODEL), &meshes(MODEL))
-            .err()
-            .expect("seven joints are not six");
+        let six = SelfCollisionModel::<6, 2>::from_description(
+            &description(MODEL),
+            meshes(MODEL).path().to_str().unwrap(),
+        )
+        .err()
+        .expect("seven joints are not six");
         assert!(
             matches!(&six, CollisionError::Build(BuildError::ArmJoints { arm, expected: 6, found: 7 }) if arm == "left_arm"),
             "{six}"
@@ -1439,9 +1494,13 @@ mod tests {
             .collect();
         let refused = |fingers: &[Finger]| {
             let fingers: Vec<&Finger> = fingers.iter().collect();
-            Model::assembled_with_fingers(&description, &meshes(MODEL), &fingers)
-                .err()
-                .expect("the fingers are refused")
+            Model::assembled_with_fingers(
+                &description,
+                meshes(MODEL).path().to_str().unwrap(),
+                &fingers,
+            )
+            .err()
+            .expect("the fingers are refused")
         };
         let e = refused(&all[..3]);
         assert!(

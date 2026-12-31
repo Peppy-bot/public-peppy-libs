@@ -1,7 +1,7 @@
 //! What can go wrong building a chain. Each variant names the thing the caller
 //! got wrong, so a message is actionable without reading this crate.
 
-/// A chain could not be built from the URDF and spec given.
+/// A failure building a chain or placing its base.
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
     #[error("URDF has no link named '{0}'")]
@@ -10,6 +10,10 @@ pub enum ChainError {
     TipNotBelowBase { tip: String, base: String },
     #[error("joint '{0}' is not on the path from the base to the tip")]
     JointNotOnPath(String),
+    #[error("expected '{0}' to be the only movable joint between the root and the chain base")]
+    NotSoleMountJoint(String),
+    #[error("mount joint '{joint}' requires a finite position, got {position}")]
+    NonFiniteMountPosition { joint: String, position: f64 },
     #[error("joint '{0}' is fixed, so it cannot be actuated")]
     JointDoesNotMove(String),
     #[error("joint '{0}' is named twice; each entry of `q` drives one joint")]
