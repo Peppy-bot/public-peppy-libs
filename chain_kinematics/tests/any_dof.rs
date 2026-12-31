@@ -6,11 +6,11 @@
 //! is seven with a two-finger gripper past the wrist. Neither is special-cased.
 
 use chain_kinematics::nalgebra::{
-    Isometry3, SVector, Translation3, Unit, UnitQuaternion, Vector3, Vector6,
+    Isometry3, Point3, SVector, Translation3, Unit, UnitQuaternion, Vector3, Vector6,
 };
 use chain_kinematics::{
-    Chain, ChainSpec, DEFAULT_DLS_LAMBDA, EeCaps, JointSelection, StepLimits, all_within,
-    damped_pseudo_inverse, pose_miss, rate_step, rate_step_toward,
+    Chain, ChainError, ChainSpec, DEFAULT_DLS_LAMBDA, EeCaps, JointSelection, StepLimits,
+    all_within, damped_pseudo_inverse, pose_miss, rate_step, rate_step_toward,
 };
 use hegel::TestCase;
 use hegel::generators as gs;
@@ -87,6 +87,85 @@ fn assert_jacobian_matches_finite_difference<const N: usize>(chain: &Chain<N>, q
             );
         }
     }
+}
+
+#[test]
+fn the_lift_moves_both_seven_joint_chains_in_the_root_frame() {
+    let platform = robot_description::model("botshare_openarm_v2")
+        .unwrap()
+        .description();
+    let lift = platform.lift().unwrap().unwrap();
+    let q = [0.15, 0.1, -0.48, 0.95, 0.1, 0.3, 0.2];
+    for arm in platform.arms() {
+        let spec = ChainSpec {
+            base_link: Some(&arm.base_link),
+            tip_link: &arm.grasp_link,
+            joints: JointSelection::PathOrder,
+        };
+        let mut chain = Chain::<7>::from_urdf(platform.robot(), &spec).unwrap();
+        for (i, name) in arm.joints.iter().enumerate() {
+            assert_eq!(chain.joint_name(i), name);
+        }
+        let down = chain.root_ee_pose(&q);
+        let jacobian = chain.at(&q).jacobian();
+        for height in [0.0, 0.175, 0.350] {
+            chain.set_mount_position(&lift.joint, height).unwrap();
+            let posed = chain.at(&q);
+            assert!((posed.origin_root(0).z - (1.0 + height)).abs() < 1e-12);
+            let expected = Translation3::new(0.0, 0.0, height) * down;
+            let miss = pose_miss(&chain.root_ee_pose(&q), &expected);
+            assert!(miss.position_m < 1e-12 && miss.orientation_rad < 1e-12);
+            assert!((posed.jacobian() - jacobian).norm() < 1e-12);
+            assert_jacobian_matches_finite_difference(&chain, q);
+            let point = Point3::from(expected.translation.vector);
+            let columns = posed.point_root_jacobian(&point, q.len() - 1);
+            for (i, velocity) in columns.into_iter().enumerate() {
+                let in_base = posed.base_from_root().rotation * velocity;
+                assert!((in_base - jacobian.column(i).fixed_rows::<3>(0)).norm() < 1e-12);
+            }
+        }
+        let named = ChainSpec {
+            joints: JointSelection::Named(&[&lift.joint]),
+            ..spec
+        };
+        assert!(matches!(
+            Chain::<1>::from_urdf(platform.robot(), &named),
+            Err(ChainError::JointNotOnPath(name)) if name == lift.joint
+        ));
+    }
+}
+
+#[test]
+fn the_so101_shoulder_can_turn_the_base_of_the_remaining_four_joints() {
+    let mut full = so101();
+    let [pan, rest @ ..] = common::SO101_JOINTS;
+    let spec = ChainSpec {
+        base_link: Some("shoulder_link"),
+        tip_link: "gripper_frame_link",
+        joints: JointSelection::Named(&rest),
+    };
+    let mut arm = Chain::<4>::from_urdf(SO101.robot(), &spec).unwrap();
+    let q = [0.4, 0.3, -0.2, 0.1];
+    arm.set_mount_position(pan, 0.8).unwrap();
+    let expected = full.root_ee_pose(&[0.8, q[0], q[1], q[2], q[3]]);
+    let miss = pose_miss(&arm.root_ee_pose(&q), &expected);
+    assert!(miss.position_m < 1e-12 && miss.orientation_rad < 1e-12);
+    let placed = arm.base_from_root();
+    assert!(full.set_mount_position(pan, 0.5).is_err());
+    assert!(arm.set_mount_position(rest[0], 0.5).is_err());
+    assert!(arm.set_mount_position(pan, f64::NAN).is_err());
+    assert_eq!(arm.base_from_root(), placed);
+
+    let mut elbow = Chain::<3>::from_urdf(
+        SO101.robot(),
+        &ChainSpec {
+            base_link: Some("upper_arm_link"),
+            joints: JointSelection::PathOrder,
+            ..spec
+        },
+    )
+    .unwrap();
+    assert!(elbow.set_mount_position(pan, 0.5).is_err());
 }
 
 /// The strongest check that forward kinematics and the Jacobian agree: every

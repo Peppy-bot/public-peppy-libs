@@ -42,6 +42,11 @@
 //! - [`RobotDescription::outline`]: the rectangle on the floor that holds every collision
 //!   element of the robot, each a box, a cylinder or a sphere, with every joint at zero, of
 //!   their bounds along the root link's axes ([`chain_kinematics::primitive_bounds`]).
+//! - [`RobotDescription::lift`]: the robot's [`Lift`], the SRDF group of one prismatic
+//!   joint that no arm group holds and that is no end effector's group, its joint hanging
+//!   from a link fixed to the root link and moving along +z of the root link's frame, with
+//!   the joint's limits and the group's named states ([`NamedState`]); none for a robot of no such group,
+//!   and a [`LiftError`] for a lift that breaks the rule.
 //!
 //! The reader is strict: an element or attribute of the SRDF or of a `<gazebo>` element of
 //! the URDF that it does not read, or a name the URDF lacks, is a refusal
@@ -54,12 +59,13 @@
 //! [`Mimic`]: chain_kinematics::Mimic
 //!
 //! [`model`] gives the bundled description of a robot model of this repository by its
-//! model id, the id robot_identity carries: its files, the [`Model::directory`] the build
-//! bundled them from, the [`Model::digest`] of them all and, behind the `meshes` feature,
-//! the collision meshes the URDF names, which [`write_meshes`] writes where a builder of
-//! the URDF's collision geometry reads them. [`Model::hold_digest`] refuses a description
-//! served under another digest ([`OtherDescription`]). [`models_with_arms`] gives the
-//! bundled models that have an arm.
+//! model id, the id robot_identity carries: its files, the [`Model::directory`] that holds
+//! its URDF and its SRDF, the [`Model::digest`] of them all and, behind the `meshes`
+//! feature, the collision meshes the URDF names, each from the one `meshes/` folder of
+//! `models/` that holds a file of its name, so models that name one mesh share its file,
+//! which [`write_meshes`] writes where a builder of the URDF's collision geometry reads
+//! them. [`Model::hold_digest`] refuses a description served under another digest
+//! ([`OtherDescription`]). [`models_with_arms`] gives the bundled models that have an arm.
 //!
 //! [`on_shape`] runs code compiled for the shapes of a robot's arms, its arm count and
 //! its arms' joint count, at the shape of a description's arms. [`NodeArms`] holds a
@@ -73,12 +79,16 @@ mod arms;
 mod base;
 mod bundled;
 mod capabilities;
+mod collision_meshes;
 mod description;
 #[cfg(all(test, feature = "meshes"))]
 mod digest;
 mod driven;
 mod error;
 mod gazebo;
+mod lift;
+#[cfg(test)]
+mod mesh_sources;
 mod shape;
 mod srdf;
 mod transforms;
@@ -93,14 +103,16 @@ pub use capabilities::{
     ArmCapability, CapabilitiesError, GripperKind, LocomotionCapabilities, LocomotionKind,
     MountKind, RobotCapabilities, SensorCapability, SensorKind, TerrainKind,
 };
+pub use collision_meshes::mesh_name;
 pub use description::{
     Arm, CameraFrame, DepthRange, DisabledPair, DisabledReason, Finger, FingerSpan, Gripper,
-    LidarFrame, LidarRange, RobotDescription, mesh_name,
+    LidarFrame, LidarRange, RobotDescription,
 };
 pub use driven::{Driven, DrivenModels, UndrivenModel};
 pub use error::{
     DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownLink, UnknownState,
 };
+pub use lift::{Lift, LiftError, NamedState};
 pub use shape::{NodeArms, OnShape, UnsupportedShape, on_shape};
 pub use transforms::{LinkTransform, LinkTransformError};
 

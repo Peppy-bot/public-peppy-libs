@@ -74,6 +74,12 @@ impl Arm {
         Ok(self)
     }
 
+    /// Place the arm base at the measured position of its single movable mount
+    /// joint. See [`Chain::set_mount_position`](chain_kinematics::Chain::set_mount_position).
+    pub fn set_mount_position(&mut self, joint: &str, position: f64) -> Result<(), SrsError> {
+        self.fk.set_mount_position(joint, position)
+    }
+
     /// The arm as a plain serial chain: what the topology-agnostic operations in
     /// [`chain_kinematics`] take. The chain carries this arm's tool frame and its
     /// limits, so a generic law run over it is run over the
@@ -239,25 +245,22 @@ impl Arm {
 
     /// Convert a root-frame pose into the arm base frame the solver uses.
     pub fn base_pose(&self, in_root: &Isometry3<f64>) -> Isometry3<f64> {
-        self.model.base_pose(in_root)
+        self.chain().base_pose(in_root)
     }
 
     /// Convert an arm-base-frame pose (e.g. FK output) back into the root frame.
     pub fn root_pose(&self, base: &Isometry3<f64>) -> Isometry3<f64> {
-        self.model.root_pose(base)
+        self.chain().root_pose(base)
     }
 
     /// The end effector's pose at `q` in the root frame.
     pub fn root_ee_pose(&self, q: &JointVec) -> Isometry3<f64> {
-        self.root_pose(&self.at(q).ee_pose())
+        self.chain().root_ee_pose(q)
     }
 
-    /// The fixed `root -> base` mount transform resolved from the URDF. It is
-    /// identity when `base_link` is the URDF root (no mount tree above it); since
-    /// gravity/Coriolis are evaluated in that frame, a caller can log/verify which
-    /// frame is in play rather than assume one.
+    /// The current `root -> base` transform. Identity when the arm starts at the URDF root.
     pub fn base_from_root(&self) -> Isometry3<f64> {
-        self.fk.base_from_root()
+        self.chain().base_from_root()
     }
 
     /// One damped resolved-rate joint step at `q` toward a root-frame task
@@ -343,6 +346,22 @@ mod tests {
 
     fn rate_arm() -> Arm {
         Arm::from_urdf_file(&urdf_path(), base("left")).expect("load fixture")
+    }
+
+    #[test]
+    fn root_base_transform_matches_mount_and_round_trips() {
+        use nalgebra::{Point3, Translation3, UnitQuaternion};
+        let arm = rate_arm();
+        let base_origin = Point3::new(0.0, 0.031, 0.698);
+        let in_base = arm.base_from_root().transform_point(&base_origin);
+        assert!(in_base.coords.norm() < 1e-6, "base origin -> {:?}", in_base);
+        let p = Isometry3::from_parts(
+            Translation3::new(0.1, -0.2, 0.6),
+            UnitQuaternion::from_euler_angles(0.3, -0.4, 0.5),
+        );
+        let back = arm.root_pose(&arm.base_pose(&p));
+        assert!((back.translation.vector - p.translation.vector).norm() < 1e-9);
+        assert!(back.rotation.angle_to(&p.rotation) < 1e-9);
     }
 
     fn ee_in_root(arm: &Arm, q: &JointVec) -> Isometry3<f64> {

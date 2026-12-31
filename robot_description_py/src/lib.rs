@@ -13,7 +13,7 @@ use robot_description::chain_kinematics::Mimic;
 use robot_description::chain_kinematics::nalgebra::Isometry3;
 use robot_description::{
     Arm, CameraFrame, DepthRange, DifferentialBase, Finger, FingerSpan, Gripper, LidarFrame,
-    LidarRange, LinkTransform, Model, RobotDescription, Wheel, states,
+    LidarRange, Lift, LinkTransform, Model, RobotDescription, Wheel, states,
 };
 
 /// A point or a set of angles, `(x, y, z)` or `(roll, pitch, yaw)`.
@@ -103,6 +103,7 @@ fn robot_description_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyJointLimits>()?;
     module.add_class::<PyDifferentialBase>()?;
     module.add_class::<PyWheel>()?;
+    module.add_class::<PyLift>()?;
     let no_differential_base = module.py().get_type::<NoDifferentialBase>();
     for (attribute, kind) in REFUSAL_KINDS {
         no_differential_base.setattr(*attribute, *kind)?;
@@ -310,6 +311,15 @@ impl PyRobotDescription {
             .differential_base()
             .map(PyDifferentialBase)
             .map_err(|refusal| no_differential_base(py, &refusal))
+    }
+
+    /// A lift moves along the root frame's +z axis. A missing lift gives
+    /// None. An invalid lift raises ValueError with the reader's message.
+    fn lift(&self) -> PyResult<Option<PyLift>> {
+        self.0
+            .lift()
+            .map(|lift| lift.map(PyLift))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     /// The transform of every fixed joint of the URDF, in the URDF's order
@@ -848,6 +858,52 @@ impl PyWheel {
 
     fn __repr__(&self) -> String {
         format!("<Wheel {}>", self.0.joint)
+    }
+}
+
+/// A lift's SRDF group, prismatic joint and URDF limits.
+#[pyclass(name = "Lift", module = "robot_description_py", frozen, eq)]
+#[derive(PartialEq)]
+struct PyLift(Lift);
+
+#[pymethods]
+impl PyLift {
+    #[getter]
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    #[getter]
+    fn joint(&self) -> &str {
+        &self.0.joint
+    }
+
+    /// The lowest position of the joint, meters.
+    #[getter]
+    fn lower(&self) -> f64 {
+        self.0.lower
+    }
+
+    /// The highest position of the joint, meters, above the lowest.
+    #[getter]
+    fn upper(&self) -> f64 {
+        self.0.upper
+    }
+
+    /// The fastest the joint moves, meters a second, above 0.
+    #[getter]
+    fn max_velocity(&self) -> f64 {
+        self.0.max_velocity
+    }
+
+    /// The largest force of the joint, newtons, above 0.
+    #[getter]
+    fn max_effort(&self) -> f64 {
+        self.0.max_effort
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<Lift {} on {}>", self.0.name, self.0.joint)
     }
 }
 

@@ -542,6 +542,25 @@ mod tests {
                 ],
             }
         );
+
+        let mobile = model("botshare_openarm_v2").unwrap().capabilities();
+        assert_eq!(mobile.arms, openarm_v2.arms);
+        assert_eq!(
+            mobile.locomotion,
+            LocomotionCapabilities {
+                carrying_payload_kg: None,
+                ..botshare.locomotion
+            }
+        );
+        assert_eq!(mobile.sensors.len(), 5);
+        for sensor in botshare.sensors.iter().chain(&openarm_v2.sensors[..2]) {
+            assert!(mobile.sensors.contains(sensor), "{sensor:?}");
+        }
+        assert!(mobile.sensors.contains(&SensorCapability {
+            name: "head_camera".to_owned(),
+            kind: SensorKind::RgbdCamera,
+            mounted_on: String::new(),
+        }));
     }
 
     #[test]

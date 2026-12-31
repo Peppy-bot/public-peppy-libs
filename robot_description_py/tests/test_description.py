@@ -308,3 +308,23 @@ def test_each_link_stands_in_the_root_link_as_the_joints_above_it_at_zero_place_
             tuple(a + b for a, b in zip(base_link.position, joint.position))
         ), joint.child
         assert link.orientation == pytest.approx(joint.orientation), joint.child
+
+
+def test_the_mobile_openarm_has_a_vertical_lift_with_the_described_limits():
+    description = model("botshare_openarm_v2").description()
+    lift = description.lift()
+    assert (lift.name, lift.joint) == ("lift", "lift_joint")
+    limits = description.joint_limits(lift.joint)
+    assert (lift.lower, lift.upper, lift.max_velocity, lift.max_effort) == (
+        limits.lower, limits.upper, limits.velocity, limits.effort,
+    )
+    assert model("openarm_v2").description().lift() is None
+
+
+def test_a_sideways_lift_names_the_joint_and_its_axis():
+    robot = model("botshare_openarm_v2")
+    urdf = ET.fromstring(robot.urdf)
+    urdf.find("joint[@name='lift_joint']/axis").set("xyz", "0 1 0")
+    description = RobotDescription.parse(ET.tostring(urdf, encoding="unicode"), robot.srdf)
+    with pytest.raises(ValueError, match=r"lift_joint moves along \[0\.0, 1\.0, 0\.0\]"):
+        description.lift()

@@ -65,9 +65,11 @@ zero misses.
 FK and IK work in the **arm base frame** (the arm's own mounting link). Gravity
 and Coriolis compute in the **root frame**, the frame of the URDF's root link,
 with gravity along its -Z.
-The fixed transform between them is captured at load from the URDF, so for
-gravity to point the right way the URDF must carry the tree from its root down
-to the mount, not just the bare arm chain.
+The URDF must include the path from the root to the arm base to orient
+gravity correctly. For an arm on a lift, call
+`arm.set_mount_position("lift_joint", height_m)?` before converting a target
+with `arm.base_pose(&target)`. The lift starts at zero and moves the base in
+the root frame. The solver uses the same seven joints at every height.
 
 Left and right are two chains in one URDF, selected by base link. The mirror is
 re-derived from the geometry, never sign-flipped.

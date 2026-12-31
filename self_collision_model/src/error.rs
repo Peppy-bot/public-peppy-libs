@@ -13,6 +13,10 @@ pub enum CollisionError {
     #[error("non-finite value in query input")]
     NonFinite,
 
+    /// The description has no lift.
+    #[error("cannot set the lift position on a robot without a lift")]
+    NoLift,
+
     /// The model has no checked pairs, so there is nothing to measure.
     #[error("no checked pairs to evaluate")]
     NoPairs,

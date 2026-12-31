@@ -1,11 +1,11 @@
 """One entry per robot model: what a robot of that model is made of, whatever
 engine stands it.
 
-A robot's limbs, base, cameras and lidars come from its description, the URDF and
+A robot's limbs, base, lift, cameras and lidars come from its description, the URDF and
 SRDF its attach goal carries, as robot_description_py reads them: each arm
 group with the joints it moves, each gripper group with where its closed and
 open states put each finger and the finger each mimic finger follows, the
-wheels of the differential base the description gives, the optical frame of
+wheels of its differential base, the lift's prismatic joint, the optical frame of
 each camera with the depths a depth camera measures, the frame of each lidar
 with the ranges it measures, and the posture the
 robot starts in, every arm at its home state and every gripper closed. The
@@ -32,7 +32,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pyjson5
-from robot_description_py import HOME, FingerSpan, Mimic, NoDifferentialBase, RobotDescription
+from robot_description_py import (
+    HOME,
+    FingerSpan,
+    Lift,
+    Mimic,
+    NoDifferentialBase,
+    RobotDescription,
+)
 from robot_description_py import model as bundled_model
 
 from sim_robot_core.cameras import (
@@ -112,10 +119,11 @@ class ModelEntry:
     cameras: tuple[CameraConfig, ...]
     lidars: tuple[LidarConfig, ...]
     # Joint name to the position the robot starts in: every arm and finger
-    # joint. A wheel starts where it stands.
+    # joint. Wheels and the lift start where they stand.
     start_posture: dict[str, float]
     # None for a robot that stands where it is placed.
     base: Base | None
+    lift: Lift | None = None
 
     @property
     def rolls(self) -> bool:
@@ -147,7 +155,8 @@ class ModelEntry:
 
     def joints(self) -> list[str]:
         """Every joint a robot of this model moves."""
-        return [*self.arm_joints(), *self.finger_joints(), *self.wheel_joints()]
+        lift = [] if self.lift is None else [self.lift.joint]
+        return [*self.arm_joints(), *self.finger_joints(), *self.wheel_joints(), *lift]
 
     def driven_parts(self, slot: str) -> dict[str, tuple[str, ...]]:
         """The arms, the grippers or the base of this model, by the slot that
@@ -236,11 +245,16 @@ def _entry_of(
     are refused naming the entry; an arm with no home state,
     a description whose wheels make no differential base, and one that names
     no arm and gives no differential base,
-    naming the model and why its wheels make no base."""
+    naming the model and why its wheels make no base. An invalid lift names
+    the model and the cause."""
     described = f"model {model}"
     arms = tuple(Arm(name=arm.name, joints=arm.joints) for arm in description.arms)
     grippers = tuple(_gripper(arm.gripper) for arm in description.arms)
     base = _base(described, description)
+    try:
+        lift = description.lift()
+    except ValueError as error:
+        raise _fail(described, str(error)) from error
     return ModelEntry(
         model=model,
         arms=arms,
@@ -249,6 +263,7 @@ def _entry_of(
         lidars=lidar_configs(source, description, sweeps),
         start_posture=_start_posture(described, description),
         base=base,
+        lift=lift,
     )
 
 

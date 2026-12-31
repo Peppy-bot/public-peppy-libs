@@ -115,7 +115,7 @@ URDF collision elements
   supporting-plane fit          one polytope per element          (collision_geometry::fit)
   fixed children                their pieces join the parent body (assemble)
   fingers                       own bodies, placed per query      (assemble)
-  fixed bodies                  root-frame pieces                 (collision_geometry::fit)
+  supports                      root-frame pieces at lift zero    (assemble)
 ```
 
 - A finger, a collision-bearing link on a movable joint off a chain link, is fit as
@@ -132,15 +132,18 @@ URDF collision elements
   model holds as no finger of that chain, on the same link, is refused
   (`FingerError`), naming the part.
 - Every collision-bearing link is accounted for. The moving-link names come from
-  walking each chain, fixed children fold into their parents, and every
-  remaining collision link must be fixed to the root or construction fails loudly.
+  walking each chain. Fixed children fold into their parents. The other
+  supports are fixed to the root or carriage, or are wheels whose cylinders
+  stay centered on their axles as they turn.
+- A lift starts at its lower stop. Call `set_lift_position(meters)` with the
+  measured joint position to place the carriage, arms and grippers. The
+  distance gradient and clearance step bound assume a stationary lift.
 
 ## Checked pairs
 
 The description decides which pairs are checked: every pair of bodies but the pairs
 whose collisions the SRDF disables (`disable_collisions`), whatever its reason
-(`Adjacent`, `Never`, `Default`, `Always` or `User`). A chain's base link is a fixed
-body, as is every link fixed to the root. The model trusts the SRDF: disabling a pair
+(`Adjacent`, `Never`, `Default`, `Always` or `User`). A chain's base link follows its mount. The model trusts the SRDF: disabling a pair
 that can in fact collide silently removes that protection, so a robot's list is a
 small, deliberate, reviewed set. `checked_pairs` lists the pairs the model checks.
 
@@ -290,11 +293,10 @@ tests/
 ```
 
 The tests read the descriptions `robot_description` bundles and the collision meshes
-of its models directory. `tests/models.rs` runs its checks on every bundled model with
+from the same bundle. `tests/models.rs` runs its checks on every bundled model with
 arms, at the shape of its self model, so a model of arms added to `robot_description`
 is tested as it lands. The visualization example writes a model's meshes with
-`robot_description`'s `meshes` feature. The model places the bodies fixed to the root
-once, in the root frame, so it models robots whose mount does not move.
+`robot_description`'s `meshes` feature.
 
 ## Testing
 

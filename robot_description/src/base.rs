@@ -16,6 +16,9 @@ const SAME: f64 = 1e-9;
 /// The axis each wheel turns about, so a positive turn rolls the base forward.
 const WHEEL_AXIS: [f64; 3] = [0.0, 1.0, 0.0];
 
+/// The vertical of the root link's frame, +z.
+pub(crate) const VERTICAL: [f64; 3] = [0.0, 0.0, 1.0];
+
 /// The two wheels of a differential base, as its description gives them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DifferentialBase {
@@ -178,7 +181,7 @@ impl RobotDescription {
 
     /// The frame of the link `link` (an index of the tree) in the root link's, where fixed
     /// joints alone join the two; none where a joint between them moves.
-    fn fixed_to_root(&self, link: usize) -> Option<Isometry3<f64>> {
+    pub(crate) fn fixed_to_root(&self, link: usize) -> Option<Isometry3<f64>> {
         let path = self.tree.path_to(link);
         let joints = path.iter().map(|&joint| self.tree.joint(joint).placement);
         joints
@@ -322,7 +325,8 @@ struct PlacedJoint<'d> {
     own_axis: Vector3<f64>,
 }
 
-fn same(a: [f64; 3], b: [f64; 3]) -> bool {
+/// Whether the lengths or the unit vectors `a` and `b` are the same, within [`SAME`].
+pub(crate) fn same(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() <= SAME)
 }
 
@@ -525,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn a_model_with_arms_gives_no_differential_base() {
+    fn so101_has_no_differential_base() {
         let arm = crate::model("so101")
             .expect("the bundled SO-101")
             .description()

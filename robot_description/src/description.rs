@@ -7,10 +7,12 @@ use std::collections::{HashMap, HashSet};
 use chain_kinematics::{JointKind, Mimic, Tree};
 use urdf_rs::{Joint, JointType, Robot};
 
+use crate::collision_meshes::{collision_mesh_paths, mesh_name};
 use crate::error::{
     DescriptionError, FingerSpanError, UnknownGroup, UnknownJoint, UnknownLink, UnknownState,
 };
 use crate::gazebo::{self, DepthSensor, LidarSensor};
+use crate::lift::LiftGroup;
 use crate::srdf::{self, Srdf};
 use crate::states;
 
@@ -286,6 +288,8 @@ pub struct RobotDescription {
     disabled_pairs: Vec<DisabledPair>,
     cameras: Vec<CameraFrame>,
     lidars: Vec<LidarFrame>,
+    /// Each group that a lift may be, in the SRDF's order.
+    pub(crate) lift_groups: Vec<LiftGroup>,
 }
 
 /// A group's state: a value for each joint of the group that moves of its own, in the
@@ -332,6 +336,7 @@ impl RobotDescription {
             .collect();
         let states = states(&semantics.states, &groups, &model)?;
         let arms = arms(&semantics, &groups, &states, &model)?;
+        let lift_groups = lift_groups(&semantics, &groups, &arms, &model);
         for joint in &semantics.passive_joints {
             model.joint("passive_joint", joint)?;
         }
@@ -364,6 +369,7 @@ impl RobotDescription {
             disabled_pairs,
             cameras,
             lidars,
+            lift_groups,
         })
     }
 
@@ -433,6 +439,18 @@ impl RobotDescription {
                 group: group.to_string(),
                 state: name.to_string(),
             })
+    }
+
+    /// Each state the SRDF gives `group`, its name and its positions as [`Self::state`]
+    /// gives them, in the SRDF's order.
+    pub(crate) fn states_of<'d>(
+        &'d self,
+        group: &'d str,
+    ) -> impl Iterator<Item = (&'d str, &'d [f64])> {
+        self.states
+            .iter()
+            .filter(move |state| state.group == group)
+            .map(|state| (state.name.as_str(), state.values.as_slice()))
     }
 
     /// The pairs of links whose collisions are disabled, each of two links with collision
@@ -560,15 +578,7 @@ impl<'a> Urdf<'a> {
 /// holds its meshes by file name ([`crate::Model::meshes`]).
 fn mesh_names(robot: &Robot) -> Result<(), DescriptionError> {
     let mut paths: HashMap<&str, &str> = HashMap::new();
-    let meshes = robot
-        .links
-        .iter()
-        .flat_map(|link| &link.collision)
-        .filter_map(|collision| match &collision.geometry {
-            urdf_rs::Geometry::Mesh { filename, .. } => Some(filename.as_str()),
-            _ => None,
-        });
-    for path in meshes {
+    for path in collision_mesh_paths(robot) {
         let name = mesh_name(path);
         match paths.insert(name, path) {
             Some(first) if first != path => {
@@ -582,12 +592,6 @@ fn mesh_names(robot: &Robot) -> Result<(), DescriptionError> {
         }
     }
     Ok(())
-}
-
-/// The file name a description holds the collision mesh at `path` by: the last part of
-/// the path.
-pub fn mesh_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn moves(joint: &Joint) -> bool {
@@ -855,6 +859,45 @@ fn arms(
                     .map(|joint| limits_of(urdf.tree_joint(joint)))
                     .collect(),
                 gripper: gripper(&end_effector.group, groups, states, urdf)?,
+            })
+        })
+        .collect()
+}
+
+/// The groups that a lift may be, in the SRDF's order: each group of whose joints one
+/// moves, a prismatic joint that no arm of `arms` holds, and that no end effector names.
+fn lift_groups(semantics: &Srdf, groups: &Groups, arms: &[Arm], urdf: &Urdf) -> Vec<LiftGroup> {
+    groups
+        .resolved
+        .iter()
+        .filter(|(group, _)| {
+            !semantics
+                .end_effectors
+                .iter()
+                .any(|end_effector| end_effector.group == group.name)
+        })
+        .filter_map(|(group, joints)| {
+            let moving: Vec<&Joint> = joints
+                .iter()
+                .copied()
+                .filter(|joint| moves(joint))
+                .collect();
+            let [joint] = moving.as_slice() else {
+                return None;
+            };
+            if arms.iter().any(|arm| arm.joints.contains(&joint.name)) {
+                return None;
+            }
+            let JointKind::Prismatic { axis } = urdf.tree_joint(joint).placement.kind else {
+                return None;
+            };
+            Some(LiftGroup {
+                name: group.name.clone(),
+                joint: urdf
+                    .tree
+                    .joint_index(&joint.name)
+                    .expect("every joint of the URDF is a joint of its tree"),
+                axis,
             })
         })
         .collect()
@@ -1304,7 +1347,7 @@ mod tests {
     // Gemini over its vendor's range; the OpenArm v2's wrist cameras and the SO-101's
     // camera give color alone.
     #[test]
-    fn of_the_bundled_cameras_the_v2_chest_camera_and_the_bases_camera_measure_depth() {
+    fn the_bundled_depth_cameras_report_their_clip_ranges() {
         let depth_cameras = |id: &str| {
             crate::model(id)
                 .expect("a bundled model")
@@ -1322,6 +1365,15 @@ mod tests {
         assert_eq!(
             depth_cameras("botshare_base"),
             [("base_camera".to_string(), 0.17, 20.0)]
+        );
+        let mut mobile = depth_cameras("botshare_openarm_v2");
+        mobile.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            mobile,
+            [
+                ("base_camera".to_string(), 0.17, 20.0),
+                ("head_camera".to_string(), 0.1, 15.0)
+            ]
         );
         for id in ["openarm_v1", "so101"] {
             assert_eq!(depth_cameras(id), [], "{id}");

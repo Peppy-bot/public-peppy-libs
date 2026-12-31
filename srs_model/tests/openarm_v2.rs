@@ -5,6 +5,7 @@
 //! the SRS concurrency checks so gravity/Coriolis feedforward evaluates.
 
 use robot_description::RobotDescription;
+use srs_model::chain_kinematics::pose_miss;
 use srs_model::nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
 use srs_model::{ARM_DOF, Arm, ArmAnglePolicy, ELBOW};
 
@@ -45,6 +46,35 @@ fn builds_v2_srs_chain_for_both_arms() {
             gravity.iter().chain(coriolis.iter()).all(|t| t.is_finite()),
             "{base}: gravity/Coriolis torques must be finite"
         );
+    }
+}
+
+#[test]
+fn both_lifted_arms_reach_the_same_grasp_in_their_base_frames_as_openarm_v2() {
+    let platform = description("botshare_openarm_v2");
+    let v2 = description("openarm_v2");
+    let lift = platform.lift().unwrap().unwrap();
+    let q = [0.2, -0.1, -0.2, 0.95, 0.25, -0.3, 0.15];
+    for (mounted, fixed) in platform.arms().iter().zip(v2.arms()) {
+        let mut arm = Arm::from_description(&platform, mounted).unwrap();
+        let reference = Arm::from_description(&v2, fixed).unwrap();
+        let grasp = reference.at(&q).ee_pose();
+        let down = arm.root_pose(&grasp);
+        for height in [0.0, 0.175, 0.350] {
+            arm.set_mount_position(&lift.joint, height).unwrap();
+            let target = Translation3::new(0.0, 0.0, height) * down;
+            let base = arm.base_pose(&target);
+            for miss in [
+                pose_miss(&base, &grasp),
+                pose_miss(&arm.root_pose(&grasp), &target),
+            ] {
+                assert!(miss.position_m < 1e-12 && miss.orientation_rad < 1e-12);
+            }
+            let solution = arm.solve_ik(&base, ArmAnglePolicy::FromSeed, &q).unwrap();
+            let miss = pose_miss(&arm.root_ee_pose(&solution.q), &target);
+            assert!(miss.position_m < 1e-6 && miss.orientation_rad < 1e-6);
+            assert!((arm.at(&q).jacobian() - reference.at(&q).jacobian()).norm() < 1e-12);
+        }
     }
 }
 

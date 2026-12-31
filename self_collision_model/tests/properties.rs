@@ -247,6 +247,41 @@ fn on_a_drawn_model<P: ModelProperty>(tc: &TestCase) {
     on_shape(description, on).unwrap_or_else(|error| panic!("{id}: {error}"));
 }
 
+/// Sample both arms and both grippers at the three lift stops. A contact
+/// outside the mechanically joined pairs must be visible to the caller.
+#[hegel::test]
+fn the_platform_reports_unlisted_contacts_and_keeps_never_pairs_clear(tc: TestCase) {
+    let &(id, ref description) = DESCRIPTIONS
+        .iter()
+        .find(|(id, _)| *id == "botshare_openarm_v2")
+        .unwrap();
+    let Robot { mut model, limits } = robot::<7, 2>(id, description);
+    let at = tc.draw(configurations(limits, 0.0));
+    model.set_gripper_openings(&at.openings);
+    let lift = description.lift().unwrap().unwrap();
+    for stop in lift.named_states.as_slice() {
+        model.set_lift_position(stop.joint_position).unwrap();
+        let placed = model.pieces_in_root(&at.joints).unwrap();
+        for pair in description
+            .disabled_pairs()
+            .iter()
+            .filter(|p| p.reason == robot_description::DisabledReason::Never)
+        {
+            let gap = placed_distance_between(&placed, &pair.link1, &pair.link2);
+            assert!(gap > 0.0, "{}: {pair:?} at {gap} m", stop.name);
+        }
+        let expected = pair_distances(&mut model, &at)
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        let nearest = model.min_distance(&at.joints).unwrap();
+        assert!(
+            (nearest.distance - expected).abs() <= DISTANCE_PRECISION_M,
+            "{}: {nearest:?}, expected {expected}",
+            stop.name
+        );
+    }
+}
+
 /// The pairs a distance query reads.
 #[derive(Debug, Clone, Copy)]
 enum Scope {

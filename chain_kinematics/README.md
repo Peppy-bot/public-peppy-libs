@@ -37,6 +37,11 @@ explicit rather than inferred:
   joint on the path that is not named is frozen at zero and folded in as a fixed
   offset, so a gripper branching off the last link does not have to be actuated.
 
+Both joint selections cover the path from `base_link` to `tip_link`. A lift
+above the base starts at zero. Call `chain.set_mount_position("lift_joint", height_m)?`
+with its measured height before posing the chain. This requires the lift to be
+the only movable joint between the URDF root and the base.
+
 `N` is checked against the URDF once, at load. After that every type is
 fixed-size and a control tick allocates nothing.
 

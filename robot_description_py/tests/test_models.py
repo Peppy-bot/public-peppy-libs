@@ -55,4 +55,4 @@ def test_the_state_names_are_the_ones_the_srdf_gives():
         for bundled in models()
         for state in ET.fromstring(bundled.srdf).findall("group_state")
     }
-    assert names == {*arm, *gripper}
+    assert names == {*arm, *gripper, "L1000", "L1175", "L1350"}

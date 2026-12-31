@@ -35,18 +35,17 @@ fn bundled(id: &str) -> &'static robot_description::Model {
 }
 
 /// The directory of the collision meshes the URDF of the model `id` names.
-pub fn meshes(id: &str) -> String {
+pub fn meshes(id: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a directory for the model's meshes");
     bundled(id)
-        .directory()
-        .join("meshes")
-        .to_str()
-        .expect("the model's directory is UTF-8")
-        .to_owned()
+        .write_meshes_to(dir.path())
+        .unwrap_or_else(|error| panic!("the meshes of {id}: {error}"));
+    dir
 }
 
 /// The self model of the model `id`, of `K` arms of `N` joints each.
 pub fn model<const N: usize, const K: usize>(id: &str) -> SelfCollisionModel<N, K> {
-    SelfCollisionModel::from_description(&description(id), &meshes(id))
+    SelfCollisionModel::from_description(&description(id), meshes(id).path().to_str().unwrap())
         .unwrap_or_else(|error| panic!("the self model of {id}: {error}"))
 }
 
@@ -83,11 +82,15 @@ pub fn arm_chain<const N: usize>(description: &RobotDescription, arm: &Arm) -> C
 /// The pieces of the chain of `arm` and of the parts it carries.
 pub fn arm_geometry<const N: usize>(
     description: &RobotDescription,
-    meshes: &str,
+    meshes: &tempfile::TempDir,
     arm: &Arm,
 ) -> ChainGeometry<N> {
-    ChainGeometry::from_urdf(description.urdf(), meshes, &chain_spec(arm))
-        .unwrap_or_else(|error| panic!("the pieces of {}: {error}", arm.name))
+    ChainGeometry::from_urdf(
+        description.urdf(),
+        meshes.path().to_str().unwrap(),
+        &chain_spec(arm),
+    )
+    .unwrap_or_else(|error| panic!("the pieces of {}: {error}", arm.name))
 }
 
 /// The links of the chain of `arm`, each the child of the joint of its index.

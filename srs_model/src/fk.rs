@@ -92,12 +92,14 @@ impl ForwardKinematics {
         self.chain.at(q)
     }
 
-    /// The fixed `root -> base` mount transform resolved from the URDF. It is
-    /// **identity** when `base_link` is the URDF root (no mount tree above it),
-    /// i.e. gravity is then computed in the base frame. Exposed so a caller can
-    /// log/verify which frame is in play rather than assume one.
-    pub fn base_from_root(&self) -> Isometry3<f64> {
-        self.chain.base_from_root()
+    pub(crate) fn set_mount_position(
+        &mut self,
+        joint: &str,
+        position: f64,
+    ) -> Result<(), SrsError> {
+        self.chain
+            .set_mount_position(joint, position)
+            .map_err(|e| SrsError::Model(e.to_string()))
     }
 }
 
