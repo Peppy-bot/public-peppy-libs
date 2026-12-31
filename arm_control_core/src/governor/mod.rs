@@ -1303,7 +1303,13 @@ mod tests {
 
         let (feeding, position) = tokio::sync::watch::channel(0.0);
         assert!(MovingMount::connect(&g, None).is_err());
-        let height = move || position.has_changed().ok().map(|_| *position.borrow());
+        let silent = crate::liveness::MountFailure::Unavailable("lift silent");
+        let height = move || {
+            position
+                .has_changed()
+                .map(|_| *position.borrow())
+                .map_err(|_| silent)
+        };
         let mount = MovingMount::connect(&g, Some(Box::new(height)))
             .unwrap()
             .unwrap();
@@ -1320,7 +1326,7 @@ mod tests {
         let lower = g.guard_at(start);
         for meters in [0.175, 0.350, 0.0] {
             feeding.send_replace(meters);
-            assert!(mount.place(&mut planners, &mut g).unwrap());
+            assert_eq!(mount.place(&mut planners, &mut g).unwrap(), None);
             for arm in PerArm::<(), ARMS>::ids() {
                 let raised = planners[arm].root_ee_pose(&home()[arm]);
                 let shift = raised.translation.vector - at_zero[arm].translation.vector;
@@ -1351,7 +1357,7 @@ mod tests {
             }
         }
         drop(feeding);
-        assert!(!mount.place(&mut planners, &mut g).unwrap());
+        assert_eq!(mount.place(&mut planners, &mut g).unwrap(), Some(silent));
         let fixed = governor_for(V2, true, MAX_JOINT_VELOCITY_RAD_S);
         assert!(MovingMount::connect(&fixed, None).unwrap().is_none());
         assert!(MovingMount::connect(&fixed, Some(mount.position)).is_err());

@@ -62,7 +62,7 @@ use control_core::stream_window::StreamWindow;
 use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 
-use crate::failure::{Failure, FailureKind, clock_went_back_failure, stale_failure};
+use crate::failure::{Failure, FailureKind, clock_went_back_failure};
 use crate::fleet::{HoldChange, HoldReader, take_goal};
 use crate::goal_queue::{Cancellable, Cancelled, GoalQueue};
 use crate::governor::{GovState, Governor, Guard, GuardAt, PathArms};
@@ -70,7 +70,7 @@ use crate::gripper_move::{
     CommandedOpening, GripperGoal, GripperMove, GripperTerminal, MeasuredOpening, end_gripper_move,
     service_gripper_move,
 };
-use crate::liveness::{Admission, Liveness};
+use crate::liveness::{Admission, Liveness, MountFailure};
 use crate::path_checks::PathChecks;
 use crate::planner::{
     self, ArmMoveRequest, Goal, Measurement, Outcome, PathGoal, PathJudgment, PlanCheck, Planner,
@@ -200,7 +200,7 @@ pub struct PathStart {
 }
 
 /// The carriage controller checks the freshness of its measurement at each read.
-pub type LiftPosition = Box<dyn Fn() -> Option<f64> + Send + Sync>;
+pub type LiftPosition = Box<dyn Fn() -> Result<f64, MountFailure> + Send + Sync>;
 
 pub(crate) struct MovingMount {
     joint: String,
@@ -227,9 +227,10 @@ impl MovingMount {
         &self,
         planners: &mut PerArm<Planner, ARMS>,
         governor: &mut Governor,
-    ) -> Result<bool, String> {
-        let Some(meters) = (self.position)() else {
-            return Ok(false);
+    ) -> Result<Option<MountFailure>, String> {
+        let meters = match (self.position)() {
+            Ok(meters) => meters,
+            Err(reason) => return Ok(Some(reason)),
         };
         for arm in PerArm::<(), ARMS>::ids() {
             planners[arm]
@@ -239,7 +240,7 @@ impl MovingMount {
         governor
             .set_lift_position(meters)
             .map_err(|e| e.to_string())?;
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -378,8 +379,10 @@ pub async fn run<S: Schedule>(
             }
             Some(request) = requests.recv() => {
                 let (mut arm_admission, at) = last_step;
-                if let Some(mount) = &mount && !mount.place(&mut planners, &mut governor)? {
-                    arm_admission = PerArm::from_fn(|_| Admission::Stale);
+                if let Some(mount) = &mount
+                    && let Some(reason) = mount.place(&mut planners, &mut governor)?
+                {
+                    arm_admission = PerArm::from_fn(|_| Admission::Blocked(reason));
                 }
                 let judgment = serve_request(
                     request,
@@ -419,36 +422,39 @@ pub async fn run<S: Schedule>(
             last_step = (PerArm::from_fn(|_| Admission::Stale), clock.monotonic());
             continue;
         };
-        let mounted = match &mount {
+        let blocked = match &mount {
             Some(mount) => mount.place(&mut planners, &mut governor)?,
-            None => true,
+            None => None,
         };
-        if !mounted {
+        if blocked.is_some() {
             for arm in PerArm::<(), ARMS>::ids() {
                 arm_liveness[arm].forget();
                 gripper_liveness[arm].forget();
             }
         }
-        wipe_streams(&channels, |slot| !mounted || slot.is_claimed());
+        wipe_streams(&channels, |slot| blocked.is_some() || slot.is_claimed());
         apply_controls(&mut governor, &mut planners, *governor_config.borrow());
         // Re-read every tick: the operator retunes this live, and the chase and
         // the governor's own clamp agree on it within the tick.
         let gripper_rate = governor.max_gripper_rate_frac_s();
 
-        let gripper_delivered = PerArm::from_fn(|arm| {
-            if mounted {
-                take_delivery(&mut channels[arm].gripper, |g| g.received)
-            } else {
-                None
-            }
-        });
-        let gripper_admission = admit_grippers(
-            &mut gripper_liveness,
-            gripper_delivered,
-            |arm| gripper_fraction(&channels[arm].gripper),
-            &mut commanded_grippers,
-            now,
-        );
+        let (gripper_delivered, gripper_admission) = if let Some(reason) = blocked {
+            (
+                PerArm::from_fn(|_| None),
+                PerArm::from_fn(|_| Admission::Blocked(reason)),
+            )
+        } else {
+            let delivered =
+                PerArm::from_fn(|arm| take_delivery(&mut channels[arm].gripper, |g| g.received));
+            let admission = admit_grippers(
+                &mut gripper_liveness,
+                delivered,
+                |arm| gripper_fraction(&channels[arm].gripper),
+                &mut commanded_grippers,
+                now,
+            );
+            (delivered, admission)
+        };
         let tick_state = TickState {
             arm_liveness: &mut arm_liveness,
             channels: &mut channels,
@@ -461,7 +467,7 @@ pub async fn run<S: Schedule>(
         };
         let arm_admission = admit_and_serve(
             tick_state,
-            mounted,
+            blocked,
             &gripper_fraction,
             |held| governor.guard_at(held),
             now,
@@ -469,13 +475,12 @@ pub async fn run<S: Schedule>(
         .await;
         for arm in PerArm::<(), ARMS>::ids() {
             let channel = &channels[arm];
-            let fresh = |admission: Admission| admission != Admission::Stale;
             channel
                 .fresh
-                .store(fresh(arm_admission[arm]), Ordering::Release);
+                .store(arm_admission[arm].live(), Ordering::Release);
             channel
                 .gripper_fresh
-                .store(fresh(gripper_admission[arm]), Ordering::Release);
+                .store(gripper_admission[arm].live(), Ordering::Release);
         }
         let arm_ticks = advance_arms(&mut channels, &mut planners, arm_admission, now).await;
         let paths = paths_of(PerArm::from_fn(|arm| arm_ticks[arm].on_path));
@@ -561,7 +566,7 @@ pub async fn run<S: Schedule>(
                 holding[arm],
                 dt,
             );
-            if arm_admission[arm] == Admission::Stale {
+            if !arm_admission[arm].live() {
                 continue;
             }
             // The contact check takes this arm's own send time: the send to
@@ -682,7 +687,7 @@ struct TickState<'a> {
 /// The arms' admissions this tick.
 async fn admit_and_serve(
     state: TickState<'_>,
-    mounted: bool,
+    blocked: Option<MountFailure>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
     guard_at: impl Fn(GovState) -> GuardAt,
     now: Instant,
@@ -697,10 +702,10 @@ async fn admit_and_serve(
         gripper_moves,
         path_checks,
     } = state;
-    let arm_admission = if mounted {
-        admit_arms(arm_liveness, channels, planners, now)
+    let arm_admission = if let Some(reason) = blocked {
+        PerArm::from_fn(|_| Admission::Blocked(reason))
     } else {
-        PerArm::from_fn(|_| Admission::Stale)
+        admit_arms(arm_liveness, channels, planners, now)
     };
     let held = last_governed(planners, commanded_grippers);
     follow_the_hold(
@@ -799,8 +804,8 @@ async fn serve_request(
             None
         }
         CoordinatorRequest::CheckArmMove { request, reply } => {
-            let plan = if arm_admission[request.arm] == Admission::Stale {
-                Err(stale_failure())
+            let plan = if let Some(failure) = arm_admission[request.arm].failure() {
+                Err(failure)
             } else {
                 planners[request.arm].check_cartesian(&request, now)
             };
@@ -848,6 +853,12 @@ fn start_requested_path(
         return None;
     }
     let path_arms = goal.path.arms.ids().to_vec();
+    for &arm in &path_arms {
+        if let Admission::Blocked(reason) = arm_admission[arm] {
+            let _ = started.send(Err(reason.into()));
+            return None;
+        }
+    }
     let measured = PerArm::from_fn(|arm| seeded_measurement(&channels[arm], arm_admission[arm]));
     match start_path(planners, goal, &measured) {
         Ok(judgment) => {
@@ -1099,7 +1110,7 @@ impl Ending<'_> {
             Self::Hold { reason, made } => m
                 .taken_before(*made)
                 .then(|| GripperTerminal::Cancelled(reason.to_string())),
-            Self::ClockWentBack => Some(GripperTerminal::ClockWentBack),
+            Self::ClockWentBack => Some(GripperTerminal::Failed(clock_went_back_failure())),
         }
     }
 }
@@ -1385,8 +1396,8 @@ async fn advance_arms(
     now: Instant,
 ) -> PerArm<planner::Tick, ARMS> {
     for arm in PerArm::<(), ARMS>::ids() {
-        if admission[arm] == Admission::Stale {
-            planners[arm].fail_path_share(stale_failure());
+        if let Some(failure) = admission[arm].failure() {
+            planners[arm].fail_path_share(failure);
         }
     }
     let mut ticks = PerArm::from_fn(|_| None);
@@ -1449,7 +1460,7 @@ fn measured_config(
 
 /// A stale arm reads as nothing to report, whatever the measurement is.
 fn live<T>(admission: Admission, read: impl FnOnce() -> Option<T>) -> Option<T> {
-    (admission != Admission::Stale).then(read).flatten()
+    admission.live().then(read).flatten()
 }
 
 /// Every limb's live measurement, as [`live`] reads it: the joint state of
@@ -1473,7 +1484,7 @@ fn live_limbs(
 /// reads it. The seed gated on every arm's first measurement, so a live
 /// arm always holds one.
 fn seeded_measurement(channels: &ArmChannels, admission: Admission) -> Measurement {
-    if admission == Admission::Stale {
+    if !admission.live() {
         return Err(Unmeasured::Stale);
     }
     Ok(channels
@@ -1678,13 +1689,13 @@ async fn tick_arm(
     // any queued goal fail here with no result, freeing the claim each holds:
     // a posture share that kept its claim would wedge its posture action for
     // good.
-    if admission == Admission::Stale {
-        planner.fail_active(stale_failure()).await;
+    if let Some(failure) = admission.failure() {
+        planner.fail_active(failure.clone()).await;
         while let Some(goal) = channels.goals.take() {
             if let Some(cause) = channels.move_slot.take_interruption() {
                 goal.interrupt(cause, Err(Unmeasured::Stale), planner).await;
             } else {
-                goal.fail(stale_failure(), planner).await;
+                goal.fail(failure.clone(), planner).await;
             }
         }
         return planner::Tick {
@@ -1751,7 +1762,7 @@ fn gripper_target(
     sent_effort: Option<PositiveFinite>,
     now: Instant,
 ) -> Option<GripperTarget> {
-    if admission == Admission::Stale {
+    if !admission.live() {
         return None;
     }
     if let Some(m) = mv {
@@ -1809,6 +1820,7 @@ fn published_velocity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::failure::stale_failure;
     use crate::goal_queue::goal_queue;
     use crate::test_support::{
         ARMS_WOULD_MEET, BOTH_HELD, HALTED_BY, OpenGuard, Refusing, active_turn, clear_hold,
@@ -3714,7 +3726,7 @@ mod tests {
         };
         let admission = admit_and_serve(
             state,
-            true,
+            None,
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
             GuardAt::disabled,
             back,

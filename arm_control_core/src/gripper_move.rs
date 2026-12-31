@@ -195,8 +195,7 @@ impl GripperReply {
         };
         let end = match terminal {
             GripperTerminal::Settled | GripperTerminal::SettleTimedOut => result(None),
-            GripperTerminal::FollowerStale => Err(stale_failure()),
-            GripperTerminal::ClockWentBack => Err(clock_went_back_failure()),
+            GripperTerminal::Failed(failure) => Err(failure),
             GripperTerminal::TravelTimedOut(timeout) => Err(travel_timeout_failure(timeout)),
             GripperTerminal::Cancelled(reason) => result(Some(reason)),
         };
@@ -227,8 +226,7 @@ impl From<GripperTerminal> for Outcome {
     fn from(terminal: GripperTerminal) -> Self {
         match terminal {
             GripperTerminal::Settled | GripperTerminal::SettleTimedOut => Self::Complete,
-            GripperTerminal::FollowerStale => Self::Failed(stale_failure()),
-            GripperTerminal::ClockWentBack => Self::Failed(clock_went_back_failure()),
+            GripperTerminal::Failed(failure) => Self::Failed(failure),
             GripperTerminal::TravelTimedOut(timeout) => {
                 Self::Failed(travel_timeout_failure(timeout))
             }
@@ -464,12 +462,8 @@ pub(crate) enum GripperTerminal {
     /// The settle timeout passed before the jaws stood still; the move
     /// completes where they stand, with `settled` false.
     SettleTimedOut,
-    /// The follower stopped reporting; the move fails with
-    /// `resource_unavailable`.
-    FollowerStale,
-    /// The backbone's clock went back; the move fails with
-    /// `resource_unavailable`.
-    ClockWentBack,
+    /// The follower, mount or clock prevents further motion.
+    Failed(Failure),
     /// The commanded travel did not end within the move's travel timeout,
     /// this long; the move fails with `timeout`.
     TravelTimedOut(Duration),
@@ -505,8 +499,8 @@ fn gripper_move_terminal(
     if let Some(reason) = cancel {
         return Some(GripperTerminal::Cancelled(reason));
     }
-    if admission == Admission::Stale {
-        return Some(GripperTerminal::FollowerStale);
+    if let Some(failure) = admission.failure() {
+        return Some(GripperTerminal::Failed(failure));
     }
     let Some(planned_end) = motion.travel_end(commanded, now) else {
         return motion
@@ -549,6 +543,7 @@ pub async fn service_gripper_move(
         match take_goal(move_slot, fleet_hold) {
             Err(cause) => goal.interrupt(cause, measured.frac).await,
             Ok(_) if admission == Admission::Stale => goal.end_on_stale_follower().await,
+            Ok(_) if let Admission::Blocked(reason) = admission => goal.fail(reason.into()).await,
             Ok(made) if mv.is_none() => {
                 *mv = Some(GripperMove {
                     motion: GripperMotion {
@@ -973,13 +968,13 @@ mod tests {
         let mut travelling = GripperMotion::new(MOVE_TARGET, MOVE_TIMEOUT, start);
         assert_eq!(
             fails(&mut travelling, free(0.94), start + ms(10)),
-            Some(GripperTerminal::FollowerStale)
+            Some(GripperTerminal::Failed(stale_failure()))
         );
         let end = Instant::now();
         let mut settling = motion_ending_at(end);
         assert_eq!(
             fails(&mut settling, free(MOVE_TARGET), end + ms(10)),
-            Some(GripperTerminal::FollowerStale)
+            Some(GripperTerminal::Failed(stale_failure()))
         );
     }
 
@@ -1119,7 +1114,7 @@ mod tests {
             Outcome::Complete
         );
         assert_eq!(
-            Outcome::from(GripperTerminal::FollowerStale),
+            Outcome::from(GripperTerminal::Failed(stale_failure())),
             Outcome::Failed(stale_failure())
         );
         assert_eq!(
