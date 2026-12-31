@@ -8,10 +8,11 @@ Pass joint measurements in meters and meters per second to
 `LiftControl::observe`. Publish the accepted measurements and the joint's
 transform with the measurement timestamp. The instance clock supplies
 the time in nanoseconds. A sample can arrive up to 0.5 s before its
-clock tick. The nearest early sample waits until the clock reaches it.
-Call `advance` before checking the other parts on each tick and publish
-any sample it returns. Samples expire 0.5 s after measurement or arrival,
-whichever comes first. Duplicate and older stamps are discarded.
+clock tick. The controller buffers up to 500 early samples, keeping
+the nearest stamps. Admission checks use the newest fresh measurement
+as soon as the clock reaches its stamp. Call `advance` on each tick and
+publish any measurement it returns. Samples expire 0.5 s after measurement
+or arrival, whichever comes first. Duplicate and older stamps are discarded.
 Use `measured` for a fresh sample and `at_rest`
 to check for an idle lift within 1 mm of its hold and moving at most
 1 mm/s.

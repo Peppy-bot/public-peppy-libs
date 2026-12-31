@@ -1039,6 +1039,7 @@ impl<P: BasePort> Base<P> {
         }
         self.apply_fleet_hold(now_ns);
         self.rest_after_an_ended_turn(now_ns);
+        self.publishers.refresh_interlock();
         if let Some(reason) = self.status.interlock() {
             self.fail_goal_now(reason, now_ns).await;
             self.bring_to_rest(now_ns);

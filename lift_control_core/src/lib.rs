@@ -6,6 +6,7 @@
 mod model;
 mod motion;
 
+use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
 use control_core::halt::HoldRefusalKind;
@@ -18,6 +19,8 @@ use motion::Plan;
 pub use motion::{LiftCommand, LiftGoalFields};
 
 const SILENCE: Duration = Duration::from_millis(500);
+// One silence window of readings at 1 kHz, even with the clock paused.
+const MAX_EARLY: usize = SILENCE.as_millis() as usize;
 const REST_VELOCITY_M_S: f64 = 0.001;
 const HOLD_TOLERANCE_M: f64 = 0.001;
 
@@ -63,6 +66,10 @@ struct Report {
 }
 
 impl Report {
+    fn due(&self, now: SystemTime) -> bool {
+        self.state.timestamp <= now && self.fresh_at(now)
+    }
+
     fn fresh_at(&self, now: SystemTime) -> bool {
         now.duration_since(self.counted_at)
             .is_ok_and(|age| age <= SILENCE)
@@ -90,7 +97,8 @@ pub struct Step {
 pub struct LiftControl {
     model: LiftModel,
     report: Option<Report>,
-    early: Option<Report>,
+    early: VecDeque<Report>,
+    unpublished: bool,
     commanded: Option<f64>,
     plan: Option<Plan>,
     clock: Rewind<i64>,
@@ -101,7 +109,8 @@ impl LiftControl {
         Self {
             model,
             report: None,
-            early: None,
+            early: VecDeque::new(),
+            unpublished: false,
             commanded: None,
             plan: None,
             clock: Rewind::new(0, 0),
@@ -113,7 +122,7 @@ impl LiftControl {
     }
 
     /// Publish the sample when this returns true. A simulator can send a
-    /// measurement before its clock tick. Keep the nearest one for advance.
+    /// measurement before its clock tick. Keep the nearest stamps for advance.
     pub fn observe(&mut self, state: LiftState, now_ns: i64) -> bool {
         let now = wire_from_ns(now_ns);
         let report = Report {
@@ -129,73 +138,93 @@ impl LiftControl {
                 .duration_since(now)
                 .is_ok_and(|ahead| ahead > SILENCE)
             || !report.fresh_at(now)
-            || self
-                .report
-                .as_ref()
-                .is_some_and(|last| state.timestamp <= last.state.timestamp)
-            || self
-                .early
-                .as_ref()
-                .is_some_and(|early| state.timestamp == early.state.timestamp)
+        {
+            return false;
+        }
+        self.promote_due(now);
+        if self
+            .report
+            .as_ref()
+            .is_some_and(|last| state.timestamp <= last.state.timestamp)
         {
             return false;
         }
         if state.timestamp > now {
-            if self
+            if let Err(index) = self
                 .early
-                .as_ref()
-                .is_none_or(|early| !early.fresh_at(now) || state.timestamp < early.state.timestamp)
+                .binary_search_by_key(&state.timestamp, |r| r.state.timestamp)
+                && index < MAX_EARLY
             {
-                self.early = Some(report);
+                if self.early.len() == MAX_EARLY {
+                    self.early.pop_back();
+                }
+                self.early.insert(index, report);
             }
             return false;
         }
-        self.accept(report, now_ns);
+        self.accept(report, now);
         true
     }
 
-    /// Call before the other parts check the lift and before tick. A buffered
-    /// sample counts from arrival and is published once its stamp is reached.
+    /// Return the newest buffered measurement for publication once. Admission
+    /// checks can already read it when the clock reaches its stamp.
     pub fn advance(&mut self, now_ns: i64) -> Option<LiftState> {
         if self.clock.observe_stamp(now_ns) {
             return None;
         }
-        let now = wire_from_ns(now_ns);
-        let report = self.early.take_if(|early| early.state.timestamp <= now)?;
-        if !report.fresh_at(now) {
-            return None;
+        self.promote_due(wire_from_ns(now_ns));
+        if std::mem::take(&mut self.unpublished) {
+            return self.measured(now_ns);
         }
-        Some(self.accept(report, now_ns))
+        None
     }
 
-    fn accept(&mut self, report: Report, now_ns: i64) -> LiftState {
-        let state = report.state;
-        self.early
-            .take_if(|early| early.state.timestamp <= state.timestamp);
-        if self.measured(now_ns).is_none() {
-            self.commanded = Some(self.limited(state.position));
+    fn promote_due(&mut self, now: SystemTime) {
+        let reached = self.early.partition_point(|r| r.state.timestamp <= now);
+        let newest = self.early.drain(..reached).rev().find(|r| r.fresh_at(now));
+        if let Some(report) = newest {
+            self.accept(report, now);
+        }
+    }
+
+    fn live_command(&self, now: SystemTime) -> Option<f64> {
+        self.report.as_ref().filter(|r| r.due(now))?;
+        self.commanded
+    }
+
+    fn accept(&mut self, report: Report, now: SystemTime) {
+        if self.live_command(now).is_none() {
+            self.commanded = Some(self.limited(report.state.position));
             if let Some(plan) = &mut self.plan {
                 plan.lost_sensing = true;
             }
         }
+        self.unpublished = report.state.timestamp > report.counted_at;
         self.report = Some(report);
-        state
     }
 
     pub fn measured(&self, now_ns: i64) -> Option<LiftState> {
-        let report = self.report.as_ref()?;
+        if now_ns < 0 {
+            return None;
+        }
         let now = wire_from_ns(now_ns);
-        (now_ns >= 0 && report.state.timestamp <= now && report.fresh_at(now))
-            .then_some(report.state)
+        self.early
+            .iter()
+            .rev()
+            .chain(self.report.iter())
+            .find(|r| r.due(now))
+            .map(|r| r.state)
     }
 
     pub fn at_rest(&self, now_ns: i64) -> bool {
         !self.active()
             && self.measured(now_ns).is_some_and(|state| {
+                // The first report after silence seeds the hold when promoted.
+                let target = self
+                    .live_command(wire_from_ns(now_ns))
+                    .unwrap_or_else(|| self.limited(state.position));
                 state.velocity.abs() <= REST_VELOCITY_M_S
-                    && self
-                        .commanded
-                        .is_some_and(|hold| (hold - state.position).abs() <= HOLD_TOLERANCE_M)
+                    && (target - state.position).abs() <= HOLD_TOLERANCE_M
             })
     }
 
@@ -205,6 +234,7 @@ impl LiftControl {
     }
 
     pub fn start(&mut self, fields: LiftGoalFields, now_ns: i64) -> Result<(), Failure> {
+        self.promote_due(wire_from_ns(now_ns));
         let plan = Plan::new(self.model.lift(), fields, self.measured(now_ns), now_ns)?;
         if self.active() {
             return Err(Failure::new(
@@ -220,7 +250,8 @@ impl LiftControl {
     /// The node also calls this for a reset between two increasing ticks.
     pub fn reset(&mut self) -> Option<End> {
         self.report = None;
-        self.early = None;
+        self.early.clear();
+        self.unpublished = false;
         self.commanded = None;
         self.clock = Rewind::new(0, 0);
         self.plan.take().map(|_| {
@@ -238,6 +269,7 @@ impl LiftControl {
                 command: None,
             };
         }
+        self.promote_due(wire_from_ns(now_ns));
         let measured = self.measured(now_ns);
         let end = self
             .plan

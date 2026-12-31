@@ -278,10 +278,48 @@ fn the_nearest_early_report_waits_for_the_clock_and_ages_from_arrival() {
     assert!(control.at_rest(TICK));
     assert_eq!(control.tick(TICK, Signal::Run).command, hold(0.1));
     assert_eq!(control.advance(TICK), None);
-    assert_eq!(control.measured(500_000_000), Some(next));
+    assert_eq!(control.measured(500_000_000), Some(sample(3 * TICK, 0.3)));
     assert_eq!(control.measured(500_000_001), None);
     assert!(!control.observe(sample(53 * TICK, 0.3), 51 * TICK));
     assert_eq!(control.advance(102 * TICK), None);
+}
+
+#[test]
+fn guards_and_goals_read_the_newest_due_report_before_publication() {
+    let mut control = standing(0.1);
+    let moving = LiftState {
+        velocity: 0.015,
+        ..sample(2 * TICK, 0.1)
+    };
+    for state in [sample(3 * TICK, 0.1), moving, sample(TICK, 0.1)] {
+        assert!(!control.observe(state, 0));
+    }
+    assert!(control.at_rest(TICK));
+    assert_eq!(control.measured(2 * TICK), Some(moving));
+    assert!(!control.at_rest(2 * TICK));
+    assert_eq!(control.advance(2 * TICK), Some(moving));
+    assert_eq!(control.advance(2 * TICK), None);
+    assert!(control.at_rest(3 * TICK));
+    let recovered = sample(60 * TICK, 0.2);
+    assert!(!control.observe(recovered, 59 * TICK));
+    assert!(!control.at_rest(59 * TICK));
+    assert!(control.at_rest(60 * TICK));
+    control.start(goal(0.3), 60 * TICK).unwrap();
+    assert_eq!(control.advance(60 * TICK), Some(recovered));
+    assert_eq!(control.advance(60 * TICK), None);
+    let first = control.tick(60 * TICK, Signal::Run);
+    assert_eq!(first.end, None);
+    assert_eq!(first.command.unwrap().position, recovered.position);
+}
+
+#[test]
+fn early_report_overflow_retains_the_nearest_stamps() {
+    let mut control = standing(0.0);
+    for stamp in (1..=501).rev() {
+        assert!(!control.observe(sample(stamp, 0.1), 0));
+    }
+    assert_eq!(control.advance(1), Some(sample(1, 0.1)));
+    assert_eq!(control.advance(501), Some(sample(500, 0.1)));
 }
 
 #[test]

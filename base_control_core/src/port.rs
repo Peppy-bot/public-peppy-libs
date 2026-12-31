@@ -77,6 +77,10 @@ pub trait BasePort: Send {
 
     fn now_ns() -> Option<i64>;
 
+    /// A backbone with other moving parts refreshes their hold on the base
+    /// before every limiter step, including steps catching up to a command.
+    fn refresh_interlock(&self) {}
+
     fn wheels(
         &mut self,
         timestamp: SystemTime,
