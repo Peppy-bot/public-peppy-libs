@@ -2,14 +2,16 @@
 //! each arm, the forward kinematics of chain_kinematics.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, SystemTime};
 
 use chain_kinematics::nalgebra::Isometry3;
 use chain_kinematics::{Chain, ChainSpec, JointSelection};
+use frame_tree::MessageError;
 use hegel::TestCase;
 use hegel::generators as gs;
 use kinematics_properties::configs;
 use robot_description::states::{CLOSED, OPEN};
-use robot_description::{Gripper, LinkTransform, RobotDescription, model};
+use robot_description::{Gripper, LinkTransform, RobotDescription, TransformsError, model};
 use urdf_rs::JointType;
 
 /// How far the transforms composed down an arm may stand from the arm's forward
@@ -169,6 +171,24 @@ fn a_bundled_model_s_transforms_are_the_contract_s(tc: TestCase) {
             );
         }
     }
+}
+
+#[test]
+fn a_moving_message_checks_its_joints_before_its_times() {
+    let model = description("openarm_v2");
+    let joint = model.arms()[0].joints[0].as_str();
+    let measured = SystemTime::UNIX_EPOCH;
+    let invalid = measured - Duration::from_nanos(1);
+    let message =
+        |position| model.moving_message_at(&HashMap::from([(joint, position)]), measured, invalid);
+    assert!(matches!(
+        message(f64::NAN),
+        Err(TransformsError::Transform(_))
+    ));
+    assert!(matches!(
+        message(0.0),
+        Err(TransformsError::Message(MessageError::StartTimestamp(_)))
+    ));
 }
 
 #[test]

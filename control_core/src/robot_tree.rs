@@ -188,6 +188,11 @@ impl<K> TargetFailure<K> {
 /// Gives each generated `FailureKind` of a member the variant of the same name of a node's own
 /// kind: `member_failure_kinds!(FailureKind { Rejected, Timeout } => a::FailureKind,
 /// b::FailureKind)`.
+///
+/// When the motion crate and the generated crate both define their own kinds, use
+/// `member_failure_kinds!(FailureKind { Rejected, Timeout } => Member { a::FailureKind,
+/// b::FailureKind })`. This declares a local `Member<T>` for the conversions and
+/// `member_kind(kind)` to get the generated kind directly.
 #[macro_export]
 macro_rules! member_failure_kinds {
     (@member $kind:ident { $($variant:ident),+ $(,)? } $member:ty) => {
@@ -198,6 +203,27 @@ macro_rules! member_failure_kinds {
                 }
             }
         }
+    };
+    (@wrapped $kind:ident { $($variant:ident),+ $(,)? } $wrapper:ident $member:ty) => {
+        impl From<$kind> for $wrapper<$member> {
+            fn from(kind: $kind) -> Self {
+                Self(match kind {
+                    $($kind::$variant => <$member>::$variant,)+
+                })
+            }
+        }
+    };
+    ($kind:ident $variants:tt => $wrapper:ident { $($member:ty),+ $(,)? }) => {
+        pub(crate) struct $wrapper<T>(pub T);
+
+        pub(crate) fn member_kind<T>(kind: $kind) -> T
+        where
+            $wrapper<T>: From<$kind>,
+        {
+            $wrapper::from(kind).0
+        }
+
+        $($crate::member_failure_kinds!(@wrapped $kind $variants $wrapper $member);)+
     };
     ($kind:ident $variants:tt => $($member:ty),+ $(,)?) => {
         $($crate::member_failure_kinds!(@member $kind $variants $member);)+
@@ -1505,7 +1531,7 @@ mod tests {
 
     /// A node's own failure kinds.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum NodeKind {
+    pub(crate) enum NodeKind {
         Rejected,
         Timeout,
     }
@@ -1536,13 +1562,25 @@ mod tests {
     }
 
     crate::member_failure_kinds!(NodeKind { Rejected, Timeout } => MemberKind);
+    crate::member_failure_kinds!(NodeKind { Rejected, Timeout } => Member { MemberKind });
 
     // A failure of the node reaches a member with the kind of the same name, and a target the
     // tree cannot place with the kind of the placement and a message that names the target, then
     // the cause; a labelled failure keeps its kind and names the label first.
     #[test]
     fn a_failure_reaches_a_member_by_the_kind_of_its_name() {
+        assert_eq!(
+            member_kind::<MemberKind>(NodeKind::Rejected),
+            MemberKind::Rejected
+        );
         let failed = TargetFailure::from(Failure::new(NodeKind::Timeout, "unsettled"));
+        let (Member(kind), message) = failed
+            .clone()
+            .for_member(|name| MemberKind::parse(name).map(Member));
+        assert_eq!(
+            (kind, message),
+            (MemberKind::Timeout, "unsettled".to_string())
+        );
         assert_eq!(
             failed.for_member(MemberKind::parse),
             (MemberKind::Timeout, "unsettled".to_string())

@@ -20,6 +20,42 @@ use thiserror::Error;
 /// Nanoseconds in a second: the resolution a period is expressed in.
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
+/// A control loop tracks both the time it reads and the instance clock's
+/// count of backward steps. A simulation may already have caught up by
+/// the next reading. A wall clock supplies only the time.
+///
+/// Once a rewind is observed it stays latched until the loop ends its
+/// active moves and creates a fresh tracker.
+pub struct Rewind<T> {
+    previous: T,
+    steps_back: u64,
+    detected: bool,
+}
+
+impl<T: Ord> Rewind<T> {
+    pub fn new(stamp: T, steps_back: u64) -> Self {
+        Self {
+            previous: stamp,
+            steps_back,
+            detected: false,
+        }
+    }
+
+    pub fn rewound(&self, steps_back: u64) -> bool {
+        self.detected || steps_back != self.steps_back
+    }
+
+    pub fn observe(&mut self, stamp: T, steps_back: u64) -> bool {
+        self.detected = self.rewound(steps_back) || stamp < self.previous;
+        self.previous = stamp;
+        self.detected
+    }
+
+    pub fn observe_stamp(&mut self, stamp: T) -> bool {
+        self.observe(stamp, self.steps_back)
+    }
+}
+
 /// A rate outside the range its caller accepts, or with no period to express.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("must be in 1..={max_hz} Hz, got {got}")]
@@ -180,6 +216,19 @@ fn cancel_poll_slice(deadline: Instant, now: Instant) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backward_wall_step_or_a_reset_between_readings_stays_latched() {
+        let mut clock = Rewind::new(10, 1);
+        assert!(!clock.observe_stamp(11));
+        assert!(!clock.observe(11, 1));
+        assert!(clock.observe_stamp(10));
+        assert!(clock.observe(12, 1));
+        let mut clock = Rewind::new(12, 1);
+        assert!(!clock.rewound(1));
+        assert!(clock.rewound(2));
+        assert!(clock.observe(13, 2));
+    }
 
     /// The sleep the cancellation tests wait on.
     const SLEEP: Duration = Duration::from_millis(100);

@@ -5,9 +5,10 @@
 //! frame with every joint at zero.
 
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 use chain_kinematics::nalgebra::Isometry3;
-use frame_tree::{FrameTransform, TransformErrorReason};
+use frame_tree::{FrameTransform, MessageError, MovingMessage, TransformErrorReason};
 
 use crate::RobotDescription;
 
@@ -28,6 +29,15 @@ pub struct LinkTransformError {
     pub parent: String,
     pub child: String,
     pub reason: TransformErrorReason,
+}
+
+/// Why a set of joint transforms makes no message.
+#[derive(Debug, thiserror::Error)]
+pub enum TransformsError {
+    #[error(transparent)]
+    Transform(#[from] LinkTransformError),
+    #[error(transparent)]
+    Message(#[from] MessageError),
 }
 
 impl LinkTransform<'_> {
@@ -85,6 +95,27 @@ impl RobotDescription {
                 Some(self.link_transform(index, joint.pose_at(position)))
             })
             .collect()
+    }
+
+    /// The moving transforms of [`Self::transforms_at`] in URDF order, measured at
+    /// `timestamp` and last started at `start_timestamp`. A refused joint names its
+    /// parent and child links before the message checks its timestamps.
+    pub fn moving_message_at(
+        &self,
+        positions: &HashMap<&str, f64>,
+        timestamp: SystemTime,
+        start_timestamp: SystemTime,
+    ) -> Result<MovingMessage, TransformsError> {
+        let transforms = self
+            .transforms_at(positions)
+            .iter()
+            .map(LinkTransform::frame_transform)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(MovingMessage::from_transforms(
+            timestamp,
+            &transforms,
+            start_timestamp,
+        )?)
     }
 
     /// Where each link stands in the root link's frame with every joint at zero, with its

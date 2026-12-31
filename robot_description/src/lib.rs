@@ -31,8 +31,9 @@
 //!   camera's, or none for a link no arm's joint moves.
 //! - [`RobotDescription::fixed_transforms`] and [`RobotDescription::transforms_at`]: where
 //!   each link stands in its parent link, a [`LinkTransform`] per joint, the fixed joints'
-//!   for the life of the robot and the moving joints' at their positions; and
-//!   [`LinkTransform::frame_transform`]: the transform as the transforms contract carries it.
+//!   for the life of the robot and the moving joints' at their positions.
+//!   [`LinkTransform::frame_transform`] gives one transform as the contract carries it.
+//!   [`RobotDescription::moving_message_at`] gives the moving joints' message.
 //! - [`RobotDescription::link_frames_at_zero`]: where each link stands in the root link's
 //!   frame with every joint at zero.
 //! - [`RobotDescription::differential_base`]: the two wheels of a differential base, the
@@ -107,7 +108,7 @@ pub use error::{
 };
 pub use lift::{Lift, LiftError, NamedState, NamedStates};
 pub use shape::{NodeArms, OnShape, UnsupportedShape, on_shape};
-pub use transforms::{LinkTransform, LinkTransformError};
+pub use transforms::{LinkTransform, LinkTransformError, TransformsError};
 
 /// The URDF crate of [`RobotDescription::robot`], so a caller uses the same version.
 pub use urdf_rs;

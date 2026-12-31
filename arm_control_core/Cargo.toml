@@ -1,0 +1,42 @@
+[package]
+name = "arm_control_core"
+version = "0.1.0"
+edition = "2024"
+description = "Motion planning, posture and gripper moves, and coordinated collision control for two arms."
+
+[workspace]
+
+[features]
+test_support = ["robot_description/meshes"]
+
+[dependencies]
+control_core = { path = "../control_core", features = ["nalgebra"] }
+frame_tree = { path = "../frame_tree" }
+robot_description = { path = "../robot_description" }
+self_collision_model = { path = "../self_collision_model" }
+srs_model = { path = "../srs_model" }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+
+[dev-dependencies]
+hegeltest = { version = "0.51", features = ["static-engine"] }
+robot_description = { path = "../robot_description", features = ["meshes"] }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.dev.package.self_collision_model]
+opt-level = 3
+
+[profile.dev.package.collision_geometry]
+opt-level = 3
+
+[profile.dev.package.srs_model]
+opt-level = 3
+
+[profile.dev.package.chain_kinematics]
+opt-level = 3
+
+[profile.dev.package.nalgebra]
+opt-level = 3
