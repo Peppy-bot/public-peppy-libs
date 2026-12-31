@@ -20,8 +20,6 @@ urdf-rs = "0.10"
 
 [build-dependencies]
 sha2 = "0.11"
-thiserror = "2"
-urdf-rs = "0.10"
 
 [dev-dependencies]
 hegeltest = { version = "0.51", features = ["static-engine"] }

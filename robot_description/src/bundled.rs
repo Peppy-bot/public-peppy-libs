@@ -75,10 +75,9 @@ impl Model {
     }
 
     /// The directory of `models/` the build bundled the model from, on the machine that
-    /// built this crate, which holds `<id>.urdf`, `<id>.srdf` and
-    /// `<id>.capabilities.json5`. A reader of the collision meshes takes them from
-    /// `Self::meshes` or `Self::write_meshes_to`, behind the
-    /// `meshes` feature, since a model's meshes may lie in another model's folder.
+    /// built this crate: `<id>.urdf`, `<id>.srdf`, `<id>.capabilities.json5` and the
+    /// collision meshes under `meshes/`, for a reader there that takes the files from
+    /// disk.
     pub fn directory(&self) -> &'static Path {
         Path::new(self.directory)
     }
@@ -446,55 +445,32 @@ mod tests {
     fn the_bundled_meshes_are_the_collision_meshes_the_urdf_names() {
         use std::collections::BTreeSet;
 
-        use crate::collision_meshes::{collision_mesh_paths, mesh_name};
+        use crate::description::mesh_name;
         for bundled in models() {
             let description = bundled.description();
-            let named: BTreeSet<&str> = collision_mesh_paths(description.robot())
-                .map(mesh_name)
+            let named: BTreeSet<&str> = description
+                .robot()
+                .links
+                .iter()
+                .flat_map(|link| &link.collision)
+                .filter_map(|collision| match &collision.geometry {
+                    urdf_rs::Geometry::Mesh { filename, .. } => Some(mesh_name(filename)),
+                    _ => None,
+                })
                 .collect();
             let held: BTreeSet<&str> = bundled.meshes().iter().map(|(name, _)| *name).collect();
             assert_eq!(held, named, "{}", bundled.id());
         }
     }
 
-    /// The meshes the bundled model `id` bundles, by name.
-    #[cfg(feature = "meshes")]
-    fn meshes_of(id: &str) -> std::collections::BTreeMap<&'static str, &'static [u8]> {
-        model(id)
-            .expect("a bundled model")
-            .meshes()
-            .iter()
-            .copied()
-            .collect()
-    }
-
-    // The platform's arm and gripper meshes are openarm_v2's, as OpenArm v1's torso pieces
-    // are: a mesh name the build bundles comes from the one folder that holds it.
     #[cfg(feature = "meshes")]
     #[test]
-    fn the_platforms_arms_and_openarm_v1s_torso_read_openarm_v2s_meshes() {
-        let openarm_v2 = meshes_of("openarm_v2");
-        let platform = meshes_of("botshare_openarm_v2");
-        assert!(
-            !platform.is_empty(),
-            "the platform's arms collide by meshes"
-        );
-        assert!(
-            platform.keys().all(|name| openarm_v2.contains_key(name)),
-            "{:?}",
-            platform.keys()
-        );
-        let torso: Vec<&str> = meshes_of("openarm_v1")
-            .into_keys()
-            .filter(|name| name.starts_with("body_link0_"))
-            .collect();
-        assert!(
-            !torso.is_empty(),
-            "OpenArm v1's torso collides by its pieces"
-        );
-        assert!(
-            torso.iter().all(|name| openarm_v2.contains_key(name)),
-            "{torso:?}"
-        );
+    fn the_platform_uses_openarm_v2s_arm_and_gripper_meshes() {
+        let platform = model("botshare_openarm_v2").expect("bundled platform");
+        let arm = model("openarm_v2").expect("bundled arms");
+        assert!(!platform.meshes().is_empty());
+        for mesh in platform.meshes() {
+            assert!(arm.meshes().contains(mesh), "{}", mesh.0);
+        }
     }
 }

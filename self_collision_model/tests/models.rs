@@ -143,6 +143,31 @@ fn the_pairs_disabled_as_never_touching_stay_apart_within_the_joint_limits() {
 }
 
 #[test]
+fn a_misplaced_wheel_reports_the_base_geometry_error() {
+    let id = "botshare_openarm_v2";
+    let description = fixture::edited(
+        id,
+        |urdf| urdf.replacen(r#"xyz="0 0.200 0""#, r#"xyz="0 0.210 0""#, 1),
+        str::to_owned,
+    )
+    .unwrap();
+    let reason = description.differential_base().unwrap_err();
+    assert!(matches!(
+        reason,
+        robot_description::NoDifferentialBase::AxleOffOrigin { .. }
+    ));
+    let meshes = fixture::meshes(id);
+    let error = self_collision_model::SelfCollisionModel::<7, 2>::from_description(
+        &description,
+        meshes.path().to_str().unwrap(),
+    )
+    .err()
+    .expect("a wheel off center is refused")
+    .to_string();
+    assert!(error.contains(&reason.to_string()), "{error}");
+}
+
+#[test]
 fn only_the_carriage_and_its_descendants_move_with_the_lift() {
     let id = "botshare_openarm_v2";
     let description = description(id);

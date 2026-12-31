@@ -5,12 +5,12 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::nalgebra::Isometry3;
-use chain_kinematics::Joint;
+use chain_kinematics::{Joint, JointKind};
 use collision_geometry::GeometryError;
 use collision_geometry::fit::fit_pieces;
 use collision_geometry::gjk::Hull;
 use collision_geometry::urdf_collision::UrdfCollisions;
-use robot_description::{DifferentialBase, Finger, FingerSpan, Lift};
+use robot_description::{DifferentialBase, Finger, FingerSpan, Lift, NoDifferentialBase};
 
 use crate::BuildError;
 
@@ -52,7 +52,7 @@ pub(crate) fn fit_bodies(
     chains: &[Vec<String>],
     fingers: &[&Finger],
     lift: Option<&Lift>,
-    base: Option<&DifferentialBase>,
+    base: Result<&DifferentialBase, &NoDifferentialBase>,
     meshes_dir: &str,
 ) -> Result<FittedBodies, BuildError> {
     let chain_set: HashSet<&str> = chains.iter().flatten().map(String::as_str).collect();
@@ -131,10 +131,16 @@ pub(crate) fn fit_bodies(
             if lift.is_some_and(|lift| joint.name == lift.joint) {
                 lifted = true;
             } else if joint.placement.kind.is_movable()
-                && !base.is_some_and(|base| {
+                && !base.is_ok_and(|base| {
                     joint.name == base.left.joint || joint.name == base.right.joint
                 })
             {
+                if let (JointKind::Continuous { .. }, Err(reason)) = (joint.placement.kind, base) {
+                    return Err(BuildError::Geometry(format!(
+                        "collision link '{name}' on joint '{}': {reason}",
+                        joint.name
+                    )));
+                }
                 return Err(BuildError::Geometry(format!(
                     "collision link '{name}' is neither a chain link, an attached child, nor fixed to the root: unsupported joint '{}'",
                     joint.name

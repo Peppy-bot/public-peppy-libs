@@ -10,13 +10,10 @@ carries.
 ## The models
 
 Each directory of `models/` is one model, named by its model id, and holds
-`<id>.urdf`, `<id>.srdf`, `<id>.capabilities.json5` and, where it holds collision meshes, those meshes
-under `meshes/`. Each collision mesh a model's URDF names comes, by its file
-name, from the one `meshes/` folder of `models/` that holds a file of that
-name, so models that name one mesh read one file: botshare_openarm_v2's arms
-and grippers and openarm_v1's torso pieces read openarm_v2's files. A mesh
-resolves by its file name alone, whatever path the URDF gives it, and the build
-fails on a name that no folder holds or that two folders hold.
+`<id>.urdf`, `<id>.srdf`, `<id>.capabilities.json5` and the collision meshes
+the URDF names under `meshes/`. The arm and gripper meshes of
+`botshare_openarm_v2` are relative symbolic links to the files in
+`openarm_v2/meshes/`.
 
 | Model id | Robot |
 |---|---|
@@ -190,12 +187,10 @@ name that is not one file's.
 
 ## Adding a robot
 
-1. Put its files in `models/<id>/`: `<id>.urdf`, `<id>.srdf`, `<id>.capabilities.json5` and, under
-   `meshes/`, the collision meshes the URDF names that no other model's
-   `meshes/` holds. A description holds its meshes by file name, so two
-   collision meshes of one file name from different paths are refused, and the
-   build fails on a name that no folder holds or that two folders hold, and on
-   a file that no model names.
+1. Put its files in `models/<id>/`: `<id>.urdf`, `<id>.srdf`,
+   `<id>.capabilities.json5` and the collision meshes the URDF names, if any,
+   under `meshes/`. A description holds its meshes by file name, so two
+   collision meshes of one file name from different paths are refused.
 2. The URDF is one tree: its links and its joints are each named once, each
    joint is revolute, continuous, prismatic or fixed and names two of its
    links, and the links hang from one root link, every other link on one
@@ -210,8 +205,8 @@ name that is not one file's.
    `ready` and `home` states; and every pair of links whose collisions it
    disables, with its reason.
 4. Build: `build.rs` bundles the model by its id with the digest of its
-   files, each of its meshes from the folder that holds it, and the crate's
-   tests hold every bundled model to the rules above, naming none of them.
+   files, and the crate's tests hold every bundled model to the rules above,
+   naming none of them.
 5. The generic suites take it with no edit when its arms are one or two of
    five, six or seven joints each, all of one joint count, the shapes
    [`on_shape`] runs at. They check [`models_with_arms`], the bundled models
@@ -260,5 +255,5 @@ meters, two sensors of one name, every name the URDF lacks, a link or a joint gi
 a joint naming a link the URDF lacks, a joint of more than one position, a link
 on two joints, joints in a loop, links on no joint beside the root, two meshes
 of one file name, a lift off the vertical, on a moving link, of a limit that is no
-range of motion or given twice, a mesh of no one folder, a model of other arms and a model
+range of motion or given twice, a model of other arms and a model
 a node's table does not list.

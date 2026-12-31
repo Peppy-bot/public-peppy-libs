@@ -82,8 +82,7 @@ struct SharedPosition {
     joint_position: f64,
 }
 
-/// A group of the SRDF that a lift may be: of the joints it holds, one moves, a prismatic
-/// joint that no arm holds, and no end effector names the group.
+/// An SRDF group with one moving joint, a prismatic joint outside the arms and grippers.
 #[derive(Clone, Debug)]
 pub(crate) struct LiftGroup {
     /// The group's name.
@@ -98,9 +97,8 @@ pub(crate) struct LiftGroup {
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum LiftError {
     #[error(
-        "the groups {first} and {second} of the SRDF are each a lift, a group of one \
-         prismatic joint that no arm group holds and that is no end effector's group, and a \
-         robot has at most one lift: keep one of them"
+        "the SRDF groups {first} and {second} each have one prismatic joint outside the \
+         arms and grippers. Keep a single lift group"
     )]
     TwoLifts { first: String, second: String },
     #[error(
@@ -160,14 +158,11 @@ pub enum LiftError {
 }
 
 impl RobotDescription {
-    /// The robot's lift: the SRDF group of one prismatic joint that no arm group holds and
-    /// that is no end effector's group, with its joint's limits as the URDF's `<limit>`
-    /// gives them and the group's states; none for a robot that has no such group. Two
-    /// such groups, a joint that hangs from a link a moving joint carries, a joint that
-    /// moves other than along +z of the root link's frame, a joint that mimics another, a
-    /// limit that is not finite, whose upper is not above its lower or whose velocity or
-    /// effort is not above 0, and two states at one position are refused, naming the group
-    /// and the cause.
+    /// The robot's lift with its URDF limits and SRDF states, or `None` if there is no
+    /// group whose only moving joint is a prismatic joint outside the arms and grippers.
+    ///
+    /// [`LiftError`] names conflicting groups, a joint that mimics another, a moving
+    /// parent, an axis off +z in the root frame, invalid limits or duplicate positions.
     pub fn lift(&self) -> Result<Option<Lift>, LiftError> {
         let group = match self.lift_groups.as_slice() {
             [] => return Ok(None),
@@ -285,11 +280,11 @@ mod tests {
   </joint>
 </robot>"#;
 
-    /// The arm on the carriage, with a group of its slide's one joint, and its gripper of
-    /// one prismatic finger.
+    /// The arm and gripper each have a separate group for their prismatic joint.
     const ARM: &str = r#"<group name="arm"><chain base_link="carriage" tip_link="grasp"/></group>
   <group name="slide"><joint name="slide_joint"/></group>
-  <group name="gripper"><joint name="finger_joint"/></group>
+  <group name="fingers"><joint name="finger_joint"/></group>
+  <group name="gripper"><group name="fingers"/></group>
   <group_state name="closed" group="gripper"><joint name="finger_joint" value="0"/></group_state>
   <group_state name="open" group="gripper"><joint name="finger_joint" value="0.04"/></group_state>
   <end_effector name="hand" parent_link="grasp" group="gripper"/>"#;
@@ -373,8 +368,6 @@ mod tests {
         assert_eq!(lift_of(unedited, ""), Ok(None));
     }
 
-    // A prismatic joint that an arm holds is no lift, though a group of it alone holds
-    // nothing else, nor is a prismatic finger, its gripper an end effector's group.
     #[test]
     fn a_prismatic_joint_of_an_arm_or_of_its_gripper_is_no_lift() {
         assert_eq!(lift_of(unedited, ARM), Ok(None));
@@ -505,9 +498,8 @@ mod tests {
         assert_eq!(
             lift_of(unedited, &twice).map_err(|error| error.to_string()),
             Err(
-                "the groups lift and lift_too of the SRDF are each a lift, a group of one \
-                 prismatic joint that no arm group holds and that is no end effector's group, \
-                 and a robot has at most one lift: keep one of them"
+                "the SRDF groups lift and lift_too each have one prismatic joint outside the \
+                 arms and grippers. Keep a single lift group"
                     .to_owned()
             )
         );

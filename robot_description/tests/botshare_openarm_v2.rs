@@ -3,7 +3,7 @@
 //! carriage.
 
 use robot_description::chain_kinematics::Tree;
-use robot_description::{Arm, DisabledReason, RobotDescription, model};
+use robot_description::{Arm, DisabledReason, NamedStates, RobotDescription, model};
 
 const PLATFORM: &str = "botshare_openarm_v2";
 
@@ -171,9 +171,7 @@ fn the_platforms_lift_names_its_three_stops_and_steps_between_them() {
         .lift()
         .expect("a lift the description gives")
         .expect("the platform's lift");
-    let named: Vec<(&str, f64)> = lift
-        .named_states
-        .as_slice()
+    let named: Vec<(&str, f64)> = NamedStates::as_slice(&lift.named_states)
         .iter()
         .map(|state| (state.name.as_str(), state.joint_position))
         .collect();

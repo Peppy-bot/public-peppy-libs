@@ -433,7 +433,7 @@ impl<const N: usize, const K: usize> SelfCollisionModel<N, K> {
             &names,
             fingers,
             lift.as_ref(),
-            description.differential_base().ok().as_ref(),
+            description.differential_base().as_ref(),
             meshes_dir,
         )?;
 
