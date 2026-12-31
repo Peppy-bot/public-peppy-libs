@@ -12,10 +12,12 @@ ends active moves. Each limb waits for a new measurement before following
 commands again.
 
 A fixed mount takes `None` for the lift feed. For a moving mount, supply
-a `LiftPosition` function that returns the measured height in meters or
-`None` when the measurement is stale. The coordinator holds both arms
-and grippers on a missing height and anchors them to fresh measurements
-when the feed resumes. Each path check uses the height at its start.
+a `LiftPosition` function that returns the measured height in meters.
+Return `Err(MountFailure::Unavailable(...))` for a missing or stale
+measurement and `Err(MountFailure::Moving(...))` for a moving mount.
+Either failure holds both arms and grippers until the mount is ready
+and the limbs report fresh measurements. Each path check uses the
+height at its start.
 
 Run `cargo test --locked --all-features` here. The `test_support` feature
 provides model and goal fixtures for node harnesses.

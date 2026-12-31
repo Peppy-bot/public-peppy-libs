@@ -21,8 +21,9 @@ The node checks the other moving parts, starts a goal with `start` and
 calls `tick` on the instance clock. The goal travels at constant speed
 within the joint limit, then waits for the measured position to settle.
 Each tick supplies the command for the driver and any goal outcome for
-the node. Success holds the target. Cancellation or failure holds the
-measured position. Silent sensing ends the move and holds the last
+the node. Success holds the target. Send `Signal::Cancel` once on a stop
+or entry into a fleet hold, even with no active goal. A stop or failure
+holds the measured position. Silent sensing ends the move and holds the last
 command at zero speed until a fresh measurement arrives.
 
 Call `reset` on a simulation reset, including one between ticks. It ends

@@ -388,6 +388,29 @@ fn cancellation_and_external_failure_drop_the_running_goal_and_hold_the_measurem
 }
 
 #[test]
+fn a_stop_after_success_holds_the_measurement_even_with_a_wide_tolerance() {
+    let mut control = standing(0.0);
+    let request = LiftGoalFields {
+        duration_s: 0.4,
+        settle_tolerance_m: 0.005,
+        ..goal(0.004)
+    };
+    control.start(request, 0).unwrap();
+    let completed = control.tick(40 * TICK, Signal::Run);
+    assert_eq!(completed.end, Some(End::Completed(0.0)));
+    assert_eq!(completed.command, hold(0.004));
+    assert!(control.observe(sample(41 * TICK, 0.001), 41 * TICK));
+    let stopped = control.tick(41 * TICK, Signal::Cancel("stop".into()));
+    assert_eq!(stopped.end, None);
+    assert_eq!(stopped.command, hold(0.001));
+    assert!(control.observe(sample(42 * TICK, 0.0012), 42 * TICK));
+    assert_eq!(
+        control.tick(42 * TICK, Signal::Run).command,
+        stopped.command
+    );
+}
+
+#[test]
 fn sensing_loss_zeros_feedforward_and_recovery_never_resumes_the_move() {
     for recovers_before_tick in [false, true] {
         let mut control = standing(0.0);

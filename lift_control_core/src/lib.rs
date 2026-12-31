@@ -271,6 +271,7 @@ impl LiftControl {
         }
         self.promote_due(wire_from_ns(now_ns));
         let measured = self.measured(now_ns);
+        let stop = matches!(signal, Signal::Cancel(_));
         let end = self
             .plan
             .as_ref()
@@ -289,14 +290,15 @@ impl LiftControl {
                 (Signal::Fail(failure), _) => Some(End::Failed(failure)),
                 (Signal::Run, Some(state)) => plan.ending(now_ns, state.position),
             });
-        if let Some(outcome) = &end {
-            let plan = self.plan.take().expect("a goal ended");
-            self.commanded = match outcome {
-                End::Completed(_) => Some(plan.target),
-                End::Cancelled { .. } | End::Failed(_) => measured
-                    .map(|s| self.limited(s.position))
-                    .or(self.commanded),
-            };
+        if matches!(end, Some(End::Completed(_))) {
+            self.commanded = self.plan.take().map(|plan| plan.target);
+        } else if stop || end.is_some() {
+            // The previous goal can have settled within tolerance while the lift
+            // is still approaching its target.
+            self.plan = None;
+            self.commanded = measured
+                .map(|s| self.limited(s.position))
+                .or(self.commanded);
         }
         let command = match &self.plan {
             Some(plan) => {
