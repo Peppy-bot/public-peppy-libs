@@ -668,8 +668,11 @@ impl<P: BasePort> Base<P> {
 
     fn report_rest(&self, now_ns: i64) {
         let measured_ns = self.epoch.as_ref().map(|epoch| epoch.last.timestamp_ns);
-        self.status
-            .set_stationary(measured_ns, self.stillness(now_ns) == Stillness::AtRest);
+        self.status.report_motion(
+            measured_ns,
+            self.stillness(now_ns) == Stillness::AtRest,
+            self.executing_since_ns.is_some(),
+        );
     }
 
     /// Whether the wheels report, as of `now_ns`: base_state's motion sensing

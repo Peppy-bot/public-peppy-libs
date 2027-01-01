@@ -366,14 +366,18 @@ fn rest_requires_a_fresh_quiet_hold() {
         1
     ));
     assert!(!control.at_rest(1));
+    assert!(control.holding(1));
     assert!(control.observe(sample(2, 0.002), 2));
     assert!(!control.at_rest(2));
+    assert!(!control.holding(2));
     assert!(control.observe(sample(3, 0.001), 3));
     assert!(control.at_rest(3));
     control.start(goal(0.01), 3).unwrap();
     assert!(!control.at_rest(3));
+    assert!(!control.holding(3));
     control.tick(3, Signal::Cancel("stop".into()));
     assert!(!control.at_rest(500_000_004));
+    assert!(!control.holding(500_000_004));
 }
 
 #[test]

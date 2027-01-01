@@ -39,9 +39,8 @@ impl BasePort for Rig {
 
     async fn wheels(&mut self, stamp: SystemTime, _: [f64; 2], _: [f64; 2]) {
         if let Self::CheckRest(status) = self {
-            let now = ns_from_wire(stamp).unwrap();
             assert_eq!(
-                status.check_held(now).unwrap_err().kind,
+                status.check_held(|| ns_from_wire(stamp)).unwrap_err().kind,
                 FailureKind::PreconditionFailed
             );
             *self = Self::Idle;
@@ -128,7 +127,7 @@ async fn a_hold_reaches_the_limiter_even_when_a_command_runs_the_steps() {
 async fn the_rest_gate_sees_new_wheel_motion_before_the_setpoint_is_sent() {
     let (mut base, goal, _) = admitted_drive().await;
     drop(goal);
-    base.status.check_for_part(&base.slot, 0).unwrap();
+    base.status.check_for_part(&base.slot, Rig::now_ns).unwrap();
     let step = base.config.step_ns;
     let wheels = WheelState::parse([0.02; 2], wire_from_ns(step), Some(step), 0).unwrap();
     base.handle(Event::Wheels(wheels)).await;

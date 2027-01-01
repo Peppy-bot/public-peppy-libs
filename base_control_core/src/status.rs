@@ -27,6 +27,7 @@ const GOAL_RUNS: &str =
 struct BaseStatusState<T> {
     wheels_report: bool,
     stationary: bool,
+    driving: bool,
     measured_ns: Option<i64>,
     interlock: Option<Failure>,
     // A hold can start and end between two steps of the limiter.
@@ -75,6 +76,7 @@ impl<T: WriterTurn> BaseStatus<T> {
                 motion_epoch: motion_epoch.max(1),
                 wheels_report: false,
                 stationary: false,
+                driving: false,
                 measured_ns: None,
                 interlock: None,
                 pending_hold: None,
@@ -179,35 +181,42 @@ impl<T: WriterTurn> BaseStatus<T> {
     }
 
     /// Check the base before planning a move that needs it to stand still.
-    pub fn check_for_part(&self, slot: &MoveSlot, now_ns: i64) -> Result<(), Failure> {
-        self.check_rest(&lock_ignoring_poison(&self.state), Some(slot), now_ns)
+    pub fn check_for_part(
+        &self,
+        slot: &MoveSlot,
+        read_clock: impl FnOnce() -> Option<i64>,
+    ) -> Result<(), Failure> {
+        self.check_rest(&lock_ignoring_poison(&self.state), Some(slot), read_clock)
     }
 
     /// A setpoint dropped during the hold counts toward stream ownership,
     /// but cannot interrupt a move that already owns the base.
-    pub fn check_held(&self, now_ns: i64) -> Result<(), Failure> {
-        self.check_rest(&lock_ignoring_poison(&self.state), None, now_ns)
+    pub fn check_held(&self, read_clock: impl FnOnce() -> Option<i64>) -> Result<(), Failure> {
+        self.check_rest(&lock_ignoring_poison(&self.state), None, read_clock)
     }
 
     fn check_rest(
         &self,
         state: &BaseStatusState<T>,
         admission: Option<&MoveSlot>,
-        now_ns: i64,
+        read_clock: impl FnOnce() -> Option<i64>,
     ) -> Result<(), Failure> {
         if let Some(refusal) = self.gate.state().refusal() {
             return Err(Failure::new(refusal.kind.into(), refusal.message));
         }
-        if !state.wheels_report
-            || !state
-                .measured_ns
-                .is_some_and(|at| crate::control::fresh_at(at, now_ns))
-        {
+        // Read the clock under the status lock so a newer wheel report
+        // cannot overtake the reading.
+        let Some(now_ns) = read_clock().filter(|&now| {
+            state.wheels_report
+                && state
+                    .measured_ns
+                    .is_some_and(|at| crate::control::fresh_at(at, now))
+        }) else {
             return Err(Failure::new(
                 FailureKind::ResourceUnavailable,
                 WHEELS_SILENT,
             ));
-        }
+        };
         if admission.is_some()
             && state
                 .setpoint
@@ -226,9 +235,13 @@ impl<T: WriterTurn> BaseStatus<T> {
     }
 
     /// Claim the hold under the lock that accepts a drive goal or writer setpoint.
-    pub fn hold_for_part(&self, slot: &MoveSlot, now_ns: i64) -> Result<(), Failure> {
+    pub fn hold_for_part(
+        &self,
+        slot: &MoveSlot,
+        read_clock: impl FnOnce() -> Option<i64>,
+    ) -> Result<(), Failure> {
         let mut state = lock_ignoring_poison(&self.state);
-        self.check_rest(&state, Some(slot), now_ns)?;
+        self.check_rest(&state, Some(slot), read_clock)?;
         state.writer_generation += 1;
         state.interlock = Some(Failure::new(
             FailureKind::PreconditionFailed,
@@ -241,14 +254,29 @@ impl<T: WriterTurn> BaseStatus<T> {
         let mut state = lock_ignoring_poison(&self.state);
         if state.interlock.is_none() && failure.is_some() {
             state.writer_generation += 1;
+            state.driving = false;
         }
         state.interlock = failure;
     }
 
-    pub(crate) fn set_stationary(&self, measured_ns: Option<i64>, stationary: bool) {
+    /// From the first executed wheel command through braking to measured rest.
+    pub fn driving(&self) -> bool {
+        lock_ignoring_poison(&self.state).driving
+    }
+
+    pub(crate) fn report_motion(
+        &self,
+        measured_ns: Option<i64>,
+        stationary: bool,
+        executing: bool,
+    ) {
         let mut state = lock_ignoring_poison(&self.state);
         state.measured_ns = measured_ns;
         state.stationary = stationary;
+        state.driving = state.wheels_report
+            && state.interlock.is_none()
+            && !stationary
+            && (executing || state.driving);
     }
 
     pub(crate) fn interlock(&self) -> Option<Failure> {
@@ -268,12 +296,14 @@ impl<T: WriterTurn> BaseStatus<T> {
         state.resting = false;
         state.measured_ns = None;
         state.stationary = false;
+        state.driving = false;
         state.invalidate_motion();
     }
 
     pub(crate) fn set_wheels_report(&self, report: bool) {
         let mut state = lock_ignoring_poison(&self.state);
         if state.wheels_report && !report {
+            state.driving = false;
             state.writer_generation += 1;
         }
         state.wheels_report = report;
@@ -331,6 +361,7 @@ impl<T: WriterTurn> BaseStatus<T> {
     /// when it came after it, takes `now_ns` as its time.
     pub(crate) fn clock_went_back(&self, now_ns: i64) {
         let mut state = lock_ignoring_poison(&self.state);
+        state.driving = false;
         state.invalidate_motion();
         if let Some(setpoint) = &mut state.setpoint {
             setpoint.clock_went_back(now_ns);
@@ -407,17 +438,17 @@ mod tests {
         let mut follower = Follower::new(status.gate().clone());
         follower.silence_ends();
         status.set_wheels_report(true);
-        status.set_stationary(Some(1), true);
+        status.report_motion(Some(1), true, false);
         let goal = status.admit(Some(1), REPORTED, &slot).unwrap();
         assert_eq!(
-            status.hold_for_part(&slot, 1).unwrap_err().kind,
+            status.hold_for_part(&slot, || Some(1)).unwrap_err().kind,
             FailureKind::PreconditionFailed
         );
         drop(goal);
-        status.check_for_part(&slot, 1).unwrap();
+        status.check_for_part(&slot, || Some(1)).unwrap();
         let queued = permit(&status, &slot);
         assert_ne!(queued, SetpointPermit::Held);
-        status.hold_for_part(&slot, 1).unwrap();
+        status.hold_for_part(&slot, || Some(1)).unwrap();
         assert_eq!(
             status.drive_state(&follower, 1, &slot).0,
             drive_link::FollowState::FollowerGoal
@@ -430,31 +461,86 @@ mod tests {
         status.set_interlock(None);
         assert!(!status.note_setpoint(at(1), queued));
         assert_eq!(
-            status.hold_for_part(&slot, 1).unwrap_err().kind,
+            status.hold_for_part(&slot, || Some(1)).unwrap_err().kind,
             FailureKind::LeaderStreaming
         );
-        status.check_held(1).unwrap();
+        status.check_held(|| Some(1)).unwrap();
+    }
+
+    #[test]
+    fn a_wheel_report_cannot_overtake_the_clock_read_for_a_part() {
+        let status = BaseStatus::new(clear_gate(), 1);
+        let slot = MoveSlot::default();
+        status.set_wheels_report(true);
+        status.report_motion(Some(10), true, false);
+        let read_clock = || {
+            // Deliver the next wheel tick between the clock read and the
+            // rest check whenever the status lock permits it.
+            let now = 10;
+            if status.state.try_lock().is_ok() {
+                status.report_motion(Some(now + 1), true, false);
+            }
+            Some(now)
+        };
+        status.check_for_part(&slot, read_clock).unwrap();
+        status.hold_for_part(&slot, read_clock).unwrap();
+        status.check_held(read_clock).unwrap();
+    }
+
+    #[test]
+    fn only_an_executed_drive_continues_through_braking() {
+        let status = BaseStatus::new(clear_gate(), 1);
+        status.set_wheels_report(true);
+        status.report_motion(Some(1), false, false);
+        assert!(!status.driving());
+        status.report_motion(Some(2), false, true);
+        assert!(status.driving());
+        let _ = status.gate().follow(FeedEvent::Change(HaltReading {
+            revision: 2,
+            halted_by: Some("operator".into()),
+        }));
+        assert!(status.remember_hold());
+        assert!(status.driving());
+        status.report_motion(Some(3), false, false);
+        assert!(status.driving());
+        status.report_motion(Some(4), true, false);
+        assert!(!status.driving());
+
+        status.report_motion(Some(5), false, true);
+        status.set_wheels_report(false);
+        assert!(!status.driving());
+        status.set_wheels_report(true);
+        status.report_motion(Some(6), false, false);
+        assert!(!status.driving());
+        status.report_motion(Some(7), false, true);
+        status.start_epoch();
+        assert!(!status.driving());
+        status.report_motion(Some(8), false, true);
+        status.clock_went_back(0);
+        assert!(!status.driving());
     }
 
     #[test]
     fn a_part_requires_fresh_wheel_rest_throughout_travel() {
         let status = BaseStatus::new(clear_gate(), 1);
         status.set_wheels_report(true);
-        status.set_stationary(Some(5), false);
+        status.report_motion(Some(5), false, false);
         assert_eq!(
-            status.check_held(5).unwrap_err().kind,
+            status.check_held(|| Some(5)).unwrap_err().kind,
             FailureKind::PreconditionFailed
         );
-        status.set_stationary(Some(5), true);
+        status.report_motion(Some(5), true, false);
         let last = 5 + crate::control::SILENT_AFTER_NS;
-        status.check_held(last).unwrap();
-        assert_eq!(
-            status.check_held(last + 1).unwrap_err().kind,
-            FailureKind::ResourceUnavailable
-        );
+        status.check_held(|| Some(last)).unwrap();
+        for now in [None, Some(4), Some(last + 1)] {
+            assert_eq!(
+                status.check_held(|| now).unwrap_err().kind,
+                FailureKind::ResourceUnavailable
+            );
+        }
         status.set_wheels_report(false);
         assert_eq!(
-            status.check_held(5).unwrap_err().kind,
+            status.check_held(|| Some(5)).unwrap_err().kind,
             FailureKind::ResourceUnavailable
         );
     }

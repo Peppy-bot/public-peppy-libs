@@ -250,20 +250,31 @@ impl LiftControl {
         }
     }
 
+    /// A stationary command and a fresh measurement within 1 mm of the hold.
+    /// Wheel acceleration can briefly shake a carriage that stays in this band.
+    pub fn holding(&self, now_ns: i64) -> bool {
+        self.held_state(now_ns).is_some()
+    }
+
     pub fn at_rest(&self, now_ns: i64) -> bool {
-        !self.active()
-            && self.measured(now_ns).is_some_and(|state| {
-                let now = wire_from_ns(now_ns);
-                let reference = match self.hold_at(state, now) {
-                    Hold::Target => self
-                        .live_command(now)
-                        .unwrap_or_else(|| self.limited(state.position)),
-                    Hold::Settled { position } => position,
-                    Hold::Settling { .. } => return false,
-                };
-                state.velocity.abs() <= REST_VELOCITY_M_S
-                    && (reference - state.position).abs() <= HOLD_TOLERANCE_M
-            })
+        self.held_state(now_ns)
+            .is_some_and(|state| state.velocity.abs() <= REST_VELOCITY_M_S)
+    }
+
+    fn held_state(&self, now_ns: i64) -> Option<LiftState> {
+        if self.active() {
+            return None;
+        }
+        let state = self.measured(now_ns)?;
+        let now = wire_from_ns(now_ns);
+        let reference = match self.hold_at(state, now) {
+            Hold::Target => self
+                .live_command(now)
+                .unwrap_or_else(|| self.limited(state.position)),
+            Hold::Settled { position } => position,
+            Hold::Settling { .. } => return None,
+        };
+        ((reference - state.position).abs() <= HOLD_TOLERANCE_M).then_some(state)
     }
 
     fn limited(&self, position: f64) -> f64 {
