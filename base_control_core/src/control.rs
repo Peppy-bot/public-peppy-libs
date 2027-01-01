@@ -33,7 +33,7 @@ use crate::port::{
 };
 use crate::reports::{PendingWheels, StateReport};
 use crate::rest::{RestWindow, Stillness};
-use crate::status::{Admitted, BaseStatus, SetpointPermit};
+use crate::status::{Admitted, BaseStatus, SetpointPermit, WheelMotion};
 use crate::streams::ns_from_wire;
 use crate::transforms;
 
@@ -668,11 +668,18 @@ impl<P: BasePort> Base<P> {
 
     fn report_rest(&self, now_ns: i64) {
         let measured_ns = self.epoch.as_ref().map(|epoch| epoch.last.timestamp_ns);
-        self.status.report_motion(
-            measured_ns,
-            self.stillness(now_ns) == Stillness::AtRest,
-            self.executing_since_ns.is_some(),
-        );
+        let motion = if self.executing_since_ns.is_some() {
+            WheelMotion::Executing
+        } else if self.stillness(now_ns) != Stillness::AtRest {
+            WheelMotion::Coasting
+        } else if self.follower.streams_at(now_ns)
+            && self.drive_state(now_ns).0 == drive_link::FollowState::Following
+        {
+            WheelMotion::Paused
+        } else {
+            WheelMotion::AtRest
+        };
+        self.status.report_motion(measured_ns, motion);
     }
 
     /// Whether the wheels report, as of `now_ns`: base_state's motion sensing

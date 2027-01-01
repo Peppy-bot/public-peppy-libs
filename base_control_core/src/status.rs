@@ -55,6 +55,21 @@ impl<T> BaseStatusState<T> {
     }
 }
 
+impl<T: WriterTurn> BaseStatusState<T> {
+    fn writer_streams_at(&self, now_ns: i64) -> bool {
+        self.setpoint
+            .as_ref()
+            .is_some_and(|last| last.streams_at(now_ns))
+    }
+}
+
+pub(crate) enum WheelMotion {
+    Executing,
+    Coasting,
+    Paused,
+    AtRest,
+}
+
 /// A setpoint may wait for a transform and a place in the control loop's queue.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SetpointPermit {
@@ -156,11 +171,7 @@ impl<T: WriterTurn> BaseStatus<T> {
         let Some(odometry_start) = placed_by else {
             return Err(Failure::new(FailureKind::ResourceUnavailable, NO_ODOMETRY));
         };
-        if state
-            .setpoint
-            .as_ref()
-            .is_some_and(|setpoint| setpoint.streams_at(now_ns))
-        {
+        if state.writer_streams_at(now_ns) {
             return Err(Failure::new(FailureKind::LeaderStreaming, WRITER_STREAMS));
         }
         if let Some(failure) = &state.interlock {
@@ -219,12 +230,7 @@ impl<T: WriterTurn> BaseStatus<T> {
                 WHEELS_SILENT,
             ));
         };
-        if admission.is_some()
-            && state
-                .setpoint
-                .as_ref()
-                .is_some_and(|last| last.streams_at(now_ns))
-        {
+        if admission.is_some() && state.writer_streams_at(now_ns) {
             return Err(Failure::new(FailureKind::LeaderStreaming, WRITER_STREAMS));
         }
         if admission.is_some_and(MoveSlot::is_claimed) || state.resting || !state.stationary {
@@ -267,24 +273,24 @@ impl<T: WriterTurn> BaseStatus<T> {
         state.interlock = failure;
     }
 
-    /// From the first executed wheel command through braking to measured rest.
-    pub fn driving(&self) -> bool {
-        lock_ignoring_poison(&self.state).driving
+    /// From the first executed command through braking and pauses in the
+    /// same drive stream. A zero command alone cannot start a drive.
+    pub fn driving_at(&self, now_ns: i64) -> bool {
+        let state = lock_ignoring_poison(&self.state);
+        state.driving && (!state.stationary || state.writer_streams_at(now_ns))
     }
 
-    pub(crate) fn report_motion(
-        &self,
-        measured_ns: Option<i64>,
-        stationary: bool,
-        executing: bool,
-    ) {
+    pub(crate) fn report_motion(&self, measured_ns: Option<i64>, motion: WheelMotion) {
         let mut state = lock_ignoring_poison(&self.state);
         state.measured_ns = measured_ns;
-        state.stationary = stationary;
+        state.stationary = matches!(motion, WheelMotion::AtRest | WheelMotion::Paused);
         state.driving = state.wheels_report
             && state.interlock.is_none()
-            && !stationary
-            && (executing || state.driving);
+            && match motion {
+                WheelMotion::Executing => true,
+                WheelMotion::Coasting | WheelMotion::Paused => state.driving,
+                WheelMotion::AtRest => false,
+            };
     }
 
     pub(crate) fn interlock_for_step(&self) -> Option<Failure> {
@@ -364,6 +370,9 @@ impl<T: WriterTurn> BaseStatus<T> {
     /// A placed setpoint counts for the stream even if a hold invalidated it.
     pub(crate) fn note_setpoint(&self, setpoint: Arrival<T>, permit: SetpointPermit) -> bool {
         let mut state = lock_ignoring_poison(&self.state);
+        if state.stationary && !state.writer_streams_at(setpoint.at_ns) {
+            state.driving = false;
+        }
         state.setpoint = Some(setpoint);
         state.interlock.is_none() && permit == SetpointPermit::Following(state.writer_generation)
     }
@@ -450,7 +459,7 @@ mod tests {
         let mut follower = Follower::new(status.gate().clone());
         follower.silence_ends();
         status.set_wheels_report(true);
-        status.report_motion(Some(1), true, false);
+        status.report_motion(Some(1), WheelMotion::AtRest);
         let goal = status.admit(Some(1), REPORTED, &slot).unwrap();
         assert_eq!(
             status.hold_for_part(&slot, || Some(1)).unwrap_err().kind,
@@ -484,13 +493,13 @@ mod tests {
         let status = BaseStatus::new(clear_gate(), 1);
         let slot = MoveSlot::default();
         status.set_wheels_report(true);
-        status.report_motion(Some(10), true, false);
+        status.report_motion(Some(10), WheelMotion::AtRest);
         let read_clock = || {
             // Deliver the next wheel tick between the clock read and the
             // rest check whenever the status lock permits it.
             let now = 10;
             if status.state.try_lock().is_ok() {
-                status.report_motion(Some(now + 1), true, false);
+                status.report_motion(Some(now + 1), WheelMotion::AtRest);
             }
             Some(now)
         };
@@ -503,45 +512,45 @@ mod tests {
     fn only_an_executed_drive_continues_through_braking() {
         let status = BaseStatus::new(clear_gate(), 1);
         status.set_wheels_report(true);
-        status.report_motion(Some(1), false, false);
-        assert!(!status.driving());
-        status.report_motion(Some(2), false, true);
-        assert!(status.driving());
+        status.report_motion(Some(1), WheelMotion::Coasting);
+        assert!(!status.driving_at(1));
+        status.report_motion(Some(2), WheelMotion::Executing);
+        assert!(status.driving_at(2));
         let _ = status.gate().follow(FeedEvent::Change(HaltReading {
             revision: 2,
             halted_by: Some("operator".into()),
         }));
         assert!(status.remember_hold());
-        assert!(status.driving());
-        status.report_motion(Some(3), false, false);
-        assert!(status.driving());
-        status.report_motion(Some(4), true, false);
-        assert!(!status.driving());
+        assert!(status.driving_at(2));
+        status.report_motion(Some(3), WheelMotion::Coasting);
+        assert!(status.driving_at(3));
+        status.report_motion(Some(4), WheelMotion::AtRest);
+        assert!(!status.driving_at(4));
 
-        status.report_motion(Some(5), false, true);
+        status.report_motion(Some(5), WheelMotion::Executing);
         status.set_wheels_report(false);
-        assert!(!status.driving());
+        assert!(!status.driving_at(5));
         status.set_wheels_report(true);
-        status.report_motion(Some(6), false, false);
-        assert!(!status.driving());
-        status.report_motion(Some(7), false, true);
+        status.report_motion(Some(6), WheelMotion::Coasting);
+        assert!(!status.driving_at(6));
+        status.report_motion(Some(7), WheelMotion::Executing);
         status.start_epoch();
-        assert!(!status.driving());
-        status.report_motion(Some(8), false, true);
+        assert!(!status.driving_at(7));
+        status.report_motion(Some(8), WheelMotion::Executing);
         status.clock_went_back(0);
-        assert!(!status.driving());
+        assert!(!status.driving_at(8));
     }
 
     #[test]
     fn a_part_requires_fresh_wheel_rest_throughout_travel() {
         let status = BaseStatus::new(clear_gate(), 1);
         status.set_wheels_report(true);
-        status.report_motion(Some(5), false, false);
+        status.report_motion(Some(5), WheelMotion::Coasting);
         assert_eq!(
             status.check_held(|| Some(5)).unwrap_err().kind,
             FailureKind::PreconditionFailed
         );
-        status.report_motion(Some(5), true, false);
+        status.report_motion(Some(5), WheelMotion::AtRest);
         let last = 5 + crate::control::SILENT_AFTER_NS;
         status.check_held(|| Some(last)).unwrap();
         for now in [None, Some(4), Some(last + 1)] {
