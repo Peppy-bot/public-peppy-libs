@@ -2161,8 +2161,8 @@ fn toward<const N: usize>(at: &[f64; N], other: &[f64; N], fraction: f64) -> [f6
     std::array::from_fn(|i| at[i] + (other[i] - at[i]) * fraction)
 }
 
-/// The first waypoint of `path` after the start that falls short of the plan's
-/// clearances, by its index, and its distances from the bodies of each term.
+/// Returns the index and joint configuration of the first waypoint after the
+/// start that falls short of the plan's clearances.
 fn first_short_waypoint<const N: usize, const D: usize>(
     checks: &PathChecks<N, D>,
     path: &[[f64; D]],
