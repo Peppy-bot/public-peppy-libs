@@ -1046,8 +1046,14 @@ impl<P: BasePort> Base<P> {
         self.apply_fleet_hold(now_ns);
         self.rest_after_an_ended_turn(now_ns);
         self.publishers.refresh_interlock();
-        if let Some(reason) = self.status.interlock() {
-            self.fail_goal_now(reason, now_ns).await;
+        if let Some(reason) = self.status.interlock_for_step() {
+            // A stop already owns the terminal result while the base brakes.
+            if !matches!(
+                self.goal.as_ref().and_then(|g| g.ending.as_ref()),
+                Some(Ending::Cancelled(_))
+            ) {
+                self.fail_goal_now(reason, now_ns).await;
+            }
             self.bring_to_rest(now_ns);
         }
         let dt = seconds(self.config.step_ns);

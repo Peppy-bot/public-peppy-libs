@@ -30,6 +30,7 @@ struct BaseStatusState<T> {
     driving: bool,
     measured_ns: Option<i64>,
     interlock: Option<Failure>,
+    interrupted_drive: bool,
     // A hold can start and end between two steps of the limiter.
     pending_hold: Option<String>,
     writer_generation: u64,
@@ -79,6 +80,7 @@ impl<T: WriterTurn> BaseStatus<T> {
                 driving: false,
                 measured_ns: None,
                 interlock: None,
+                interrupted_drive: false,
                 pending_hold: None,
                 writer_generation: 0,
                 setpoint: None,
@@ -252,7 +254,13 @@ impl<T: WriterTurn> BaseStatus<T> {
 
     pub fn set_interlock(&self, failure: Option<Failure>) {
         let mut state = lock_ignoring_poison(&self.state);
+        // A lost prerequisite can recover between wheel commands. Keep the
+        // first failure until the limiter sees it.
+        if state.interrupted_drive {
+            return;
+        }
         if state.interlock.is_none() && failure.is_some() {
+            state.interrupted_drive = state.driving;
             state.writer_generation += 1;
             state.driving = false;
         }
@@ -279,8 +287,10 @@ impl<T: WriterTurn> BaseStatus<T> {
             && (executing || state.driving);
     }
 
-    pub(crate) fn interlock(&self) -> Option<Failure> {
-        lock_ignoring_poison(&self.state).interlock.clone()
+    pub(crate) fn interlock_for_step(&self) -> Option<Failure> {
+        let mut state = lock_ignoring_poison(&self.state);
+        state.interrupted_drive = false;
+        state.interlock.clone()
     }
 
     /// The robot's tree took the transform odom to base_footprint of the
@@ -297,6 +307,7 @@ impl<T: WriterTurn> BaseStatus<T> {
         state.measured_ns = None;
         state.stationary = false;
         state.driving = false;
+        state.interrupted_drive = false;
         state.invalidate_motion();
     }
 
@@ -362,6 +373,7 @@ impl<T: WriterTurn> BaseStatus<T> {
     pub(crate) fn clock_went_back(&self, now_ns: i64) {
         let mut state = lock_ignoring_poison(&self.state);
         state.driving = false;
+        state.interrupted_drive = false;
         state.invalidate_motion();
         if let Some(setpoint) = &mut state.setpoint {
             setpoint.clock_went_back(now_ns);
