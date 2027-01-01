@@ -181,7 +181,7 @@ impl LiftControl {
 
     fn promote_due(&mut self, now: SystemTime) {
         let reached = self.early.partition_point(|r| r.state.timestamp <= now);
-        let newest = self.early.drain(..reached).rev().find(|r| r.fresh_at(now));
+        let newest = self.early.drain(..reached).next_back();
         if let Some(report) = newest {
             self.accept(report, now);
         }
@@ -193,7 +193,7 @@ impl LiftControl {
     }
 
     fn accept(&mut self, report: Report, now: SystemTime) {
-        if self.live_command(now).is_none() {
+        if report.fresh_at(now) && self.live_command(now).is_none() {
             self.commanded = Some(self.limited(report.state.position));
             if let Some(plan) = &mut self.plan {
                 plan.lost_sensing = true;
@@ -212,7 +212,8 @@ impl LiftControl {
             .iter()
             .rev()
             .chain(self.report.iter())
-            .find(|r| r.due(now))
+            .find(|r| r.state.timestamp <= now)
+            .filter(|r| r.fresh_at(now))
             .map(|r| r.state)
     }
 

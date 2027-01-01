@@ -313,6 +313,24 @@ fn guards_and_goals_read_the_newest_due_report_before_publication() {
 }
 
 #[test]
+fn an_expired_moving_report_blocks_older_stationary_readings() {
+    let mut control = standing(0.1);
+    let moving = LiftState {
+        velocity: 0.015,
+        ..sample(45 * TICK, 0.1)
+    };
+    assert!(!control.observe(moving, 0));
+    assert!(!control.observe(sample(42 * TICK, 0.1), 40 * TICK));
+    assert!(control.at_rest(42 * TICK));
+    assert!(!control.at_rest(51 * TICK));
+    assert_eq!(control.advance(51 * TICK), None);
+    assert!(!control.observe(sample(44 * TICK, 0.1), 51 * TICK));
+    assert_eq!(control.measured(51 * TICK), None);
+    assert!(control.observe(sample(51 * TICK, 0.1), 51 * TICK));
+    assert!(control.at_rest(51 * TICK));
+}
+
+#[test]
 fn early_report_overflow_retains_the_nearest_stamps() {
     let mut control = standing(0.0);
     for stamp in (1..=501).rev() {
