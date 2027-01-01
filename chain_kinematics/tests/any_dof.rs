@@ -91,7 +91,7 @@ fn assert_jacobian_matches_finite_difference<const N: usize>(chain: &Chain<N>, q
 
 #[test]
 fn the_lift_moves_both_seven_joint_chains_in_the_root_frame() {
-    let platform = robot_description::model("botshare_openarm_v2")
+    let platform = robot_description::model("openamrobot_v2")
         .unwrap()
         .description();
     let lift = platform.lift().unwrap().unwrap();

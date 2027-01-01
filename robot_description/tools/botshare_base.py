@@ -6,8 +6,8 @@
 # ]
 # ///
 """Writes the model botshare_base of robot_description, its URDF and its SRDF,
-under robot_description/models/botshare_base/, from botshare.ai's OpenAMRobot
-2.0 base: the description package openamrobot_description of
+under robot_description/models/botshare_base/, from the Botshare Mobile
+Platform description package openamrobot_description of
 openAMRobot/openamr-platform-sw (MIT) at COMMIT, expanded by xacro 2.1.1
 (ros/xacro, BSD-3-Clause) at its defaults.
 

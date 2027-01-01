@@ -8,9 +8,9 @@
 #     "xacro @ git+https://github.com/ros/xacro.git@390772abfe1e068f54aed674ce43873229a7db4e",
 # ]
 # ///
-"""Writes the model botshare_openarm_v2 of robot_description, its URDF and its SRDF,
-under robot_description/models/botshare_openarm_v2/, from botshare.ai's OpenArm-ready
-platform with two OpenArm 2.0 arms: combined_robot.xacro of
+"""Writes the model openamrobot_v2 of robot_description, its URDF and its SRDF,
+under robot_description/models/openamrobot_v2/, from the OpenAMRobot 2.0
+description in combined_robot.xacro of
 openAMRobot/openamr-upperbody-sw at UPPERBODY_COMMIT, which takes the base of
 openAMRobot/openamr-platform-sw at botshare_base.py's COMMIT and the arms of
 enactic/openarm_description (Apache-2.0) at OPENARM_COMMIT, expanded by xacro 2.1.1 at
@@ -26,9 +26,9 @@ pair the SRDF disables as never touching apart.
 
 Run it from any directory:
 
-    uv run robot_description/tools/botshare_openarm_v2.py          # writes the model
-    uv run robot_description/tools/botshare_openarm_v2.py --check  # fails unless the model is what it writes
-    uv run robot_description/tools/botshare_openarm_v2.py --diff   # prints the URDF's differences from upstream's
+    uv run robot_description/tools/openamrobot_v2.py          # writes the model
+    uv run robot_description/tools/openamrobot_v2.py --check  # fails unless the model is what it writes
+    uv run robot_description/tools/openamrobot_v2.py --diff   # prints the URDF's differences from upstream's
 """
 
 import argparse
@@ -68,7 +68,7 @@ UPPERBODY_FILES = [
     "urdf/upper_sensors.xacro",
 ]
 TOP = "urdf/combined_robot.xacro"
-# botshare's MoveIt description of the platform, which holds the lift group and its states.
+# Botshare's MoveIt description of OpenAMRobot 2.0 holds the lift group and its states.
 UPPERBODY_SRDF = "ros2/src/openamrobot_upperbody_moveit/config/openamrobot.srdf"
 
 OPENARM_COMMIT = "14ff67b638ff1c738a1b9a6be8aaa5ce5ed2c831"
@@ -112,7 +112,7 @@ OPENARM_FILES = [
     "assets/sensor/zed/urdf_wrapper/openarm_zed_wrapper.xacro",
 ]
 
-MODEL = "botshare_openarm_v2"
+MODEL = "openamrobot_v2"
 MODELS = Path(__file__).resolve().parent.parent / "models"
 MODEL_DIR = MODELS / MODEL
 OPENARM_MODEL = "openarm_v2"
@@ -132,10 +132,10 @@ HEAD_CAMERA = ("head_camera", "head_camera_optical_frame")
 OPENARM_CHEST_FRAME = "chest_optical_frame"
 
 URDF_HEADER = f"""<!--
-  botshare.ai's OpenArm-ready platform: the OpenAMRobot 2.0 base of {botshare_base.MODEL},
-  a DOLD Hexalift V4 lift on it, and two OpenArm 2.0 arms with their grippers on the
-  lift's carriage, with a ZED Mini on the carriage and a camera on each wrist.
-  robot_description/tools/botshare_openarm_v2.py writes this file from combined_robot.xacro
+  OpenAMRobot 2.0 combines the Botshare Mobile Platform ({botshare_base.MODEL}) with a
+  DOLD Hexalift V4 lift. The carriage carries a ZED Mini and two OpenArm 2.0 arms,
+  each with a gripper and a wrist camera.
+  robot_description/tools/openamrobot_v2.py writes this file from combined_robot.xacro
   of openAMRobot/openamr-upperbody-sw at commit {UPPERBODY_COMMIT},
   with the base of openamr-platform-sw at commit {botshare_base.COMMIT}
   and the arms of enactic/openarm_description at commit {OPENARM_COMMIT},
@@ -163,7 +163,7 @@ URDF_HEADER = f"""<!--
 -->"""
 
 SRDF_HEADER = f"""<!--
-  robot_description/tools/botshare_openarm_v2.py writes this file. The lift is the group
+  robot_description/tools/openamrobot_v2.py writes this file. The lift is the group
   {LIFT_GROUP} of botshare's openamrobot.srdf of openAMRobot/openamr-upperbody-sw at commit
   {UPPERBODY_COMMIT}, with its states, the stops of its calibration.
   The arms, the grippers, their end effectors and their states are those of

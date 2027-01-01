@@ -244,7 +244,7 @@ mod tests {
         );
     }
 
-    // The models with arms are every bundled model but the botshare base, which has none.
+    // Every bundled model except the Botshare Mobile Platform has arms.
     #[test]
     fn the_models_with_arms_are_every_model_but_the_armless_base() {
         let all: Vec<&str> = models().map(Model::id).collect();
@@ -253,7 +253,7 @@ mod tests {
             all,
             [
                 "botshare_base",
-                "botshare_openarm_v2",
+                "openamrobot_v2",
                 "openarm_v1",
                 "openarm_v2",
                 "so101"
@@ -261,7 +261,7 @@ mod tests {
         );
         assert_eq!(
             with_arms,
-            ["botshare_openarm_v2", "openarm_v1", "openarm_v2", "so101"]
+            ["openamrobot_v2", "openarm_v1", "openarm_v2", "so101"]
         );
     }
 
@@ -465,8 +465,8 @@ mod tests {
 
     #[cfg(feature = "meshes")]
     #[test]
-    fn the_platform_uses_openarm_v2s_arm_and_gripper_meshes() {
-        let platform = model("botshare_openarm_v2").expect("bundled platform");
+    fn openamrobot_v2_uses_openarm_v2s_arm_and_gripper_meshes() {
+        let platform = model("openamrobot_v2").expect("bundled OpenAMRobot 2.0");
         let arm = model("openarm_v2").expect("bundled arms");
         assert!(!platform.meshes().is_empty());
         for mesh in platform.meshes() {

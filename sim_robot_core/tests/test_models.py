@@ -117,8 +117,8 @@ class TestShippedEntries:
         )
         assert (camera.depth.min_depth_m, camera.depth.max_range_m) == (0.17, 20.0)
 
-    def test_the_mobile_openarm_combines_the_base_and_arm_sensors(self):
-        robot = bundled("botshare_openarm_v2")
+    def test_openamrobot_v2_combines_the_base_and_arm_sensors(self):
+        robot = bundled("openamrobot_v2")
         base = bundled("botshare_base")
         openarm = bundled("openarm_v2")
         assert robot.lidars == base.lidars
@@ -205,8 +205,8 @@ class TestFromTheDescription:
         assert base.joints() == ["left_wheel_joint", "right_wheel_joint"]
         assert base.start_posture == {}
 
-    def test_the_mobile_openarm_starts_with_its_arms_home_and_lift_and_wheels_in_place(self):
-        robot = bundled("botshare_openarm_v2")
+    def test_openamrobot_v2_starts_with_its_arms_home_and_lift_and_wheels_in_place(self):
+        robot = bundled("openamrobot_v2")
         arms = bundled("openarm_v2")
         base = bundled("botshare_base")
         assert robot.base == base.base
@@ -215,11 +215,11 @@ class TestFromTheDescription:
         assert robot.start_posture == arms.start_posture
 
     def test_an_invalid_lift_names_the_model_and_joint(self):
-        robot = model("botshare_openarm_v2")
+        robot = model("openamrobot_v2")
         urdf = ET.fromstring(robot.urdf)
         urdf.find("joint[@name='lift_joint']/limit").set("velocity", "0")
         description = RobotDescription.parse(ET.tostring(urdf, encoding="unicode"), robot.srdf)
-        with pytest.raises(ModelEntryError, match="model botshare_openarm_v2: lift lift: its joint lift_joint"):
+        with pytest.raises(ModelEntryError, match="model openamrobot_v2: lift lift: its joint lift_joint"):
             shipped_entry(robot.id, description)
 
     def test_each_driven_part_is_moved_by_its_joints_in_the_order_its_setpoints_carry_them(self):

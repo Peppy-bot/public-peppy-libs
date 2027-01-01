@@ -12,13 +12,13 @@ carries.
 Each directory of `models/` is one model, named by its model id, and holds
 `<id>.urdf`, `<id>.srdf`, `<id>.capabilities.json5` and the collision meshes
 the URDF names under `meshes/`. The arm and gripper meshes of
-`botshare_openarm_v2` are relative symbolic links to the files in
+`openamrobot_v2` are relative symbolic links to the files in
 `openarm_v2/meshes/`.
 
 | Model id | Robot |
 |---|---|
-| `botshare_base` | botshare.ai's OpenAMRobot 2.0 base, a differential base of two driven hub-motor wheels and four casters, with an Orbbec Gemini 336L depth camera at its front and an RPLIDAR S3 2-D lidar |
-| `botshare_openarm_v2` | botshare.ai's OpenArm-ready platform: the OpenAMRobot 2.0 base with a DOLD Hexalift V4 lift and two OpenArm 2.0 arms with their grippers, a ZED Mini on the lift's carriage, a camera on each wrist, the base's Gemini 336L and RPLIDAR S3 |
+| `botshare_base` | Botshare Mobile Platform, a differential base with two driven hub-motor wheels, four casters, an Orbbec Gemini 336L depth camera at its front and an RPLIDAR S3 2-D lidar |
+| `openamrobot_v2` | OpenAMRobot 2.0, the Botshare Mobile Platform with a DOLD Hexalift V4 lift and two OpenArm 2.0 arms with their grippers, a ZED Mini on the lift's carriage, a camera on each wrist, the base's Gemini 336L and RPLIDAR S3 |
 | `openarm_v1` | OpenArm v1.0, two seven-joint arms with a parallel gripper each |
 | `openarm_v2` | OpenArm v2.0, two seven-joint arms with a two-finger revolute gripper each, two wrist cameras and a chest camera |
 | `so101` | SO-101, one five-joint arm with a one-jaw gripper and a wrist camera |
@@ -31,7 +31,7 @@ hull of each part's mesh as its collision mesh, which
 collision pieces that `collision_geometry`'s `openarm_torso_pieces` example writes.
 
 `tools/botshare_base.py` generates `botshare_base` from [Botshare's base][platform].
-`tools/botshare_openarm_v2.py` expands [`combined_robot.xacro`][combined] with
+`tools/openamrobot_v2.py` expands [`combined_robot.xacro`][combined] with
 `arm_package=openarm`, `base_plate=bp000` and `head_pitch=hp30`. It uses the same
 base corrections, [Enactic's arms][arms], Botshare's lift stops and
 `openarm_v2`'s gripper limits, grasp points and wrist optical frames.
@@ -243,10 +243,10 @@ joint's limits, the origin of each gripper link with collision geometry at -z
 of its grasp frame, its digest, its meshes the ones its URDF names, and its
 files in its directory; each bundled model with arms drives a node compiled for its
 own arms, and a node's table of the models it drives gives each listed
-model. They read botshare_openarm_v2's base, lift and arms, each arm's chain
-openarm_v2's joint for joint, and its shoulders at botshare's heights at the lift's
-lowest and highest. They
-run each shape [`on_shape`] names at its counts, read each disabled pair's
+model. They check the base, lift and arms of OpenAMRobot 2.0, compare each
+arm's chain with `openarm_v2` joint for joint and verify the shoulder height
+at each lift stop. They run each shape [`on_shape`] names at its counts,
+read each disabled pair's
 reason back from its name, read each camera's depth range from its depth
 sensor, and refuse, by name, every element and attribute the reader does not
 read, a `<gazebo>` element that is neither one camera's depth sensor nor one 2-D

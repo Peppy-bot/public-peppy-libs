@@ -7,16 +7,11 @@ use lift_control_core::{
 };
 use robot_description::{Lift, RobotDescription, model};
 
-const PLATFORM: &str = "botshare_openarm_v2";
+const MODEL: &str = "openamrobot_v2";
 const TICK: i64 = 10_000_000;
 
 fn lift() -> Lift {
-    model(PLATFORM)
-        .unwrap()
-        .description()
-        .lift()
-        .unwrap()
-        .unwrap()
+    model(MODEL).unwrap().description().lift().unwrap().unwrap()
 }
 
 fn sample(time_ns: i64, position: f64) -> LiftState {
@@ -51,7 +46,7 @@ fn hold(position: f64) -> Option<LiftCommand> {
 
 #[test]
 fn the_endpoint_uses_the_lift_group_and_its_smallest_step() {
-    let model = model(PLATFORM).unwrap();
+    let model = model(MODEL).unwrap();
     let parse = |srdf: &str| {
         RobotDescription::parse(model.urdf(), srdf)
             .unwrap()
