@@ -492,18 +492,36 @@ impl RobotDescription {
     /// joint moves: one fixed to the root, or one that joints of no arm alone move. A
     /// link the URDF lacks is refused ([`UnknownLink`]).
     pub fn arm_carrying(&self, link: &str) -> Result<Option<&Arm>, UnknownLink> {
+        Ok(self
+            .joints_above(link)?
+            .find_map(|joint| self.arm_of_joint(joint)))
+    }
+
+    fn joints_above(&self, link: &str) -> Result<impl Iterator<Item = usize>, UnknownLink> {
         let index = self.tree.link_index(link).ok_or_else(|| UnknownLink {
             link: link.to_string(),
         })?;
-        Ok(self
-            .tree
-            .path_to(index)
-            .into_iter()
-            .rev()
-            .find_map(|joint| {
-                let joint = &self.tree.joint(joint).name;
-                self.arms.iter().find(|arm| arm.joints.contains(joint))
-            }))
+        Ok(self.tree.path_to(index).into_iter().rev())
+    }
+
+    fn arm_of_joint(&self, joint: usize) -> Option<&Arm> {
+        let name = &self.tree.joint(joint).name;
+        self.arms.iter().find(|arm| arm.joints.contains(name))
+    }
+
+    pub(crate) fn sensor_carrier(&self, frame: &str) -> String {
+        let joints = self
+            .joints_above(frame)
+            .expect("a sensor frame is a URDF link");
+        for joint in joints {
+            if let Some(arm) = self.arm_of_joint(joint) {
+                return arm.name.clone();
+            }
+            if let Some(lift) = self.lift_groups.iter().find(|group| group.joint == joint) {
+                return lift.name.clone();
+            }
+        }
+        String::new()
     }
 }
 

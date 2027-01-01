@@ -33,7 +33,7 @@ use crate::port::{
 };
 use crate::reports::{PendingWheels, StateReport};
 use crate::rest::{RestWindow, Stillness};
-use crate::status::{Admitted, BaseStatus, SetpointPermit};
+use crate::status::{Admitted, BaseStatus, SetpointPermit, WheelMotion};
 use crate::streams::ns_from_wire;
 use crate::transforms;
 
@@ -535,15 +535,19 @@ struct Published {
     at_ns: i64,
 }
 
+/// Only a stream that executed a nonzero wheel command can pause.
+struct DriveWriter<T> {
+    turn: T,
+    executed: bool,
+}
+
 /// The control loop's state.
 pub struct Base<P: BasePort> {
     config: Arc<BaseConfig>,
     status: BaseStatus<P::Turn>,
     limits: Limiter,
     follower: Follower<P::Turn>,
-    /// The turn of the setpoint that the limiter took last from the writer,
-    /// until the base comes to rest for the end of that turn.
-    written_in: Option<P::Turn>,
+    writer: Option<DriveWriter<P::Turn>>,
     odometry: Odometry,
     /// The odometry epoch: `None` before the first measurement. An epoch
     /// whose last measurement lies after a time the base's clock went back
@@ -586,7 +590,7 @@ impl<P: BasePort> Base<P> {
         Self {
             limits: config.limiter.start(),
             follower: Follower::new(status.gate().clone()),
-            written_in: None,
+            writer: None,
             odometry: config.odometry.clone(),
             config,
             status,
@@ -668,11 +672,18 @@ impl<P: BasePort> Base<P> {
 
     fn report_rest(&self, now_ns: i64) {
         let measured_ns = self.epoch.as_ref().map(|epoch| epoch.last.timestamp_ns);
-        self.status.report_motion(
-            measured_ns,
-            self.stillness(now_ns) == Stillness::AtRest,
-            self.executing_since_ns.is_some(),
-        );
+        let motion = if self.executing_since_ns.is_some() {
+            WheelMotion::Executing
+        } else if self.stillness(now_ns) != Stillness::AtRest {
+            WheelMotion::Coasting
+        } else if self.writer.as_ref().is_some_and(|writer| writer.executed)
+            && self.follower.streams_at(now_ns)
+        {
+            WheelMotion::Paused
+        } else {
+            WheelMotion::AtRest
+        };
+        self.status.report_motion(measured_ns, motion);
     }
 
     /// Whether the wheels report, as of `now_ns`: base_state's motion sensing
@@ -719,6 +730,7 @@ impl<P: BasePort> Base<P> {
     /// Bring the base to rest from `at_ns`: the limiter takes a zero
     /// setpoint past drive_link's 0.5 s at that time.
     fn bring_to_rest(&mut self, at_ns: i64) {
+        self.writer = None;
         self.limits
             .take_setpoint(PlanarTwist::ZERO, expired_at(at_ns));
     }
@@ -817,6 +829,7 @@ impl<P: BasePort> Base<P> {
         // base_state's limiter has it from the step at which the base's
         // drives stop the base by themselves.
         self.limits = self.config.limiter.start();
+        self.writer = None;
         self.executing_since_ns = None;
         self.status.start_epoch();
         let [left, right] = state.positions;
@@ -872,7 +885,11 @@ impl<P: BasePort> Base<P> {
     /// brings the base to rest by itself. A goal in flight sets its own
     /// velocity after this, in the same step.
     fn rest_after_an_ended_turn(&mut self, now_ns: i64) {
-        if self.written_in.take_if(|turn| !turn.is_active()).is_some() {
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|writer| !writer.turn.is_active())
+        {
             self.bring_to_rest(now_ns);
         }
     }
@@ -905,9 +922,14 @@ impl<P: BasePort> Base<P> {
             turn: turn.clone(),
         };
         let current = self.status.note_setpoint(arrival.clone(), permit);
+        let continuing = self.follower.streams_at(received_ns);
         if self.follower.setpoint(arrival, self.slot.is_claimed()) && current {
             self.limits.take_setpoint(velocity, stamp_ns.min(now_ns));
-            self.written_in = Some(turn.clone());
+            let executed = continuing && self.writer.as_ref().is_some_and(|writer| writer.executed);
+            self.writer = (executed || velocity != PlanarTwist::ZERO).then(|| DriveWriter {
+                turn: turn.clone(),
+                executed,
+            });
         }
     }
 
@@ -927,7 +949,10 @@ impl<P: BasePort> Base<P> {
             reset_pending || Some(goal.claim.odometry_start()) != odometry_start,
         );
         match refusal {
-            None => self.goal = Some(goal),
+            None => {
+                self.writer = None;
+                self.goal = Some(goal);
+            }
             Some(outcome) => goal.finish(outcome, self.located()).await,
         }
     }
@@ -1069,6 +1094,9 @@ impl<P: BasePort> Base<P> {
         let output = self.limits.tick(now_ns);
         self.executing_since_ns = match output {
             Some(executed) if executed != PlanarTwist::ZERO => {
+                if let Some(writer) = &mut self.writer {
+                    writer.executed = true;
+                }
                 Some(self.executing_since_ns.unwrap_or(now_ns))
             }
             _ => None,

@@ -25,6 +25,8 @@
 //!   Gazebo's URDF extension gives one: a `<gazebo>` element that references the lidar's
 //!   frame, a link on a fixed joint, and holds a `<sensor type="gpu_lidar">` named for the
 //!   lidar whose `<lidar><range>` gives the `<min>` and `<max>` ranges ([`LidarRange`]).
+//! - [`RobotDescription::sensor_mounts`]: each camera and lidar with its measurement
+//!   frame and the arm or lift that carries it, in the order of [`RobotCapabilities::sensors`].
 //! - [`RobotDescription::root_link`]: the URDF's root link, the robot frame,
 //!   [`RobotDescription::parent_joint`]: the joint a link hangs on, and
 //!   [`RobotDescription::arm_carrying`]: the arm whose chain carries a link, such as a
