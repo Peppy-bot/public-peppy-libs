@@ -27,11 +27,12 @@ use collision_geometry::hull::exact_hull;
 use control_core::path_timing::RoundedPath;
 use control_core::positive_finite::PositiveFinite;
 use motion_planning_core::{
-    ArmGoal, Arms, AttachRequest, CheckFailure, CheckRequest, Contact, Frame, Goal, GoalSampler,
-    IkGoalSampler, JointTarget, MAX_STEP_M, Moving, ObjectRequest, Objects, OrientationTarget,
-    Overlap, PathCheck, PathFault, Place, PlacedGoal, PlanFailure, PlanObjects, PlanRequest,
-    PlanningScene, PositionTarget, Reading, Reference, Refiner, RobotLinks, RobotPart, Scene,
-    ShapeFields, StartFault, Surroundings, Vacated, check_path, plan_path, term_clearances,
+    ArmGoal, Arms, AttachRequest, CartesianRequest, CheckFailure, CheckRequest, Clearances,
+    Collisions, Contact, FollowedFrame, Frame, Goal, GoalSampler, IkGoalSampler, JointTarget,
+    LinkClearance, MAX_STEP_M, Moving, ObjectRequest, Objects, OrientationTarget, Overlap,
+    PathCheck, PathFault, Place, PlacedGoal, PlanFailure, PlanObjects, PlanRequest, PlanningScene,
+    PositionTarget, Reading, Reference, Refiner, RobotLinks, RobotPart, Scene, ShapeFields,
+    StartFault, Surroundings, Vacated, cartesian_path, check_path, plan_path,
 };
 use nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
 use occupancy_map::{DistanceField, VoxelMap};
@@ -46,6 +47,11 @@ use openarm_v2::{DESCRIPTION, JOINTS, LEFT, RIGHT};
 
 const VOXEL_M: f64 = 0.04;
 const MIN_CLEARANCE_M: f64 = 0.02;
+const TEST_CLEARANCES: Clearances<'static> = Clearances {
+    world: MIN_CLEARANCE_M,
+    own: MIN_CLEARANCE_M,
+    links: &[],
+};
 
 /// A configuration with the arm reaching forward and down, and one with it raised.
 const LOW: [f64; JOINTS] = [0.4, -0.2, 0.0, 1.2, 0.0, 0.0, 0.0];
@@ -93,7 +99,7 @@ fn request<'a>(
     planner: Planner,
     start: [f64; JOINTS],
     goal: &'a Goal,
-    sampler: &'a IkGoalSampler<JOINTS>,
+    sampler: &'a dyn GoalSampler<JOINTS>,
 ) -> PlanRequest<'a, JOINTS, JOINTS> {
     PlanRequest {
         start,
@@ -107,7 +113,7 @@ fn request<'a>(
         max_iterations: NonZeroU64::new(20_000).expect("nonzero"),
         attempts: NonZeroU32::MIN,
         seed: 7,
-        min_clearance_m: MIN_CLEARANCE_M,
+        clearances: TEST_CLEARANCES,
         stop: None,
     }
 }
@@ -133,7 +139,7 @@ fn assert_dense_clear(
     field: &DistanceField,
     waypoints: &[[f64; JOINTS]],
 ) {
-    let surroundings = Surroundings::new(map, field, term_clearances(MIN_CLEARANCE_M));
+    let surroundings = Surroundings::for_request(map, field, TEST_CLEARANCES);
     assert_dense_clear_of(arms, &surroundings, waypoints);
 }
 
@@ -186,7 +192,7 @@ fn a_plan_around_a_box_keeps_its_clearance_on_its_rounded_path() {
         stamp: 1,
         objects: Objects::none(),
     };
-    let straight = Surroundings::new(&map, &field, term_clearances(MIN_CLEARANCE_M));
+    let straight = Surroundings::for_request(&map, &field, TEST_CLEARANCES);
     assert!(
         (0..=100).any(|k| {
             let t = f64::from(k) / 100.0;
@@ -679,7 +685,7 @@ fn assert_dense_clear_after_departure(
 ) {
     let path = RoundedPath::joint_path(&vectors(waypoints));
     let spacing = PositiveFinite::parse(VOXEL_M / 10.0 / arms.lever()).expect("positive");
-    let surroundings = Surroundings::new(map, field, term_clearances(MIN_CLEARANCE_M));
+    let surroundings = Surroundings::for_request(map, field, TEST_CLEARANCES);
     let probes = probes(&path, spacing);
     let kept = probes
         .iter()
@@ -929,7 +935,7 @@ fn on_drawn_worlds_every_returned_path_clears_its_rounding(tc: hegel::TestCase) 
         .collect();
     let (map, field) = world(&points);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
-    let surroundings = Surroundings::new(&map, &field, term_clearances(MIN_CLEARANCE_M));
+    let surroundings = Surroundings::for_request(&map, &field, TEST_CLEARANCES);
     let sampler = IkGoalSampler::new(LEFT_ARM.chain().clone());
     let goal = at(&HIGH);
     let scene = Scene {
@@ -1123,7 +1129,7 @@ fn a_start_inside_the_clearance_of_an_object_is_refused() {
         (voxels, scene)
     };
     let apart = |voxels: &VoxelMap, scene: &PlanningScene| {
-        Surroundings::new(voxels, &field, term_clearances(MIN_CLEARANCE_M))
+        Surroundings::for_request(voxels, &field, TEST_CLEARANCES)
             .with_objects(left_objects(scene).objects(&[]))
             .readings(&arms, &LOW)
             .into_iter()
@@ -1185,10 +1191,10 @@ fn a_request_without_distances_is_refused() {
     for (bad, says) in [
         (
             PlanRequest {
-                min_clearance_m: f64::NAN,
+                clearances: Clearances::uniform(f64::NAN),
                 ..request(Planner::RrtConnect, LOW, &goal, &sampler)
             },
-            "min_clearance_m is NaN; it is a finite distance of 0 or more",
+            "world_clearance_m is NaN; it is a finite distance of 0 or more",
         ),
         (
             PlanRequest {
@@ -1353,6 +1359,21 @@ fn a_start_short_of_its_own_clearance_departs_holding_its_distance() {
     assert!(plan_from_a_pair(Stands::held(MIN_CLEARANCE_M + 1e-3)).is_ok());
 }
 
+// At exactly 22 mm, the pair keeps the 20 mm clearance and 1 mm of spare per link.
+#[test]
+fn a_self_pair_with_exactly_one_mm_of_spare_per_link_can_move() {
+    let (map, field) = world(&[]);
+    let model = ApartNearTheStart {
+        stands: Stands::held(MIN_CLEARANCE_M + 2.0 * PLAN_SPARE_M),
+        per_rad: plan_arm(LEFT).reach()[0],
+    };
+    let arms = Arms::new(vec![plan_arm(LEFT)], Some(&model));
+    let scene = among(&map, &field, Objects::none());
+    let mut end = LOW;
+    end[0] += 0.01;
+    assert_eq!(check(&arms, &scene, LOW, &[end]), passing(&[end]));
+}
+
 // A pair of its own body 0.3 mm apart, below `MIN_CLEARANCE_M`, lets a departure step a
 // quarter of that, under the 0.1 mm floor of a step: every run from the start ends at
 // it, and the plan finds no path. At 0.5 mm apart the step is 0.125 mm, and the path
@@ -1492,8 +1513,250 @@ fn from_a_start_near_the_slab_every_seed_answers_a_path() {
     }
 }
 
+const APPROACH: [f64; JOINTS] = [0.30, -0.2, 0.0, 1.2, 0.0, 0.0, 0.0];
+const UNDER_FINGER: [f64; 3] = [0.17, 0.19, 0.19];
+
+fn open_fingers() -> Vec<Rider<'static>> {
+    let mut model = openarm_v2::SelfModel::from_description(&DESCRIPTION, &common::MESHES)
+        .expect("the self model");
+    model.set_gripper_openings(&[0.25, 0.0]);
+    model
+        .fingers(LEFT.place(), LEFT_ARM.carried())
+        .expect("the left fingers")
+}
+
+/// Turn the shoulder toward LOW until the fitted hull of the inner finger
+/// lies 10 mm above the occupied voxel.
+fn entry_above_voxel(arms: &Arms<JOINTS, JOINTS>) -> (VoxelMap, [f64; JOINTS]) {
+    let mut voxels = map(ITEM_M, 1.0);
+    occupied_at(&mut voxels, [0.0, 0.0, 3.0], &[UNDER_FINGER]);
+    let mut entry = APPROACH;
+    let (mut far, mut near) = (APPROACH[0], LOW[0]);
+    while near - far > 1e-9 {
+        entry[0] = (near + far) / 2.0;
+        if distance_to_map(arms, &voxels, &entry) > 0.010 {
+            far = entry[0];
+        } else {
+            near = entry[0];
+        }
+    }
+    let gap = distance_to_map(arms, &voxels, &entry);
+    assert!(
+        (gap - 0.010).abs() < 1e-7,
+        "the finger is {gap} m from the voxel"
+    );
+    (voxels, entry)
+}
+
+fn link_clearance(name: &str, clearance_m: f64) -> LinkClearance {
+    LinkClearance {
+        link_name: name.to_owned(),
+        clearance_m,
+    }
+}
+
+#[test]
+fn a_finger_ten_mm_above_a_voxel_or_object_keeps_its_own_world_clearance_on_every_path() {
+    let fingers = open_fingers();
+    let arms = Arms::new(
+        vec![plan_arm(LEFT).riding(&fingers).expect("the fingers")],
+        None,
+    );
+    let (mut voxels, entry) = entry_above_voxel(&arms);
+    let finger = GRIPPER[1];
+    let close = Clearances {
+        links: &[link_clearance(finger, 0.005)],
+        ..TEST_CLEARANCES
+    };
+    let wider = Clearances {
+        world: 0.0,
+        links: &[link_clearance(finger, 0.012)],
+        ..TEST_CLEARANCES
+    };
+    let [x, y, z] = UNDER_FINGER;
+    let cube = add_shape(
+        "cube",
+        &Isometry3::translation(x, y, z),
+        "box",
+        &[ITEM_M; 3],
+    );
+    for (requests, obstacle) in [(&[][..], "the map"), (&[cube][..], "cube")] {
+        let objects = scene_with(&mut voxels, requests);
+        assert_eq!(voxels.occupied().count(), usize::from(requests.is_empty()));
+        let field = DistanceField::of(&voxels);
+        let placed = left_objects(&objects);
+        let scene = among(&voxels, &field, placed.objects(&[]));
+        let goal = at(&entry);
+        let plan = |clearances| {
+            let exact = OneGoal {
+                answer: entry,
+                samples: AtomicUsize::new(0),
+            };
+            plan_path(
+                &arms,
+                &scene,
+                &PlanRequest {
+                    clearances,
+                    ..request(Planner::RrtConnect, APPROACH, &goal, &exact)
+                },
+            )
+        };
+        assert_eq!(
+            plan(close).expect("a 5 mm gap suffices").last(),
+            Some(&entry)
+        );
+        for (policy, threshold) in [(TEST_CLEARANCES, "0.0210 m"), (wider, "0.0130 m")] {
+            let failure = plan(policy).expect_err("the finger falls short");
+            let PlanFailure::Unreachable(message) = failure else {
+                panic!("{failure}");
+            };
+            assert!(
+                message.contains(&format!("{finger} 0.0100 m from {obstacle}"))
+                    && message.contains(threshold),
+                "{message}"
+            );
+        }
+
+        let line = |clearances| {
+            cartesian_path(
+                &arms,
+                &CartesianRequest {
+                    start: APPROACH,
+                    start_tolerance: [0.0; JOINTS],
+                    frame: FollowedFrame::of(LEFT_ARM.chain(), Frame::GraspPoint)
+                        .expect("a grasp point"),
+                    waypoints: &[grasp_pose(&entry)],
+                    collisions: Collisions::Checked {
+                        scene: &scene,
+                        clearances,
+                    },
+                    seed: 7,
+                    stop: None,
+                },
+            )
+            .expect("a Cartesian line")
+            .fraction
+        };
+        assert!(line(TEST_CLEARANCES) < 1.0);
+        assert_eq!(line(close), 1.0);
+        assert!(line(wider) < 1.0);
+
+        let waypoints = [[0.33, -0.19, 0.0, 1.2, 0.0, 0.0, 0.0], entry];
+        let rounded = |clearances| check_with(&arms, &scene, APPROACH, &waypoints, clearances);
+        let first = std::thread::scope(|scope| {
+            let permitted = scope.spawn(|| rounded(close));
+            let fault = rounded(TEST_CLEARANCES)
+                .fault
+                .expect("the finger falls short");
+            let reason = fault.to_string();
+            assert!(
+                reason.contains(finger) && reason.contains(obstacle) && reason.contains("0.0210 m"),
+                "{reason}"
+            );
+            assert_eq!(
+                permitted.join().expect("the check returns"),
+                passing(&waypoints)
+            );
+            fault
+        });
+        assert_eq!(rounded(TEST_CLEARANCES).fault, Some(first));
+        let reason = rounded(wider)
+            .fault
+            .expect("the finger falls short")
+            .to_string();
+        assert!(
+            reason.contains(finger) && reason.contains("0.0130 m"),
+            "{reason}"
+        );
+    }
+}
+
+// The inner finger starts 0.1 mm above its requested gap. Relaxing the
+// distant outer finger must leave it room to move away from the voxel.
+#[test]
+fn zero_clearance_on_the_outer_finger_preserves_the_inner_fingers_departure() {
+    let fingers = open_fingers();
+    let arms = Arms::new(
+        vec![plan_arm(LEFT).riding(&fingers).expect("the fingers")],
+        None,
+    );
+    let (voxels, entry) = entry_above_voxel(&arms);
+    let field = DistanceField::of(&voxels);
+    let scene = among(&voxels, &field, Objects::none());
+    let standard = Clearances {
+        world: 0.010 - motion_planning_core::MIN_DEPARTURE_STEP_M,
+        ..TEST_CLEARANCES
+    };
+    let zero = Clearances {
+        links: &[link_clearance(GRIPPER[2], 0.0)],
+        ..standard
+    };
+    for policy in [standard, zero] {
+        assert_eq!(
+            check_with(&arms, &scene, entry, &[APPROACH], policy),
+            passing(&[APPROACH]),
+            "{policy:?}"
+        );
+    }
+}
+
+#[test]
+fn relaxing_one_finger_preserves_the_other_finger_and_self_checks() {
+    let fingers = open_fingers();
+    let arm = plan_arm(LEFT).riding(&fingers).expect("the fingers");
+    let arms = Arms::new(vec![arm.clone()], None);
+    let (mut voxels, entry) = entry_above_voxel(&arms);
+    let other = add_shape(
+        "other",
+        &Isometry3::translation(0.185, 0.27, 0.20),
+        "box",
+        &[ITEM_M; 3],
+    );
+    let objects = scene_with(&mut voxels, &[other]);
+    let field = DistanceField::of(&voxels);
+    let placed = left_objects(&objects);
+    let scene = among(&voxels, &field, placed.objects(&[]));
+    let links = [GRIPPER[1], GRIPPER[2]].map(|name| link_clearance(name, 0.005));
+    let inner = Clearances {
+        links: &links[..1],
+        ..TEST_CLEARANCES
+    };
+    let refused = check_with(&arms, &scene, entry, &[APPROACH], inner);
+    let Some(PathFault::Start(StartFault::InsideClearance {
+        reading:
+            Reading {
+                pair: Contact::Object { body, object },
+                distance,
+            },
+        clearance,
+    })) = refused.fault
+    else {
+        panic!("the unlisted finger gives {refused:?}");
+    };
+    assert_eq!(body, GRIPPER[2]);
+    assert_eq!(object, "other");
+    assert!((0.010..MIN_CLEARANCE_M).contains(&distance), "{distance}");
+    assert_eq!(clearance, MIN_CLEARANCE_M);
+    let both = Clearances {
+        links: &links,
+        ..TEST_CLEARANCES
+    };
+    let check = |arms, clearances| check_with(arms, &scene, APPROACH, &[entry], clearances);
+    assert_eq!(check(&arms, both), passing(&[entry]));
+    let ball = HandAndBall {
+        center: hand(&entry) - Vector3::z() * 0.010,
+        radius: 0.0,
+    };
+    let own = Arms::new(vec![arm], Some(&ball));
+    assert!(breaks_first_run_on(&check(&own, both), 1));
+    assert_eq!(
+        check(&own, Clearances { own: 0.005, ..both }),
+        passing(&[entry])
+    );
+}
+
 // A start whose finger holds an occupied voxel, the voxel 2 cm or more from every link of
-// the bare arm, is refused, the message naming the finger.
+// the bare arm, is refused even at zero finger clearance. The message names the finger.
 #[test]
 fn a_start_whose_finger_touches_the_map_is_refused_naming_it() {
     let mut map = map(0.02, 1.0);
@@ -1521,11 +1784,25 @@ fn a_start_whose_finger_touches_the_map_is_refused_naming_it() {
         stamp: 1,
         objects: Objects::none(),
     };
-    let refused = plan_path(
-        &arms,
-        &scene,
-        &request(Planner::RrtConnect, LOW, &goal, &sampler),
-    );
+    let zero: Vec<_> = riders
+        .iter()
+        .map(|rider| link_clearance(rider.name, 0.0))
+        .collect();
+    let plan = |links| {
+        plan_path(
+            &arms,
+            &scene,
+            &PlanRequest {
+                clearances: Clearances {
+                    links,
+                    ..TEST_CLEARANCES
+                },
+                ..request(Planner::RrtConnect, LOW, &goal, &sampler)
+            },
+        )
+    };
+    let refused = plan(&[]);
+    assert_eq!(plan(&zero), refused);
     let Err(PlanFailure::Start(StartFault::InCollision(Overlap {
         pair: Contact::Map { body },
         ..
@@ -1735,6 +2012,16 @@ fn check(
     start: [f64; JOINTS],
     waypoints: &[[f64; JOINTS]],
 ) -> PathCheck {
+    check_with(arms, scene, start, waypoints, TEST_CLEARANCES)
+}
+
+fn check_with(
+    arms: &Arms<JOINTS, JOINTS>,
+    scene: &Scene,
+    start: [f64; JOINTS],
+    waypoints: &[[f64; JOINTS]],
+    clearances: Clearances,
+) -> PathCheck {
     check_path(
         arms,
         scene,
@@ -1742,7 +2029,7 @@ fn check(
             start,
             start_tolerance: [0.0; JOINTS],
             waypoints,
-            min_clearance_m: MIN_CLEARANCE_M,
+            clearances,
             deadline: an_hour_from_now(),
         },
     )
@@ -1789,10 +2076,11 @@ fn assert_falls_short(check: &PathCheck, place: Place, passing: usize) {
     assert!(distances[0] < clearances[0], "{check:?}");
     let reason = check.fault.as_ref().expect("a fault").to_string();
     assert!(
-        reason.starts_with(&format!("{place}, the arm comes "))
-            && reason.ends_with(
-                "m from the map and the objects, nearer than the plan's clearance, 0.0210 m"
-            ),
+        reason.starts_with(&format!("{place}, "))
+            && reason.ends_with(&format!(
+                "{:.4} m from the map, nearer than the plan's clearance, 0.0210 m",
+                distances[0]
+            )),
         "{reason}"
     );
 }
@@ -1933,7 +2221,7 @@ fn a_check_answers_the_faults_of_its_start() {
                 start: near,
                 start_tolerance: [tolerance; JOINTS],
                 waypoints: &[HIGH],
-                min_clearance_m: MIN_CLEARANCE_M,
+                clearances: TEST_CLEARANCES,
                 deadline: an_hour_from_now(),
             },
         )
@@ -2007,8 +2295,8 @@ fn a_check_walks_the_run_from_its_start_by_the_start_rule() {
     );
 }
 
-// A check refuses a request that holds no waypoint, a clearance that is not a number, or
-// a negative start tolerance, and one whose deadline has passed ends before its walks.
+// A check refuses empty paths, invalid distances and repeated or unnamed links.
+// A check past its deadline ends before it walks any run.
 #[test]
 fn a_check_refuses_a_request_out_of_range_and_ends_by_its_deadline() {
     let (map, field) = world(&box_between());
@@ -2023,16 +2311,49 @@ fn a_check_refuses_a_request_out_of_range_and_ends_by_its_deadline() {
         start: LOW,
         start_tolerance: [0.0; JOINTS],
         waypoints: &[HIGH],
-        min_clearance_m: MIN_CLEARANCE_M,
+        clearances: TEST_CLEARANCES,
         deadline: an_hour_from_now(),
     };
+    let finger = GRIPPER[1];
+    let bad_links = [
+        (vec![link_clearance("", 0.005)], "link_name"),
+        (vec![link_clearance("missing_link", 0.005)], "missing_link"),
+        (
+            vec![link_clearance(finger, 0.005), link_clearance(finger, 0.01)],
+            "repeats link",
+        ),
+        (vec![link_clearance(finger, -0.005)], "clearance_m"),
+        (vec![link_clearance(finger, f64::INFINITY)], "clearance_m"),
+        (vec![link_clearance(finger, f64::NAN)], "clearance_m"),
+    ];
+    for (links, why) in bad_links {
+        let bad = CheckRequest {
+            clearances: Clearances {
+                links: &links,
+                ..TEST_CLEARANCES
+            },
+            ..base
+        };
+        let refusal = check_path(&arms, &scene, &bad).expect_err("an invalid link clearance");
+        assert!(
+            matches!(&refusal, CheckFailure::Request(reason) if reason.contains(why)),
+            "{refusal}"
+        );
+    }
     for refused in [
         CheckRequest {
             waypoints: &[],
             ..base
         },
         CheckRequest {
-            min_clearance_m: f64::NAN,
+            clearances: Clearances::uniform(f64::NAN),
+            ..base
+        },
+        CheckRequest {
+            clearances: Clearances {
+                own: -0.005,
+                ..TEST_CLEARANCES
+            },
             ..base
         },
         CheckRequest {
@@ -2256,7 +2577,7 @@ fn a_box_is_avoided_until_it_is_removed() {
     let field = DistanceField::of(&voxels);
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
     let boxed = left_objects(&with_box);
-    let near_the_box = Surroundings::new(&voxels, &field, term_clearances(MIN_CLEARANCE_M))
+    let near_the_box = Surroundings::for_request(&voxels, &field, TEST_CLEARANCES)
         .with_objects(boxed.objects(&[]));
     let straight = check(
         &arms,
@@ -2356,7 +2677,7 @@ fn an_attached_item_is_carried_around_the_box() {
             &request(Planner::RrtConnect, LOW, &goal, &sampler),
         );
         if let Ok(waypoints) = &planned {
-            let surroundings = Surroundings::new(&voxels, &field, term_clearances(MIN_CLEARANCE_M))
+            let surroundings = Surroundings::for_request(&voxels, &field, TEST_CLEARANCES)
                 .with_objects(objects.objects(&[]));
             assert_dense_clear_of(&arms, &surroundings, waypoints);
         }
@@ -2391,7 +2712,7 @@ fn ahead_of_the_grasp_point(q: &[f64; JOINTS], ahead_m: f64) -> Isometry3<f64> {
 }
 
 /// The plan's clearance between an attached object and the arm that carries it: the 0
-/// `term_clearances` asks of it and the 2 mm of spare its two moving bodies keep.
+/// `Clearances` asks of it and the 2 mm of spare its two moving bodies keep.
 const HELD_PLAN_CLEARANCE_M: f64 = 0.002;
 /// The place of that term in an array of the terms.
 const HELD: usize = 2;
@@ -2484,8 +2805,8 @@ fn a_deep_grasp_near_its_own_arm_keeps_out_of_contact_alone() {
     let field = DistanceField::of(&empty);
     let deep = held_apart_from_its_arm(&empty, &start, 0.01);
     holding_in(&deep, &empty, &field, |arms, scene| {
-        let surroundings = Surroundings::new(&empty, &field, term_clearances(MIN_CLEARANCE_M))
-            .with_objects(scene.objects);
+        let surroundings =
+            Surroundings::for_request(&empty, &field, TEST_CLEARANCES).with_objects(scene.objects);
         assert!(surroundings.clear(arms, &start));
         assert_eq!(check(arms, scene, start, &[away]), passing(&[away]));
     });
@@ -2595,10 +2916,10 @@ fn a_held_item_keeps_the_full_clearance_from_the_other_arm_and_the_torso() {
             link,
             piece: Placed::new(&hull, beside),
         }];
-        let plan_clearance = Surroundings::new(
+        let plan_clearance = Surroundings::for_request(
             &voxels,
             &field,
-            term_clearances(MIN_CLEARANCE_M + PLAN_SPARE_M),
+            Clearances::uniform(MIN_CLEARANCE_M + PLAN_SPARE_M),
         )
         .with_objects(objects.objects(&parts));
         assert!(
@@ -2741,7 +3062,7 @@ fn an_object_the_other_arm_holds_stands_where_it_holds_it() {
     let straight = check(&arms, &scene, LOW, &[HIGH]);
     assert!(breaks_first_run_on(&straight, 0), "{straight:?}");
     let around = around_the_box(&arms, &scene);
-    let near_the_box = Surroundings::new(&voxels, &field, term_clearances(MIN_CLEARANCE_M))
+    let near_the_box = Surroundings::for_request(&voxels, &field, TEST_CLEARANCES)
         .with_objects(objects.objects(&[]));
     assert_dense_clear_of(&arms, &near_the_box, &around);
 
@@ -2882,7 +3203,7 @@ fn a_body_passes_the_corner_of_an_l_and_collides_inside_a_mesh() {
             ],
             None,
         );
-        Surroundings::new(&voxels, &field, term_clearances(0.005))
+        Surroundings::for_request(&voxels, &field, Clearances::uniform(0.005))
             .with_objects(objects.objects(&[]))
             .clear(&arms, &q)
     };

@@ -102,7 +102,7 @@ struct Scenario {
     /// its start.
     paths: Vec<Vec<BTreeMap<String, f64>>>,
     /// The padding of MoveIt's links in its second check of each path, and the clearance
-    /// of this crate's: the motion planner's launch min_clearance_m.
+    /// of this crate's: the motion planner's world_clearance_m.
     path_padding: f64,
 }
 

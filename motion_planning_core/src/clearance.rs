@@ -14,7 +14,7 @@
 //! - An attached object against the arm that carries it, where both bodies of a pair
 //!   move: each object an arm carries keeps the held clearance from each piece of the
 //!   arm's links and of the parts they carry, outside its touch links. A caller's
-//!   clearance asks 0 of it (`term_clearances`): an attached object moves rigidly with its
+//!   clearance asks 0 of it (`Clearances`): an attached object moves rigidly with its
 //!   grasp link and keeps out of contact with the arm that carries it.
 //!
 //! Objects one arm carries are never checked against each other: they move rigidly
@@ -161,15 +161,76 @@ const TOUCHING_M: f64 = f64::MIN_POSITIVE;
 /// The terms of the clearances, as the module names them.
 pub const TERMS: usize = 3;
 /// The place of each term in an array of them.
-const WORLD: usize = 0;
-const OWN: usize = 1;
-const HELD: usize = 2;
+pub(crate) const WORLD: usize = 0;
+pub(crate) const OWN: usize = 1;
+pub(crate) const HELD: usize = 2;
 
-/// The clearance a caller's `min_clearance_m` asks of each term: itself from the map and
-/// the objects and within the robot's own body, and 0 between an attached object and the
-/// links of the arm that carries it, outside its touch links.
-pub fn term_clearances(min_clearance_m: f64) -> [f64; TERMS] {
-    [min_clearance_m, min_clearance_m, 0.0]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkClearance {
+    pub link_name: String,
+    pub clearance_m: f64,
+}
+
+impl LinkClearance {
+    pub fn validate(links: &[Self]) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for link in links {
+            let name = &link.link_name;
+            if name.is_empty() {
+                return Err("link_clearances needs a link_name from describe_arms".into());
+            }
+            if !seen.insert(name) {
+                return Err(format!(
+                    "link_clearances repeats link {name:?}; give each link once"
+                ));
+            }
+            distance_in_range("clearance_m", link.clearance_m)
+                .map_err(|error| format!("link_clearances for {name:?}: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn distance_in_range(what: &str, value: f64) -> Result<(), String> {
+    (value.is_finite() && value >= 0.0)
+        .then_some(())
+        .ok_or_else(|| format!("{what} is {value}; it is a finite distance of 0 or more"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clearances<'a> {
+    pub world: f64,
+    pub own: f64,
+    pub links: &'a [LinkClearance],
+}
+
+impl Clearances<'_> {
+    pub fn uniform(distance: f64) -> Self {
+        Self {
+            world: distance,
+            own: distance,
+            links: &[],
+        }
+    }
+
+    pub(crate) fn world_for(self, name: &str) -> f64 {
+        self.links
+            .iter()
+            .find(|link| link.link_name == name)
+            .map_or(self.world, |link| link.clearance_m)
+    }
+
+    // Subtract each link's excess over the smallest clearance before taking
+    // the minimum distance. The path walk then sees the least remaining gap.
+    // Using the smallest clearance keeps its zero floor outside contact even
+    // on departure from a start within the sampling margin.
+    pub(crate) fn for_walk(self) -> [f64; TERMS] {
+        let minimum = self
+            .links
+            .iter()
+            .fold(self.world, |least, link| least.min(link.clearance_m));
+        [minimum, self.own, 0.0]
+    }
 }
 
 /// What a state keeps clear of: the map and the objects as they stand, and the
@@ -180,6 +241,10 @@ pub struct Surroundings<'a> {
     objects: Objects<'a>,
     /// The clearance of each term.
     clearances: [f64; TERMS],
+    policy: Clearances<'a>,
+    minimum: f64,
+    /// The walk compares gaps here even when measuring farther to choose its next step.
+    world_cutoff: f64,
 }
 
 impl<'a> Surroundings<'a> {
@@ -192,7 +257,61 @@ impl<'a> Surroundings<'a> {
             field,
             objects: Objects::none(),
             clearances,
+            policy: Clearances::uniform(clearances[WORLD]),
+            minimum: clearances[WORLD],
+            world_cutoff: clearances[WORLD],
         }
+    }
+
+    pub fn for_request(
+        map: &'a VoxelMap,
+        field: &'a DistanceField,
+        policy: Clearances<'a>,
+    ) -> Self {
+        let asked = policy.for_walk();
+        Self::new(map, field, asked).with_policy(policy, asked[WORLD])
+    }
+
+    pub(crate) fn with_policy(self, policy: Clearances<'a>, world_cutoff: f64) -> Self {
+        Self {
+            policy,
+            minimum: policy.for_walk()[WORLD],
+            world_cutoff,
+            ..self
+        }
+    }
+
+    pub(crate) fn has_overrides(&self) -> bool {
+        !self.policy.links.is_empty()
+    }
+
+    fn offset(&self, name: &str) -> f64 {
+        self.policy.world_for(name) - self.minimum
+    }
+
+    fn pair_offset(&self, pair: &Pair) -> f64 {
+        match pair {
+            Pair::Obstacle { body, .. } => self.offset(body.0),
+            _ => self.policy.world - self.minimum,
+        }
+    }
+
+    pub(crate) fn threshold(&self, reading: &Reading, term: usize) -> f64 {
+        let base = self.clearances[term];
+        if term != WORLD {
+            return base;
+        }
+        base + match &reading.pair {
+            Contact::Map { body } | Contact::Object { body, .. } => self.offset(body),
+            Contact::Own { .. } => self.policy.world - self.minimum,
+        }
+    }
+
+    fn limiting(&self, readings: impl IntoIterator<Item = Reading>) -> Option<Reading> {
+        let gap = |r: &Reading| r.distance - self.threshold(r, WORLD);
+        readings
+            .into_iter()
+            .min_by(|a, b| gap(a).total_cmp(&gap(b)))
     }
 
     /// The surroundings with the scene's `objects`.
@@ -217,13 +336,22 @@ impl<'a> Surroundings<'a> {
             return false;
         }
         let bodies = arms.bodies(q);
-        self.on_the_map(&bodies, moving)
-            .all(|(body, kept)| self.body_clear(&body.body, kept))
-            && all_keep(&self.world_pairs(&bodies, moving), self.clearances[WORLD])
+        self.on_the_map(&bodies, moving).all(|(body, kept)| {
+            self.body_clear(
+                &body.body,
+                kept,
+                self.clearances[WORLD] + self.offset(body.name),
+            )
+        }) && self
+            .world_pairs(&bodies, moving)
+            .iter()
+            .all(|p| p.keeps(self.clearances[WORLD] + self.pair_offset(p)))
             && all_keep(&self.own_pairs(&bodies, moving), self.clearances[OWN])
             && all_keep(&self.held_pairs(&bodies, moving), self.clearances[HELD])
     }
 
+    /// The world term subtracts each link's clearance above the minimum from its gap.
+    /// The tightest pair controls the step, even when another pair is physically closer.
     /// The distance of `arms` at `q` from the bodies of each term over each pair that
     /// `moving` judges, in meters: from the map and the objects; the least
     /// between the pairs of the self model and between an object an arm carries and another
@@ -243,7 +371,13 @@ impl<'a> Surroundings<'a> {
         let bodies = arms.bodies(q);
         let least = |pairs: Vec<Pair>, from: f64, term: usize| {
             pairs.iter().fold(from, |least, pair| {
-                pair.least_with(least, self.clearances[term])
+                let offset = if term == WORLD {
+                    self.pair_offset(pair)
+                } else {
+                    0.0
+                };
+                let distance = pair.least_with(least + offset, self.clearances[term] + offset);
+                least.min(walk_distance(distance, self.world_cutoff, offset))
             })
         };
         [
@@ -281,7 +415,14 @@ impl<'a> Surroundings<'a> {
         let read = |pairs: Vec<Pair>, term: usize| -> Vec<Reading> {
             pairs
                 .iter()
-                .map(|pair| pair.reading(pair.least_with(f64::INFINITY, self.clearances[term])))
+                .map(|pair| {
+                    let offset = if term == WORLD {
+                        self.pair_offset(pair)
+                    } else {
+                        0.0
+                    };
+                    pair.reading(pair.least_with(f64::INFINITY, self.clearances[term] + offset))
+                })
                 .collect()
         };
         [
@@ -301,12 +442,18 @@ impl<'a> Surroundings<'a> {
             distance: self
                 .screened(&body.body)
                 .map_or(f64::NEG_INFINITY, |screen| {
-                    self.body_distance_below(&body.body, screen, f64::INFINITY, kept)
+                    self.body_distance_below(
+                        &body.body,
+                        screen,
+                        f64::INFINITY,
+                        kept,
+                        self.clearances[WORLD] + self.offset(body.name),
+                    )
                 }),
         }
     }
 
-    /// The nearest pair of a body of `arms` at `q` and the map or an object no arm holds,
+    /// The limiting pair of a body of `arms` at `q` and the map or an object no arm holds,
     /// read against the world clearance as `readings_by_term` reads it: the pairs MoveIt's
     /// padding pads. None where no such pair is checked.
     pub(crate) fn nearest_in_the_world<const N: usize, const D: usize>(
@@ -323,16 +470,30 @@ impl<'a> Surroundings<'a> {
             .world_pairs(&bodies, Moving::All)
             .into_iter()
             .filter(|pair| matches!(pair, Pair::Obstacle { object, .. } if free.contains(object)))
-            .map(|pair| pair.reading(pair.least_with(f64::INFINITY, self.clearances[WORLD])))
+            .map(|pair| {
+                pair.reading(pair.least_with(
+                    f64::INFINITY,
+                    self.clearances[WORLD] + self.pair_offset(&pair),
+                ))
+            })
             .collect::<Vec<_>>();
-        nearest(
+        self.limiting(
             self.on_the_map(&bodies, Moving::All)
                 .map(|(body, kept)| self.map_reading(body, kept))
                 .chain(objects),
         )
     }
 
-    /// The nearest pair of each term of `arms` at `q` that `moving` judges, read as
+    pub(crate) fn world_gap<const N: usize, const D: usize>(
+        &self,
+        arms: &Arms<N, D>,
+        q: &[f64; D],
+    ) -> f64 {
+        let [world, _, _] = self.readings_by_term(arms, q, Moving::All);
+        nearest(world).map_or(f64::INFINITY, |reading| reading.distance)
+    }
+
+    /// The limiting pair of each term of `arms` at `q` that `moving` judges, read as
     /// `readings_by_term` reads it: a body of the arms and the map, an object or
     /// a part of the robot; a pair of the self model, or an object an arm carries and
     /// another arm or its object; and an object an arm carries and a link of that arm. None
@@ -352,7 +513,7 @@ impl<'a> Surroundings<'a> {
             }
         });
         [
-            nearest(world),
+            self.limiting(world),
             nearest(modeled.into_iter().chain(own)),
             nearest(held),
         ]
@@ -413,7 +574,7 @@ impl<'a> Surroundings<'a> {
         Reading {
             pair: map_pair(body),
             distance: self
-                .near_voxels(&body.body, kept)
+                .near_voxels(&body.body, kept, 0.0)
                 .map(|key| self.voxel_distance(&body.body, key))
                 .fold(f64::INFINITY, f64::min),
         }
@@ -540,20 +701,32 @@ impl<'a> Surroundings<'a> {
     /// clearance and a lower bound at or above it elsewhere, measured nearest screen
     /// first as `distances` says.
     fn map_distance(&self, bodies: &[GroupBody], moving: Moving) -> f64 {
-        let mut screens: Vec<(Option<f64>, &Body, Kept)> = self
+        let mut screens: Vec<_> = self
             .on_the_map(bodies, moving)
-            .map(|(body, kept)| (self.screened(&body.body), &body.body, kept))
+            .map(|(body, kept)| {
+                let offset = self.offset(body.name);
+                let screen = self.screened(&body.body).unwrap_or(f64::NEG_INFINITY);
+                (screen, offset, &body.body, kept)
+            })
             .collect();
-        screens.sort_by(|a, b| {
-            let nearest = |screen: Option<f64>| screen.unwrap_or(f64::NEG_INFINITY);
-            nearest(a.0).total_cmp(&nearest(b.0))
-        });
+        screens.sort_by(|a, b| (a.0 - a.1).total_cmp(&(b.0 - b.1)));
         screens
-            .iter()
-            .fold(f64::INFINITY, |least, (screen, body, kept)| match *screen {
-                None => f64::NEG_INFINITY,
-                Some(screen) if screen - SPHERE_BOUND_MARGIN_M >= least => least,
-                Some(screen) => self.body_distance_below(body, screen, least, *kept),
+            .into_iter()
+            .fold(f64::INFINITY, |least, (screen, offset, body, kept)| {
+                if screen == f64::NEG_INFINITY {
+                    return screen;
+                }
+                if screen - offset - SPHERE_BOUND_MARGIN_M >= least {
+                    return least;
+                }
+                let distance = self.body_distance_below(
+                    body,
+                    screen,
+                    least + offset,
+                    kept,
+                    self.clearances[WORLD] + offset,
+                );
+                least.min(walk_distance(distance, self.world_cutoff, offset))
             })
     }
 
@@ -562,9 +735,9 @@ impl<'a> Surroundings<'a> {
     /// sphere center's own distance to the nearest occupied center, which lies within
     /// another half diagonal of the nearest occupied box: a bound below the distance to
     /// the voxels of any `kept`.
-    fn body_clear(&self, body: &Body, kept: Kept) -> bool {
+    fn body_clear(&self, body: &Body, kept: Kept, clearance: f64) -> bool {
         self.screened(body).is_some_and(|screened| {
-            screened >= self.clearances[WORLD] || self.exactly_clear(body, kept)
+            screened >= clearance || self.exactly_clear(body, kept, clearance)
         })
     }
 
@@ -580,9 +753,9 @@ impl<'a> Surroundings<'a> {
 
     /// Whether `body` keeps the world clearance from the box of every occupied voxel
     /// `kept` holds that its bounding sphere grown by the clearance can reach.
-    fn exactly_clear(&self, body: &Body, kept: Kept) -> bool {
-        self.near_voxels(body, kept)
-            .all(|key| self.voxel_distance(body, key) >= self.clearances[WORLD])
+    fn exactly_clear(&self, body: &Body, kept: Kept, clearance: f64) -> bool {
+        self.near_voxels(body, kept, clearance)
+            .all(|key| self.voxel_distance(body, key) >= clearance)
     }
 
     /// The least of `least` and a lower bound on the distance from `body`, whose sphere
@@ -590,14 +763,21 @@ impl<'a> Surroundings<'a> {
     /// the world clearance, else the exact distance to the nearest voxel box within the
     /// clearance, or the clearance when none lies within it. A voxel whose bounding sphere
     /// lies past the least distance found by `SPHERE_BOUND_MARGIN_M` is not measured.
-    fn body_distance_below(&self, body: &Body, screen: f64, least: f64, kept: Kept) -> f64 {
-        if screen >= self.clearances[WORLD] {
+    fn body_distance_below(
+        &self,
+        body: &Body,
+        screen: f64,
+        least: f64,
+        kept: Kept,
+        clearance: f64,
+    ) -> f64 {
+        if screen >= clearance {
             return least.min(screen);
         }
         let (center, radius) = body.bounding_sphere();
         let slack = radius + self.half_diagonal() + SPHERE_BOUND_MARGIN_M;
-        self.near_voxels(body, kept)
-            .fold(least.min(self.clearances[WORLD]), |nearest, key| {
+        self.near_voxels(body, kept, clearance)
+            .fold(least.min(clearance), |nearest, key| {
                 let bound = (Point3::from(self.map.center(key)) - center).norm() - slack;
                 if bound >= nearest {
                     nearest
@@ -616,9 +796,14 @@ impl<'a> Surroundings<'a> {
 
     /// The occupied voxels `kept` holds whose boxes may lie within the world clearance of
     /// `body`: those within its bounding sphere grown by the clearance.
-    fn near_voxels<'k>(&self, body: &Body, kept: Kept<'k>) -> impl Iterator<Item = Key> + use<'k> {
+    fn near_voxels<'k>(
+        &self,
+        body: &Body,
+        kept: Kept<'k>,
+        clearance: f64,
+    ) -> impl Iterator<Item = Key> + use<'k> {
         let (center, radius) = body.bounding_sphere();
-        let reach = radius + self.clearances[WORLD] + self.half_diagonal();
+        let reach = radius + clearance + self.half_diagonal();
         let min = (center.coords - Vector3::repeat(reach)).into();
         let max = (center.coords + Vector3::repeat(reach)).into();
         let mut near = self.map.occupied_in(min, max);
@@ -774,6 +959,23 @@ impl Pair<'_> {
                 b: other.to_string(),
             },
         }
+    }
+}
+
+/// Subtracting a link's offset can round a gap onto the cutoff or an exact
+/// cutoff below it. Preserve the comparison made in physical coordinates.
+fn walk_distance(distance: f64, clearance: f64, offset: f64) -> f64 {
+    if offset == 0.0 {
+        return distance;
+    }
+    let cutoff = clearance + offset;
+    let gap = distance - offset;
+    if distance == cutoff {
+        clearance
+    } else if distance < cutoff && gap >= clearance {
+        clearance.next_down()
+    } else {
+        gap
     }
 }
 
@@ -1112,6 +1314,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_gap_just_below_the_physical_cutoff_stays_below_the_walk_clearance() {
+        // A 7 mm override sets the minimum. Another link keeps 8 mm plus the 1 mm spare.
+        let clearance = 0.007_f64 + 0.001;
+        let offset = 0.008 - 0.007;
+        let cutoff = clearance + offset;
+        let gap = |distance| walk_distance(distance, clearance, offset);
+        assert!(gap(cutoff.next_down()) < clearance);
+        assert_eq!(gap(cutoff), clearance);
+        assert!(gap(cutoff.next_up()) >= clearance);
+    }
+
+    #[test]
+    fn relaxing_another_link_keeps_a_screened_voxel_outside_the_cartesian_margin() {
+        let geometry = geometry::<2>(BOXES_AND_A_BALL, "link_2");
+        let arms = one_arm(&geometry, None);
+        let (map, field) = world(0.01, &[[0.105, 0.055, 0.005]]);
+        let scene = crate::plan::Scene {
+            map: &map,
+            field: &field,
+            stamp: 0,
+            objects: Objects::none(),
+        };
+        let policy = Clearances {
+            links: &[LinkClearance {
+                link_name: "link_2".into(),
+                clearance_m: 0.005,
+            }],
+            ..Clearances::uniform(0.02)
+        };
+        let checks = crate::plan::PathChecks::new(&arms, &scene, [0.0; 2], policy);
+        // The first box stands 25 mm from the voxel. Its bounding sphere reaches it.
+        assert!(checks.shortfall(&[0.0; 2], Moving::All) <= 0.0);
+        assert!(checks.shortfall(&[0.1, 0.0], Moving::All) > 0.0);
+    }
+
     // On drawn configurations of an arm of boxes and a ball among drawn voxels just
     // outside the bounding spheres of its pieces, at a drawn clearance, the distance the
     // screens and the bounds set aside measure equals the least distance GJK measures
@@ -1176,7 +1414,13 @@ mod tests {
                 least.min(clearance).min(own)
             };
             assert_eq!(
-                surroundings.body_distance_below(piece, screen, least, Kept::Every),
+                surroundings.body_distance_below(
+                    piece,
+                    screen,
+                    least,
+                    Kept::Every,
+                    surroundings.clearances[WORLD]
+                ),
                 expected,
                 "{link} after a least distance of {least}"
             );

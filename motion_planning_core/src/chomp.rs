@@ -67,6 +67,7 @@
 use std::ops::RangeInclusive;
 use std::sync::LazyLock;
 
+use crate::Clearances;
 use chain_kinematics::{Draws, Limit, Posed};
 use collision_geometry::chain::RiderBody;
 use collision_geometry::spheres::SphereSource;
@@ -169,7 +170,7 @@ pub(crate) fn refine<const N: usize, const D: usize, T>(
     arms: &Arms<N, D>,
     field: &DistanceField,
     path: &[[f64; D]],
-    padding: f64,
+    padding: Clearances<'_>,
     seed: u64,
     ended: impl Fn() -> bool,
     mut walk: impl FnMut(&[[f64; D]]) -> Option<T>,
@@ -215,7 +216,7 @@ pub(crate) fn path_cost<const N: usize, const D: usize>(
     path: &[[f64; D]],
     padding: f64,
 ) -> f64 {
-    Chomp::of_path(arms, field, path, padding).cost()
+    Chomp::of_path(arms, field, path, Clearances::uniform(padding)).cost()
 }
 
 /// CHOMP's points along the path the robot runs through `path`, one row per point: the
@@ -381,7 +382,7 @@ impl<'a, const N: usize, const D: usize> Chomp<'a, N, D> {
         arms: &'a Arms<'a, N, D>,
         field: &'a DistanceField,
         path: &[[f64; D]],
-        padding: f64,
+        padding: Clearances<'_>,
     ) -> Self {
         let points = along_the_path_run(path);
         let trajectory = DMatrix::from_fn(PADDED, D, |i, j| {
@@ -633,10 +634,17 @@ pub(crate) fn field_with_obstacles(scene: &Scene) -> Option<DistanceField> {
 /// opening, as MoveIt places spheres on every link the arms' joints move. An object a link
 /// carries has none: MoveIt's field gradient reads the links alone
 /// (collision_env_distance_field.cpp:1649).
-fn spheres_of<const N: usize, const D: usize>(arms: &Arms<N, D>, padding: f64) -> Vec<Sphere> {
-    let placed = move |arm: usize, segment: usize, frame: Isometry3<f64>, source: &SphereSource| {
+fn spheres_of<const N: usize, const D: usize>(
+    arms: &Arms<N, D>,
+    padding: Clearances<'_>,
+) -> Vec<Sphere> {
+    let placed = move |arm: usize,
+                       segment: usize,
+                       frame: Isometry3<f64>,
+                       source: &SphereSource,
+                       name: &str| {
         source
-            .spheres(padding)
+            .spheres(padding.world_for(name))
             .into_iter()
             .map(move |sphere| Sphere {
                 arm,
@@ -651,7 +659,13 @@ fn spheres_of<const N: usize, const D: usize>(arms: &Arms<N, D>, padding: f64) -
         .flat_map(|(arm, a)| {
             let links = a.geometry().links().iter().flat_map(move |link| {
                 link.pieces().iter().flat_map(move |piece| {
-                    placed(arm, link.segment(), *link.offset(), piece.sphere_source())
+                    placed(
+                        arm,
+                        link.segment(),
+                        *link.offset(),
+                        piece.sphere_source(),
+                        link.name(),
+                    )
                 })
             });
             let parts = a
@@ -662,9 +676,9 @@ fn spheres_of<const N: usize, const D: usize>(arms: &Arms<N, D>, padding: f64) -
                     RiderBody::Shape(_) => None,
                 })
                 .flat_map(move |(rider, part)| {
-                    part.sphere_sources()
-                        .iter()
-                        .flat_map(move |source| placed(arm, rider.segment, rider.offset, source))
+                    part.sphere_sources().iter().flat_map(move |source| {
+                        placed(arm, rider.segment, rider.offset, source, rider.name)
+                    })
                 });
             links.chain(parts)
         })
@@ -851,7 +865,12 @@ mod tests {
         let (_, field) = gantry_world(&[[0.0, 0.06, 0.0]]);
         let geometry = gantry();
         let arms = one_arm(&geometry, None);
-        let mut chomp = Chomp::of_path(&arms, &field, &[[-0.3, 0.0], [0.3, 0.0]], 0.02);
+        let mut chomp = Chomp::of_path(
+            &arms,
+            &field,
+            &[[-0.3, 0.0], [0.3, 0.0]],
+            Clearances::uniform(0.02),
+        );
         let middle = PAD + POINTS / 2;
         let cost = chomp.collision_cost();
         assert!(
@@ -878,7 +897,12 @@ mod tests {
         let (_, field) = gantry_world(&[[0.45, 0.06, 0.0]]);
         let geometry = two_links();
         let arms = one_arm(&geometry, None);
-        let mut chomp = Chomp::of_path(&arms, &field, &[[-0.3, 0.0], [0.3, 0.0]], 0.02);
+        let mut chomp = Chomp::of_path(
+            &arms,
+            &field,
+            &[[-0.3, 0.0], [0.3, 0.0]],
+            Clearances::uniform(0.02),
+        );
         let cost = chomp.collision_cost();
         assert!(
             cost > 0.0,
@@ -904,7 +928,12 @@ mod tests {
         let (_, field) = gantry_world(&[]);
         let geometry = gantry();
         let arms = one_arm(&geometry, None);
-        let mut chomp = Chomp::of_path(&arms, &field, &[[0.0, 0.0], [0.9, 0.0]], 0.02);
+        let mut chomp = Chomp::of_path(
+            &arms,
+            &field,
+            &[[0.0, 0.0], [0.9, 0.0]],
+            Clearances::uniform(0.02),
+        );
         let row = FREE_START + FREE / 2;
         chomp.trajectory[(row, 0)] = 1.2;
         let before = chomp.trajectory.clone();
@@ -924,7 +953,12 @@ mod tests {
         let (_, field) = gantry_world(&[]);
         let geometry = gantry();
         let arms = one_arm(&geometry, None);
-        let mut chomp = Chomp::of_path(&arms, &field, &[[0.0, 0.0], [0.9, 0.0]], 0.02);
+        let mut chomp = Chomp::of_path(
+            &arms,
+            &field,
+            &[[0.0, 0.0], [0.9, 0.0]],
+            Clearances::uniform(0.02),
+        );
         chomp.trajectory[(FREE_START + 10, 0)] = 1.5;
         let waypoints = chomp.waypoints();
         assert_eq!(waypoints[FREE_START + 10 - PAD][0], 1.0);

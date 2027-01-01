@@ -3,7 +3,7 @@
 //! "remove" drops every pair that names the object; ids, attached objects and open meshes
 //! are refused; only a grasp link
 //! carries an object, where it stands, and an attach and a detach keep the pairs; a pair
-//! names an object; the snapshot is what was set, with the clearance and the voxel size
+//! names an object; the snapshot is what was set, with the clearances and the voxel size
 //! it is given; adding, moving or attaching an object clears the map where it stands, a
 //! batch where it leaves the object, and a batch that forgets what its objects vacate
 //! leaves unknown where they stood before it; and an empty batch, or a pair of an object
@@ -23,8 +23,8 @@ use occupancy_map::{Voxel, VoxelMap};
 use common::{map, occupied_at};
 
 const VOXEL_M: f64 = 0.02;
-/// The clearance the scene's snapshot reports.
-const CLEARANCE_M: f64 = 0.04;
+const WORLD_M: f64 = 0.04;
+const SELF_M: f64 = 0.01;
 /// The difference allowed between two poses composed of the same transforms in another
 /// order: their rounding.
 const POSE_TOLERANCE: f64 = 1e-12;
@@ -135,7 +135,7 @@ fn scene_of(requests: &[ObjectRequest]) -> PlanningScene {
 }
 
 fn pairs(scene: &PlanningScene) -> Vec<[String; 2]> {
-    scene.snapshot(CLEARANCE_M, VOXEL_M).allowed_pairs
+    scene.snapshot(WORLD_M, SELF_M, VOXEL_M).allowed_pairs
 }
 
 fn pair(a: &str, b: &str) -> [String; 2] {
@@ -188,7 +188,7 @@ fn a_batch_applies_all_or_none() {
         .apply_collision_objects(&batch[..2], &mut map, Vacated::Cleared)
         .expect("the batch applies");
     let ids: Vec<String> = scene
-        .snapshot(CLEARANCE_M, VOXEL_M)
+        .snapshot(WORLD_M, SELF_M, VOXEL_M)
         .objects
         .into_iter()
         .map(|object| object.id)
@@ -227,7 +227,7 @@ fn add_replaces_and_remove_drops_the_pairs() {
             Vacated::Cleared,
         )
         .expect("a replacing add and a move apply");
-    let snapshot = scene.snapshot(CLEARANCE_M, VOXEL_M);
+    let snapshot = scene.snapshot(WORLD_M, SELF_M, VOXEL_M);
     assert_eq!(snapshot.objects[0], replaced_by);
     assert_eq!(snapshot.objects[1].position, [0.7, 0.0, 0.3]);
     assert_eq!(snapshot.objects[1].shapes[0].kind, "cylinder");
@@ -369,7 +369,7 @@ fn a_shape_pose_is_read_by_the_one_parse() {
         refused_by_the_parse(nowhere, IDENTITY)
     );
     let scene = applied(posed([0.0; 3], [0.0, 0.0, 0.0, 1.004])).expect("a pose the parse takes");
-    let snapshot = scene.snapshot(CLEARANCE_M, VOXEL_M);
+    let snapshot = scene.snapshot(WORLD_M, SELF_M, VOXEL_M);
     assert_eq!(snapshot.objects[0].shapes[0].orientation, IDENTITY);
 }
 
@@ -455,7 +455,7 @@ fn an_attached_object_keeps_where_it_stands_and_its_pairs() {
             &mut map,
         )
         .expect("attached");
-    let snapshot = scene.snapshot(CLEARANCE_M, VOXEL_M);
+    let snapshot = scene.snapshot(WORLD_M, SELF_M, VOXEL_M);
     assert!(
         snapshot.objects.is_empty(),
         "an attached object is an object"
@@ -479,7 +479,7 @@ fn an_attached_object_keeps_where_it_stands_and_its_pairs() {
     scene
         .apply_attached_collision_object(&detach("block"), |_| Some(moved), &mut map)
         .expect("detached");
-    let snapshot = scene.snapshot(CLEARANCE_M, VOXEL_M);
+    let snapshot = scene.snapshot(WORLD_M, SELF_M, VOXEL_M);
     assert!(snapshot.attached_objects.is_empty());
     let off = (Vector3::from(snapshot.objects[0].position) - Vector3::new(0.45, 0.5, 0.4)).norm();
     assert!(off < POSE_TOLERANCE, "the detached block lies {off} m off");
@@ -510,13 +510,13 @@ fn a_move_of_the_objects_places_each_and_clears_nothing() {
     scene
         .apply_attached_collision_object(&attach("held", "left_hand", &[]), hands, &mut empty_map())
         .expect("attached");
-    let before = scene.snapshot(CLEARANCE_M, VOXEL_M);
+    let before = scene.snapshot(WORLD_M, SELF_M, VOXEL_M);
     let shift = Isometry3::translation(-0.2, 0.1, 0.0);
     scene.move_objects(|id, pose| {
         assert_eq!(id, "block", "the move asks of the objects no link carries");
         shift * pose
     });
-    let after = scene.snapshot(CLEARANCE_M, VOXEL_M);
+    let after = scene.snapshot(WORLD_M, SELF_M, VOXEL_M);
     let off = (Vector3::from(after.objects[0].position) - Vector3::new(0.25, 0.3, 0.3)).norm();
     assert!(off < POSE_TOLERANCE, "the block lies {off} m off");
     assert_eq!(after.objects[0].shapes, before.objects[0].shapes);
@@ -650,13 +650,17 @@ fn the_snapshot_holds_what_was_set() {
             })
             .collect::<Vec<_>>(),
     );
-    let snapshot = scene.snapshot(CLEARANCE_M, VOXEL_M);
+    let snapshot = scene.snapshot(WORLD_M, SELF_M, VOXEL_M);
     assert_eq!(snapshot.objects, given);
     assert!(snapshot.attached_objects.is_empty());
     assert!(snapshot.allowed_pairs.is_empty());
     assert_eq!(
-        (snapshot.clearance_m, snapshot.voxel_size_m),
-        (CLEARANCE_M, VOXEL_M)
+        (
+            snapshot.world_clearance_m,
+            snapshot.self_clearance_m,
+            snapshot.voxel_size_m
+        ),
+        (WORLD_M, SELF_M, VOXEL_M)
     );
 }
 
@@ -680,7 +684,7 @@ fn an_empty_call_changes_nothing() {
         .expect("allowed");
     let voxels =
         |map: &VoxelMap| -> Vec<_> { map.known().map(|key| (key, map.voxel(key))).collect() };
-    let (snapshot, before) = (scene.snapshot(CLEARANCE_M, VOXEL_M), voxels(&map));
+    let (snapshot, before) = (scene.snapshot(WORLD_M, SELF_M, VOXEL_M), voxels(&map));
     scene
         .apply_collision_objects(&[], &mut map, Vacated::Cleared)
         .expect("an empty batch applies");
@@ -689,7 +693,7 @@ fn an_empty_call_changes_nothing() {
             .set_allowed_collision("block", &[], allowed)
             .expect("no other name applies");
     }
-    assert_eq!(scene.snapshot(CLEARANCE_M, VOXEL_M), snapshot);
+    assert_eq!(scene.snapshot(WORLD_M, SELF_M, VOXEL_M), snapshot);
     assert_eq!(voxels(&map), before);
     assert!(occupied(&map, beside));
 }

@@ -32,9 +32,10 @@ use collision_geometry::chain::{ChainGeometry, Rider};
 use collision_geometry::gjk::Placed;
 use collision_geometry::shapes::{PlacedShape, ShapeKind};
 use motion_planning_core::{
-    Arm, Arms, AttachRequest, AttachedObjectFields, CheckRequest, Contact, ObjectFields, Objects,
-    PathCheck, PathFault, Place, PlanningScene, Reading, RobotLinks, RobotPart, Scene,
-    SceneSnapshot, ShapeFields, Surroundings, TERMS, Vacated, check_path, pose_from_parts,
+    Arm, Arms, AttachRequest, AttachedObjectFields, CheckRequest, Clearances, Contact,
+    ObjectFields, Objects, PathCheck, PathFault, Place, PlanningScene, Reading, RobotLinks,
+    RobotPart, Scene, SceneSnapshot, ShapeFields, Surroundings, TERMS, Vacated, check_path,
+    pose_from_parts,
 };
 use nalgebra::{Isometry3, Point3};
 use occupancy_map::{DistanceField, VoxelMap};
@@ -415,7 +416,7 @@ fn the_snapshot_holds_what_moveits_message_holds() {
             ..
         } = scene_after(&cases, &robot, AS_CALLED)
             .0
-            .snapshot(0.0, cases.octomap.voxel_size);
+            .snapshot(0.0, 0.0, cases.octomap.voxel_size);
         assert_eq!(
             objects.len(),
             cases.scene.objects.len(),
@@ -612,7 +613,7 @@ fn assert_the_pairs_bound_fcls(cases: &Cases, robot: &Robot) {
     let name = &cases.name;
     let (scene, called, cleared, cleared_by) = scene_after(cases, robot, AS_CALLED);
     let (unexempt, ..) = scene_after(cases, robot, CHECKING_EVERY_PAIR);
-    let snapshot = scene.snapshot(0.0, cases.octomap.voxel_size);
+    let snapshot = scene.snapshot(0.0, 0.0, cases.octomap.voxel_size);
     let allowed: BTreeSet<NamePair> = snapshot
         .allowed_pairs
         .into_iter()
@@ -990,7 +991,7 @@ impl PathOf {
                     start: self.joints[0],
                     start_tolerance: [0.0; JOINTS],
                     waypoints: &self.joints[1..],
-                    min_clearance_m: clearance,
+                    clearances: Clearances::uniform(clearance),
                     deadline: Instant::now() + Duration::from_secs(3600),
                 },
             )
@@ -1061,7 +1062,7 @@ fn at_the_launch_clearance_a_held_object_near_its_arm_passes_both_checks() {
         let voxels = moveit_octomap(cases);
         let field = DistanceField::of(&voxels);
         let clearance = cases.path_padding;
-        let snapshot = scene.snapshot(0.0, cases.octomap.voxel_size);
+        let snapshot = scene.snapshot(0.0, 0.0, cases.octomap.voxel_size);
         let (mut held_near, mut moveit_passes, mut ours_fails) = (Vec::new(), 0, Vec::new());
         for (index, path) in cases.paths.iter().enumerate() {
             if !path.padded.invalid.is_empty() || path.padded.colliding {

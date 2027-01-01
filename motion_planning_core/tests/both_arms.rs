@@ -22,9 +22,9 @@ use control_core::path_timing::RoundedPath;
 use hegel::TestCase;
 use hegel::generators as gs;
 use motion_planning_core::{
-    Arm, ArmGoal, Arms, Body, Frame, Goal, GoalSampler, Holder, IkGoalSampler, JointTarget, Moving,
-    Objects, OrientationTarget, PathOrientation, PlacedGoal, PlanFailure, PlanRequest,
-    PositionTarget, Reference, Scene, SelfModel, plan_path,
+    Arm, ArmGoal, Arms, Body, Clearances, Frame, Goal, GoalSampler, Holder, IkGoalSampler,
+    JointTarget, Moving, Objects, OrientationTarget, PathOrientation, PlacedGoal, PlanFailure,
+    PlanRequest, PositionTarget, Reference, Scene, SelfModel, plan_path,
 };
 use nalgebra::{Isometry3, Point3};
 use occupancy_map::{DistanceField, VoxelMap};
@@ -247,7 +247,7 @@ fn plan<const N: usize, const D: usize>(
             max_iterations: NonZeroU64::new(20_000).expect("nonzero"),
             attempts: NonZeroU32::MIN,
             seed: 7,
-            min_clearance_m: MIN_CLEARANCE_M,
+            clearances: Clearances::uniform(MIN_CLEARANCE_M),
             stop: None,
         },
     )

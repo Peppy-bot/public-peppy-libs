@@ -230,9 +230,8 @@ pub struct SceneSnapshot {
     pub objects: Vec<ObjectFields>,
     pub attached_objects: Vec<AttachedObjectFields>,
     pub allowed_pairs: Vec<[String; 2]>,
-    /// The clearance (m) each state keeps from the map, the objects and the robot's own
-    /// body: the plans' `min_clearance_m`.
-    pub clearance_m: f64,
+    pub world_clearance_m: f64,
+    pub self_clearance_m: f64,
     /// The side of the map's voxels (m).
     pub voxel_size_m: f64,
 }
@@ -606,12 +605,16 @@ impl PlanningScene {
         }
     }
 
-    /// Everything the scene holds, as get_planning_scene reports it, with the clearance
-    /// `clearance_m` that each state of a plan keeps and the side `voxel_size_m` of the
-    /// map's voxels.
-    pub fn snapshot(&self, clearance_m: f64, voxel_size_m: f64) -> SceneSnapshot {
+    /// The scene, its default world and self clearances and its voxel size in meters.
+    pub fn snapshot(
+        &self,
+        world_clearance_m: f64,
+        self_clearance_m: f64,
+        voxel_size_m: f64,
+    ) -> SceneSnapshot {
         SceneSnapshot {
-            clearance_m,
+            world_clearance_m,
+            self_clearance_m,
             voxel_size_m,
             objects: self
                 .objects

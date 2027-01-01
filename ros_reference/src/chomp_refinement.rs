@@ -45,7 +45,7 @@ pub struct Refinements {
     /// The half side of the cube about the robot's origin that motion_planning_core's map
     /// covers.
     pub map_half_side: f64,
-    /// The clearance of the input paths, motion_planning_core's min_clearance_m, and the
+    /// The clearance of the input paths, motion_planning_core's uniform clearance, and the
     /// padding of every link of MoveIt's robot against the octomap and the objects in its
     /// probes.
     pub min_clearance: f64,
