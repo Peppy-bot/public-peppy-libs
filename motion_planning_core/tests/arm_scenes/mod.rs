@@ -22,10 +22,10 @@ use frame_tree::FrameName;
 use frame_tree::Transform;
 use frame_tree::UnitQuaternion;
 use motion_planning_core::{
-    Arm, ArmGoal, Arms, AttachRequest, Axis, Goal, Holder, IkGoalSampler, JointTarget, Moving,
-    ObjectRequest, OrientationTarget, PathOrientation, PlanFailure, PlanRequest, PlanningScene,
-    PositionTarget, Reference, Refiner, RobotLinks, RobotPart, Scene, SelfModel, ShapeFields,
-    StartFault, Vacated, iteration_bound, plan_path, pose_from_parts,
+    Arm, ArmGoal, Arms, AttachRequest, Axis, Clearances, Goal, Holder, IkGoalSampler, JointTarget,
+    Moving, ObjectRequest, OrientationTarget, PathOrientation, PlanFailure, PlanRequest,
+    PlanningScene, PositionTarget, Reference, Refiner, RobotLinks, RobotPart, Scene, SelfModel,
+    ShapeFields, StartFault, Vacated, iteration_bound, plan_path, pose_from_parts,
 };
 use nalgebra::Isometry3;
 use occupancy_map::{Bounds, DistanceField, Scan, VoxelMap};
@@ -968,7 +968,7 @@ fn plan_group<const N: usize, const D: usize, const K: usize, O>(
                 max_iterations: max_iterations(scenes),
                 attempts: NonZeroU32::MIN,
                 seed: scene.seed.get(),
-                min_clearance_m: scenes.min_clearance,
+                clearances: Clearances::uniform(scenes.min_clearance),
                 stop: None,
             },
         );
@@ -985,7 +985,7 @@ fn plan_group<const N: usize, const D: usize, const K: usize, O>(
                     start,
                     start_tolerance: [0.0; D],
                     waypoints: &waypoints[1..],
-                    min_clearance_m: scenes.min_clearance,
+                    clearances: Clearances::uniform(scenes.min_clearance),
                     deadline: Instant::now() + Duration::from_secs_f64(scenes.time_limit),
                 },
             )

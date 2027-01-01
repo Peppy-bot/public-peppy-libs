@@ -15,7 +15,7 @@ use control_core::positive_finite::PositiveFinite;
 use hegel::TestCase;
 use hegel::generators as gs;
 use motion_planning_core::{
-    Arms, CartesianFailure, CartesianPath, CartesianRequest, CheckRequest, Collisions,
+    Arms, CartesianFailure, CartesianPath, CartesianRequest, CheckRequest, Clearances, Collisions,
     FollowedFrame, Frame, Objects, Scene, StartFault, cartesian_path, check_path,
 };
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
@@ -115,7 +115,7 @@ fn checked_path_of(
         poses,
         Collisions::Checked {
             scene,
-            min_clearance_m: MIN_CLEARANCE_M,
+            clearances: Clearances::uniform(MIN_CLEARANCE_M),
         },
     )
 }
@@ -167,8 +167,8 @@ fn assert_on_its_lines(path: &CartesianPath<JOINTS>, poses: &[Isometry3<f64>]) {
     });
 }
 
-/// Asserts that a check of a caller's path at `min_clearance_m` passes `path`'s answer.
-fn assert_passes_a_check_at(path: &CartesianPath<JOINTS>, scene: &Scene<'_>, min_clearance_m: f64) {
+/// Asserts that a check of a caller's path at `clearance_m` passes `path`'s answer.
+fn assert_passes_a_check_at(path: &CartesianPath<JOINTS>, scene: &Scene<'_>, clearance_m: f64) {
     let arms = Arms::new(vec![plan_arm(LEFT)], None);
     let check = check_path(
         &arms,
@@ -177,7 +177,7 @@ fn assert_passes_a_check_at(path: &CartesianPath<JOINTS>, scene: &Scene<'_>, min
             start: path.start,
             start_tolerance: [0.0; JOINTS],
             waypoints: &path.waypoints,
-            min_clearance_m,
+            clearances: Clearances::uniform(clearance_m),
             deadline: an_hour_from_now(),
         },
     )
@@ -281,7 +281,7 @@ fn a_motion_that_dips_under_the_clearance_between_its_states_ends_before_the_dip
         &poses,
         Collisions::Checked {
             scene: &scene,
-            min_clearance_m: nearest_state - STATE_SPARE_M - JUST_UNDER_M,
+            clearances: Clearances::uniform(nearest_state - STATE_SPARE_M - JUST_UNDER_M),
         },
     )
     .expect("a path");
@@ -409,7 +409,7 @@ fn a_start_in_the_spare_above_the_clearance_departs_in_one_run() {
     let standing = distance_to_map(&arms, &map, &START);
     assert!(standing > 0.0, "the start touches the box: {standing}");
     // The start stands in the spare above this clearance, short of the plan's.
-    let min_clearance_m = standing - PLAN_SPARE_M / 2.0;
+    let clearance_m = standing - PLAN_SPARE_M / 2.0;
     let asking = |poses: &[Isometry3<f64>]| {
         cartesian_path(
             &arms,
@@ -420,7 +420,7 @@ fn a_start_in_the_spare_above_the_clearance_departs_in_one_run() {
                 waypoints: poses,
                 collisions: Collisions::Checked {
                     scene: &scene,
-                    min_clearance_m,
+                    clearances: Clearances::uniform(clearance_m),
                 },
                 seed: SEED,
                 stop: None,
@@ -432,9 +432,9 @@ fn a_start_in_the_spare_above_the_clearance_departs_in_one_run() {
     let away = asking(&up);
     assert_eq!(away.fraction, 1.0);
     assert_on_its_lines(&away, &up);
-    assert_passes_a_check_at(&away, &scene, min_clearance_m);
+    assert_passes_a_check_at(&away, &scene, clearance_m);
     let first = away.waypoints.first().expect("a waypoint");
-    assert!(distance_to_map(&arms, &map, first) >= min_clearance_m);
+    assert!(distance_to_map(&arms, &map, first) >= clearance_m);
 
     let toward = asking(&[moved(&start, Vector3::new(0.0, 0.0, -0.05))]);
     assert_eq!(toward.fraction, 0.0);
@@ -448,7 +448,7 @@ fn a_start_in_the_spare_above_the_clearance_departs_in_one_run() {
     let cornered = asking(&around);
     assert_eq!(cornered.fraction, 1.0);
     assert_on_its_lines(&cornered, &around);
-    assert_passes_a_check_at(&cornered, &scene, min_clearance_m);
+    assert_passes_a_check_at(&cornered, &scene, clearance_m);
 }
 
 // A start in contact fails where collisions are checked, and walks where they are not.

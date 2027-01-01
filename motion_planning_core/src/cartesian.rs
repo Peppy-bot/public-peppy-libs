@@ -49,6 +49,7 @@ use control_core::path_timing::{RoundedPath, distinct_joint_waypoint_indices};
 use control_core::positive_finite::PositiveFinite;
 use nalgebra::{Isometry3, Vector3};
 
+use crate::Clearances;
 use crate::arm::Moving;
 use crate::arms::Arms;
 use crate::goal::{Frame, frame_pose_at};
@@ -86,11 +87,10 @@ impl FollowedFrame {
 
 /// What the states of a Cartesian path keep clear of.
 pub enum Collisions<'a> {
-    /// The map and the objects of `scene`, and the robot's own body, at the plan's
-    /// clearance for `min_clearance_m`, as a plan's states keep them.
+    /// The same world and self clearances as a joint path in `scene`.
     Checked {
         scene: &'a Scene<'a>,
-        min_clearance_m: f64,
+        clearances: Clearances<'a>,
     },
     /// Nothing: a test of reach and precision alone.
     Unchecked,
@@ -158,15 +158,9 @@ pub fn cartesian_path<const N: usize>(
         ik: IkSolver::new(chain, frame.into(), Aims::Both, Ends::Converged),
         draws: RefCell::new(Draws::new(request.seed)),
         judge: match request.collisions {
-            Collisions::Checked {
-                scene,
-                min_clearance_m,
-            } => Judge::Checked(Box::new(PathChecks::new(
-                arms,
-                scene,
-                start,
-                min_clearance_m,
-            ))),
+            Collisions::Checked { scene, clearances } => {
+                Judge::Checked(Box::new(PathChecks::new(arms, scene, start, clearances)))
+            }
             Collisions::Unchecked => Judge::Unchecked,
         },
         stop: request.stop,
@@ -209,13 +203,11 @@ fn start_of<const N: usize>(
     arms: &Arms<N, N>,
     request: &CartesianRequest<N>,
 ) -> Result<[f64; N], CartesianFailure> {
-    let min_clearance_m = match request.collisions {
-        Collisions::Checked {
-            min_clearance_m, ..
-        } => min_clearance_m,
-        Collisions::Unchecked => 0.0,
+    let clearances = match request.collisions {
+        Collisions::Checked { clearances, .. } => clearances,
+        Collisions::Unchecked => Clearances::uniform(0.0),
     };
-    distances_in_range(min_clearance_m, &request.start_tolerance)
+    distances_in_range(arms, clearances, &request.start_tolerance)
         .map_err(CartesianFailure::Request)?;
     match request.collisions {
         Collisions::Checked { scene, .. } => start_clear(
@@ -223,7 +215,7 @@ fn start_of<const N: usize>(
             scene,
             &request.start,
             &request.start_tolerance,
-            min_clearance_m,
+            clearances,
         ),
         Collisions::Unchecked => start_inside_limits(
             arms.arms()[0].geometry().chain(),
@@ -473,11 +465,7 @@ impl<const N: usize> Follower<'_, N> {
             if kept.len() == 1 {
                 return Ok(reached);
             }
-            if let Collisions::Checked {
-                scene,
-                min_clearance_m,
-            } = request.collisions
-            {
+            if let Collisions::Checked { scene, clearances } = request.collisions {
                 let path: Vec<[f64; N]> = kept.iter().map(|&k| reached[k].q).collect();
                 let check = check_path_until(
                     arms,
@@ -486,7 +474,7 @@ impl<const N: usize> Follower<'_, N> {
                         start: path[0],
                         start_tolerance: request.start_tolerance,
                         waypoints: &path[1..],
-                        min_clearance_m,
+                        clearances,
                         deadline: Instant::now(),
                     },
                     &|| stop::is_set(self.stop),
@@ -1089,7 +1077,7 @@ mod tests {
         };
         let collisions = Collisions::Checked {
             scene: &scene,
-            min_clearance_m: MIN_CLEARANCE_M,
+            clearances: Clearances::uniform(MIN_CLEARANCE_M),
         };
         let (reached, lines) = past_a_line_that_stands_still(chain, 1.0);
         let path = follower_of(chain, Judge::Unchecked, None)
@@ -1156,7 +1144,12 @@ mod tests {
             stamp: 0,
             objects: Objects::none(),
         };
-        let checks = PathChecks::new(&arms, &scene, UPPER_BRANCH, MIN_CLEARANCE_M);
+        let checks = PathChecks::new(
+            &arms,
+            &scene,
+            UPPER_BRANCH,
+            Clearances::uniform(MIN_CLEARANCE_M),
+        );
         let follower = follower_of(chain, Judge::Checked(Box::new(checks)), None);
         assert!(follower.judge.short(&UPPER_BRANCH));
         let (reached, lines) = past_a_line_that_stands_still(chain, 1.0);
@@ -1188,7 +1181,12 @@ mod tests {
             stamp: 0,
             objects: Objects::none(),
         };
-        let checks = PathChecks::new(&arms, &scene, OTHER_BRANCH, MIN_CLEARANCE_M);
+        let checks = PathChecks::new(
+            &arms,
+            &scene,
+            OTHER_BRANCH,
+            Clearances::uniform(MIN_CLEARANCE_M),
+        );
         let follower = follower_of(geometry.chain(), Judge::Checked(Box::new(checks)), None);
         let pose = geometry.chain().root_ee_pose(&UPPER_BRANCH);
         let q = follower

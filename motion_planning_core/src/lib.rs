@@ -15,7 +15,7 @@
 //! - [`Surroundings`]: whether the arms at a state keep their clearance from the map and
 //!   the [`Objects`] that stand still, within the robot's own body and from one another,
 //!   and between an attached object and the arm that carries it, each term the clearance
-//!   [`term_clearances`] asks of it, and the distance of each pair it checks.
+//!   [`Clearances`] asks of it, and the distance of each pair it checks.
 //! - [`Goal`]: the constraints an arm's last waypoint meets, each target in the robot frame
 //!   or in a frame of an arm of the plan's group that each state places ([`Reference`]), as
 //!   MoveIt holds a constraint in a link of the robot; [`sample_goals`] samples
@@ -57,7 +57,7 @@ pub use cartesian::{
     CartesianFailure, CartesianPath, CartesianRequest, Collisions, FollowedFrame, cartesian_path,
     poses_in_range,
 };
-pub use clearance::{Contact, Overlap, Reading, Surroundings, TERMS, term_clearances};
+pub use clearance::{Clearances, Contact, LinkClearance, Overlap, Reading, Surroundings, TERMS};
 pub use goal::{
     Axis, Frame, Goal, GoalError, GoalSampler, IkGoalSampler, JointTarget, OrientationTarget,
     PlacedGoal, PositionTarget, Reference,

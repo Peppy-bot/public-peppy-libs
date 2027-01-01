@@ -7,7 +7,8 @@
 
 use chain_kinematics::Chain;
 use motion_planning_core::{
-    Arm, CartesianFailure, CartesianRequest, Collisions, FollowedFrame, Frame, cartesian_path,
+    Arm, CartesianFailure, CartesianRequest, Clearances, Collisions, FollowedFrame, Frame,
+    cartesian_path,
 };
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
 use ros_reference::cartesian_paths::{Offset, Ours, PathRequest, Paths};
@@ -104,7 +105,7 @@ pub fn path_answer<O>(
                 collisions: if request.avoid_collisions {
                     Collisions::Checked {
                         scene: met,
-                        min_clearance_m: paths.min_clearance,
+                        clearances: Clearances::uniform(paths.min_clearance),
                     }
                 } else {
                     Collisions::Unchecked
