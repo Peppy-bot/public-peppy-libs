@@ -1356,9 +1356,8 @@ mod tests {
         assert_eq!(description.cameras()[0].depth_range, None);
     }
 
-    // The OpenArm v2's chest camera and the botshare base's Gemini 336L measure depth, the
-    // Gemini over its vendor's range; the OpenArm v2's wrist cameras and the SO-101's
-    // camera give color alone.
+    // OpenArm v2's chest camera and the Botshare Mobile Platform's Gemini 336L
+    // measure depth. The wrist cameras and the SO-101's camera give color alone.
     #[test]
     fn the_bundled_depth_cameras_report_their_clip_ranges() {
         let depth_cameras = |id: &str| {
@@ -1379,7 +1378,7 @@ mod tests {
             depth_cameras("botshare_base"),
             [("base_camera".to_string(), 0.17, 20.0)]
         );
-        let mut mobile = depth_cameras("botshare_openarm_v2");
+        let mut mobile = depth_cameras("openamrobot_v2");
         mobile.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             mobile,

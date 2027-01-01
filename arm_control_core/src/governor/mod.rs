@@ -1157,29 +1157,176 @@ mod tests {
     }
 
     #[test]
+    fn mobile_arms_and_fingers_stay_above_the_chassis_throughout_the_stroke() {
+        let description = description(MOBILE);
+        let mut model = SelfCollisionModel::<ARM_DOF, ARMS>::from_description(
+            description,
+            fixture_meshes_dir(MOBILE).to_str().unwrap(),
+        )
+        .unwrap();
+        let lift = description.lift().unwrap().unwrap();
+        model.set_lift_position(0.0).unwrap();
+        model.set_gripper_openings(&[0.0; ARMS]);
+        let chassis_top = model
+            .fixed_pieces_in_root()
+            .into_iter()
+            .find(|(link, _)| *link == "base_link")
+            .unwrap()
+            .1
+            .iter()
+            .flat_map(|piece| {
+                piece
+                    .vertices()
+                    .map(move |v| v.z + piece.hull().inflation())
+            })
+            .reduce(f64::max)
+            .unwrap();
+        let origins: std::collections::HashMap<_, _> = description
+            .link_frames_at_zero()
+            .into_iter()
+            .map(|(link, pose)| (link.name.as_str(), pose.translation.vector))
+            .collect();
+        for (index, arm) in description.arms().iter().enumerate() {
+            let pieces = model
+                .pieces_of_chain_in_root(index, &[[0.0; ARM_DOF]; ARMS])
+                .unwrap();
+            for finger in &arm.gripper.fingers {
+                assert!(pieces.iter().any(|(link, _)| *link == finger.link));
+            }
+            let mut lowest = f64::INFINITY;
+            for (link, hulls) in pieces {
+                let origin = origins[link];
+                let mut reach = hulls
+                    .iter()
+                    .flat_map(|hull| {
+                        hull.vertices().map(move |point| {
+                            (point.coords - origin).norm() + hull.hull().inflation()
+                        })
+                    })
+                    .reduce(f64::max)
+                    .unwrap();
+                // Rotating a joint preserves each link length. Their sum plus
+                // the outermost hull radius bounds the drop from the shoulder.
+                let mut child = link;
+                loop {
+                    let joint = description.parent_joint(child).unwrap().unwrap();
+                    assert_eq!(
+                        joint.joint_type,
+                        robot_description::urdf_rs::JointType::Revolute
+                    );
+                    let parent = joint.parent.link.as_str();
+                    if parent == arm.base_link {
+                        lowest = lowest.min(origins[child].z - reach);
+                        break;
+                    }
+                    reach += (origins[child] - origins[parent]).norm();
+                    child = parent;
+                }
+            }
+            for height in [lift.lower, lift.upper] {
+                let clearance = lowest + height - chassis_top;
+                eprintln!("{} at {height} m chassis bound {clearance} m", arm.name);
+                assert!(
+                    clearance.is_finite() && clearance > D_STOP,
+                    "{} at {height} m, clearance {clearance} m",
+                    arm.name
+                );
+            }
+        }
+    }
+
+    const MOBILE_JOINT_SPEED_RAD_S: f64 = 20.943946;
+
+    fn lower_column_path() -> (JointVec, JointVec) {
+        let into = [0.423, -0.055, 0.998, 1.617, -0.582, 0.424, 0.201];
+        let mut start = into;
+        start[1] -= 0.15;
+        (start, into)
+    }
+
+    #[test]
+    fn mobile_governor_keeps_each_arm_and_gripper_clear_of_the_column() {
+        let mut g = governor_for(MOBILE, true, MOBILE_JOINT_SPEED_RAD_S);
+        let lift = description(MOBILE).lift().unwrap().unwrap();
+        let (from, into) = lower_column_path();
+        for (height, from, into, opening, limb) in [
+            (lift.lower, from, into, 0.0, "_link5"),
+            (
+                lift.upper,
+                [0.1824, -0.0418, 0.4883, 0.3603, -0.2575, 0.15, -0.0497],
+                [0.2422, -0.0314, 0.5047, 0.3306, -0.2492, 0.1358, -0.0581],
+                0.5,
+                "_ee_link1",
+            ),
+        ] {
+            g.set_lift_position(height).unwrap();
+            for side in [LEFT, RIGHT] {
+                let pose = |joints: JointVec| {
+                    let mut arms = postures(MOBILE, states::HOME);
+                    arms[side] = joints;
+                    if side == RIGHT {
+                        for index in [0, 1, 2, 4, 5, 6] {
+                            arms[side][index] *= -1.0;
+                        }
+                    }
+                    GovState::new(arms, PerArm::new([opening; ARMS]))
+                };
+                let target = pose(into);
+                let start = pose(from);
+                let direct = g.proximity(&target).unwrap();
+                let against_column = |pair: &NearestPair| {
+                    let links = [pair.link_a.as_str(), pair.link_b.as_str()];
+                    links.contains(&"lift_column_base_link")
+                        && links.iter().any(|link| link.ends_with(limb))
+                };
+                assert!(
+                    direct.distance < 0.0 && against_column(&direct),
+                    "{direct:?}"
+                );
+                assert!(distance(&mut g, &start) > D_STOP);
+                let stopped = drive(&mut g, start, &target, 200);
+                let pair = g.proximity(&stopped).unwrap();
+                eprintln!("at {height} m {side:?} unguarded {direct:?}, governed {pair:?}");
+                assert!(against_column(&pair), "{pair:?}");
+                assert!((pair.distance - D_STOP).abs() < 1e-9, "{pair:?}");
+                assert_ne!(g.guard(), Guard::Clear);
+            }
+        }
+    }
+
+    #[test]
     fn a_path_uses_the_lift_position_at_the_start_of_its_check() {
-        let mut g = governor_for(MOBILE, true, 20.943946);
+        let mut g = governor_for(MOBILE, true, MOBILE_JOINT_SPEED_RAD_S);
         use crate::coordinator::MovingMount;
         use crate::planner::Planner;
         use crate::test_support::{bundled_arm, plan_config};
 
         let (feeding, position) = tokio::sync::watch::channel(0.0);
         assert!(MovingMount::connect(&g, None).is_err());
-        let mount = MovingMount::connect(&g, Some(position)).unwrap().unwrap();
+        let silent = crate::liveness::MountFailure::Unavailable("lift silent");
+        let height = move || {
+            position
+                .has_changed()
+                .map(|_| *position.borrow())
+                .map_err(|_| silent)
+        };
+        let mount = MovingMount::connect(&g, Some(Box::new(height)))
+            .unwrap()
+            .unwrap();
         let mut planners =
             PerArm::from_fn(|arm| Planner::new(arm, bundled_arm(MOBILE, arm), plan_config()));
         let at_zero = PerArm::<_, ARMS>::from_fn(|arm| planners[arm].root_ee_pose(&home()[arm]));
         let mut checker = g.path_checker();
         let mut target = GovState::new(postures(MOBILE, states::HOME), PerArm::new([0.0; ARMS]));
-        // At the lower stop the left arm reaches into the fixed column.
-        target.arms[LEFT] = [0.423, -0.055, 0.998, 1.617, -0.582, 0.424, 0.201];
+        let (from, into) = lower_column_path();
+        target.arms[LEFT] = into;
         let mut start = target;
-        start.arms[LEFT][1] -= 0.15;
+        start.arms[LEFT] = from;
         let path = path_through(&[start.arms, target.arms]);
         let lower = g.guard_at(start);
         for meters in [0.175, 0.350, 0.0] {
             feeding.send_replace(meters);
-            mount.place(&mut planners, &mut g).unwrap();
+            assert_eq!(mount.place(&mut planners, &mut g).unwrap(), None);
             for arm in PerArm::<(), ARMS>::ids() {
                 let raised = planners[arm].root_ee_pose(&home()[arm]);
                 let shift = raised.translation.vector - at_zero[arm].translation.vector;
@@ -1210,7 +1357,7 @@ mod tests {
             }
         }
         drop(feeding);
-        assert!(mount.place(&mut planners, &mut g).is_err());
+        assert_eq!(mount.place(&mut planners, &mut g).unwrap(), Some(silent));
         let fixed = governor_for(V2, true, MAX_JOINT_VELOCITY_RAD_S);
         assert!(MovingMount::connect(&fixed, None).unwrap().is_none());
         assert!(MovingMount::connect(&fixed, Some(mount.position)).is_err());

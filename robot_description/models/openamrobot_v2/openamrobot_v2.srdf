@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  robot_description/tools/botshare_openarm_v2.py writes this file. The lift is the group
+  robot_description/tools/openamrobot_v2.py writes this file. The lift is the group
   lift of botshare's openamrobot.srdf of openAMRobot/openamr-upperbody-sw at commit
   d351fe1e3e95c695bf817eaeebef8d83a8711318, with its states, the stops of its calibration.
   The arms, the grippers, their end effectors and their states are those of
@@ -54,7 +54,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 -->
-<robot name="botshare_openarm_v2">
+<robot name="openamrobot_v2">
     <group name="lift">
         <joint name="lift_joint"/>
     </group>

@@ -16,8 +16,8 @@ pub const RIGHT: ArmId = ArmId::new(1);
 pub const V1: &str = "openarm_v1";
 pub const V2: &str = "openarm_v2";
 
-/// Two OpenArm v2 arms on the mobile base.
-pub const MOBILE: &str = "botshare_openarm_v2";
+/// OpenAMRobot 2.0 with both arms on the lift.
+pub const MOBILE: &str = "openamrobot_v2";
 
 static DRIVEN: LazyLock<[Driven<ARM_DOF, ARMS>; 3]> = LazyLock::new(|| {
     [V1, V2, MOBILE].map(|model| {

@@ -543,7 +543,7 @@ mod tests {
             }
         );
 
-        let mobile = model("botshare_openarm_v2").unwrap().capabilities();
+        let mobile = model("openamrobot_v2").unwrap().capabilities();
         assert_eq!(mobile.arms, openarm_v2.arms);
         assert_eq!(
             mobile.locomotion,

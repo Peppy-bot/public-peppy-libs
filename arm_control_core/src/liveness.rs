@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use control_core::stream_window::StreamWindow;
 
+use crate::failure::{Failure, FailureKind, stale_failure};
+
 /// The longest silence a follower may be allowed. Past this the watchdog no
 /// longer bounds the divergence it exists to catch; the relays' motor_health
 /// gate sits at the same 500 ms.
@@ -73,6 +75,40 @@ pub enum Admission {
     /// Nothing delivered within the limit. Freeze the limb and stay silent on
     /// its wire.
     Stale,
+    /// The mount cannot support the move.
+    Blocked(MountFailure),
+}
+
+/// Why a mount cannot support arm or gripper motion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountFailure {
+    Unavailable(&'static str),
+    Moving(&'static str),
+}
+
+impl From<MountFailure> for Failure {
+    fn from(reason: MountFailure) -> Self {
+        match reason {
+            MountFailure::Unavailable(message) => {
+                Self::new(FailureKind::ResourceUnavailable, message)
+            }
+            MountFailure::Moving(message) => Self::new(FailureKind::AttemptFailed, message),
+        }
+    }
+}
+
+impl Admission {
+    pub(crate) fn live(self) -> bool {
+        matches!(self, Self::Live | Self::Reanchor)
+    }
+
+    pub(crate) fn failure(self) -> Option<Failure> {
+        match self {
+            Self::Live | Self::Reanchor => None,
+            Self::Stale => Some(stale_failure()),
+            Self::Blocked(reason) => Some(reason.into()),
+        }
+    }
 }
 
 /// Per-limb delivery watchdog.

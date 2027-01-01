@@ -206,7 +206,7 @@ mod tests {
 
         let params = crate::test_rig::botshare_sim_parameters();
         let standalone = params.configure("botshare_base", started()).unwrap();
-        let mobile = params.configure("botshare_openarm_v2", started()).unwrap();
+        let mobile = params.configure("openamrobot_v2", started()).unwrap();
         assert_eq!(mobile.wheels, standalone.wheels);
         let message = |config: &BaseConfig| {
             config

@@ -666,6 +666,15 @@ impl<P: BasePort> Base<P> {
         )
     }
 
+    fn report_rest(&self, now_ns: i64) {
+        let measured_ns = self.epoch.as_ref().map(|epoch| epoch.last.timestamp_ns);
+        self.status.report_motion(
+            measured_ns,
+            self.stillness(now_ns) == Stillness::AtRest,
+            self.executing_since_ns.is_some(),
+        );
+    }
+
     /// Whether the wheels report, as of `now_ns`: base_state's motion sensing
     /// is not silent. The follower holds the base while it is.
     fn set_reporting(&mut self, reporting: bool, now_ns: i64) {
@@ -773,8 +782,9 @@ impl<P: BasePort> Base<P> {
         })
     }
 
-    /// Integrate each reached measurement once, in timestamp order.
-    async fn reach_wheels(&mut self, now_ns: i64) {
+    /// Integrate the reached measurements in order and update the rest gate
+    /// before a wheel send can yield to another part's admission.
+    async fn reach_wheels(&mut self, now_ns: i64) -> Option<StateReport> {
         while let Some(state) = self.pending.take_reached(now_ns) {
             if self.continues_epoch(&state) {
                 self.continue_epoch(state);
@@ -782,6 +792,7 @@ impl<P: BasePort> Base<P> {
                 self.start_epoch(state).await;
             }
         }
+        self.prepare_report(now_ns)
     }
 
     /// Start a new odometry epoch on `state`: the odometry starts at the
@@ -962,8 +973,9 @@ impl<P: BasePort> Base<P> {
             self.start_timing_over(last_ns, now_ns, old_pending).await;
         }
         self.run_steps(now_ns, now_ns).await;
-        self.reach_wheels(now_ns).await;
-        self.publish_reports(now_ns).await;
+        if let Some(report) = self.reach_wheels(now_ns).await {
+            self.publish(report, now_ns).await;
+        }
     }
 
     /// Judge early wheel arrivals at the clock time even when a command
@@ -1016,7 +1028,7 @@ impl<P: BasePort> Base<P> {
 
     /// One step of the limiter at `now_ns`, the wheels judged at that time.
     async fn step(&mut self, now_ns: i64) {
-        self.reach_wheels(now_ns).await;
+        let report = self.reach_wheels(now_ns).await;
         self.last_step_ns = Some(now_ns);
         let reporting = self.wheels_report_at(now_ns);
         self.set_reporting(reporting, now_ns);
@@ -1033,6 +1045,17 @@ impl<P: BasePort> Base<P> {
         }
         self.apply_fleet_hold(now_ns);
         self.rest_after_an_ended_turn(now_ns);
+        self.publishers.refresh_interlock();
+        if let Some(reason) = self.status.interlock_for_step() {
+            // A stop already owns the terminal result while the base brakes.
+            if !matches!(
+                self.goal.as_ref().and_then(|g| g.ending.as_ref()),
+                Some(Ending::Cancelled(_))
+            ) {
+                self.fail_goal_now(reason, now_ns).await;
+            }
+            self.bring_to_rest(now_ns);
+        }
         let dt = seconds(self.config.step_ns);
         let pose = self.pose();
         let velocity = self.velocity();
@@ -1054,10 +1077,13 @@ impl<P: BasePort> Base<P> {
         if command == PlanarTwist::ZERO {
             self.status.set_resting(false);
         }
+        self.report_rest(now_ns);
         if let Some(velocity) = output {
             self.send_wheel_setpoint(velocity, reporting, now_ns).await;
         }
-        self.publish_reports(now_ns).await;
+        if let Some(report) = report {
+            self.publish(report, now_ns).await;
+        }
         let stillness = self.stillness(now_ns);
         let measured = self.measured_velocity();
         let Some(goal) = &mut self.goal else { return };
@@ -1111,23 +1137,17 @@ impl<P: BasePort> Base<P> {
             .await;
     }
 
-    /// At `now_ns`, while the wheels report: publish the report of the newest
-    /// measurement the clock has reached since the last one; with none,
-    /// publish the last one again, while it is at most `SILENT_AFTER_NS`
-    /// old, when waiting a step more would leave `REPORT_PERIOD_NS`
-    /// without one.
-    async fn publish_reports(&mut self, now_ns: i64) {
+    /// The newest reached measurement, or the previous report if waiting
+    /// another step would leave `REPORT_PERIOD_NS` without one.
+    fn prepare_report(&mut self, now_ns: i64) -> Option<StateReport> {
         if !self.wheels_report_at(now_ns) {
-            return;
+            return None;
         }
         let epoch = self.epoch.as_ref().expect("reporting wheels have an epoch");
         if let Some(Published { report, at_ns }) = self.published
             && report.timestamp_ns == epoch.last.timestamp_ns
         {
-            if now_ns - at_ns + self.config.step_ns > REPORT_PERIOD_NS {
-                self.publish(report, now_ns).await;
-            }
-            return;
+            return (now_ns - at_ns + self.config.step_ns > REPORT_PERIOD_NS).then_some(report);
         }
         let report = StateReport {
             timestamp_ns: epoch.last.timestamp_ns,
@@ -1136,10 +1156,11 @@ impl<P: BasePort> Base<P> {
             linear: self.odometry.linear(),
             angular: self.odometry.angular(),
         };
-        self.set_reporting(true, now_ns);
         self.rest
             .note(report.timestamp_ns, [report.linear, 0.0, report.angular]);
-        self.publish(report, now_ns).await;
+        self.report_rest(now_ns);
+        self.set_reporting(true, now_ns);
+        Some(report)
     }
 
     /// Publish `report` at `now_ns`: first the transform odom to

@@ -1,5 +1,7 @@
 //! The measured state and commands exchanged with the coordination loop.
 
+pub mod input;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 

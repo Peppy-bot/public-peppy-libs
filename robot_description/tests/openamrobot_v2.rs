@@ -1,11 +1,10 @@
-//! botshare's OpenArm-ready platform, the model botshare_openarm_v2: the base of
-//! botshare_base, the lift on it, and openarm_v2's two arms and grippers on the lift's
-//! carriage.
+//! OpenAMRobot 2.0 combines the Botshare Mobile Platform with a lift carrying
+//! `openarm_v2`'s two arms and grippers.
 
 use robot_description::chain_kinematics::Tree;
 use robot_description::{Arm, DisabledReason, NamedStates, RobotDescription, model};
 
-const PLATFORM: &str = "botshare_openarm_v2";
+const MODEL: &str = "openamrobot_v2";
 
 /// How far a height may lie from the one botshare gives (m): what writing a decimal
 /// leaves of one value.
@@ -15,23 +14,23 @@ fn description(id: &str) -> RobotDescription {
     model(id).expect("a bundled model").description()
 }
 
-// The platform drives on botshare_base's two wheels, carries the group lift of one
+// The robot drives on botshare_base's two wheels, carries the group lift of one
 // prismatic joint from 0 to 0.350 m with the lift's velocity and effort limits as
 // botshare's combined_robot.xacro gives them, and two arms of seven joints, each with its
 // gripper.
 #[test]
-fn the_platform_stands_on_two_wheels_with_a_lift_and_two_arms() {
-    let platform = description(PLATFORM);
+fn openamrobot_v2_stands_on_two_wheels_with_a_lift_and_two_arms() {
+    let platform = description(MODEL);
     assert_eq!(
-        platform.differential_base().expect("the platform's base"),
+        platform.differential_base().expect("the robot's base"),
         description("botshare_base")
             .differential_base()
-            .expect("botshare's base")
+            .expect("the Botshare Mobile Platform")
     );
     let lift = platform
         .lift()
         .expect("a lift the description gives")
-        .expect("the platform's lift");
+        .expect("the robot's lift");
     assert_eq!(
         (lift.name.as_str(), lift.joint.as_str()),
         ("lift", "lift_joint")
@@ -61,8 +60,8 @@ fn the_platform_stands_on_two_wheels_with_a_lift_and_two_arms() {
 }
 
 #[test]
-fn the_platform_uses_the_bases_sensors_and_openarms_wrist_frames() {
-    let platform = description(PLATFORM);
+fn openamrobot_v2_uses_the_bases_sensors_and_openarms_wrist_frames() {
+    let platform = description(MODEL);
     let base = description("botshare_base");
     let openarm = description("openarm_v2");
     assert_eq!(platform.lidars(), base.lidars());
@@ -110,12 +109,12 @@ fn chain_of(description: &RobotDescription, arm: &Arm) -> Vec<String> {
         .collect()
 }
 
-// Each arm of the platform is openarm_v2's, joint for joint from its base link to its
+// Each arm of the robot is openarm_v2's, joint for joint from its base link to its
 // grasp point: the arm with its joints, limits and gripper, and each joint of its chain and
 // each link it carries as the URDF gives them.
 #[test]
 fn each_arm_chain_is_openarm_v2s_joint_for_joint() {
-    let platform = description(PLATFORM);
+    let platform = description(MODEL);
     let openarm = description("openarm_v2");
     assert_eq!(platform.arms(), openarm.arms());
     for (on_the_lift, on_the_stand) in platform.arms().iter().zip(openarm.arms()) {
@@ -128,16 +127,16 @@ fn each_arm_chain_is_openarm_v2s_joint_for_joint() {
     }
 }
 
-// Forward kinematics of the platform's URDF stands each arm's shoulder, the frame of its
+// Forward kinematics of the robot's URDF stands each arm's shoulder, the frame of its
 // first joint, 1.000 m above the floor with the lift at its lowest and 1.350 m with the
 // lift at its highest, as botshare's README gives them.
 #[test]
 fn each_shoulder_stands_1_000_m_up_at_the_lifts_lowest_and_1_350_m_at_its_highest() {
-    let platform = description(PLATFORM);
+    let platform = description(MODEL);
     let lift = platform
         .lift()
         .expect("a lift the description gives")
-        .expect("the platform's lift");
+        .expect("the robot's lift");
     let tree = Tree::from_robot(platform.robot()).expect("a tree");
     for (position, height_m) in [(lift.lower, 1.000), (0.175, 1.175), (lift.upper, 1.350)] {
         let poses = tree.subtree_from(tree.root(), &|joint| {
@@ -163,14 +162,14 @@ fn each_shoulder_stands_1_000_m_up_at_the_lifts_lowest_and_1_350_m_at_its_highes
     }
 }
 
-// The platform's lift names the stops of botshare's calibration, L1000, L1175 and L1350,
+// The robot's lift names the stops of botshare's calibration, L1000, L1175 and L1350,
 // from lowest to highest, and its step is their spacing, 0.175 m.
 #[test]
-fn the_platforms_lift_names_its_three_stops_and_steps_between_them() {
-    let lift = description(PLATFORM)
+fn the_lift_names_its_three_stops_and_steps_between_them() {
+    let lift = description(MODEL)
         .lift()
         .expect("a lift the description gives")
-        .expect("the platform's lift");
+        .expect("the robot's lift");
     let named: Vec<(&str, f64)> = NamedStates::as_slice(&lift.named_states)
         .iter()
         .map(|state| (state.name.as_str(), state.joint_position))
@@ -179,11 +178,11 @@ fn the_platforms_lift_names_its_three_stops_and_steps_between_them() {
     assert_eq!(lift.step_length(), Some(0.175));
 }
 
-// The platform's SRDF disables each arm's link1 against the tablet as never touching: a
+// The robot's SRDF disables each arm's link1 against the tablet as never touching: a
 // pair that joint1 alone turns, whose distance its tool's sweep of joint1 holds above 0.
 #[test]
-fn the_platform_disables_each_link1_against_the_tablet_as_never_touching() {
-    let platform = description(PLATFORM);
+fn openamrobot_v2_disables_each_link1_against_the_tablet_as_never_touching() {
+    let platform = description(MODEL);
     for side in ["left", "right"] {
         let link1 = format!("openarm_{side}_link1");
         assert!(

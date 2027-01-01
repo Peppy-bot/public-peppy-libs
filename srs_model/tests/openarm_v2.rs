@@ -51,7 +51,7 @@ fn builds_v2_srs_chain_for_both_arms() {
 
 #[test]
 fn both_lifted_arms_reach_the_same_grasp_in_their_base_frames_as_openarm_v2() {
-    let platform = description("botshare_openarm_v2");
+    let platform = description("openamrobot_v2");
     let v2 = description("openarm_v2");
     let lift = platform.lift().unwrap().unwrap();
     let q = [0.2, -0.1, -0.2, 0.95, 0.25, -0.3, 0.15];

@@ -208,7 +208,7 @@ pub enum PlanCheck {
 /// the robots' endpoint calls usual for a joint move, by 2 s after the
 /// planned end. A share whose arm an object or the governor holds short of
 /// the posture fails with `timeout`, naming the joint and how far it stands.
-pub(crate) const POSTURE_SETTLE: Settle<JointVec> = Settle {
+pub const POSTURE_SETTLE: Settle<JointVec> = Settle {
     tolerance: [0.1; ARM_DOF],
     timeout: Duration::from_secs(2),
 };

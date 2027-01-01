@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  botshare.ai's OpenArm-ready platform: the OpenAMRobot 2.0 base of botshare_base,
-  a DOLD Hexalift V4 lift on it, and two OpenArm 2.0 arms with their grippers on the
-  lift's carriage, with a ZED Mini on the carriage and a camera on each wrist.
-  robot_description/tools/botshare_openarm_v2.py writes this file from combined_robot.xacro
+  OpenAMRobot 2.0 combines the Botshare Mobile Platform (botshare_base) with a
+  DOLD Hexalift V4 lift. The carriage carries a ZED Mini and two OpenArm 2.0 arms,
+  each with a gripper and a wrist camera.
+  robot_description/tools/openamrobot_v2.py writes this file from combined_robot.xacro
   of openAMRobot/openamr-upperbody-sw at commit d351fe1e3e95c695bf817eaeebef8d83a8711318,
   with the base of openamr-platform-sw at commit 69847ab7c9c6cd49b3022dc1a62f86c044ba10ff
   and the arms of enactic/openarm_description at commit 14ff67b638ff1c738a1b9a6be8aaa5ce5ed2c831,
@@ -13,7 +13,7 @@
 
   What it changes in upstream's expansion, beyond what botshare_base's tool
   changes in the base:
-  - the robot's name, botshare_openarm_v2;
+  - the robot's name, openamrobot_v2;
   - upstream's <ros2_control> elements are left out;
   - upstream's <gazebo> elements of the upper body, the Gazebo materials of its links, are
     left out, as botshare_base's tool leaves out the base's;
@@ -54,7 +54,7 @@
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 -->
-<robot name="botshare_openarm_v2">
+<robot name="openamrobot_v2">
   <material name="chassis_steel">
     <color rgba="0.352 0.352 0.352 1" />
   </material>

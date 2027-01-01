@@ -250,10 +250,10 @@ fn on_a_drawn_model<P: ModelProperty>(tc: &TestCase) {
 /// Sample both arms and both grippers at the three lift stops. A contact
 /// outside the mechanically joined pairs must be visible to the caller.
 #[hegel::test]
-fn the_platform_reports_unlisted_contacts_and_keeps_never_pairs_clear(tc: TestCase) {
+fn openamrobot_v2_reports_unlisted_contacts_and_keeps_never_pairs_clear(tc: TestCase) {
     let &(id, ref description) = DESCRIPTIONS
         .iter()
-        .find(|(id, _)| *id == "botshare_openarm_v2")
+        .find(|(id, _)| *id == "openamrobot_v2")
         .unwrap();
     let Robot { mut model, limits } = robot::<7, 2>(id, description);
     let at = tc.draw(configurations(limits, 0.0));

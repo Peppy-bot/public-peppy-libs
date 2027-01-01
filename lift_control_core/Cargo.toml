@@ -1,0 +1,12 @@
+[package]
+name = "lift_control_core"
+version = "0.1.0"
+edition = "2024"
+description = "Lift measurements, motion limits, trajectory, settling and stop behavior for a vertical prismatic joint."
+
+[workspace]
+
+[dependencies]
+control_core = { path = "../control_core" }
+robot_description = { path = "../robot_description" }
+thiserror = "2"

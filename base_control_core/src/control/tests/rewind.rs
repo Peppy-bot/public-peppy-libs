@@ -1,4 +1,4 @@
-//! Clock resets during goal delivery and execution.
+//! Interruptions during goal delivery and execution.
 
 use std::sync::OnceLock;
 
@@ -11,7 +11,11 @@ use crate::config::MotionLimits;
 use crate::goal::{self, DriveGoal, Velocity};
 use crate::test_rig::{Turn, botshare_sim_parameters, clear_gate, placer};
 
-struct Rig;
+enum Rig {
+    Idle,
+    BlockDrive(BaseStatus<Turn>),
+    CheckRest(BaseStatus<Turn>),
+}
 
 struct Drive(Arc<OnceLock<Outcome>>);
 
@@ -24,7 +28,24 @@ impl BasePort for Rig {
         Some(0)
     }
 
-    async fn wheels(&mut self, _: SystemTime, _: [f64; 2], _: [f64; 2]) {}
+    fn refresh_interlock(&self) {
+        if let Self::BlockDrive(status) = self {
+            status.set_interlock(Some(Failure::new(
+                FailureKind::PreconditionFailed,
+                "the lift is moving",
+            )));
+        }
+    }
+
+    async fn wheels(&mut self, stamp: SystemTime, _: [f64; 2], _: [f64; 2]) {
+        if let Self::CheckRest(status) = self {
+            assert_eq!(
+                status.check_held(|| ns_from_wire(stamp)).unwrap_err().kind,
+                FailureKind::PreconditionFailed
+            );
+            *self = Self::Idle;
+        }
+    }
     async fn transforms(&mut self, message: Result<MovingMessage, TransformsError>) -> bool {
         message.is_ok()
     }
@@ -74,7 +95,7 @@ async fn admitted_drive() -> (Base<Rig>, Event<Rig>, Arc<OnceLock<Outcome>>) {
     .unwrap();
 
     let status = BaseStatus::new(clear_gate(), 1);
-    let mut base = Base::new(config, status.clone(), MoveSlot::default(), Rig);
+    let mut base = Base::new(config, status.clone(), MoveSlot::default(), Rig::Idle);
     let wheels = WheelState::parse([0.0; 2], wire_from_ns(0), Some(0), 0).unwrap();
     base.handle(Event::Wheels(wheels)).await;
     base.advance(0, 0).await;
@@ -88,6 +109,32 @@ async fn admitted_drive() -> (Base<Rig>, Event<Rig>, Arc<OnceLock<Outcome>>) {
         claim,
     });
     (base, event, result)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_reaches_the_limiter_even_when_a_command_runs_the_steps() {
+    let (mut base, event, result) = admitted_drive().await;
+    let step = base.config.step_ns;
+    base.handle(event).await;
+    base.publishers = Rig::BlockDrive(base.status.clone());
+    base.run_steps(2 * step, step).await;
+    assert!(matches!(result.get(), Some(Outcome::Failed(failure))
+        if failure.kind == FailureKind::PreconditionFailed && failure.message == "the lift is moving"));
+    assert_eq!(base.velocity(), PlanarTwist::ZERO);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rest_gate_sees_new_wheel_motion_before_the_setpoint_is_sent() {
+    let (mut base, goal, _) = admitted_drive().await;
+    drop(goal);
+    base.status.check_for_part(&base.slot, Rig::now_ns).unwrap();
+    let step = base.config.step_ns;
+    let wheels = WheelState::parse([0.02; 2], wire_from_ns(step), Some(step), 0).unwrap();
+    base.handle(Event::Wheels(wheels)).await;
+    base.publishers = Rig::CheckRest(base.status.clone());
+    base.limits.take_setpoint(PlanarTwist::ZERO, step);
+    base.advance(step, 0).await;
+    assert!(matches!(base.publishers, Rig::Idle));
 }
 
 fn assert_clock_failure(result: &OnceLock<Outcome>) {

@@ -116,7 +116,7 @@ impl OnShape for NeverTouchingPairsStayApart {
                 let (a, b) = (pair.link1.as_str(), pair.link2.as_str());
                 let least = least_distance_within_the_limits(&mut model, &description, a, b);
                 let (a, b) = if a < b { (a, b) } else { (b, a) };
-                let required = if id == "botshare_openarm_v2"
+                let required = if id == "openamrobot_v2"
                     && a == "arm_profile_link"
                     && matches!(b, "openarm_left_base_link" | "openarm_right_base_link")
                 {
@@ -144,7 +144,7 @@ fn the_pairs_disabled_as_never_touching_stay_apart_within_the_joint_limits() {
 
 #[test]
 fn a_misplaced_wheel_reports_the_base_geometry_error() {
-    let id = "botshare_openarm_v2";
+    let id = "openamrobot_v2";
     let description = fixture::edited(
         id,
         |urdf| urdf.replacen(r#"xyz="0 0.200 0""#, r#"xyz="0 0.210 0""#, 1),
@@ -169,7 +169,7 @@ fn a_misplaced_wheel_reports_the_base_geometry_error() {
 
 #[test]
 fn only_the_carriage_and_its_descendants_move_with_the_lift() {
-    let id = "botshare_openarm_v2";
+    let id = "openamrobot_v2";
     let description = description(id);
     let tree = chain_kinematics::Tree::from_robot(description.robot()).unwrap();
     let lift = description.lift().unwrap().unwrap();
