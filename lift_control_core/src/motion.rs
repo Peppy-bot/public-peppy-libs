@@ -36,7 +36,7 @@ pub(super) struct Plan {
     start_ns: i64,
     duration_ns: i64,
     velocity: f64,
-    tolerance: PositiveFinite,
+    pub(super) tolerance: PositiveFinite,
     timeout_ns: i64,
     pub(super) lost_sensing: bool,
 }

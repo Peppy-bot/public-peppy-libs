@@ -94,12 +94,22 @@ pub struct Step {
     pub end: Option<End>,
 }
 
+// A successful move keeps commanding the target. Under load the lift can
+// come to rest elsewhere inside the goal's settling tolerance.
+#[derive(Clone, Copy)]
+enum Hold {
+    Target,
+    Settling { tolerance: f64 },
+    Settled { position: f64 },
+}
+
 pub struct LiftControl {
     model: LiftModel,
     report: Option<Report>,
     early: VecDeque<Report>,
     unpublished: bool,
     commanded: Option<f64>,
+    hold: Hold,
     plan: Option<Plan>,
     clock: Rewind<i64>,
 }
@@ -112,6 +122,7 @@ impl LiftControl {
             early: VecDeque::new(),
             unpublished: false,
             commanded: None,
+            hold: Hold::Target,
             plan: None,
             clock: Rewind::new(0, 0),
         }
@@ -199,6 +210,9 @@ impl LiftControl {
                 plan.lost_sensing = true;
             }
         }
+        if report.fresh_at(now) {
+            self.hold = self.hold_at(report.state, now);
+        }
         self.unpublished = report.state.timestamp > report.counted_at;
         self.report = Some(report);
     }
@@ -217,15 +231,38 @@ impl LiftControl {
             .map(|r| r.state)
     }
 
+    fn hold_at(&self, state: LiftState, now: SystemTime) -> Hold {
+        let Some(target) = self.live_command(now) else {
+            return Hold::Target;
+        };
+        if state.velocity.abs() > REST_VELOCITY_M_S {
+            return self.hold;
+        }
+        let distance = (target - state.position).abs();
+        if distance <= HOLD_TOLERANCE_M {
+            return Hold::Target;
+        }
+        match self.hold {
+            Hold::Settling { tolerance } if distance <= tolerance => Hold::Settled {
+                position: self.limited(state.position),
+            },
+            hold => hold,
+        }
+    }
+
     pub fn at_rest(&self, now_ns: i64) -> bool {
         !self.active()
             && self.measured(now_ns).is_some_and(|state| {
-                // The first report after silence seeds the hold when promoted.
-                let target = self
-                    .live_command(wire_from_ns(now_ns))
-                    .unwrap_or_else(|| self.limited(state.position));
+                let now = wire_from_ns(now_ns);
+                let reference = match self.hold_at(state, now) {
+                    Hold::Target => self
+                        .live_command(now)
+                        .unwrap_or_else(|| self.limited(state.position)),
+                    Hold::Settled { position } => position,
+                    Hold::Settling { .. } => return false,
+                };
                 state.velocity.abs() <= REST_VELOCITY_M_S
-                    && (target - state.position).abs() <= HOLD_TOLERANCE_M
+                    && (reference - state.position).abs() <= HOLD_TOLERANCE_M
             })
     }
 
@@ -244,6 +281,7 @@ impl LiftControl {
             ));
         }
         self.clock = Rewind::new(now_ns, 0);
+        self.hold = Hold::Target;
         self.plan = Some(plan);
         Ok(())
     }
@@ -254,6 +292,7 @@ impl LiftControl {
         self.early.clear();
         self.unpublished = false;
         self.commanded = None;
+        self.hold = Hold::Target;
         self.clock = Rewind::new(0, 0);
         self.plan.take().map(|_| {
             End::Failed(Failure::new(
@@ -292,11 +331,20 @@ impl LiftControl {
                 (Signal::Run, Some(state)) => plan.ending(now_ns, state.position),
             });
         if matches!(end, Some(End::Completed(_))) {
-            self.commanded = self.plan.take().map(|plan| plan.target);
+            let plan = self.plan.take().expect("a completed goal has a plan");
+            self.commanded = Some(plan.target);
+            self.hold = Hold::Settling {
+                tolerance: plan.tolerance.get(),
+            };
+            self.hold = self.hold_at(
+                measured.expect("completion requires a measurement"),
+                wire_from_ns(now_ns),
+            );
         } else if stop || end.is_some() {
             // The previous goal can have settled within tolerance while the lift
             // is still approaching its target.
             self.plan = None;
+            self.hold = Hold::Target;
             self.commanded = measured
                 .map(|s| self.limited(s.position))
                 .or(self.commanded);

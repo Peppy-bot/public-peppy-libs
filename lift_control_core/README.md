@@ -16,7 +16,10 @@ Samples expire 0.5 s after measurement or arrival, whichever comes first.
 Duplicate and older stamps are discarded.
 Use `measured` for a fresh sample and `at_rest`
 to check for an idle lift within 1 mm of its hold and moving at most
-1 mm/s.
+1 mm/s. A successful move can settle more than 1 mm from the target.
+The first quiet reading within the goal tolerance then sets the hold
+position for this check. Once the lift settles within 1 mm of the target,
+the check uses the target.
 
 The node checks the other moving parts, starts a goal with `start` and
 calls `tick` on the instance clock. The goal travels at constant speed

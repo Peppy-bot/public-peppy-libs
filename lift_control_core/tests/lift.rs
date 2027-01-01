@@ -406,6 +406,42 @@ fn cancellation_and_external_failure_drop_the_running_goal_and_hold_the_measurem
 }
 
 #[test]
+fn a_wide_settle_tolerance_keeps_the_target_and_guards_the_quiet_position() {
+    for velocity in [0.0, 0.015] {
+        let mut control = standing(0.196);
+        let request = LiftGoalFields {
+            duration_s: 0.4,
+            settle_tolerance_m: 0.005,
+            ..goal(0.2)
+        };
+        control.start(request, 0).unwrap();
+        let end = 40 * TICK;
+        let reading = LiftState {
+            velocity,
+            ..sample(end, 0.197)
+        };
+        assert!(control.observe(reading, end));
+        let completed = control.tick(end, Signal::Run);
+        assert_eq!(completed.end, Some(End::Completed(0.197)));
+        assert_eq!(completed.command, hold(0.2));
+        assert_eq!(control.at_rest(end), velocity == 0.0);
+
+        let settled = if velocity == 0.0 { 0.197 } else { 0.1982 };
+        assert!(!control.observe(sample(end + 1, settled), end));
+        assert!(control.at_rest(end + 1));
+        assert!(control.start(goal(-0.01), end + 1).is_err());
+        assert!(control.at_rest(end + 1));
+        assert_eq!(control.tick(end + 1, Signal::Run).command, hold(0.2));
+        assert!(control.observe(sample(end + 2, settled - 0.0015), end + 2));
+        assert!(!control.at_rest(end + 2));
+        assert!(control.observe(sample(end + 3, 0.2), end + 3));
+        assert!(control.at_rest(end + 3));
+        assert!(control.observe(sample(end + 4, settled), end + 4));
+        assert!(!control.at_rest(end + 4));
+    }
+}
+
+#[test]
 fn a_stop_after_success_holds_the_measurement_even_with_a_wide_tolerance() {
     let mut control = standing(0.0);
     let request = LiftGoalFields {
