@@ -200,51 +200,82 @@ async fn a_wall_clock_rewind_between_steps_fails_the_active_drive() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_drive_continues_through_a_pause_only_while_its_writer_streams() {
+fn send(base: &mut Base<Rig>, turn: &Turn, velocity: PlanarTwist) {
+    let permit = base
+        .status
+        .setpoint_permit(&base.slot, base.drive_state(0).1)
+        .unwrap();
+    base.take_setpoint(Setpoint {
+        turn: turn.clone(),
+        permit,
+        received_ns: 0,
+        stamp_ns: 0,
+        velocity,
+    });
+}
+
+async fn turning() -> (Base<Rig>, Turn) {
     let (mut base, goal, _) = admitted_drive().await;
     drop(goal);
     let turn = active_turn();
-    let step = base.config.step_ns;
-    let motion_epoch = base.drive_state(0).1;
-    let send = |base: &mut Base<Rig>, velocity| {
-        let permit = base
-            .status
-            .setpoint_permit(&base.slot, motion_epoch)
-            .unwrap();
-        base.take_setpoint(Setpoint {
-            turn: turn.clone(),
-            permit,
-            received_ns: 0,
-            stamp_ns: 0,
-            velocity,
-        });
-    };
-    send(&mut base, PlanarTwist::ZERO);
+    send(&mut base, &turn, PlanarTwist::ZERO);
     base.report_rest(0);
     assert!(!base.status.driving_at(0));
-    send(&mut base, PlanarTwist::new(0.0, 0.0, 0.08).unwrap());
-    base.step(step).await;
-    assert!(base.status.driving_at(step));
-    send(&mut base, PlanarTwist::ZERO);
-    base.step(2 * step).await;
-    assert_eq!(base.stillness(2 * step), Stillness::AtRest);
+    send(&mut base, &turn, PlanarTwist::new(0.0, 0.0, 0.08).unwrap());
+    base.step(base.config.step_ns).await;
+    assert!(base.status.driving_at(base.config.step_ns));
+    (base, turn)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drive_continues_through_a_pause_only_while_its_writer_streams() {
+    let (mut base, turn) = turning().await;
+    let at_rest = 2 * base.config.step_ns;
+    send(&mut base, &turn, PlanarTwist::ZERO);
+    base.step(at_rest).await;
+    assert_eq!(base.stillness(at_rest), Stillness::AtRest);
     assert!(
-        base.status.driving_at(2 * step),
+        base.status.driving_at(at_rest),
         "the writer paused between turns"
     );
     assert!(base.status.driving_at(drive_link::WINDOW_NS));
     assert!(!base.status.driving_at(drive_link::WINDOW_NS + 1));
     turn.end();
+    assert!(!base.status.driving_at(at_rest));
+    send(&mut base, &active_turn(), PlanarTwist::ZERO);
+    assert!(!base.status.driving_at(at_rest));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_writer_during_braking_cannot_inherit_a_drive() {
+    let (mut base, turn) = turning().await;
+    turn.end();
+    let step = base.config.step_ns;
+    send(&mut base, &active_turn(), PlanarTwist::ZERO);
+    assert!(base.status.driving_at(step));
+    base.step(2 * step).await;
+    assert_eq!(base.stillness(2 * step), Stillness::AtRest);
     assert!(!base.status.driving_at(2 * step));
-    let next = Arrival {
-        at_ns: 2 * step,
-        turn: active_turn(),
-    };
-    let permit = base
-        .status
-        .setpoint_permit(&base.slot, motion_epoch)
-        .unwrap();
-    assert!(base.status.note_setpoint(next, permit));
-    assert!(!base.status.driving_at(2 * step));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fleet_hold_between_steps_ends_a_paused_drive() {
+    use control_core::halt::{FeedEvent, HaltReading};
+    let (mut base, turn) = turning().await;
+    let step = base.config.step_ns;
+    send(&mut base, &turn, PlanarTwist::ZERO);
+    base.step(2 * step).await;
+    assert!(base.status.driving_at(2 * step));
+    let gate = base.status.gate();
+    let _ = gate.follow(FeedEvent::Change(HaltReading {
+        revision: 2,
+        halted_by: Some("operator".into()),
+    }));
+    assert!(base.status.remember_hold());
+    let _ = gate.follow(FeedEvent::Change(HaltReading {
+        revision: 3,
+        halted_by: None,
+    }));
+    base.step(3 * step).await;
+    assert!(!base.status.driving_at(3 * step));
 }

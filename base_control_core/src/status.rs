@@ -50,6 +50,9 @@ struct BaseStatusState<T> {
 
 impl<T> BaseStatusState<T> {
     fn invalidate_motion(&mut self) {
+        if self.stationary {
+            self.driving = false;
+        }
         self.writer_generation += 1;
         self.motion_epoch = self.motion_epoch.wrapping_add(1).max(1);
     }
